@@ -70,6 +70,13 @@ Detected flash size: 8MB
 Hard resetting via RTS pin...
 `;
 
+function v5FlashIdOutputWithMacLines(extraLines) {
+  return V5_FLASH_ID_OUTPUT.replace(
+    /^MAC:                cc:68:c7:8d:b4:0c$/m,
+    extraLines,
+  );
+}
+
 const V5_APP_IMAGE = Buffer.alloc(256, 0x55);
 V5_APP_IMAGE[0] = 0xe9;
 
@@ -594,6 +601,128 @@ test('v5 secure download 缺 MAC：单连接探测可展示芯片/容量但身�
   assert.deepEqual(subcommandsOf(calls), ['flash-id']);
 });
 
+test('非标准 MAC 矩阵：截断/7 字节/非法尾部/非十六进制均不视为有效身份并零写入', async () => {
+  const cases = [
+    { name: '7-byte MAC', lines: 'MAC: cc:68:c7:8d:b4:0c:de', missing: ['mac'] },
+    { name: 'invalid-tail MAC', lines: 'MAC: cc:68:c7:8d:b4:0cg', missing: ['mac'] },
+    { name: 'truncated MAC', lines: 'MAC: cc:68:c7:8d:b4', missing: ['mac'] },
+    { name: 'non-hex MAC', lines: 'MAC: cc:68:c7:8d:b4:gg', missing: ['mac'] },
+    { name: 'empty MAC', lines: 'MAC: ', missing: ['mac'] },
+    { name: '7-byte BASE MAC', lines: 'BASE MAC: cc:68:c7:8d:b4:0c:de', missing: ['base-mac'] },
+    { name: 'invalid-tail BASE MAC', lines: 'BASE MAC: cc:68:c7:8d:b4:0cg', missing: ['base-mac'] },
+    {
+      name: 'valid MAC plus 7-byte BASE MAC',
+      lines: 'MAC: cc:68:c7:8d:b4:0c\nBASE MAC: cc:68:c7:8d:b4:0c:de',
+      missing: ['base-mac'],
+    },
+    {
+      name: '7-byte MAC plus valid BASE MAC',
+      lines: 'MAC: cc:68:c7:8d:b4:0c:de\nBASE MAC: cc:68:c7:8d:b4:0c',
+      missing: ['mac'],
+    },
+  ];
+  for (const item of cases) {
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args }) => {
+        if (args.includes('flash-id')) {
+          return { exitCode: 0, stdout: v5FlashIdOutputWithMacLines(item.lines), stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${item.name}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.flashSize, '8MB', item.name);
+    assert.equal(probed.identityVerified, false, item.name);
+    assert.equal(probed.capacityVerified, false, item.name);
+    assert.equal(probed.usableForWrite, false, item.name);
+    assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified', item.name);
+    assert.deepEqual(probed.probeEvidence.missing, item.missing, item.name);
+
+    calls.length = 0;
+    const blocked = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(blocked.ok, false, item.name);
+    assert.equal(blocked.error.code, 'flash/capacity-unverified', item.name);
+    assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified', item.name);
+    assert.equal(blocked.error.details.probe.identityVerified, false, item.name);
+    assert.equal(blocked.error.details.probe.capacityVerified, false, item.name);
+    assert.equal(blocked.executed, false, item.name);
+    assert.equal(blocked.outcome, 'not-executed', item.name);
+    assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false, item.name);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'], item.name);
+  }
+});
+
+test('legacy v4 第二次 flash_id 非零退出：合并已解析容量并标失败 partial，零写入', async () => {
+  const { tool, calls } = createTool({
+    version: '4.14.0',
+    runner: async ({ args }) => {
+      if (args.includes('chip_id')) return { exitCode: 0, stdout: V4_CHIP_ID_OUTPUT, stderr: '' };
+      if (args.includes('flash_id')) {
+        return {
+          exitCode: 1,
+          stdout: V4_FLASH_ID_OUTPUT,
+          stderr: 'flash_id failed after size\n',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return undefined;
+    },
+  });
+  const probed = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, false, JSON.stringify(probed));
+  assert.equal(probed.error.code, 'flash/probe-failed');
+  assert.equal(probed.exitCode, 1);
+  assert.equal(probed.partial, true);
+  assert.equal(probed.chip, 'ESP32-S3');
+  assert.equal(probed.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(probed.flashSize, '8MB');
+  assert.equal(probed.flashSizeBytes, 8 * 1024 * 1024);
+  assert.equal(probed.capacitySource, 'flash_id');
+  assert.equal(probed.capacityVerified, false);
+  assert.equal(probed.identityVerified, false);
+  assert.equal(probed.usableForWrite, false);
+  assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-probe-incomplete');
+  assert.equal(probed.stdout.includes('Detected flash size: 8MB'), true);
+  assert.equal(probed.stderr, 'flash_id failed after size\n');
+  assert.deepEqual(probed.probeCommands, ['chip_id', 'flash_id']);
+  assert.equal(probed.probeProcesses, 2);
+  assert.equal(probed.probeEvidence.first.chip, 'ESP32-S3');
+  assert.equal(probed.probeEvidence.second.mac, 'cc:68:c7:8d:b4:0c');
+
+  calls.length = 0;
+  const blocked = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/probe-failed');
+  assert.equal(blocked.exitCode, 1);
+  assert.equal(blocked.partial, true);
+  assert.equal(blocked.chip, 'ESP32-S3');
+  assert.equal(blocked.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(blocked.flashSize, '8MB');
+  assert.equal(blocked.executed, false);
+  assert.equal(blocked.outcome, 'not-executed');
+  assert.equal(calls.some((entry) => entry.args.includes('write_flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id']);
+});
+
 test('v5 非零退出：保留已解析 chip/MAC/flashSize 证据并标明 partial 部分失败', async () => {
   const { tool, calls } = createTool({
     version: '5.7.0',
@@ -838,6 +967,13 @@ test('生产入口回归：autoDetect 缓存命中、secure download 缺 MAC 零
     if (args.includes('version')) return { exitCode: 0, stdout: 'esptool v5.7.0\n5.7.0\n', stderr: '' };
     if (args.includes('flash-id')) {
       if (mode === 'no-mac') return { exitCode: 0, stdout: V5_SECURE_DOWNLOAD_OUTPUT, stderr: '' };
+      if (mode === 'invalid-mac') {
+        return {
+          exitCode: 0,
+          stdout: v5FlashIdOutputWithMacLines('MAC: cc:68:c7:8d:b4:0c:de'),
+          stderr: '',
+        };
+      }
       if (mode === 'nonzero') {
         return { exitCode: 1, stdout: V5_FLASH_ID_OUTPUT, stderr: 'probe interrupted after identity\n' };
       }
@@ -940,6 +1076,20 @@ test('生产入口回归：autoDetect 缓存命中、secure download 缺 MAC 零
   assert.equal(blocked.error.details.probe.identityVerified, false);
   assert.equal(blocked.error.details.probe.capacityVerified, false);
   assert.equal(blocked.executed, false);
+  assert.equal(calls.some((entry) => entry.args.includes('write-flash') || entry.args.includes('write_flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['flash-id']);
+
+  mode = 'invalid-mac';
+  calls.length = 0;
+  const malformedBlocked = await call('serial.flash', {
+    action: 'flash', devSessionId, firmwarePath: binPath, offset: '0x10000', expectedChip: 'esp32s3', timeoutMs: 5000,
+  });
+  assert.equal(malformedBlocked.ok, false);
+  assert.equal(malformedBlocked.error.code, 'flash/capacity-unverified');
+  assert.equal(malformedBlocked.error.details.reason, 'flash-capacity-identity-unverified');
+  assert.equal(malformedBlocked.error.details.probe.identityVerified, false);
+  assert.equal(malformedBlocked.error.details.probe.capacityVerified, false);
+  assert.equal(malformedBlocked.executed, false);
   assert.equal(calls.some((entry) => entry.args.includes('write-flash') || entry.args.includes('write_flash')), false);
   assert.deepEqual(subcommandsOf(calls), ['flash-id']);
 

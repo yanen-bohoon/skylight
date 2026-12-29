@@ -824,7 +824,14 @@ function extractProbeFlashSize(line) {
 }
 
 function createProbeFieldScanner() {
-  const fields = { chip: null, mac: null, baseMac: null, flashSize: null };
+  const fields = {
+    chip: null,
+    mac: null,
+    baseMac: null,
+    flashSize: null,
+    macMalformed: false,
+    baseMacMalformed: false,
+  };
   let partial = '';
   const scanLine = (line) => {
     if (fields.chip === null) {
@@ -834,16 +841,25 @@ function createProbeFieldScanner() {
         ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
         ?? null;
     }
-    // 复审1：MAC 与 BASE MAC 是按字段独立的身份标识，必须完整解析（6 或 8 字节 / EUI64），
-    // 绝不能截取前六字节；BASE MAC 行不能被当成普通 MAC 行吞掉。
+    // 复审1：MAC 与 BASE MAC 按字段独立解析，必须整 token 校验：完整 6 字节 MAC
+    // 或既有契约要求的 8 字节 EUI64；7 字节、截断、越界和非十六进制尾部一律丢弃，
+    // 绝不截取前六字节。BASE MAC 行不能被当成普通 MAC 行吞掉。
     if (fields.baseMac === null) {
-      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(line);
-      if (baseMatch !== null) fields.baseMac = baseMatch[1].toLowerCase();
+      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]+)/i.exec(line);
+      if (baseMatch !== null) {
+        const baseMac = normalizeProbeMac(baseMatch[1]);
+        if (baseMac !== null) fields.baseMac = baseMac;
+        else fields.baseMacMalformed = true;
+      }
     }
     if (fields.mac === null) {
-      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[0-9a-f:]+/gi, ' ');
-      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(withoutBase);
-      if (macMatch !== null) fields.mac = macMatch[1].toLowerCase();
+      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]+/gi, ' ');
+      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]+)/i.exec(withoutBase);
+      if (macMatch !== null) {
+        const mac = normalizeProbeMac(macMatch[1]);
+        if (mac !== null) fields.mac = mac;
+        else fields.macMalformed = true;
+      }
     }
     if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
   };
@@ -869,7 +885,14 @@ function createProbeFieldScanner() {
         scanLine(partial);
         partial = '';
       }
-      return { chip: fields.chip, mac: fields.mac, baseMac: fields.baseMac, flashSize: fields.flashSize };
+      return {
+        chip: fields.chip,
+        mac: fields.mac,
+        baseMac: fields.baseMac,
+        flashSize: fields.flashSize,
+        macMalformed: fields.macMalformed,
+        baseMacMalformed: fields.baseMacMalformed,
+      };
     },
   };
 }
@@ -1852,8 +1875,11 @@ function mergeProbeResults(first, second) {
 function normalizeProbeMac(value) {
   if (typeof value !== 'string') return null;
   const normalized = value.trim().toLowerCase();
-  // 6 字节 MAC 或 8 字节 EUI64 都要完整保留并原样比较；截短前六字节会掩盖换板差异。
-  return /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}(?::[0-9a-f]{2}){0,2}$/.test(normalized) ? normalized : null;
+  // 只接受完整合法的 6 字节 MAC 或既有契约要求的 8 字节 EUI64；7 字节、
+  // 截断、越界与非法尾部都拒绝，避免被截成前六字节后误当有效身份。
+  const sixBytes = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/.test(normalized);
+  const eightBytes = /^[0-9a-f]{2}(?::[0-9a-f]{2}){7}$/.test(normalized);
+  return sixBytes || eightBytes ? normalized : null;
 }
 
 /**
@@ -1879,9 +1905,17 @@ function crossCheckProbeIdentity(first, second) {
   for (const { key, label } of identityKinds) {
     const firstRaw = first[key] ?? null;
     const secondRaw = second[key] ?? null;
-    if (firstRaw === null && secondRaw === null) continue;
+    const firstMalformed = first[`${key}Malformed`] === true;
+    const secondMalformed = second[`${key}Malformed`] === true;
+    if (firstRaw === null && secondRaw === null) {
+      if (firstMalformed) missing.push(`first-${label}`);
+      if (secondMalformed) missing.push(`second-${label}`);
+      continue;
+    }
     if (firstRaw === null) { missing.push(`first-${label}`); continue; }
     if (secondRaw === null) { missing.push(`second-${label}`); continue; }
+    if (firstMalformed) { missing.push(`first-${label}`); continue; }
+    if (secondMalformed) { missing.push(`second-${label}`); continue; }
     const firstValue = normalizeProbeMac(firstRaw);
     const secondValue = normalizeProbeMac(secondRaw);
     if (firstValue === null) { missing.push(`first-${label}`); continue; }
@@ -1907,9 +1941,15 @@ function crossCheckProbeIdentity(first, second) {
 function verifySingleProbeIdentity(parsed) {
   const missing = [];
   if (parsed.chip === null) missing.push('chip');
-  const hasMac = (parsed.mac !== null && normalizeProbeMac(parsed.mac) !== null)
-    || (parsed.baseMac !== null && normalizeProbeMac(parsed.baseMac) !== null);
-  if (!hasMac) missing.push('mac');
+  const macMalformed = parsed.macMalformed === true;
+  const baseMacMalformed = parsed.baseMacMalformed === true;
+  const macValid = parsed.mac !== null && normalizeProbeMac(parsed.mac) !== null && !macMalformed;
+  const baseMacValid = parsed.baseMac !== null && normalizeProbeMac(parsed.baseMac) !== null && !baseMacMalformed;
+  if (macMalformed) missing.push('mac');
+  if (baseMacMalformed) missing.push('base-mac');
+  if (!macValid && !baseMacValid && !missing.includes('mac') && !missing.includes('base-mac')) {
+    missing.push('mac');
+  }
   if (missing.length > 0) {
     return { verified: false, reason: 'flash-capacity-identity-unverified', missing };
   }
@@ -2337,6 +2377,19 @@ async function runProbeWithTool({
         if (!identityVerified) {
           capacityUnverifiedReason = identityCheck.reason ?? 'flash-capacity-identity-unverified';
         }
+      } else {
+        // 第二次探测非零退出：即使命令失败，也合并它已经输出的芯片/MAC/容量证据，
+        // 并保留非零退出与 partial 语义，绝不再用第一次的 exitCode 0 冒充完整成功。
+        parsed = {
+          chip: parsed.chip ?? second.parsed.chip,
+          mac: parsed.mac ?? second.parsed.mac,
+          baseMac: parsed.baseMac ?? second.parsed.baseMac,
+          flashSize: parsed.flashSize ?? second.parsed.flashSize,
+        };
+        if (second.parsed.flashSize !== null) capacitySource = commands.flashId;
+        result = mergeProbeResults(result, second.result);
+        identityEvidenceMissing = identityCheck.missing ?? [];
+        capacityUnverifiedReason = 'flash-capacity-probe-incomplete';
       }
     }
   }
