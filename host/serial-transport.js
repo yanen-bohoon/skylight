@@ -650,6 +650,14 @@ function driverBackpressureError(message, details) {
   return error;
 }
 
+function portClosedDuringOpenError() {
+  const error = new Error('Serial port was closed before open finished');
+  error.name = 'SerialPortOpenClosedError';
+  error.code = 'port/open-failed';
+  error.details = { cause: 'PortClosedDuringOpen' };
+  return error;
+}
+
 function closeTimeoutError(cause) {
   // The message is what the user sees when the OS never gave the handle back;
   // it must not read like a successful disconnect.
@@ -1049,10 +1057,11 @@ export class SerialPortTransport extends SerialTransport {
       // Clear the held-handle view before listeners run so onClose observes the
       // driver-confirmed state (isOpen === false) rather than a transient true.
       this.#handleHeld = false;
-      if (!state.closing && this.#closeRun === null && this.#openAttempt === null) {
+      if (!state.closing && this.#closeRun === null) {
         // Driver-confirmed close initiated by the stream itself (e.g. a read
-        // failure): drop the held port and restore wrappers before notifying so
-        // the old handle is really released and collectable once close returns.
+        // failure), including while open() is still waiting for configure:
+        // drop the held port and restore wrappers before notifying so the old
+        // handle is really released and collectable once close returns.
         this.#releaseInternallyClosedPort(port, state);
       } else {
         // An explicit or takeover close confirms release before the outer
@@ -1090,6 +1099,9 @@ export class SerialPortTransport extends SerialTransport {
     let openFailure = null;
     try {
       await invokeCallbackMethod(port, 'open', []);
+      if (isReleaseConfirmed(state) || state.detached || this.#port !== port) {
+        throw portClosedDuringOpenError();
+      }
       // The driver accepted the open and handed us the handle before configure.
       this.#handleHeld = true;
       state.restoreBinding = installBindingFailureTracking(port, state);
@@ -1098,6 +1110,16 @@ export class SerialPortTransport extends SerialTransport {
         state.portListeners.push(['data', onData]);
       }
       await invokeCallbackMethod(port, 'set', [{ dtr: this.dtr, rts: this.rts }]);
+      if (isReleaseConfirmed(state) || state.detached || this.#port !== port) {
+        // A confirmed close arrived while configure was pending. Finish the
+        // release instead of reporting a successful open on a dead stream.
+        if (this.#port === port) {
+          this.#releaseInternallyClosedPort(port, state);
+        } else {
+          this.#detachPortListeners(port, state);
+        }
+        throw portClosedDuringOpenError();
+      }
     } catch (error) {
       openFailure = error;
     } finally {
@@ -1112,11 +1134,15 @@ export class SerialPortTransport extends SerialTransport {
       this.#detachPortListeners(port, state);
       // Keep the real close result: a failed close leaves the handle held and
       // must be shared by every later close() rather than swallowed here.
+      // A confirmed close during open already released this port and may have
+      // let a recovery attempt replace #port; never close that newer port.
       let closeError = null;
-      try {
-        await this.close();
-      } catch (error) {
-        closeError = error;
+      if (this.#port === port) {
+        try {
+          await this.close();
+        } catch (error) {
+          closeError = error;
+        }
       }
       if (closeError !== null) {
         if (isPortAlreadyClosedError(closeError)) {

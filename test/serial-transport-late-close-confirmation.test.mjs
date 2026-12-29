@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialPort } from 'serialport';
 import { SerialPortTransport } from '../host/serial-transport.js';
+import { SerialSession } from '../host/serial-session.js';
 
 const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
 
@@ -1543,5 +1544,247 @@ test('item 289: synchronous cross-transport reopen from onClose rejects the old 
         [0, 0, 1],
       );
     });
+  }
+});
+
+function createOpenRaceHarness({ hangSetOnConnections = 1 } = {}) {
+  let lockOwner = null;
+  let connSeq = 0;
+  const connections = [];
+  const streams = [];
+  const binding = {
+    async open() {
+      if (lockOwner !== null) {
+        throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+      }
+      connSeq += 1;
+      const connId = connSeq;
+      lockOwner = connId;
+      const fd = 500 + connId;
+      const hangSet = connId <= hangSetOnConnections;
+      const setDeferred = Promise.withResolvers();
+      let isOpen = true;
+      let readDeferred = null;
+      let closeDeferred = null;
+      const conn = {
+        id: connId,
+        fd,
+        get isOpen() {
+          return isOpen;
+        },
+        get setDeferred() {
+          return setDeferred;
+        },
+        get readDeferred() {
+          return readDeferred;
+        },
+        get closeDeferred() {
+          return closeDeferred;
+        },
+        rejectRead(error) {
+          readDeferred.reject(error);
+        },
+      };
+      connections.push(conn);
+      return {
+        fd,
+        get isOpen() {
+          return isOpen;
+        },
+        set() {
+          return hangSet ? setDeferred.promise : Promise.resolve();
+        },
+        async flush() {
+          return true;
+        },
+        close() {
+          closeDeferred = Promise.withResolvers();
+          return closeDeferred.promise.then(() => {
+            isOpen = false;
+            if (lockOwner === connId) lockOwner = null;
+          });
+        },
+        write() {
+          return Promise.resolve();
+        },
+        read() {
+          readDeferred = Promise.withResolvers();
+          return readDeferred.promise;
+        },
+      };
+    },
+  };
+  const portFactory = (options) => {
+    const stream = new SerialPort({ ...options, binding });
+    streams.push(stream);
+    return stream;
+  };
+  return {
+    binding,
+    portFactory,
+    connections,
+    streams,
+    get lockOwner() {
+      return lockOwner;
+    },
+  };
+}
+
+test('item 289 review P2: confirmed close while open waits for set() rejects open, releases cleanly, and allows reopen', async (t) => {
+  for (const mode of ['subsequent-close', 'queued-close', 'reentrant-close']) {
+    await t.test(mode, async () => {
+      for (let round = 0; round < 3; round += 1) {
+        const pathName = `MOCK-289-OPEN-RACE-${mode}-${round}`;
+        const h = createOpenRaceHarness();
+        const transport = new SerialPortTransport({
+          path: pathName,
+          closeTimeoutMs: 200,
+          nativePurge: () => false,
+          portFactory: h.portFactory,
+        });
+        const closeNotifications = [];
+        let reentrantClose = null;
+        transport.onClose(() => {
+          closeNotifications.push(transport.getCloseState());
+          if (mode === 'reentrant-close') {
+            reentrantClose = transport.close();
+          }
+        });
+
+        let openOutcome = null;
+        const openPromise = transport.open().then(
+          () => {
+            openOutcome = { status: 'resolved' };
+          },
+          (error) => {
+            openOutcome = { status: 'rejected', error };
+          },
+        );
+        await waitFor(
+          () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+          { label: `${mode} #${round} binding read while set is pending` },
+        );
+        const connA = h.connections[0];
+        const streamA = h.streams[0];
+        let queuedClose = null;
+        if (mode === 'queued-close') {
+          queuedClose = transport.close();
+        }
+
+        connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+        await waitFor(() => connA.closeDeferred !== null, { label: `${mode} #${round} driver close call` });
+        connA.closeDeferred.resolve();
+        await waitFor(
+          () => transport.getCloseState().status === 'released',
+          { label: `${mode} #${round} driver-confirmed release` },
+        );
+        connA.setDeferred.resolve();
+        await openPromise;
+
+        assert.equal(openOutcome.status, 'rejected', `${mode} #${round}: open must not report success after close`);
+        assert.equal(openOutcome.error.code, 'port/open-failed');
+        assert.equal(openOutcome.error.name, 'SerialPortOpenClosedError');
+        assert.equal(openOutcome.error.details?.cause, 'PortClosedDuringOpen');
+        if (mode === 'queued-close') {
+          await queuedClose;
+        } else if (mode === 'reentrant-close') {
+          assert.notEqual(reentrantClose, null, 'reentrant close must be called from onClose');
+          await reentrantClose;
+        } else {
+          await transport.close();
+        }
+
+        assert.equal(h.lockOwner, null);
+        assert.equal(transport.isOpen, false);
+        assert.equal(transport.closeState.status, 'released');
+        assert.equal(transport.closeState.released, true);
+        assert.equal(transport.closeState.error, null);
+        assert.equal(closeNotifications.length, 1, `${mode} #${round}: close must notify exactly once`);
+        assert.equal(closeNotifications[0].status, 'released');
+        assert.equal(streamA.listenerCount('data'), 0);
+        assert.equal(streamA.listenerCount('close'), 0);
+        assert.equal(streamA.listenerCount('error'), 1);
+
+        // The same fixed transport must reopen cleanly after the confirmed close.
+        const reopen = transport.open();
+        await waitFor(
+          () => h.connections.length === 2 && h.connections[1].readDeferred !== null,
+          { label: `${mode} #${round} reopen read` },
+        );
+        await reopen;
+        assert.equal(transport.isOpen, true);
+        assert.equal(transport.closeState.status, 'open');
+        assert.equal(h.lockOwner, h.connections[1].id);
+        const closeB = transport.close();
+        await waitFor(() => h.connections[1].closeDeferred !== null, { label: `${mode} #${round} reopen close` });
+        h.connections[1].closeDeferred.resolve();
+        await closeB;
+        assert.equal(h.lockOwner, null);
+        assert.equal(transport.isOpen, false);
+      }
+    });
+  }
+});
+
+test('item 289 review P2: Session with a fixed Transport recovers automatically after confirmed close during open', async () => {
+  for (let round = 0; round < 3; round += 1) {
+    const pathName = `MOCK-289-FIXED-SESSION-${round}`;
+    const h = createOpenRaceHarness();
+    const transport = new SerialPortTransport({
+      path: pathName,
+      closeTimeoutMs: 200,
+      nativePurge: () => false,
+      portFactory: h.portFactory,
+    });
+    const session = new SerialSession({
+      id: `item289-fixed-${round}`,
+      path: pathName,
+      transport,
+      reconnectDelaysMs: [5, 5, 5],
+      absenceTimeoutMs: 0,
+      resolvePort: async () => ({ path: pathName }),
+    });
+
+    let openOutcome = null;
+    const openPromise = session.open().then(
+      () => {
+        openOutcome = { status: 'resolved' };
+      },
+      (error) => {
+        openOutcome = { status: 'rejected', error };
+      },
+    );
+    await waitFor(
+      () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+      { label: `session #${round} binding read while set is pending` },
+    );
+    const connA = h.connections[0];
+    connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+    await waitFor(() => connA.closeDeferred !== null, { label: `session #${round} driver close call` });
+    connA.closeDeferred.resolve();
+    await waitFor(
+      () => transport.getCloseState().status === 'released',
+      { label: `session #${round} driver-confirmed release` },
+    );
+    connA.setDeferred.resolve();
+    await openPromise;
+
+    assert.equal(openOutcome.status, 'rejected', `session #${round}: stale open must not report success`);
+    await waitFor(
+      () => session.getState() === 'connected' && h.connections.length === 2,
+      { label: `session #${round} automatic recovery`, timeoutMs: 1500 },
+    );
+    assert.equal(session.getState(), 'connected');
+    assert.equal(transport.isOpen, true);
+    assert.equal(transport.getCloseState().status, 'open');
+    assert.equal(h.lockOwner, h.connections[1].id);
+
+    const closeSession = session.close();
+    await waitFor(() => h.connections[1].closeDeferred !== null, { label: `session #${round} close` });
+    h.connections[1].closeDeferred.resolve();
+    await closeSession;
+    assert.equal(session.getState(), 'disconnected');
+    assert.equal(transport.isOpen, false);
+    assert.equal(h.lockOwner, null);
   }
 });
