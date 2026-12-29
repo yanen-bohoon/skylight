@@ -224,6 +224,62 @@ test('SerialSession: partial UTF-8 reset/suspend keeps offsets and raw evidence 
   }
 });
 
+test('SerialSession: invalid UTF-8 replacement keeps raw offsets, lengths, and evidence spans exact', async () => {
+  const sha = (buffer) => createHash('sha256').update(buffer).digest('hex');
+  const payload = Buffer.from([0x61, 0xff, 0x62, 0x0a, 0x63, 0x0a]);
+  const chunkings = [
+    [payload],
+    [payload.subarray(0, 1), payload.subarray(1, 3), payload.subarray(3)],
+  ];
+  for (const chunks of chunkings) {
+    const transport = new FakeTransport();
+    const session = new SerialSession({
+      id: 'utf8-invalid-raw',
+      path: 'COM26',
+      baudRate: 115200,
+      transport,
+    });
+    const rawChunks = [];
+    session.setRawPersister({
+      append(chunk) { rawChunks.push(Buffer.from(chunk)); },
+      evidenceAt(offset, length) {
+        const all = Buffer.concat(rawChunks);
+        if (offset + length > all.length) return null;
+        const slice = all.subarray(offset, offset + length);
+        return { byteOffset: offset, length, sha256: sha(slice) };
+      },
+    });
+    await session.open();
+    for (const chunk of chunks) transport.emitData(Buffer.from(chunk));
+    session.flushPendingData();
+    assert.deepEqual(
+      session.getSnapshot().lines.map((line) => line.text),
+      ['a\uFFFDb', 'c'],
+    );
+    assert.deepEqual(
+      [1, 2].map((cursor) => session.getLineRawOffset(cursor)),
+      [0, 4],
+      '异常 UTF-8 替换字符后的下一行从真实第 4 字节开始',
+    );
+    assert.deepEqual(
+      [1, 2].map((cursor) => session.getLineRawLength(cursor)),
+      [3, 1],
+      'rawLength 按实际消费字节 61ff62 与 c 计算而不是替换字符编码长度',
+    );
+    assert.deepEqual(
+      session.getRawEvidence(0, session.getLineRawLength(1)),
+      { byteOffset: 0, length: 3, sha256: sha(Buffer.from([0x61, 0xff, 0x62])) },
+      '原始证据不得跨过首行换行进入第二行',
+    );
+    assert.deepEqual(
+      session.getRawEvidence(4, session.getLineRawLength(2)),
+      { byteOffset: 4, length: 1, sha256: sha(Buffer.from([0x63])) },
+    );
+    assert.equal(Buffer.concat(rawChunks).equals(payload), true);
+    await session.close();
+  }
+});
+
 test('SerialSession: resumeAfterFlash reports an error if the port cannot reopen', async () => {
   const transport = new FakeTransport();
   const session = new SerialSession({ id: 'flash-fail', path: 'COM21', baudRate: 115200, transport });
