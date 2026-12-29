@@ -152,6 +152,8 @@ function operationImpactsOf(action, params) {
   if (action === 'debug.control') return ['control'];
   if (action === 'debug.inspect' || action === 'debug.trace') return ['read'];
   if (action === 'debug.session') {
+    if (safe.action === 'launch') return ['write', 'control'];
+    if (safe.action === 'attach') return ['control'];
     return safe.action === 'open' || safe.action === 'close' ? ['control'] : ['read'];
   }
   if (action === 'debug.experiment') return safe.action === 'plan' ? ['read'] : ['control'];
@@ -1777,7 +1779,7 @@ function highImpactActionOf(action, params) {
   }
   if (action === 'debug.control') return action;
   if (action === 'debug.session') {
-    return params?.action === 'open' || params?.action === 'close' ? action : null;
+    return ['open', 'launch', 'attach', 'close'].includes(params?.action) ? action : null;
   }
   if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
   return null;

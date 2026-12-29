@@ -312,6 +312,7 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   }, EXEC_PLAN);
   assert.equal(flashed.ok, true, JSON.stringify(flashed));
   assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(flashed.submitted, true);
   assert.deepEqual(flashed.fingerprint, fingerprint);
   assert.deepEqual(flashed.retry, { auto: false });
   assert.equal(calls.length, 1);
@@ -341,6 +342,8 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   assert.equal(record.verification, 'passed');
   assert.equal(record.deviceAfter, 'online');
   assert.equal(record.outcome, 'succeeded');
+  assert.equal(record.submitted, true);
+  assert.equal(record.submitted, flashed.submitted, '回包与历史从同一归一化结果取 submitted');
   assert.deepEqual(record.evidenceRefs, []);
   assert.equal(Number.isNaN(Date.parse(record.startedAt)), false);
   assert.equal(Number.isNaN(Date.parse(record.finishedAt)), false);
@@ -364,4 +367,71 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   const listed = await capability.records().list({ projectKey: SCOPE.projectKey });
   assert.equal(listed.total, 1);
   assert.equal(listed.records[0].flashId, flashed.flashId);
+});
+
+test('Flash 能力：通用后端仅有 finalSubmit 回调调用而无阶段证据时归类 phase-unknown，不补造 online/进程数且禁止自动重试', async () => {
+  let submits = 0;
+  let execCalls = 0;
+  const capability = createFlashCapability({
+    backends: [makeBackend({
+      execute: async (request, context) => {
+        execCalls += 1;
+        await context.beforeHardware(request, {
+          finalSubmit: () => {
+            submits += 1;
+            return Promise.resolve({ ok: true });
+          },
+        });
+        throw new Error('backend threw after submit');
+      },
+    })],
+  });
+  const result = await capability.execute({
+    action: 'flash',
+    firmwarePath: FW_PATH,
+    offset: '0x10000',
+  }, EXEC_PLAN);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'post-submit-phase-unknown');
+  assert.equal(result.error.details.submitted, null);
+  assert.match(result.error.message, /禁止自动重试/);
+  assert.equal(result.executed, true);
+  assert.equal(result.submitted, null);
+  assert.equal(result.executionPhase, 'phase-unknown');
+  assert.equal(result.outcome, 'unknown');
+  assert.equal(result.device, 'unverified', '不得凭回调次数补造在线设备');
+  assert.equal(result.processesStarted, 0, '不得凭回调次数补造进程数');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(submits, 1, '回调调用事实必须保留');
+  assert.equal(execCalls, 1, '禁止自动重试');
+});
+
+test('Flash 能力：通用后端 finalSubmit 抛错后归类阶段不明，保守保留未知结局与禁止重试', async () => {
+  let execCalls = 0;
+  const capability = createFlashCapability({
+    backends: [makeBackend({
+      execute: async (request, context) => {
+        execCalls += 1;
+        await context.beforeHardware(request, {
+          finalSubmit: () => {
+            throw new Error('submit launch failed');
+          },
+        });
+      },
+    })],
+  });
+  const result = await capability.execute({
+    action: 'erase',
+    offset: '0x0',
+    size: '0x1000',
+  }, EXEC_PLAN);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.match(result.error.details.reason, /phase-unknown/);
+  assert.equal(result.executed, true);
+  assert.equal(result.executionPhase, 'phase-unknown');
+  assert.equal(result.outcome, 'unknown');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(execCalls, 1, '阶段不明不得自动重试');
 });
