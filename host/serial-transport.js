@@ -12,6 +12,9 @@ import { purgeNativeSerialInput } from './serial-native-close.js';
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
 // itself into the thing that delays the disconnect.
 const PURGE_TIMEOUT_MS = 300;
+// Node timers overflow above 2^31-1 ms and fire almost immediately, turning a
+// large finite closeTimeoutMs into a false degraded state.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 // Independent bound on unconfirmed driver write callbacks tracked by a single
 // transport instance. Kept below the takeover ledger limit so a hanging driver
 // converges its oldest entries to unconfirmed before saturating upper layers.
@@ -145,6 +148,16 @@ function describeCloseError(error) {
     name: typeof error.name === 'string' ? error.name : 'Error',
     message: typeof error.message === 'string' ? error.message : String(error),
     code: typeof error.code === 'string' ? error.code : null,
+  };
+}
+
+function cloneCloseState(state) {
+  if (state === null || state === undefined) return null;
+  return {
+    ...state,
+    error: state.error !== null && typeof state.error === 'object'
+      ? { ...state.error }
+      : (state.error ?? null),
   };
 }
 
@@ -660,6 +673,7 @@ export class SerialPortTransport extends SerialTransport {
   #errorListeners = new Set();
   #closeListeners = new Set();
   #closePendingListeners = new Set();
+  #closeFailedListeners = new Set();
   #closeState = null;
   #portListeners = [];
   #pendingWriteFailures = new Set();
@@ -715,7 +729,7 @@ export class SerialPortTransport extends SerialTransport {
     this.SerialPortClass = InjectedSerialPort ?? InjectedSerialPortLowercase ?? SerialPortClass;
     this.portFactory = SerialPortFactory ?? portFactory ?? null;
     this.nativePurge = nativePurge;
-    this.closeTimeoutMs = closeTimeoutMs;
+    this.closeTimeoutMs = Math.min(closeTimeoutMs, MAX_TIMER_DELAY_MS);
     this.maxPendingWrites = maxPendingWrites;
     this.maxInFlightWrites = maxInFlightWrites;
     this.#resetCloseState('idle');
@@ -737,12 +751,12 @@ export class SerialPortTransport extends SerialTransport {
 
   #setCloseState(patch) {
     if (this.#closeState === null) this.#resetCloseState('idle');
-    this.#closeState = { ...this.#closeState, ...patch };
+    this.#closeState = cloneCloseState({ ...this.#closeState, ...patch });
   }
 
   /** Current bounded close-pending/degraded view of the transport. */
   getCloseState() {
-    return { ...this.#closeState };
+    return cloneCloseState(this.#closeState);
   }
 
   get closeState() {
@@ -761,6 +775,12 @@ export class SerialPortTransport extends SerialTransport {
     if (typeof listener !== 'function') throw new TypeError('onClosePending requires a function');
     this.#closePendingListeners.add(listener);
     return () => this.#closePendingListeners.delete(listener);
+  }
+
+  onCloseFailed(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onCloseFailed requires a function');
+    this.#closeFailedListeners.add(listener);
+    return () => this.#closeFailedListeners.delete(listener);
   }
 
   #clearClosePendingWatchdog(state) {
@@ -819,10 +839,9 @@ export class SerialPortTransport extends SerialTransport {
       startedAt: state.closePendingSince ?? Date.now(),
     });
     if (state.port !== null) this.#abortPendingIo(state.port, state.nativeCloseFd);
-    const info = this.getCloseState();
     for (const listener of [...this.#closePendingListeners]) {
       try {
-        listener(info);
+        listener(this.getCloseState());
       } catch {
         // A degraded-state observer must not break close bookkeeping.
       }
@@ -852,6 +871,13 @@ export class SerialPortTransport extends SerialTransport {
       startedAt: null,
       error: describeCloseError(outcome?.error ?? closePendingError()),
     });
+    for (const listener of [...this.#closeFailedListeners]) {
+      try {
+        listener(this.getCloseState());
+      } catch {
+        // A failed-close observer must not break close bookkeeping.
+      }
+    }
   }
 
   get isOpen() {

@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SerialPort } from 'serialport';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { SerialSession } from '../host/serial-session.js';
+import { SerialLogService } from '../host/serial-service.js';
 
 const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
 const WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
@@ -24,6 +25,8 @@ function createGatedHarness({
   closeTimeoutMs = 250,
   reconnectDelaysMs = [10],
   trackStrong = true,
+  absenceTimeoutMs = 0,
+  resolveTarget = null,
 } = {}) {
   const metrics = {
     openAttempts: 0,
@@ -105,7 +108,7 @@ function createGatedHarness({
     id: 'item278-' + path,
     path,
     reconnectDelaysMs,
-    absenceTimeoutMs: 0,
+    absenceTimeoutMs,
     transportFactory() {
       const transport = new SerialPortTransport({
         path,
@@ -121,7 +124,7 @@ function createGatedHarness({
       else transportRefs.push(new WeakRef(transport));
       return transport;
     },
-    resolvePort: async () => ({ path }),
+    resolvePort: resolveTarget ?? (async () => ({ path })),
   });
 
   return {
@@ -142,6 +145,9 @@ function createGatedHarness({
     releaseClose() {
       closeGateOpen = true;
       for (const deferred of closeGates.splice(0)) deferred.resolve();
+    },
+    holdNextClose() {
+      closeGateOpen = false;
     },
     async openAndWaitForRead() {
       await session.open();
@@ -289,6 +295,7 @@ function createAdversarialHarness({
     session,
     metrics,
     transports,
+    portFactory,
     closeNotifications,
     errorNotifications,
     get currentRead() {
@@ -591,8 +598,15 @@ test('item 281: transport close-pending observer fires once and late driver clos
     portFactory: (options) => new SerialPort({ ...options, binding }),
   });
   const pendingNotifications = [];
+  const observedBySecondObserver = [];
   const closeNotifications = [];
   transport.onClosePending((state) => pendingNotifications.push(state));
+  transport.onClosePending((state) => {
+    state.status = 'POLLUTED';
+    state.path = 'POLLUTED';
+    state.error = { name: 'Polluted', message: 'polluted', code: 'POLLUTED' };
+  });
+  transport.onClosePending((state) => observedBySecondObserver.push(state));
   transport.onClose(() => closeNotifications.push({ isOpen: transport.isOpen, state: transport.getCloseState() }));
   await transport.open();
   await waitFor(() => currentRead !== null, { label: 'binding read' });
@@ -608,6 +622,15 @@ test('item 281: transport close-pending observer fires once and late driver clos
   assert.equal(pendingNotifications[0].status, 'degraded');
   assert.equal(pendingNotifications[0].pending, true);
   assert.equal(pendingNotifications[0].released, false);
+  assert.equal(observedBySecondObserver.length, 1);
+  assert.equal(observedBySecondObserver[0].status, 'degraded', 'observer payloads must not share mutable state');
+  assert.equal(observedBySecondObserver[0].path, 'MOCK-281-TRANSPORT');
+  assert.equal(observedBySecondObserver[0].error, null);
+  const mutableSnapshot = transport.getCloseState();
+  mutableSnapshot.status = 'MUTATED';
+  mutableSnapshot.path = 'MUTATED';
+  assert.equal(transport.getCloseState().status, 'degraded', 'getCloseState must return an isolated snapshot');
+  assert.equal(transport.getCloseState().path, 'MOCK-281-TRANSPORT');
   assert.equal(closeNotifications.length, 0, 'degradation must not masquerade as a driver-confirmed close');
   assert.equal(transport.isOpen, true, 'the OS handle is still owned while release is unconfirmed');
   assert.equal(transport.closePending, true);
@@ -626,6 +649,348 @@ test('item 281: transport close-pending observer fires once and late driver clos
   assert.equal(transport.getCloseState().pending, false);
   assert.equal(transport.getCloseState().degraded, false);
   assert.equal(transport.getCloseState().released, true);
+});
+
+test('item 281 review P1: public open during degraded close rejects and preserves old handle ownership', async () => {
+  const h = createGatedHarness({ path: 'MOCK-281-OPEN-DEGRADED', closeTimeoutMs: 40, reconnectDelaysMs: [10] });
+  await h.openAndWaitForRead();
+  const oldTransport = h.transports[0];
+  const stateFrames = [];
+  const unsubscribe = h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  h.rejectRead();
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'degraded state', timeoutMs: 400 });
+  assert.equal(stateFrames.at(-1).reconnectAttempt, 0, 'degradation frame must not expose a stale reconnect attempt');
+  assert.equal(oldTransport.isOpen, true);
+  assert.equal(h.session.getTransportReleaseState().released, false);
+
+  await assert.rejects(
+    () => h.session.open(),
+    (error) => error.code === 'session/close-timeout' && error.details?.cause === 'SessionClosePending',
+    'public open must not abandon the degraded transport',
+  );
+  assert.equal(h.session.getState(), 'waiting-device');
+  assert.equal(h.metrics.openAttempts, 1, 'the open guard must reject before touching any binding');
+  assert.equal(h.metrics.busyFailures, 0);
+  assert.equal(oldTransport.isOpen, true, 'old transport still owns the driver handle');
+  const release = h.session.getTransportReleaseState();
+  assert.equal(release.released, false);
+  assert.equal(release.pending, true);
+  assert.equal(release.degraded, true);
+  assert.equal(release.retired, 0);
+  assert.equal(h.session.degraded, true);
+  assert.equal(h.session.getInfo().degraded, true);
+  assert.equal(h.session.getClosePendingState().pending, true);
+
+  const closeStarted = Date.now();
+  await assert.rejects(
+    () => h.session.close(),
+    (error) => error.code === 'session/close-timeout',
+    'closing must report the held handle instead of releasing the lock',
+  );
+  assert.ok(Date.now() - closeStarted >= 25, 'active close keeps its bounded wait');
+  assert.equal(h.session.getState(), 'error');
+  const afterCloseRelease = h.session.getTransportReleaseState();
+  assert.equal(afterCloseRelease.released, false);
+  assert.equal(afterCloseRelease.failed, true);
+  assert.equal(oldTransport.isOpen, true);
+  assert.equal(h.lockHeld, true);
+
+  h.releaseClose();
+  await waitFor(() => oldTransport.isOpen === false, { label: 'late handle release' });
+  await waitFor(() => h.session.getTransportReleaseState().released === true, { label: 'late release state' });
+  unsubscribe();
+  await h.session.close();
+  assert.equal(h.session.getState(), 'disconnected');
+});
+
+test('item 281 review P1: service physical lock stays held while degraded session refuses public open', async () => {
+  const projectKey = 'C:/fake/project-281';
+  const scope = { level: 'project', projectKey };
+  const PNP = 'USB\\VID_303A&PID_1001\\ITEM281-LOCK';
+  let currentRead = null;
+  const closeGate = Promise.withResolvers();
+  let openAttempts = 0;
+  let closeCalls = 0;
+  let lockHeld = false;
+  const binding = {
+    async open() {
+      if (lockHeld) throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+      lockHeld = true;
+      openAttempts += 1;
+      let isOpen = true;
+      return {
+        get isOpen() { return isOpen; },
+        async set() {},
+        async flush() {},
+        async close() {
+          closeCalls += 1;
+          await closeGate.promise;
+          isOpen = false;
+          lockHeld = false;
+        },
+        write() { return Promise.resolve(); },
+        read(buffer, offset) {
+          const deferred = Promise.withResolvers();
+          currentRead = { reject(error) { deferred.reject(error); } };
+          return deferred.promise;
+        },
+      };
+    },
+  };
+  const transports = [];
+  const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM7', pnpId: PNP, stableId: PNP }] },
+    discoveryScanIntervalMs: 0,
+    transportFactory: (options) => {
+      const transport = new SerialPortTransport({
+        ...options,
+        closeTimeoutMs: 40,
+        nativePurge: () => false,
+        portFactory: (openOptions) => new SerialPort({ ...openOptions, binding }),
+      });
+      transports.push(transport);
+      return transport;
+    },
+  });
+  try {
+    const session = await service.open({
+      projectKey,
+      scope,
+      path: 'COM7',
+      stableId: PNP,
+      baudRate: 115200,
+    });
+    assert.equal(session.getState(), 'connected');
+    await waitFor(() => currentRead !== null, { label: 'service binding read' });
+    currentRead.reject(Object.assign(new Error('unplug'), { code: 'EIO' }));
+    await waitFor(() => session.getState() === 'waiting-device', { label: 'service degraded state', timeoutMs: 500 });
+    const oldTransport = transports[0];
+    assert.equal(oldTransport.isOpen, true);
+
+    await assert.rejects(
+      () => session.open(),
+      (error) => error.code === 'session/close-timeout',
+    );
+    assert.equal(openAttempts, 1, 'public open must not reach the driver');
+    assert.equal(session.getTransportReleaseState().released, false);
+    assert.equal(oldTransport.isOpen, true);
+
+    const otherProject = 'C:/fake/project-281-b';
+    const otherScope = { level: 'project', projectKey: otherProject };
+    await assert.rejects(
+      () => service.open({ projectKey: otherProject, scope: otherScope, path: 'COM7', baudRate: 115200 }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+      'another project must not acquire the still-held physical lock',
+    );
+    assert.equal(openAttempts, 1, 'lock-held open must make zero driver calls');
+
+    await assert.rejects(
+      () => service.close(session.getInfo().id, { scope }),
+      (error) => error.code === 'session/close-timeout',
+      'service close must not resolve while the driver handle is still held',
+    );
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(openAttempts, 1);
+    await assert.rejects(
+      () => service.open({ projectKey: otherProject, scope: otherScope, path: 'COM7', baudRate: 115200 }),
+      (error) => error.code === 'port/busy',
+      'failed close must not release the physical lock early',
+    );
+
+    closeGate.resolve();
+    await waitFor(() => oldTransport.isOpen === false, { label: 'service late release' });
+    await delay(5);
+  } finally {
+    closeGate.resolve();
+    await service.dispose();
+  }
+});
+
+test('item 281 review P2-1: late close rejection is reflected consistently as failed by transport and session', async () => {
+  const h = createAdversarialHarness({
+    path: 'MOCK-281-LATE-REJECT',
+    closeTimeoutMs: 40,
+    closePlans: [{ kind: 'gate', mode: 'reject' }],
+  });
+  await h.openAndWaitForRead();
+  const oldTransport = h.transports[0];
+  const stateFrames = [];
+  h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  h.rejectRead();
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'degraded state', timeoutMs: 400 });
+  assert.equal(oldTransport.getCloseState().status, 'degraded');
+  h.rejectClose(1);
+  await waitFor(() => oldTransport.getCloseState().status === 'failed', { label: 'transport failed close state' });
+  await waitFor(() => h.session.closeFailed === true, { label: 'session failed close state' });
+  await delay(10);
+
+  const closeState = oldTransport.getCloseState();
+  assert.equal(closeState.status, 'failed');
+  assert.equal(closeState.pending, false);
+  assert.equal(closeState.degraded, false);
+  assert.equal(closeState.released, false);
+  assert.equal(closeState.error.code, 'EIO');
+  assert.equal(oldTransport.isOpen, true, 'failed close still owns the driver handle');
+
+  const info = h.session.getInfo();
+  assert.equal(info.degraded, false);
+  assert.equal(info.closePending, false);
+  assert.equal(info.failed, true);
+  assert.equal(info.closeFailed, true);
+  assert.equal(info.closeErrorCode, 'EIO');
+  const pendingState = h.session.getClosePendingState();
+  assert.equal(pendingState.status, 'failed');
+  assert.equal(pendingState.pending, false);
+  assert.equal(pendingState.degraded, false);
+  assert.equal(pendingState.failed, true);
+  assert.equal(pendingState.error.code, 'EIO');
+  const release = h.session.getTransportReleaseState();
+  assert.equal(release.released, false);
+  assert.equal(release.pending, false);
+  assert.equal(release.failed, true);
+  assert.equal(release.degraded, false);
+  assert.equal(release.closePending, false);
+  assert.equal(release.closeFailed, true);
+  assert.equal(release.closeError.code, 'EIO');
+
+  // Snapshots are isolated; mutating one must not poison later reads.
+  closeState.error.code = 'MUTATED';
+  pendingState.error.code = 'MUTATED';
+  pendingState.failed = false;
+  release.closeError.code = 'MUTATED';
+  assert.equal(oldTransport.getCloseState().error.code, 'EIO', 'transport error snapshot must be cloned');
+  assert.equal(h.session.getClosePendingState().failed, true, 'session close issue snapshot must be cloned');
+  assert.equal(h.session.getClosePendingState().error.code, 'EIO');
+  assert.equal(h.session.getTransportReleaseState().closeError.code, 'EIO');
+  assert.equal(h.session.getTransportReleaseState().failed, true);
+  assert.equal(stateFrames.at(-1).state, 'waiting-device');
+  assert.equal(stateFrames.at(-1).code, 'session/close-failed');
+  assert.equal(stateFrames.at(-1).degraded, false);
+  assert.equal(stateFrames.at(-1).closePending, false);
+  assert.equal(stateFrames.at(-1).closeFailed, true);
+
+  await assert.rejects(
+    () => h.session.open(),
+    (error) => error.code === 'session/close-timeout',
+    'failed unconfirmed close must still block public open',
+  );
+  const rival = new SerialPortTransport({
+    path: 'MOCK-281-LATE-REJECT',
+    closeTimeoutMs: 40,
+    nativePurge: () => false,
+    portFactory: h.portFactory,
+  });
+  await assert.rejects(
+    () => rival.open(),
+    (error) => error.code === 'session/close-timeout' && error.name === 'SerialPortClosePendingError',
+    'same-port gate stays in force after late rejection',
+  );
+  assert.equal(h.metrics.openAttempts, 1, 'gate must reject before touching the binding');
+  assert.equal(h.session.degraded, false);
+  assert.equal(h.session.closePending, false);
+  assert.equal(h.session.closeFailed, true);
+});
+
+test('item 281 review P2-2: absence timeout restarts after degraded recovery and stops unbounded polling', async () => {
+  let resolveAvailable = true;
+  let resolverCalls = 0;
+  const h = createGatedHarness({
+    path: 'MOCK-281-ABSENCE',
+    closeTimeoutMs: 30,
+    reconnectDelaysMs: [5],
+    absenceTimeoutMs: 90,
+    resolveTarget: async () => {
+      resolverCalls += 1;
+      return resolveAvailable ? { path: 'MOCK-281-ABSENCE' } : null;
+    },
+  });
+  await h.openAndWaitForRead();
+  const oldTransport = h.transports[0];
+  const stateFrames = [];
+  const unsubscribe = h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  h.rejectRead();
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'degraded state', timeoutMs: 400 });
+  resolveAvailable = false;
+  const callsBeforeRelease = resolverCalls;
+  h.releaseClose();
+  await waitFor(() => oldTransport.isOpen === false, { label: 'late release' });
+  await waitFor(() => h.session.getState() === 'error', { label: 'absence timeout after recovery', timeoutMs: 500 });
+
+  assert.equal(stateFrames.at(-1).state, 'error');
+  assert.equal(stateFrames.at(-1).code, 'device/timeout');
+  assert.ok(resolverCalls > callsBeforeRelease, 'recovery must retry presence resolver while waiting');
+  const callsAtError = resolverCalls;
+  await delay(80);
+  assert.equal(resolverCalls, callsAtError, 'absence timeout must stop unbounded presence polling');
+  assert.equal(h.session.getState(), 'error');
+  assert.equal(h.session.degraded, false);
+  assert.equal(h.session.closePending, false);
+  assert.equal(h.session.closeFailed, false);
+  unsubscribe();
+});
+
+test('item 281 review P3: degradation resets a prior reconnectAttempt in the first state frame', async () => {
+  const h = createGatedHarness({ path: 'MOCK-281-ATTEMPT', closeTimeoutMs: 40, reconnectDelaysMs: [10] });
+  await h.openAndWaitForRead();
+  const stateFrames = [];
+  const unsubscribe = h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  h.rejectRead();
+  await waitFor(() => h.metrics.closeCalls === 1, { label: 'first close' });
+  h.releaseClose();
+  await waitFor(
+    () => h.session.getState() === 'connected' && h.metrics.openSuccesses >= 2,
+    { label: 'first ordinary reconnect' },
+  );
+  await waitFor(() => h.currentRead !== null && h.currentRead.connId === 2, { label: 'second read' });
+  assert.ok(h.session.getInfo().reconnectAttempt >= 1, 'precondition: a prior reconnect was counted');
+
+  h.holdNextClose();
+  h.rejectRead();
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'second degradation', timeoutMs: 400 });
+  const degradedFrame = stateFrames.at(-1);
+  assert.equal(degradedFrame.state, 'waiting-device');
+  assert.equal(degradedFrame.degraded, true);
+  assert.equal(degradedFrame.reconnectAttempt, 0, 'degradation must reset stale reconnectAttempt');
+  assert.equal(h.session.getInfo().reconnectAttempt, 0);
+
+  h.releaseClose();
+  await waitFor(
+    () => h.session.getState() === 'connected' && h.metrics.openSuccesses >= 3,
+    { label: 'recovery after second release' },
+  );
+  unsubscribe();
+  await h.session.close();
+  assert.equal(h.session.getState(), 'disconnected');
+});
+
+test('item 281 review P3: oversized finite closeTimeoutMs is clamped to Node timer range', () => {
+  const maxTimerMs = 2 ** 31 - 1;
+  const oversized = new SerialPortTransport({
+    path: 'MOCK-281-TIMER-MAX',
+    closeTimeoutMs: Number.MAX_VALUE,
+    nativePurge: () => false,
+  });
+  assert.equal(oversized.closeTimeoutMs, maxTimerMs);
+  assert.equal(oversized.getCloseState().timeoutMs, maxTimerMs);
+  const normal = new SerialPortTransport({
+    path: 'MOCK-281-TIMER-NORMAL',
+    closeTimeoutMs: 1800,
+    nativePurge: () => false,
+  });
+  assert.equal(normal.closeTimeoutMs, 1800);
+  assert.equal(normal.getCloseState().timeoutMs, 1800);
 });
 
 test('item 278: explicit close during a delayed read-triggered driver close waits for the handle and notifies once', async () => {
