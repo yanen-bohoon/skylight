@@ -531,6 +531,11 @@ test('item 264: structured sleep telemetry rule accepts exact firmware RX line a
     'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, cancelled',
     'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, aborted',
     'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, error=1',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, not_entering=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, failure_state=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, abort_reason=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, not-entering=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, error_code=0',
     'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, not entering deep sleep',
     'INFO - sleep: not entering deep sleep',
   ]) {
@@ -604,6 +609,9 @@ test('item 264: TX echo, ordinary sleep text, and failed/negated structured line
   h.line(`ERROR - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0`);
   h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, failed');
   h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, error=1');
+  h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, not_entering=0');
+  h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, failure_state=0');
+  h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, abort_reason=0');
   h.line('INFO - sleep: awake=60945 ms');
   h.line('INFO - not sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0');
 

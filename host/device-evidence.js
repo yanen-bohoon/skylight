@@ -40,7 +40,7 @@ const SLEEP_ENTER_NEGATION_PATTERN = /\b(?:not|never|no|without|avoid|prevent|sk
 // 且必须同时包含带时间单位的 `awake`（>=0）与 `until alarm`（>0），拒绝 ERROR/WARN 与否定/失败字段。
 const STRUCTURED_SLEEP_PREFIX_PATTERN = /^(?:(?:\[\s*)?(?:INFO|I)(?:\s*\(\s*\d+\s*\))?(?:\s*\])?\s*[-:]\s*|(?:I\s*\(\s*\d+\s*\)\s+))?sleep\s*:\s*(.+)$/i;
 const STRUCTURED_SLEEP_FIELD_PATTERN = /^([a-z][a-z0-9 _-]*?)\s*=\s*(-?\d+(?:\.\d+)?)(?:\s*(ms|us|s))?$/i;
-const STRUCTURED_SLEEP_FAIL_KEY_PATTERN = /\b(?:err(?:or)?|fail(?:ed|ure)?|abort(?:ed)?|cancel(?:l?ed)?|skip_sleep|denied|disabled?)\b/i;
+const STRUCTURED_SLEEP_FAIL_KEY_PATTERN = /\b(?:err(?:or)?|fail(?:ed|ure)?|abort(?:ed)?|cancel(?:l?ed)?|skip|denied|disabled?)\b/i;
 // - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的
 //   `wakeup from deep sleep` / `wake up from deep sleep` / `woke up from deep sleep`；
 //   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset、light sleep 唤醒不是深睡唤醒。
@@ -62,7 +62,8 @@ function matchesStructuredSleepTelemetry(text) {
   const match = STRUCTURED_SLEEP_PREFIX_PATTERN.exec(normalized);
   if (match === null) return false;
   const body = match[1].trim();
-  if (body === '' || SLEEP_ENTER_NEGATION_PATTERN.test(body)) return false;
+  const bodyNormalized = body.replace(/[_-]+/g, ' ');
+  if (body === '' || SLEEP_ENTER_NEGATION_PATTERN.test(bodyNormalized)) return false;
 
   const fields = new Map();
   for (const rawPart of body.split(',')) {
@@ -70,8 +71,10 @@ function matchesStructuredSleepTelemetry(text) {
     if (part === '') return false;
     const kv = STRUCTURED_SLEEP_FIELD_PATTERN.exec(part);
     if (kv === null) return false;
-    const key = kv[1].trim().toLowerCase().replace(/\s+/g, ' ');
-    if (STRUCTURED_SLEEP_FAIL_KEY_PATTERN.test(key) || fields.has(key)) return false;
+    const key = kv[1].trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+    if (SLEEP_ENTER_NEGATION_PATTERN.test(key)
+      || STRUCTURED_SLEEP_FAIL_KEY_PATTERN.test(key)
+      || fields.has(key)) return false;
     const value = Number(kv[2]);
     if (!Number.isFinite(value) || value < 0) return false;
     const unit = kv[3] ? kv[3].toLowerCase() : null;
@@ -79,7 +82,7 @@ function matchesStructuredSleepTelemetry(text) {
   }
 
   const awake = fields.get('awake');
-  const untilAlarm = fields.get('until alarm') ?? fields.get('until_alarm') ?? fields.get('until-alarm');
+  const untilAlarm = fields.get('until alarm');
   if (awake === undefined || untilAlarm === undefined) return false;
   if (awake.unit === null || untilAlarm.unit === null) return false;
   return untilAlarm.value > 0;
