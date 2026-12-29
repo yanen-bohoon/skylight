@@ -16,6 +16,7 @@ import {
   debugFiveToolValue,
 } from './debug-tools-contract.js';
 import { normalizeFlashBackendRequest } from './flash-backend-contract.js';
+import { sanitizeDeclaredSourceElf, sanitizeSourceElfProvenance } from './firmware-image.js';
 
 export const DEBUG_LAUNCH_ATTACH_MODES = Object.freeze(['launch', 'attach']);
 
@@ -411,7 +412,8 @@ export function debugLaunchAttachWarnings({ mode = 'attach', comparison = null, 
 }
 
 const SUMMARY_FINGERPRINT_FIELDS = Object.freeze([
-  'format', 'sourceElfSha256', 'sourceElfSize', 'imageSha256', 'imageSize', 'offset', 'partition', 'chip',
+  'format', 'sourceElfSha256', 'sourceElfSize', 'sourceElfProvenance', 'declaredSourceElf',
+  'imageSha256', 'imageSize', 'offset', 'partition', 'chip',
 ]);
 
 /** 只投影可对外的 flash 结果字段（不含路径、输出或进程细节）。 */
@@ -428,7 +430,18 @@ export function debugFlashOutcomeSummary(result) {
   const fingerprint = isPlainObject(result.fingerprint)
     ? Object.fromEntries(SUMMARY_FINGERPRINT_FIELDS
       .filter((key) => result.fingerprint[key] !== undefined)
-      .map((key) => [key, result.fingerprint[key]]))
+      .flatMap((key) => {
+        const val = result.fingerprint[key];
+        if (key === 'sourceElfProvenance') {
+          const cleaned = sanitizeSourceElfProvenance(val);
+          return cleaned.ok ? [[key, cleaned.value]] : [];
+        }
+        if (key === 'declaredSourceElf') {
+          const cleaned = sanitizeDeclaredSourceElf(val);
+          return cleaned.ok ? [[key, cleaned.value]] : [];
+        }
+        return [[key, val]];
+      }))
     : null;
   const cleanup = isPlainObject(result.cleanup)
     ? {

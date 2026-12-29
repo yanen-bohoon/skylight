@@ -1691,4 +1691,35 @@ test('item271 review P1+P2: OpenOCD/调试入口拒绝清单与内嵌摘要冲�
       await disposeHarness(hm);
     }
   }
+
+  // 4) OpenOCD plan 放行 --pad-to-size（1 MiB 全 0xFF 尾填充）合法镜像，拒绝尾部被篡改的非 0xFF 镜像
+  const validEmbeddedA = buildCompleteImage(ELF_SHA);
+  const padded1MbA = Buffer.concat([validEmbeddedA, Buffer.alloc(1024 * 1024 - validEmbeddedA.length, 0xff)]);
+  const padded1MbASha = createHash('sha256').update(padded1MbA).digest('hex');
+  const paddedFixture = makeFlashFixture({ binding: false });
+  for (const [k, v] of Object.entries(boundFirmwareFiles({ elfSha: ELF_SHA, image: padded1MbA }))) {
+    paddedFixture.fileSystem.setFile(k, v);
+  }
+  const paddedPlan = await paddedFixture.backend.execute(
+    { ...DIRECT_FLASH_REQUEST, action: 'plan', sha256: padded1MbASha, expectedSha256: padded1MbASha, sourceElfSha256: ELF_SHA },
+    { scope: { level: 'project', projectKey: PROJECT }, fileSystem: paddedFixture.fileSystem },
+  );
+  assert.equal(paddedPlan.ok, true, JSON.stringify(paddedPlan));
+  assert.equal(paddedPlan.sourceElfSha256, ELF_SHA);
+  assert.equal(paddedPlan.fingerprint?.sourceElfProvenance?.verified, true);
+
+  const taintedPaddedA = Buffer.from(padded1MbA);
+  taintedPaddedA[taintedPaddedA.length - 1] = 0x00;
+  const taintedPaddedASha = createHash('sha256').update(taintedPaddedA).digest('hex');
+  const taintedFixture = makeFlashFixture({ binding: false });
+  for (const [k, v] of Object.entries(boundFirmwareFiles({ elfSha: ELF_SHA, image: taintedPaddedA }))) {
+    taintedFixture.fileSystem.setFile(k, v);
+  }
+  const taintedPlan = await taintedFixture.backend.execute(
+    { ...DIRECT_FLASH_REQUEST, action: 'plan', sha256: taintedPaddedASha, expectedSha256: taintedPaddedASha, sourceElfSha256: ELF_SHA },
+    { scope: { level: 'project', projectKey: PROJECT }, fileSystem: taintedFixture.fileSystem },
+  );
+  assert.equal(taintedPlan.ok, false, JSON.stringify(taintedPlan));
+  assert.equal(taintedPlan.error.code, 'flash/image-invalid');
+  assert.equal(taintedPlan.error.details?.bindingReason, 'binding-image-corrupt');
 });

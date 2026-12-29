@@ -1949,3 +1949,176 @@ test('item271 review P2: 采用内嵌证据前完整校验段数、边界、填�
   assert.equal(corruptWithManifest.processesStarted, 0);
   assert.equal(corruptCalls.length, 0);
 });
+
+test('item271 re-review P1: esptool --pad-to-size 全 0xFF 尾填充产物在 ELF 转换与显式 BIN+清单/内嵌路径均放行，非 0xFF 或未对齐尾随字节仍拒绝', async () => {
+  // 构造含 .rodata_desc（esp_app_desc_t）+ .text 的最小双段 ELF，支持真实 esptool --pad-to-size 1MB 对照
+  const buildTwoSegAppDescElf = () => {
+    const ehdr = 52;
+    const phdr = 32;
+    const shdr = 40;
+    const dOff = 0x100;
+    const dLen = 256;
+    const cOff = 0x200;
+    const cLen = 64;
+    const strOff = 0x240;
+    const shoff = 0x280;
+    const shstr = Buffer.from('\0.rodata_desc\0.text\0.shstrtab\0');
+    const buf = Buffer.alloc(shoff + shdr * 4, 0);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0]).copy(buf, 0);
+    buf.writeUInt16LE(2, 16);
+    buf.writeUInt16LE(94, 18);
+    buf.writeUInt32LE(1, 20);
+    buf.writeUInt32LE(0x40378000, 24);
+    buf.writeUInt32LE(ehdr, 28);
+    buf.writeUInt32LE(shoff, 32);
+    buf.writeUInt16LE(ehdr, 40);
+    buf.writeUInt16LE(phdr, 42);
+    buf.writeUInt16LE(2, 44);
+    buf.writeUInt16LE(shdr, 46);
+    buf.writeUInt16LE(4, 48);
+    buf.writeUInt16LE(3, 50);
+    buf.writeUInt32LE(1, ehdr); buf.writeUInt32LE(dOff, ehdr + 4); buf.writeUInt32LE(0x3c020020, ehdr + 8);
+    buf.writeUInt32LE(0x3c020020, ehdr + 12); buf.writeUInt32LE(dLen, ehdr + 16); buf.writeUInt32LE(dLen, ehdr + 20);
+    buf.writeUInt32LE(4, ehdr + 24); buf.writeUInt32LE(4, ehdr + 28);
+    const p1 = ehdr + phdr;
+    buf.writeUInt32LE(1, p1); buf.writeUInt32LE(cOff, p1 + 4); buf.writeUInt32LE(0x40378000, p1 + 8);
+    buf.writeUInt32LE(0x40378000, p1 + 12); buf.writeUInt32LE(cLen, p1 + 16); buf.writeUInt32LE(cLen, p1 + 20);
+    buf.writeUInt32LE(5, p1 + 24); buf.writeUInt32LE(4, p1 + 28);
+    buf.writeUInt32LE(0xabcd5432, dOff);
+    Buffer.from([0x00, 0x41, 0x36, 0x0d, 0xf0, 0x00, 0x00, 0x00]).copy(buf, cOff);
+    shstr.copy(buf, strOff);
+    const s1 = shoff + shdr;
+    buf.writeUInt32LE(1, s1); buf.writeUInt32LE(1, s1 + 4); buf.writeUInt32LE(2, s1 + 8);
+    buf.writeUInt32LE(0x3c020020, s1 + 12); buf.writeUInt32LE(dOff, s1 + 16); buf.writeUInt32LE(dLen, s1 + 20); buf.writeUInt32LE(4, s1 + 32);
+    const s2 = shoff + shdr * 2;
+    buf.writeUInt32LE(14, s2); buf.writeUInt32LE(1, s2 + 4); buf.writeUInt32LE(6, s2 + 8);
+    buf.writeUInt32LE(0x40378000, s2 + 12); buf.writeUInt32LE(cOff, s2 + 16); buf.writeUInt32LE(cLen, s2 + 20); buf.writeUInt32LE(4, s2 + 32);
+    const s3 = shoff + shdr * 3;
+    buf.writeUInt32LE(20, s3); buf.writeUInt32LE(3, s3 + 4);
+    buf.writeUInt32LE(strOff, s3 + 16); buf.writeUInt32LE(shstr.length, s3 + 20); buf.writeUInt32LE(1, s3 + 32);
+    return buf;
+  };
+
+  const appElf = buildTwoSegAppDescElf();
+  const appElfSha = sha256(appElf);
+
+  // 若本机可用 esptool，优先直接生成真实 `--pad-to-size 1MB` 产物；否则用等价 1 MiB 全 0xFF 填充夹具
+  const unpadded400 = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: appElfSha, hashAppended: 1 });
+  let padded1Mb = Buffer.concat([unpadded400, Buffer.alloc(1024 * 1024 - unpadded400.length, 0xff)]);
+  const probeEsptool = spawnSync('python', ['-m', 'esptool', 'version'], { encoding: 'utf8' });
+  if (probeEsptool.status === 0) {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'item271-pad-'));
+    try {
+      const tmpElf = path.join(tmpDir, 'app.elf');
+      const tmpBin = path.join(tmpDir, 'app-padded.bin');
+      writeFileSync(tmpElf, appElf);
+      const gen = spawnSync('python', [
+        '-m', 'esptool', '--chip', 'esp32s3', 'elf2image',
+        '--flash_mode', 'dio', '--flash_size', '8MB', '--flash_freq', '80m',
+        '--elf-sha256-offset', '0xb0', '--pad-to-size', '1MB',
+        '-o', tmpBin, tmpElf,
+      ], { encoding: 'utf8' });
+      assert.equal(gen.status, 0, `esptool --pad-to-size failed: ${gen.stderr}`);
+      padded1Mb = readFileSync(tmpBin);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+  assert.equal(padded1Mb.length, 1024 * 1024);
+
+  // 1) inspectEspAppImage 与 extractEmbeddedAppElfSha256 放行合法 1 MiB 全 0xFF 填充产物
+  assert.equal(inspectEspAppImage(padded1Mb).valid, true);
+  assert.equal(extractEmbeddedAppElfSha256(padded1Mb), appElfSha);
+
+  // 2) convertElfImage（ELF 转换输出为 1 MiB padded 镜像）通过并标记 verified
+  const flasherArgs = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'app.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  {
+    const fs = createFakeFs({
+      'C:/proj/pad-elf/app.elf': appElf,
+      'C:/proj/pad-elf/flasher_args.json': flasherArgs,
+      'C:/proj/pad-elf/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+    });
+    const calls = [];
+    const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls, convertedImage: padded1Mb }) });
+    const elfPlan = await tool.execute({
+      action: 'plan',
+      devSessionId: 's1',
+      format: 'elf',
+      firmwarePath: 'C:/proj/pad-elf/app.elf',
+      expectedChip: 'esp32s3',
+    }, { scope: SCOPE });
+    assert.equal(elfPlan.ok, true, JSON.stringify(elfPlan));
+    assert.equal(elfPlan.imageSize, 1024 * 1024);
+    assert.equal(elfPlan.fingerprint.sourceElfSha256, appElfSha);
+    assert.equal(elfPlan.fingerprint.sourceElfProvenance.verified, true);
+  }
+
+  // 3) 显式 BIN + 可信清单（1 MiB padded）与显式 BIN 仅内嵌摘要（无清单）均通过并标 verified
+  const generator = { tool: 'esptool', command: 'elf2image', args: ['--pad-to-size', '1MB'] };
+  {
+    const fs = createFakeFs({
+      'C:/proj/pad-bin/app.elf': appElf,
+      'C:/proj/pad-bin/app.bin': padded1Mb,
+      'C:/proj/pad-bin/flasher_args.json': flasherArgs,
+      'C:/proj/pad-bin/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+      'C:/proj/pad-bin/flash-manifest.json': JSON.stringify({
+        chip: 'esp32s3', flashMode: 'dio', flashSize: '8MB', flashFreq: '80m',
+        output: 'app.bin', imageSha256: sha256(padded1Mb), imageSize: padded1Mb.length, sourceElfSha256: appElfSha,
+      }),
+      'C:/proj/pad-bin-nodesc/app.elf': appElf,
+      'C:/proj/pad-bin-nodesc/app.bin': padded1Mb,
+      'C:/proj/pad-bin-nodesc/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+    });
+    const calls = [];
+    const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }) });
+
+    const withManifest = await tool.execute({
+      action: 'plan',
+      devSessionId: 's1',
+      format: 'bin',
+      firmwarePath: 'C:/proj/pad-bin/app.bin',
+      offset: '0x10000',
+      expectedChip: 'esp32s3',
+      layout: { partitionTablePath: 'C:/proj/pad-bin/partitions.csv', flashSize: '8MB' },
+      sourceElf: { path: 'C:/proj/pad-bin/app.elf', generator },
+    }, { scope: SCOPE });
+    assert.equal(withManifest.ok, true, JSON.stringify(withManifest));
+    assert.equal(withManifest.provenance.relation, 'verified');
+    assert.equal(withManifest.provenance.verified, true);
+    assert.equal(withManifest.provenance.evidence, 'trusted-manifest');
+    assert.equal(withManifest.fingerprint.sourceElfSha256, appElfSha);
+
+    const embeddedOnly = await tool.execute({
+      action: 'plan',
+      devSessionId: 's1',
+      format: 'bin',
+      firmwarePath: 'C:/proj/pad-bin-nodesc/app.bin',
+      offset: '0x10000',
+      expectedChip: 'esp32s3',
+      layout: { partitionTablePath: 'C:/proj/pad-bin-nodesc/partitions.csv', flashSize: '8MB' },
+      sourceElf: { path: 'C:/proj/pad-bin-nodesc/app.elf', generator },
+    }, { scope: SCOPE });
+    assert.equal(embeddedOnly.ok, true, JSON.stringify(embeddedOnly));
+    assert.equal(embeddedOnly.provenance.relation, 'verified');
+    assert.equal(embeddedOnly.provenance.verified, true);
+    assert.equal(embeddedOnly.provenance.evidence, 'embedded-app-desc-elf-sha256');
+    assert.equal(embeddedOnly.fingerprint.sourceElfSha256, appElfSha);
+  }
+
+  // 4) 反例：尾填充中出现非 0xFF 字节或未按 1 KiB 对齐的 0xFF 尾随字节，仍判 trailing-bytes-after-image
+  const taintedTail = Buffer.from(padded1Mb);
+  taintedTail[taintedTail.length - 1] = 0xfe;
+  assert.equal(inspectEspAppImage(taintedTail).valid, false);
+  assert.equal(inspectEspAppImage(taintedTail).reason, 'trailing-bytes-after-image');
+  assert.equal(extractEmbeddedAppElfSha256(taintedTail), null);
+
+  const unalignedFf = Buffer.concat([unpadded400, Buffer.alloc(4, 0xff)]);
+  assert.equal(inspectEspAppImage(unalignedFf).valid, false);
+  assert.equal(inspectEspAppImage(unalignedFf).reason, 'trailing-bytes-after-image');
+  assert.equal(extractEmbeddedAppElfSha256(unalignedFf), null);
+});

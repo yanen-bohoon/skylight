@@ -2268,6 +2268,7 @@ const ESP_IMAGE_SEGMENT_HEADER_BYTES = 8;
 const ESP_IMAGE_MAX_SEGMENTS = 16;
 const ESP_IMAGE_CHECKSUM_MAGIC = 0xef;
 const ESP_IMAGE_TRAILER_SHA256_LEN = 32;
+const ESP_IMAGE_PAD_BLOCK_BYTES = 1024;
 const ESP_APP_DESC_OFFSET = 32;
 const ESP_APP_DESC_SIZE = 256;
 const ESP_APP_DESC_MAGIC = 0xabcd5432;
@@ -2589,7 +2590,16 @@ export function inspectEspAppImage(binBuffer) {
     return { valid: false, reason: 'truncated-trailing-digest', hasAppDescMagic, embeddedElfSha256: null };
   }
   if (binBuffer.length > expectedTotalLength) {
-    return { valid: false, reason: 'trailing-bytes-after-image', hasAppDescMagic, embeddedElfSha256: null };
+    // 允许 esptool `--pad-to-size <N>KB|<N>MB` 在完整镜像（含校验和及尾摘要）之后
+    // 按 1 KiB flash 块边界追加的全 0xFF 填充；非对齐长度或任一非 0xFF 尾字节一律判损坏。
+    if (binBuffer.length % ESP_IMAGE_PAD_BLOCK_BYTES !== 0) {
+      return { valid: false, reason: 'trailing-bytes-after-image', hasAppDescMagic, embeddedElfSha256: null };
+    }
+    for (let offset = expectedTotalLength; offset < binBuffer.length; offset += 1) {
+      if (binBuffer[offset] !== 0xff) {
+        return { valid: false, reason: 'trailing-bytes-after-image', hasAppDescMagic, embeddedElfSha256: null };
+      }
+    }
   }
   if (hashAppended === 1) {
     const expectedDigest = createHash('sha256').update(binBuffer.subarray(0, paddedEnd)).digest();

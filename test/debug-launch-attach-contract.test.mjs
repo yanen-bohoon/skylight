@@ -383,4 +383,51 @@ test('item271 review P2: 历史无验证 BIN 声明与嵌套 declaredSourceElf �
   };
   assert.equal(compareDebugElfWithFirmware({ elf, firmware: openocdBoundBinRecord }).status, 'match');
   assert.equal(compareDebugElfWithFirmware({ elf, firmware: { sourceElfSha256: ELF_SHA } }).status, 'match');
+
+  // 4) debugFlashOutcomeSummary 白名单保留已净化 sourceElfProvenance / declaredSourceElf，过滤含宿主路径的非法值
+  const summaryWithProvenance = debugFlashOutcomeSummary({
+    ok: true,
+    executed: true,
+    exitCode: 0,
+    verification: 'passed',
+    device: 'online',
+    outcome: 'succeeded',
+    fingerprint: {
+      format: 'bin',
+      sourceElfSha256: null,
+      sourceElfProvenance: { relation: 'declared', verified: false, evidence: 'user-declared', sourceElfName: 'app.elf' },
+      declaredSourceElf,
+      imageSha256: FW_SHA,
+      imageSize: 144,
+      offset: '0x10000',
+    },
+  });
+  assert.deepEqual(summaryWithProvenance.fingerprint.sourceElfProvenance, {
+    relation: 'declared',
+    verified: false,
+    evidence: 'user-declared',
+    sourceElfName: 'app.elf',
+  });
+  assert.deepEqual(summaryWithProvenance.fingerprint.declaredSourceElf, declaredSourceElf);
+
+  const summaryDropsDirtyProvenance = debugFlashOutcomeSummary({
+    ok: true,
+    executed: true,
+    exitCode: 0,
+    verification: 'passed',
+    device: 'online',
+    outcome: 'succeeded',
+    fingerprint: {
+      format: 'bin',
+      sourceElfSha256: null,
+      sourceElfProvenance: { relation: 'declared', verified: false, evidence: 'user-declared', sourceElfName: 'C:\\secret\\app.elf' },
+      declaredSourceElf: { ...declaredSourceElf, name: 'C:\\secret\\app.elf' },
+      imageSha256: FW_SHA,
+      imageSize: 144,
+      offset: '0x10000',
+    },
+  });
+  assert.equal(summaryDropsDirtyProvenance.fingerprint.sourceElfProvenance, undefined);
+  assert.equal(summaryDropsDirtyProvenance.fingerprint.declaredSourceElf, undefined);
+  assert.equal(JSON.stringify(summaryDropsDirtyProvenance).includes('secret'), false);
 });
