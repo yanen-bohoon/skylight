@@ -70,6 +70,9 @@ const RELEASE_LOCK_RETRY_MS = 500;
 
 let tokenSequence = 0;
 const inProcessHandedOffOwners = new Set();
+// 本进程已完成操作但释放未确认、且当次复核读失败无法确认归属的 ownerId；
+// 仅当后续读取到可解析租约且 ownerId/pid 与本进程核实匹配时才允许按交接遗留清理。
+const inProcessPendingReleaseOwners = new Set();
 // 本进程已提交但释放未删净或发布残留的锁目录：严格绑定父目录与锁目录 dev/ino、目录项与 owner 身份，
 // 仅在后续取锁前全部精确匹配时才恢复清理或隔离，绝不触碰另一进程的新活动锁。
 const inProcessAbandonedLocks = new Map();
@@ -2242,7 +2245,16 @@ export function isUpdateActivityLeaseHandedOff(record) {
   if (record.handoff === true) return true;
   const ownerId = validOwnerId(record.ownerId);
   const pid = validPid(record.pid);
-  return pid === process.pid && ownerId !== null && inProcessHandedOffOwners.has(ownerId);
+  return pid === process.pid && ownerId !== null
+    && (inProcessHandedOffOwners.has(ownerId) || inProcessPendingReleaseOwners.has(ownerId));
+}
+
+/** 登记本进程已完成操作但释放归属暂不可确认的 ownerId，供读取恢复后仅对核实匹配的遗留租约重试清理。 */
+export function markUpdateActivityLeaseReleasePending(ownerOrOptions = null) {
+  const ownerId = extractOwnerId(ownerOrOptions);
+  if (ownerId === null) return false;
+  inProcessPendingReleaseOwners.add(ownerId);
+  return true;
 }
 
 /**
@@ -2307,25 +2319,108 @@ export function markUpdateActivityLease(paths, state, patch = {}, options = {}) 
  * 确认仍持有租约时显式交接给下一次恢复入口（保持 Host 阻断）；
  * 若写盘因瞬时 EPERM/锁忙失败但磁盘仍确认为本进程本 ownerId 持有，记录同进程交接以允许原进程重试。
  */
+function describeLeaseSnapshot(lease) {
+  if (!lease.active) return { state: 'absent', reason: null, ownerId: null };
+  if (lease.record === null) {
+    return {
+      state: lease.reason === 'update-lease-unreadable' ? 'unreadable' : 'invalid',
+      reason: lease.reason ?? 'update-lease-invalid',
+      ownerId: null,
+    };
+  }
+  return { state: 'present', reason: lease.reason ?? 'update-in-progress', ownerId: lease.record.ownerId };
+}
+
+function buildLeaseRecordForHandoff(leaseRecord, state, patch, ownerId) {
+  const nextRecord = {
+    ...leaseRecord,
+    ...patch,
+    schemaVersion: 1,
+    product: 'Skylight',
+    state,
+    ownerId: leaseRecord.ownerId,
+    pid: leaseRecord.pid,
+    startedAt: leaseRecord.startedAt,
+    updatedAt: new Date().toISOString(),
+    handoff: true,
+  };
+  return nextRecord;
+}
+
 export function handoffUpdateActivityLease(paths, state, patch = {}, options = {}) {
   const ownerId = extractOwnerId(options);
-  if (ownerId === null) return { handedOff: false, persisted: false, reason: 'owner-required' };
+  if (ownerId === null) {
+    return {
+      handedOff: false,
+      persisted: false,
+      reason: 'owner-required',
+      latest: { state: 'unconfirmed', reason: 'owner-required', ownerId: null },
+    };
+  }
   const targetState = UPDATE_LEASE_STATES.has(state) ? state : 'recovering';
   try {
-    const marked = markUpdateActivityLease(paths, targetState, { ...patch, handoff: true }, { ownerId });
-    if (!marked) return { handedOff: false, persisted: false, reason: 'owner-mismatch' };
-    inProcessHandedOffOwners.add(ownerId);
-    return { handedOff: true, persisted: true, reason: null };
+    return withUpdateActivityLock(paths, (lock) => {
+      const lease = readUpdateActivityLease(paths);
+      const latest = describeLeaseSnapshot(lease);
+      if (!lease.active) {
+        return { handedOff: false, persisted: false, reason: 'not-found', latest };
+      }
+      if (lease.record === null) {
+        return { handedOff: false, persisted: false, reason: lease.reason ?? 'update-lease-invalid', latest };
+      }
+      if (lease.record.ownerId !== ownerId) {
+        return { handedOff: false, persisted: false, reason: 'owner-mismatch', latest };
+      }
+      try {
+        const nextRecord = buildLeaseRecordForHandoff(lease.record, targetState, patch, ownerId);
+        writeJsonAtomic(paths.leaseFile, nextRecord, lock);
+        inProcessHandedOffOwners.add(ownerId);
+        inProcessPendingReleaseOwners.delete(ownerId);
+        return {
+          handedOff: true,
+          persisted: true,
+          reason: null,
+          latest: { state: 'owned', reason: 'update-in-progress', ownerId },
+        };
+      } catch (error) {
+        const current = readUpdateActivityLease(paths);
+        const currentLatest = describeLeaseSnapshot(current);
+        if (current.active
+          && current.record !== null
+          && current.record.ownerId === ownerId
+          && current.record.pid === process.pid) {
+          inProcessHandedOffOwners.add(ownerId);
+          return { handedOff: true, persisted: false, reason: 'write-failed', error, latest: currentLatest };
+        }
+        if (!current.active) {
+          return { handedOff: false, persisted: false, reason: 'not-found', error, latest: currentLatest };
+        }
+        if (current.record !== null) {
+          return { handedOff: false, persisted: false, reason: 'owner-mismatch', error, latest: currentLatest };
+        }
+        if (lease.record.pid === process.pid) {
+          inProcessPendingReleaseOwners.add(ownerId);
+        }
+        return { handedOff: false, persisted: false, reason: 'owner-unconfirmed', error, latest: currentLatest };
+      }
+    });
   } catch (error) {
     const current = readUpdateActivityLease(paths);
+    const latest = describeLeaseSnapshot(current);
     if (current.active
       && current.record !== null
       && current.record.ownerId === ownerId
       && current.record.pid === process.pid) {
       inProcessHandedOffOwners.add(ownerId);
-      return { handedOff: true, persisted: false, reason: 'write-failed', error };
+      return { handedOff: true, persisted: false, reason: 'write-failed', error, latest };
     }
-    return { handedOff: false, persisted: false, reason: 'owner-unconfirmed', error };
+    if (!current.active) {
+      return { handedOff: false, persisted: false, reason: 'not-found', error, latest };
+    }
+    if (current.record !== null) {
+      return { handedOff: false, persisted: false, reason: 'owner-mismatch', error, latest };
+    }
+    return { handedOff: false, persisted: false, reason: 'owner-unconfirmed', error, latest };
   }
 }
 
@@ -2375,7 +2470,10 @@ export function takeoverUpdateActivityLease(paths, record = {}, options = {}) {
     };
     delete nextRecord.handoff;
     writeJsonAtomic(paths.leaseFile, nextRecord, lock);
-    if (previousOwnerId !== null) inProcessHandedOffOwners.delete(previousOwnerId);
+    if (previousOwnerId !== null) {
+      inProcessHandedOffOwners.delete(previousOwnerId);
+      inProcessPendingReleaseOwners.delete(previousOwnerId);
+    }
     return { ok: true, reason: null, ownerId, record: nextRecord };
   });
 }
@@ -2415,6 +2513,7 @@ export function releaseUpdateActivityLease(paths, ownerOrOptions = null) {
     const lease = readUpdateActivityLease(paths);
     if (!lease.active) {
       inProcessHandedOffOwners.delete(ownerId);
+      inProcessPendingReleaseOwners.delete(ownerId);
       return { released: false, reason: 'not-found' };
     }
     if (lease.record === null) {
@@ -2441,6 +2540,7 @@ export function releaseUpdateActivityLease(paths, ownerOrOptions = null) {
       }
     }
     inProcessHandedOffOwners.delete(ownerId);
+    inProcessPendingReleaseOwners.delete(ownerId);
     return { released: true, reason: null };
   });
 }

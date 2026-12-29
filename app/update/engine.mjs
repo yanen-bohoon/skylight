@@ -26,6 +26,7 @@ import {
   isUpdateActivityLeaseHandedOff,
   isUpdateActivityLeaseOwnedBy,
   markUpdateActivityLease,
+  markUpdateActivityLeaseReleasePending,
   readUpdateActivityLease,
   releaseUpdateActivityLease,
   takeoverUpdateActivityLease,
@@ -898,6 +899,15 @@ function leaseReleaseDiagnostics(outcome) {
         ...(outcome.detail ? { leaseReleaseDetail: outcome.detail } : {}),
       };
     }
+    if (outcome?.outcome === 'ownershipUnconfirmed') {
+      return {
+        leaseReleasePending: false,
+        leaseReleaseOutcome: 'ownershipUnconfirmed',
+        leaseReleaseUnconfirmed: true,
+        ...(outcome.reason ? { leaseReleaseReason: outcome.reason } : {}),
+        ...(outcome.detail ? { leaseReleaseDetail: outcome.detail } : {}),
+      };
+    }
     return {
       leaseReleasePending: false,
       ...(outcome?.outcome ? { leaseReleaseOutcome: outcome.outcome } : {}),
@@ -960,10 +970,11 @@ function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recov
 }
 
 /**
- * 事务已移除后的收尾释放：若释放因瞬时错误未确认成功且本 owner 仍持有租约，
- * 转为 recovering/handoff 供下次入口确认事务 ENOENT 后自清，避免无事务孤儿租约永久阻塞 Host。
- * 返回分类诊断（released/confirmedAbsent/pendingForCaller/lostToOtherOwner），
- * 仅在复核后仍归当前 owner 时报告 pending 并尝试 handoff；文件消失确认完成，归其他 owner 报告 lost 且不触碰。
+ * 事务已移除后的收尾释放：释放未确认时在交接锁内获取最新可确认租约状态：
+ * - 仍归当前 owner 且成功交接（或写入失败但已核实本进程持有）=> pendingForCaller；
+ * - 锁内确认已不存在 => confirmedAbsent；
+ * - 锁内确认已归其他 owner => lostToOtherOwner（不触碰后继租约）；
+ * - 读失败/损坏等不可确认 => ownershipUnconfirmed（保留阻塞保护，登记本次 ownerId 以便恢复可读后核实重试）。
  */
 function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
   let released = null;
@@ -997,57 +1008,73 @@ function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
       handoffReason: null,
     };
   }
-  const currentLease = readUpdateActivityLease(leasePaths);
-  if (!currentLease.active) {
+  const reason = leaseReleaseFailureReason(releaseError, released);
+  const detail = leaseReleaseFailureDetail(releaseError, released);
+  let handoff;
+  try {
+    handoff = handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
+  } catch (error) {
+    handoff = {
+      handedOff: false,
+      persisted: false,
+      reason: 'owner-unconfirmed',
+      error,
+      latest: { state: 'unconfirmed', reason: 'update-lease-unconfirmed', ownerId: null },
+    };
+  }
+  if (handoff?.handedOff === true) {
+    const handoffPersisted = handoff?.persisted === true;
+    return {
+      outcome: 'pendingForCaller',
+      pending: true,
+      stillOwnedByCaller: true,
+      reason,
+      detail,
+      handoffAttempted: true,
+      handoffPersisted,
+      handoffReason: handoffPersisted
+        ? null
+        : (handoff?.error?.code ?? handoff?.error?.message ?? handoff?.reason ?? 'handoff-not-persisted'),
+    };
+  }
+  const latest = handoff?.latest ?? { state: 'unconfirmed', reason: 'update-lease-unconfirmed', ownerId: null };
+  if (latest.state === 'absent') {
     return {
       outcome: 'confirmedAbsent',
       pending: false,
       stillOwnedByCaller: false,
       reason: null,
       detail: null,
-      handoffAttempted: false,
+      handoffAttempted: true,
       handoffPersisted: null,
       handoffReason: null,
     };
   }
-  const stillOwnedByCaller = currentLease.record !== null && currentLease.record.ownerId === ownerId;
-  if (!stillOwnedByCaller) {
+  if (latest.state === 'present' && latest.ownerId !== ownerId) {
     return {
       outcome: 'lostToOtherOwner',
       pending: false,
       stillOwnedByCaller: false,
       reason: 'update-lease-lost',
-      detail: leaseReleaseFailureDetail(releaseError, released),
-      handoffAttempted: false,
+      detail,
+      handoffAttempted: true,
       handoffPersisted: null,
       handoffReason: null,
     };
   }
-  const reason = leaseReleaseFailureReason(releaseError, released);
-  const detail = leaseReleaseFailureDetail(releaseError, released);
-  let handoffAttempted = false;
-  let handoffPersisted = null;
-  let handoffReason = null;
-  handoffAttempted = true;
-  try {
-    const handoff = handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
-    handoffPersisted = handoff?.persisted === true;
-    if (!handoffPersisted) {
-      handoffReason = handoff?.error?.code ?? handoff?.error?.message ?? handoff?.reason ?? 'handoff-not-persisted';
-    }
-  } catch (error) {
-    handoffPersisted = false;
-    handoffReason = error?.code ?? error?.message ?? 'handoff-failed';
-  }
+  markUpdateActivityLeaseReleasePending(ownerId);
+  const unconfirmedReason = latest.reason && latest.reason !== 'update-in-progress'
+    ? latest.reason
+    : (handoff?.reason && handoff.reason !== 'owner-mismatch' ? handoff.reason : 'update-lease-unconfirmed');
   return {
-    outcome: 'pendingForCaller',
-    pending: true,
-    stillOwnedByCaller: true,
-    reason,
-    detail,
-    handoffAttempted,
-    handoffPersisted,
-    handoffReason,
+    outcome: 'ownershipUnconfirmed',
+    pending: false,
+    stillOwnedByCaller: false,
+    reason: unconfirmedReason,
+    detail: handoff?.error?.message ?? detail,
+    handoffAttempted: true,
+    handoffPersisted: null,
+    handoffReason: handoff?.reason ?? null,
   };
 }
 
