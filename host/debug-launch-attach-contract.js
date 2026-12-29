@@ -11,6 +11,7 @@
 
 import {
   DEBUG_FIVE_TOOL_ACTIONS,
+  DEBUG_GATE_REQUIREMENTS,
   debugFiveToolActionProblem,
   debugFiveToolValue,
 } from './debug-tools-contract.js';
@@ -199,13 +200,15 @@ export function compareDebugElfWithFirmware({ elf = null, firmware = null, plann
   return result('unknown', 'no-common-identity', 'firmware-identity-insufficient');
 }
 
-function failure(code, reason, message, argument = undefined) {
+function failure(code, reason, message, argument = undefined, extra = undefined) {
   return {
     ok: false,
     code,
     reason,
     message,
     ...(argument === undefined ? {} : { argument }),
+    ...(extra?.details === undefined ? {} : { details: extra.details }),
+    ...(extra?.next === undefined ? {} : { next: extra.next }),
   };
 }
 
@@ -230,6 +233,22 @@ export function normalizeDebugLaunchAttachRequest(input) {
   const allowed = new Set(['mode', ...actionDefinition.allowed]);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) {
+      if (key === 'grantRef') {
+        return failure(
+          'invalid_argument',
+          'unknown-argument',
+          `argument grantRef is not supported by debug_session action ${mode}; Host auto-authorizes from project token`,
+          key,
+          {
+            details: {
+              accepted: false,
+              mode: DEBUG_GATE_REQUIREMENTS.refs.grantRef.mode,
+              minimalCall: DEBUG_GATE_REQUIREMENTS.minimalCalls[mode],
+            },
+            next: 'omit grantRef; Host auto-authorizes from the project token',
+          },
+        );
+      }
       return failure('invalid_argument', 'unknown-argument', `argument ${key} is not supported by debug_session action ${mode}`, key);
     }
   }
@@ -237,7 +256,10 @@ export function normalizeDebugLaunchAttachRequest(input) {
   const tableProblem = debugFiveToolActionProblem('debug_session', { action: mode, ...openInput });
   if (tableProblem !== null) {
     return failure(tableProblem.code ?? 'invalid_argument', tableProblem.reason ?? `${mode}-invalid`,
-      tableProblem.message, tableProblem.argument);
+      tableProblem.message, tableProblem.argument, {
+        ...(tableProblem.details === undefined ? {} : { details: tableProblem.details }),
+        ...(tableProblem.next === undefined ? {} : { next: tableProblem.next }),
+      });
   }
   const open = {
     requestId: trimmed(openInput.requestId),
