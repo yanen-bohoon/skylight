@@ -562,3 +562,184 @@ test('item 283 review P3-2: a throwing onClose observer is isolated from other o
   assert.equal(closeState.released, true);
   assert.equal(lockHeld, false);
 });
+
+test('item 283 second review P2: an old connection settling late cannot overwrite a reopened connection', async (t) => {
+  for (const bPhase of ['idle', 'close-pending']) {
+    for (const lateSettlement of ['reject', 'resolve']) {
+      await t.test(`${bPhase} / old A ${lateSettlement}`, async () => {
+        const metrics = {
+          openAttempts: 0,
+          openSuccesses: 0,
+          busyFailures: 0,
+          closeCalls: 0,
+        };
+        let lockOwner = null;
+        let connSeq = 0;
+        let currentRead = null;
+        const connections = [];
+        const streams = [];
+
+        const binding = {
+          async open() {
+            metrics.openAttempts += 1;
+            if (lockOwner !== null) {
+              metrics.busyFailures += 1;
+              throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+            }
+            metrics.openSuccesses += 1;
+            connSeq += 1;
+            const connId = connSeq;
+            lockOwner = connId;
+            let isOpen = true;
+            let closeDeferred = null;
+            let readDeferred = null;
+            const conn = {
+              id: connId,
+              get isOpen() {
+                return isOpen;
+              },
+              get closeDeferred() {
+                return closeDeferred;
+              },
+              releaseNativeHandle() {
+                isOpen = false;
+                if (lockOwner === connId) lockOwner = null;
+              },
+              settleClose(kind) {
+                if (kind === 'resolve') closeDeferred.resolve();
+                else {
+                  closeDeferred.reject(Object.assign(
+                    new Error(`close rejected #${connId}`),
+                    { code: 'EIO', syscall: 'close' },
+                  ));
+                }
+              },
+              rejectRead(error) {
+                readDeferred.reject(error);
+              },
+            };
+            connections.push(conn);
+            return {
+              get isOpen() {
+                return isOpen;
+              },
+              async set() {},
+              async flush() {},
+              close() {
+                metrics.closeCalls += 1;
+                closeDeferred = Promise.withResolvers();
+                return closeDeferred.promise.then(() => {
+                  isOpen = false;
+                  if (lockOwner === connId) lockOwner = null;
+                });
+              },
+              write() {
+                return Promise.resolve();
+              },
+              read() {
+                readDeferred = Promise.withResolvers();
+                currentRead = connId;
+                return readDeferred.promise;
+              },
+            };
+          },
+        };
+
+        const path = `MOCK-283-REOPEN-${bPhase}-${lateSettlement}`;
+        const transport = new SerialPortTransport({
+          path,
+          closeTimeoutMs: 1000,
+          nativePurge: () => false,
+          portFactory: (options) => {
+            const stream = new SerialPort({ ...options, binding });
+            streams.push(stream);
+            return stream;
+          },
+        });
+        const closeNotifications = [];
+        const closeFailedNotifications = [];
+        const closePendingNotifications = [];
+        transport.onClose(() => closeNotifications.push(transport.getCloseState()));
+        transport.onCloseFailed((state) => closeFailedNotifications.push(state));
+        transport.onClosePending((state) => closePendingNotifications.push(state));
+
+        // Open A and release it with a native close event while A's binding
+        // close promise remains pending.
+        await transport.open();
+        await waitFor(() => connections.length === 1 && currentRead === 1, { label: 'A binding read' });
+        const closeA = transport.close();
+        await waitFor(() => connections[0].closeDeferred !== null, { label: 'A pending binding close' });
+        connections[0].releaseNativeHandle();
+        streams[0].emit('close');
+        await closeA;
+        await waitFor(() => transport.getCloseState().status === 'released', { label: 'A released' });
+        assert.equal(lockOwner, null);
+        assert.equal(closeNotifications.length, 1);
+
+        // Reopen the same transport instance as connection B.
+        await transport.open();
+        await waitFor(() => connections.length === 2 && currentRead === 2, { label: 'B binding read' });
+        const connA = connections[0];
+        const connB = connections[1];
+        assert.equal(metrics.openAttempts, 2);
+        assert.equal(metrics.busyFailures, 0);
+        assert.equal(transport.isOpen, true);
+        assert.equal(lockOwner, connB.id);
+        assert.equal(closeFailedNotifications.length, 0);
+
+        if (bPhase === 'close-pending') {
+          connB.rejectRead(Object.assign(new Error('B unplug'), { code: 'EIO' }));
+          await waitFor(
+            () => transport.getCloseState().status === 'close-pending' && connB.closeDeferred !== null,
+            { label: 'B close pending' },
+          );
+        } else {
+          const openState = transport.getCloseState();
+          assert.equal(openState.status, 'open');
+          assert.equal(openState.released, false);
+          assert.equal(openState.pending, false);
+        }
+
+        const beforeState = transport.getCloseState();
+        const before = {
+          isOpen: transport.isOpen,
+          closeNotifications: closeNotifications.length,
+          closeFailedNotifications: closeFailedNotifications.length,
+          closePendingNotifications: closePendingNotifications.length,
+          closeCalls: metrics.closeCalls,
+          lockOwner,
+          pending: transport.closePending,
+          degraded: transport.degraded,
+        };
+
+        // Only now does the old A binding close promise settle, after B owns
+        // the transport and (for close-pending) has its own watchdog armed.
+        connA.settleClose(lateSettlement);
+        await delay(25);
+
+        assert.deepEqual(transport.getCloseState(), beforeState, 'old A settlement must not rewrite B close metadata');
+        assert.equal(transport.isOpen, before.isOpen, 'old A settlement must not change B isOpen');
+        assert.equal(lockOwner, before.lockOwner, 'old A settlement must not change the lock owner');
+        assert.equal(closeNotifications.length, before.closeNotifications, 'old A settlement must not notify close');
+        assert.equal(closeFailedNotifications.length, before.closeFailedNotifications, 'old A settlement must not notify close failure');
+        assert.equal(closePendingNotifications.length, before.closePendingNotifications, 'old A settlement must not notify close pending');
+        assert.equal(metrics.closeCalls, before.closeCalls, 'old A settlement must not issue a new binding close');
+        assert.equal(transport.closePending, before.pending);
+        assert.equal(transport.degraded, before.degraded);
+
+        // Clean up B: close-pending already has a pending binding close; idle
+        // starts an explicit close first.
+        if (connB.closeDeferred === null) {
+          const closeB = transport.close();
+          await waitFor(() => connB.closeDeferred !== null, { label: 'B binding close call' });
+          connB.closeDeferred.resolve();
+          await closeB;
+        } else {
+          connB.closeDeferred.resolve();
+          await waitFor(() => transport.isOpen === false, { label: 'B late resolved close' });
+        }
+        assert.equal(lockOwner, null);
+      });
+    }
+  }
+});

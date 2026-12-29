@@ -825,7 +825,19 @@ export class SerialPortTransport extends SerialTransport {
     this.#onDriverCloseSettled(state, outcome);
   }
 
+  #isCurrentConnectionState(state) {
+    return state !== null
+      && state !== undefined
+      && this.#connection === state
+      && this.#port !== null
+      && state.port === this.#port;
+  }
+
   #onDriverCloseStart(state) {
+    // A late close start from a previous connection (after this transport
+    // reopened a new port) must not overwrite the current connection's close
+    // metadata or arm a watchdog for a handle this transport no longer owns.
+    if (!this.#isCurrentConnectionState(state)) return;
     this.#clearClosePendingWatchdog(state);
     const startedAt = Date.now();
     this.#setCloseState({
@@ -850,6 +862,7 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   #onDriverClosePendingTimeout(state) {
+    if (!this.#isCurrentConnectionState(state)) return;
     if (state === null || state.detached || state.closing || state.disconnectNotified) return;
     if (state.driverCloseSettled) return;
     if (!state.driverCloseStarted || !state.driverClosePending) return;
@@ -876,6 +889,11 @@ export class SerialPortTransport extends SerialTransport {
 
   #onDriverCloseSettled(state, outcome) {
     this.#clearClosePendingWatchdog(state);
+    // The binding promise may settle after its connection has already been
+    // replaced (same transport reopened a new port). Keep the old state's
+    // per-state diagnostic fields only and leave the current close metadata
+    // untouched.
+    if (!this.#isCurrentConnectionState(state)) return;
     if (outcome?.ok === true || isReleaseConfirmed(state)) {
       if (state !== null) {
         state.driverCloseSucceeded = true;
@@ -1299,6 +1317,10 @@ export class SerialPortTransport extends SerialTransport {
 
       const finish = (error) => {
         if (!error) {
+          // Once this port has been released (and possibly replaced by a newer
+          // connection), a duplicate/late success callback must not rewrite the
+          // current connection's close metadata.
+          if (this.#port !== port) return;
           onHandleReleased();
           removeCloseListener();
           this.#setCloseState({
@@ -1424,6 +1446,10 @@ export class SerialPortTransport extends SerialTransport {
 
       const finish = (error) => {
         if (!error) {
+          // Once this port has been released (and possibly replaced by a newer
+          // connection), a duplicate/late success callback must not rewrite the
+          // current connection's close metadata.
+          if (this.#port !== port) return;
           onHandleReleased();
           removeCloseListener();
           this.#setCloseState({
