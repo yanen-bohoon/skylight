@@ -824,13 +824,26 @@ export { createBoundedText };
  * 里已经没有它了。扫描器按行推进（跨 chunk 的半行留在有界缓冲里），字段只记第一次命中，
  * 所以"保存上限"与"解析字段不丢"两件事互不牵制。
  */
-function extractProbeFlashSize(line) {
-  const match = /(?:Detected flash size|Flash memory size|Flash size):\s*([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(line);
+const PROBE_SCAN_KEEP_CHARS = 512;
+const PROBE_SCAN_TRIM_THRESHOLD = 1024;
+const PROBE_VALUE_MAX_CHARS = 256;
+
+const PROBE_LABEL_PATTERNS = [
+  { kind: 'baseMac', pattern: /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*/gi },
+  { kind: 'mac', pattern: /(?:^|[^A-Za-z0-9_])MAC\s*:\s*/gi },
+  { kind: 'chip', pattern: /Chip\s+is\s+/gi },
+  { kind: 'chip', pattern: /Chip\s+type:\s+/gi },
+  { kind: 'chip', pattern: /Detected\s+chip:\s+/gi },
+  { kind: 'chip', pattern: /Detecting\s+chip\s+type\.\.\.\s+/gi },
+  { kind: 'flashSize', pattern: /(?:Detected\s+flash\s+size|Flash\s+memory\s+size|Flash\s+size):\s*/gi },
+];
+
+function normalizeProbeFlashSize(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = /^([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(raw);
   if (match === null) return null;
   return match[1].replace(/\s+/g, '').trim() || null;
 }
-
-const OVERLONG_TOKEN_MAX_CHARS = 256;
 
 /**
  * 超长单行的增量字段解析器（跨分块保留状态）。
@@ -839,168 +852,297 @@ const OVERLONG_TOKEN_MAX_CHARS = 256;
  * 未定案的 BASE 标签与 chip/flash 短语状态；任何 MAC/BASE MAC 标签一旦识别，
  * 即使后续 token 跨块或超长，也必须在 token 边界按完整值判合法/畸形。
  */
-function createOverlongLineParser(fields) {
-  let token = '';
-  let tokenOverflow = false;
-  let expecting = null;
-  let pendingBase = false;
-  let phrase = null;
+function createProbeLineParser(fields) {
+  let window = '';
+  let windowPrevWord = false;
+  let lastWasWhitespace = false;
+  let mode = 'scan';
+  let valueKind = null;
+  let valueText = '';
+  let valueOverflow = false;
+  let valueStarted = false;
+  let flashStage = 'first';
+  let flashToken1 = '';
+  let flashToken1Overflow = false;
+  let flashToken2 = '';
+  let flashToken2Overflow = false;
 
-  const processMacValue = (kind, value, overflow) => {
-    const normalized = overflow ? null : normalizeProbeMac(value);
-    if (normalized !== null) {
-      if (kind === 'baseMac') {
-        if (fields.baseMac === null) fields.baseMac = normalized;
-      } else if (fields.mac === null) {
-        fields.mac = normalized;
+  const isWordChar = (ch) => /[A-Za-z0-9_]/.test(ch);
+
+  const recordMacValue = (kind, raw, overflow) => {
+    const normalized = overflow ? null : normalizeProbeMac(raw);
+    const field = kind === 'baseMac' ? 'baseMac' : 'mac';
+    if (normalized === null) {
+      fields[`${field}Malformed`] = true;
+      return;
+    }
+    if (fields[field] === null) {
+      fields[field] = normalized;
+    } else if (fields[field] !== normalized) {
+      fields[`${field}Conflict`] = true;
+    }
+  };
+
+  const recordChipValue = (raw, overflow) => {
+    if (overflow || fields.chip !== null || raw === '') return;
+    const paren = raw.indexOf('(');
+    const chip = paren >= 0 ? raw.slice(0, paren) : raw;
+    if (chip !== '') fields.chip = chip;
+  };
+
+  const recordFlashValue = (raw) => {
+    if (fields.flashSize !== null) return;
+    const value = normalizeProbeFlashSize(raw);
+    if (value !== null) fields.flashSize = value;
+  };
+
+  const resetValueState = () => {
+    mode = 'scan';
+    valueKind = null;
+    valueText = '';
+    valueOverflow = false;
+    valueStarted = false;
+    flashStage = 'first';
+    flashToken1 = '';
+    flashToken1Overflow = false;
+    flashToken2 = '';
+    flashToken2Overflow = false;
+  };
+
+  const finishSimpleValue = () => {
+    if (valueKind === 'mac' || valueKind === 'baseMac') {
+      recordMacValue(valueKind, valueText, valueOverflow);
+    } else if (valueKind === 'chip') {
+      recordChipValue(valueText, valueOverflow);
+    }
+    resetValueState();
+  };
+
+  const finalizeFlashValue = () => {
+    let finalValue = null;
+    let reprocessToken2 = false;
+    if (flashStage === 'first' || flashStage === 'afterNumberSpace') {
+      if (!flashToken1Overflow) finalValue = normalizeProbeFlashSize(flashToken1);
+    } else if (flashStage === 'secondToken') {
+      const token1Value = flashToken1Overflow ? null : normalizeProbeFlashSize(flashToken1);
+      const combinedValue = (flashToken1Overflow || flashToken2Overflow)
+        ? null
+        : normalizeProbeFlashSize(`${flashToken1} ${flashToken2}`);
+      const token2IsUnit = !flashToken2Overflow
+        && /^(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)$/i.test(flashToken2);
+      if (combinedValue !== null && token2IsUnit) {
+        finalValue = combinedValue;
+      } else {
+        finalValue = token1Value;
+        reprocessToken2 = flashToken2 !== '' || flashToken2Overflow;
       }
-      return;
     }
-    if (kind === 'baseMac') fields.baseMacMalformed = true;
-    else fields.macMalformed = true;
-  };
-
-  const processValue = (kind, value, overflow) => {
-    if (kind === 'mac' || kind === 'baseMac') {
-      processMacValue(kind, value, overflow);
-      return;
-    }
-    if (overflow) return;
-    if (kind === 'chip') {
-      if (fields.chip !== null) return;
-      const paren = value.indexOf('(');
-      const chip = paren >= 0 ? value.slice(0, paren) : value;
-      if (chip !== '') fields.chip = chip;
-      return;
-    }
-    if (kind === 'flashSize') {
-      if (fields.flashSize !== null) return;
-      const match = /^([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(value);
-      if (match !== null) fields.flashSize = match[1].replace(/\s+/g, '').trim() || null;
+    if (finalValue !== null) recordFlashValue(finalValue);
+    const token2ToReprocess = reprocessToken2 && !flashToken2Overflow ? flashToken2 : '';
+    resetValueState();
+    if (token2ToReprocess !== '') {
+      window = `${token2ToReprocess} ${window}`;
+      windowPrevWord = false;
     }
   };
 
-  const startValue = (kind, remainder) => {
-    if (remainder !== '') processValue(kind, remainder, false);
-    else expecting = kind;
-  };
-
-  const scanToken = (value, overflow) => {
-    if (pendingBase) {
-      const baseMatch = /^MAC\s*:\s*(.*)$/i.exec(value);
-      if (baseMatch !== null) {
-        pendingBase = false;
-        phrase = null;
-        if (overflow) fields.baseMacMalformed = true;
-        else startValue('baseMac', baseMatch[1]);
-        return;
+  const drainFlashValue = () => {
+    let consumed = 0;
+    let finalizeAtSpace = false;
+    while (consumed < window.length) {
+      const ch = window[consumed];
+      if (flashStage === 'first') {
+        if (flashToken1 === '' && !flashToken1Overflow && ch === ' ') {
+          consumed += 1;
+          continue;
+        }
+        if (ch === ' ') {
+          consumed += 1;
+          if (!flashToken1Overflow && /^[0-9]+(?:\.[0-9]+)?$/.test(flashToken1)) {
+            flashStage = 'afterNumberSpace';
+            continue;
+          }
+          finalizeAtSpace = true;
+          break;
+        }
+        if (!flashToken1Overflow) {
+          if (flashToken1.length >= PROBE_VALUE_MAX_CHARS) flashToken1Overflow = true;
+          else flashToken1 += ch;
+        }
+        consumed += 1;
+        continue;
       }
-      pendingBase = false;
-    }
-    const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*(.*)$/i.exec(value);
-    if (macMatch !== null) {
-      phrase = null;
-      if (overflow) fields.macMalformed = true;
-      else startValue('mac', macMatch[1]);
-      return;
-    }
-    if (overflow) {
-      phrase = null;
-      return;
-    }
-    const lower = value.toLowerCase();
-    if (phrase === 'chip') {
-      if (lower === 'is' || lower === 'type:') {
-        phrase = null;
-        expecting = 'chip';
-        return;
+      if (flashStage === 'afterNumberSpace') {
+        if (ch === ' ') {
+          consumed += 1;
+          continue;
+        }
+        flashStage = 'secondToken';
+        if (!flashToken2Overflow) {
+          if (flashToken2.length >= PROBE_VALUE_MAX_CHARS) flashToken2Overflow = true;
+          else flashToken2 += ch;
+        }
+        consumed += 1;
+        continue;
       }
-      const attached = /^type:(.+)$/i.exec(value);
-      if (attached !== null) {
-        phrase = null;
-        startValue('chip', attached[1]);
-        return;
+      if (ch === ' ') {
+        consumed += 1;
+        finalizeAtSpace = true;
+        break;
       }
-      phrase = null;
-    } else if (phrase === 'detected') {
-      if (lower === 'chip:') { phrase = null; expecting = 'chip'; return; }
-      if (lower === 'flash') { phrase = 'detected-flash'; return; }
-      phrase = null;
-    } else if (phrase === 'detected-flash') {
-      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
-      phrase = null;
-    } else if (phrase === 'detecting') {
-      if (lower === 'chip') { phrase = 'detecting-chip'; return; }
-      phrase = null;
-    } else if (phrase === 'detecting-chip') {
-      if (lower === 'type...') { phrase = null; expecting = 'chip'; return; }
-      phrase = null;
-    } else if (phrase === 'flash') {
-      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
-      if (lower === 'memory') { phrase = 'flash-memory'; return; }
-      phrase = null;
-    } else if (phrase === 'flash-memory') {
-      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
-      phrase = null;
+      if (!flashToken2Overflow) {
+        if (flashToken2.length >= PROBE_VALUE_MAX_CHARS) flashToken2Overflow = true;
+        else flashToken2 += ch;
+      }
+      consumed += 1;
     }
-    if (/(?:^|[^A-Za-z0-9_])BASE$/i.test(value)) {
-      pendingBase = true;
-      return;
+    if (consumed > 0) {
+      const lastChar = window[consumed - 1];
+      window = window.slice(consumed);
+      windowPrevWord = isWordChar(lastChar);
     }
-    if (lower === 'chip') { phrase = 'chip'; return; }
-    if (lower === 'detected') { phrase = 'detected'; return; }
-    if (lower === 'detecting') { phrase = 'detecting'; return; }
-    if (lower === 'flash') { phrase = 'flash'; return; }
+    if (finalizeAtSpace) {
+      finalizeFlashValue();
+      return true;
+    }
+    return consumed > 0;
   };
 
-  const handleToken = (value, overflow) => {
-    if (expecting !== null) {
-      const kind = expecting;
-      expecting = null;
-      pendingBase = false;
-      phrase = null;
-      processValue(kind, value, overflow);
-      return;
+  const drainSimpleValue = () => {
+    let consumed = 0;
+    let finalizeAtSpace = false;
+    let chipStop = false;
+    while (consumed < window.length) {
+      const ch = window[consumed];
+      if (!valueStarted && ch === ' ') {
+        consumed += 1;
+        continue;
+      }
+      if (ch === ' ') {
+        consumed += 1;
+        finalizeAtSpace = true;
+        break;
+      }
+      if (valueKind === 'chip' && ch === '(') {
+        chipStop = true;
+        break;
+      }
+      valueStarted = true;
+      if (!valueOverflow) {
+        if (valueText.length >= PROBE_VALUE_MAX_CHARS) valueOverflow = true;
+        else valueText += ch;
+      }
+      consumed += 1;
     }
-    scanToken(value, overflow);
+    if (consumed > 0) {
+      const lastChar = window[consumed - 1];
+      window = window.slice(consumed);
+      windowPrevWord = isWordChar(lastChar);
+    }
+    if (finalizeAtSpace || chipStop) {
+      finishSimpleValue();
+      return true;
+    }
+    return consumed > 0;
   };
 
-  const finishToken = () => {
-    if (token === '' && !tokenOverflow) return;
-    const value = token;
-    const overflow = tokenOverflow;
-    token = '';
-    tokenOverflow = false;
-    handleToken(value, overflow);
+  const findEarliestLabel = () => {
+    let best = null;
+    for (const { kind, pattern } of PROBE_LABEL_PATTERNS) {
+      pattern.lastIndex = 0;
+      let match = pattern.exec(window);
+      while (match !== null) {
+        const virtualStart = match.index === 0 && windowPrevWord
+          && /^[A-Za-z0-9_]/.test(match[0]);
+        if (!virtualStart) {
+          const end = match.index + match[0].length;
+          if (best === null || match.index < best.index
+            || (match.index === best.index && end > best.end)) {
+            best = { kind, index: match.index, end };
+          }
+          break;
+        }
+        pattern.lastIndex = match.index + 1;
+        match = pattern.exec(window);
+      }
+    }
+    return best;
+  };
+
+  const drain = () => {
+    for (;;) {
+      if (mode === 'scan') {
+        const found = findEarliestLabel();
+        if (found !== null) {
+          const consumedLast = window[found.end - 1];
+          window = window.slice(found.end);
+          windowPrevWord = isWordChar(consumedLast);
+          mode = 'value';
+          valueKind = found.kind;
+          valueText = '';
+          valueOverflow = false;
+          valueStarted = false;
+          flashStage = 'first';
+          flashToken1 = '';
+          flashToken1Overflow = false;
+          flashToken2 = '';
+          flashToken2Overflow = false;
+          continue;
+        }
+        if (window.length > PROBE_SCAN_TRIM_THRESHOLD) {
+          const cut = window.length - PROBE_SCAN_KEEP_CHARS;
+          if (cut > 0) {
+            windowPrevWord = isWordChar(window[cut - 1]);
+            window = window.slice(cut);
+            continue;
+          }
+        }
+        break;
+      }
+      if (valueKind === 'flashSize') {
+        const progressed = drainFlashValue();
+        if (mode === 'scan') continue;
+        if (!progressed) break;
+        continue;
+      }
+      const progressed = drainSimpleValue();
+      if (mode === 'scan') continue;
+      if (!progressed) break;
+    }
   };
 
   return {
     feed(text) {
-      const value = typeof text === 'string' ? text : String(text ?? '');
-      for (let index = 0; index < value.length; index += 1) {
-        const ch = value[index];
+      const raw = typeof text === 'string' ? text : String(text ?? '');
+      for (let index = 0; index < raw.length; index += 1) {
+        const ch = raw[index];
         if (/\s/.test(ch)) {
-          finishToken();
-          continue;
+          if (!lastWasWhitespace) {
+            window += ' ';
+            lastWasWhitespace = true;
+          }
+        } else {
+          window += ch;
+          lastWasWhitespace = false;
         }
-        if (tokenOverflow) continue;
-        if (token.length >= OVERLONG_TOKEN_MAX_CHARS) {
-          tokenOverflow = true;
-          continue;
-        }
-        token += ch;
+        if (window.length > PROBE_SCAN_TRIM_THRESHOLD + PROBE_VALUE_MAX_CHARS) drain();
       }
+      drain();
     },
     finishLine() {
-      finishToken();
-      if (expecting !== null) {
-        processValue(expecting, '', false);
-        expecting = null;
+      drain();
+      let guard = 0;
+      while (mode === 'value' && guard < 32) {
+        guard += 1;
+        if (valueKind === 'flashSize') finalizeFlashValue();
+        else finishSimpleValue();
+        if (window !== '') drain();
       }
-      token = '';
-      tokenOverflow = false;
-      pendingBase = false;
-      phrase = null;
+      if (mode === 'value') finishSimpleValue();
+      window = '';
+      windowPrevWord = false;
+      lastWasWhitespace = false;
+      resetValueState();
     },
   };
 }
@@ -1013,85 +1155,26 @@ function createProbeFieldScanner() {
     flashSize: null,
     macMalformed: false,
     baseMacMalformed: false,
+    macConflict: false,
+    baseMacConflict: false,
   };
-  let partial = '';
-  let overlong = null;
-  const scanLine = (line) => {
-    if (fields.chip === null) {
-      fields.chip = /Chip is\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Chip type:\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Detected chip:\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? null;
-    }
-    // 复审1：MAC 与 BASE MAC 按字段独立解析，必须整 token 校验：完整 6 字节 MAC
-    // 或既有契约要求的 8 字节 EUI64；7 字节、截断、越界和非十六进制尾部一律丢弃，
-    // 绝不截取前六字节。BASE MAC 行不能被当成普通 MAC 行吞掉。
-    // 复审2：显式空字段（MAC:/BASE MAC: 后无值）也按缺失/畸形标记，不能因为另一
-    // 方有效就静默放行。
-    {
-      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]*)/i.exec(line);
-      if (baseMatch !== null) {
-        const baseMac = normalizeProbeMac(baseMatch[1]);
-        if (baseMac !== null) {
-          if (fields.baseMac === null) fields.baseMac = baseMac;
-        } else {
-          fields.baseMacMalformed = true;
-        }
-      }
-    }
-    {
-      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]*/gi, ' ');
-      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]*)/i.exec(withoutBase);
-      if (macMatch !== null) {
-        const mac = normalizeProbeMac(macMatch[1]);
-        if (mac !== null) {
-          if (fields.mac === null) fields.mac = mac;
-        } else {
-          fields.macMalformed = true;
-        }
-      }
-    }
-    if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
-  };
+  const parser = createProbeLineParser(fields);
   return {
     push(chunk) {
-      let rest = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      const rest = typeof chunk === 'string' ? chunk : String(chunk ?? '');
       if (rest === '') return;
-      if (overlong !== null) {
-        const newline = rest.indexOf('\n');
-        if (newline < 0) {
-          overlong.feed(rest);
-          return;
-        }
-        overlong.feed(rest.slice(0, newline));
-        overlong.finishLine();
-        overlong = null;
-        rest = rest.slice(newline + 1);
-        if (rest === '') return;
-      }
-      partial += rest;
-      let newline = partial.indexOf('\n');
+      let start = 0;
+      let newline = rest.indexOf('\n', start);
       while (newline >= 0) {
-        scanLine(partial.slice(0, newline).replace(/\r$/, ''));
-        partial = partial.slice(newline + 1);
-        newline = partial.indexOf('\n');
+        parser.feed(rest.slice(start, newline));
+        parser.finishLine();
+        start = newline + 1;
+        newline = rest.indexOf('\n', start);
       }
-      if (partial.length > PROBE_LINE_MAX_CHARS) {
-        overlong = createOverlongLineParser(fields);
-        overlong.feed(partial);
-        partial = '';
-      }
+      if (start < rest.length) parser.feed(rest.slice(start));
     },
     finish() {
-      if (overlong !== null) {
-        overlong.finishLine();
-        overlong = null;
-      }
-      if (partial !== '') {
-        scanLine(partial);
-        partial = '';
-      }
+      parser.finishLine();
       return {
         chip: fields.chip,
         mac: fields.mac,
@@ -1099,6 +1182,8 @@ function createProbeFieldScanner() {
         flashSize: fields.flashSize,
         macMalformed: fields.macMalformed,
         baseMacMalformed: fields.baseMacMalformed,
+        macConflict: fields.macConflict,
+        baseMacConflict: fields.baseMacConflict,
       };
     },
   };
@@ -2115,6 +2200,12 @@ function crossCheckProbeIdentity(first, second) {
     const secondRaw = second[key] ?? null;
     const firstMalformed = first[`${key}Malformed`] === true;
     const secondMalformed = second[`${key}Malformed`] === true;
+    const firstConflict = first[`${key}Conflict`] === true;
+    const secondConflict = second[`${key}Conflict`] === true;
+    if (firstConflict || secondConflict) {
+      conflicts.push(label);
+      continue;
+    }
     if (firstRaw === null && secondRaw === null) {
       if (firstMalformed) missing.push(`first-${label}`);
       if (secondMalformed) missing.push(`second-${label}`);
@@ -2151,10 +2242,14 @@ function verifySingleProbeIdentity(parsed) {
   if (parsed.chip === null) missing.push('chip');
   const macMalformed = parsed.macMalformed === true;
   const baseMacMalformed = parsed.baseMacMalformed === true;
-  const macValid = parsed.mac !== null && normalizeProbeMac(parsed.mac) !== null && !macMalformed;
-  const baseMacValid = parsed.baseMac !== null && normalizeProbeMac(parsed.baseMac) !== null && !baseMacMalformed;
-  if (macMalformed) missing.push('mac');
-  if (baseMacMalformed) missing.push('base-mac');
+  const macConflict = parsed.macConflict === true;
+  const baseMacConflict = parsed.baseMacConflict === true;
+  const macValid = parsed.mac !== null && normalizeProbeMac(parsed.mac) !== null
+    && !macMalformed && !macConflict;
+  const baseMacValid = parsed.baseMac !== null && normalizeProbeMac(parsed.baseMac) !== null
+    && !baseMacMalformed && !baseMacConflict;
+  if (macMalformed || macConflict) missing.push('mac');
+  if (baseMacMalformed || baseMacConflict) missing.push('base-mac');
   if (!macValid && !baseMacValid && !missing.includes('mac') && !missing.includes('base-mac')) {
     missing.push('mac');
   }
@@ -2544,8 +2639,15 @@ async function runProbeWithTool({
           capacitySource: null,
           capacityVerified: false,
           identityVerified: false,
+          usableForWrite: false,
           probeEvidence: { first: firstIdentity, second: secondIdentity },
         };
+        const mergedConflict = mergeProbeResults(result, second.result);
+        const conflictMeta = mergedConflict.timedOut === true
+          ? { timedOut: true, partial: true, capacityUnverifiedReason: 'flash-capacity-probe-incomplete' }
+          : (mergedConflict.exitCode !== 0
+            ? { partial: true, capacityUnverifiedReason: 'flash-capacity-probe-incomplete' }
+            : {});
         return {
           ...failure(
             'flash/probe-identity-conflict',
@@ -2561,7 +2663,9 @@ async function runProbeWithTool({
               probe: probeFields,
             },
           ),
-          ...boundedProcess(mergeProbeResults(result, second.result)),
+          exitCode: mergedConflict.exitCode,
+          ...conflictMeta,
+          ...boundedProcess(mergedConflict),
         };
       }
       if (second.result.timedOut) {
