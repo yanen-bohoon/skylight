@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve, win32 as win32Path } from 'node:path';
+import { basename as pathBasename, dirname as pathDirname, join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
@@ -27,6 +27,8 @@ import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, resolveUserHome, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
 import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';
+import { resolveStorageRoot } from '../host/storage-paths.js';
+import { updateActivityPaths } from '../host/update-activity-lease.js';
 
 /**
  * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
@@ -577,6 +579,10 @@ export async function createMainHost({
   const isolatedInstance = instance !== '';
   const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home: resolvedHome });
   const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home: resolvedHome });
+  const updateActivityRoot = dataDir === undefined
+    ? resolveStorageRoot({ env, platform, home: resolvedHome })
+    : (pathBasename(resolvedDataDir).toLowerCase() === 'ssh' ? pathDirname(resolvedDataDir) : resolvedDataDir);
+  const updateActivity = updateActivityPaths(updateActivityRoot);
   // 按目录分别决定是否迁：显式传了 dataDir 就不碰 ssh 旧源，显式传了 logsDir 就不碰 logs 旧源
   // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
   const migrateSsh = dataDir === undefined;
@@ -865,6 +871,7 @@ export async function createMainHost({
     },
     now,
     ...(wired?.controlAuthorizer === undefined ? {} : { controlAuthorizer: wired.controlAuthorizer }),
+    updateActivity,
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;
