@@ -91,6 +91,9 @@ test('item 258: 8192 hanging writes on default SerialPortTransport are bounded a
     path: 'COM258',
     baudRate: 115200,
     SerialPortClass: DroppingWritePort,
+    // Pure confirmation-ledger stress test: explicitly raise driver in-flight cap
+    // so all 8192 writes exercise the 512 confirmation ledger overflow path.
+    maxInFlightWrites: 8192,
   });
   await transport.open();
   const port = DroppingWritePort.instances[0];
@@ -477,6 +480,7 @@ test('item 273: hanging SerialPortStream enforces highWaterMark backpressure and
       assert.equal(error.code, 'session/write-failed');
       assert.equal(error.details?.cause, 'DriverBackpressure');
       assert.equal(error.details?.limitKind, 'stream-high-watermark');
+      assert.equal(error.details?.submitted, false);
       rejected += 1;
     }
   }
@@ -527,6 +531,7 @@ test('item 273: hanging SerialPortStream distinguishes 512 confirmation ledger c
       assert.equal(error.code, 'session/write-failed');
       assert.equal(error.details?.cause, 'DriverBackpressure');
       assert.equal(error.details?.limitKind, 'driver-in-flight');
+      assert.equal(error.details?.submitted, false);
       assert.equal(error.details?.inFlightDriverWrites, DEFAULT_MAX_IN_FLIGHT_WRITES);
       assert.equal(error.details?.pendingConfirmations, DEFAULT_MAX_PENDING_WRITES);
       rejected += 1;
@@ -615,6 +620,7 @@ test('item 273: explicit maxInFlightWrites caps raw driver callback retention in
     (error) => error.code === 'session/write-failed'
       && error.details?.cause === 'DriverBackpressure'
       && error.details?.limitKind === 'driver-in-flight'
+      && error.details?.submitted === false
       && error.details?.inFlightDriverWrites === 4
       && error.details?.pendingConfirmations === 2,
   );
@@ -637,6 +643,84 @@ test('item 273: explicit maxInFlightWrites caps raw driver callback retention in
   const next = await transport.write(Buffer.from('4'));
   assert.equal(next.bytesWritten, 1);
   assert.equal(port.callbacks.length, 5);
+  await transport.close();
+});
+
+test('item 273 P2: default maxInFlightWrites caps non-stream custom driver callback and buffer retention', async () => {
+  class RetainingRawPort extends BaseFakePort {
+    constructor(options) {
+      super(options);
+      this.callbacks = [];
+      this.buffers = [];
+      this.retainedBytes = 0;
+    }
+
+    write(data, callback) {
+      this.buffers.push(data);
+      this.callbacks.push(callback);
+      this.retainedBytes += data.length;
+      return true;
+    }
+  }
+  RetainingRawPort.instances = [];
+
+  const transport = new SerialPortTransport({
+    path: 'COM277',
+    baudRate: 115200,
+    SerialPortClass: RetainingRawPort,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  await transport.open();
+  const port = RetainingRawPort.instances[0];
+
+  const chunk = Buffer.alloc(4096, 0x42);
+  const completions = [];
+  let rejected = 0;
+  for (let i = 0; i < 4096; i += 1) {
+    try {
+      const result = await transport.write(chunk);
+      completions.push(result[SERIAL_WRITE_COMPLETION]);
+    } catch (error) {
+      assert.equal(error.code, 'session/write-failed');
+      assert.equal(error.details?.cause, 'DriverBackpressure');
+      assert.equal(error.details?.limitKind, 'driver-in-flight');
+      assert.equal(error.details?.submitted, false);
+      assert.equal(error.details?.maxInFlightWrites, DEFAULT_MAX_IN_FLIGHT_WRITES);
+      assert.equal(error.details?.inFlightDriverWrites, DEFAULT_MAX_IN_FLIGHT_WRITES);
+      rejected += 1;
+    }
+  }
+
+  assert.equal(completions.length, DEFAULT_MAX_IN_FLIGHT_WRITES);
+  assert.equal(rejected, 4096 - DEFAULT_MAX_IN_FLIGHT_WRITES);
+  assert.equal(port.callbacks.length, DEFAULT_MAX_IN_FLIGHT_WRITES);
+  assert.equal(port.buffers.length, DEFAULT_MAX_IN_FLIGHT_WRITES);
+  assert.equal(port.retainedBytes, DEFAULT_MAX_IN_FLIGHT_WRITES * 4096);
+
+  const states = trackCompletions(completions);
+  await flushMicrotasks();
+  const evicted = states.slice(0, DEFAULT_MAX_IN_FLIGHT_WRITES - DEFAULT_MAX_PENDING_WRITES);
+  const live = states.slice(DEFAULT_MAX_IN_FLIGHT_WRITES - DEFAULT_MAX_PENDING_WRITES);
+  assert.equal(evicted.length, 512);
+  assert.equal(live.length, 512);
+  for (const entry of evicted) {
+    assert.equal(entry.outcome?.error?.code, 'session/write-unconfirmed');
+    assert.equal(entry.outcome?.error?.details?.cause, 'PendingWriteOverflow');
+  }
+  for (const entry of live) {
+    assert.equal(entry.settled, false);
+  }
+
+  // Late callback for an evicted entry releases one driver slot without emitting onError or changing outcome.
+  port.callbacks[0](new Error('late error after default cap eviction'));
+  await flushMicrotasks();
+  assert.equal(errors.length, 0);
+  assert.equal(states[0].outcome?.error?.code, 'session/write-unconfirmed');
+
+  const resumed = await transport.write(chunk);
+  assert.equal(resumed.bytesWritten, 4096);
+  assert.equal(port.callbacks.length, DEFAULT_MAX_IN_FLIGHT_WRITES + 1);
   await transport.close();
 });
 

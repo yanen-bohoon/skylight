@@ -36,6 +36,7 @@ import { createPortCatalog } from '../host/port-catalog.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
+import { SerialPortStream } from '@serialport/stream';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { SshConnectService } from '../host/ssh-connect.js';
@@ -2010,6 +2011,158 @@ test('item 258: 生产 SerialPortTransport 待确认上限溢出后保持未知�
 
   const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i258-overflow-rel');
   assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 273 P1: 背压未提交拒写（单次/1025连续/满账本）不污染接管账本，已提交失败仍保留未知', async (t) => {
+  function createStreamBinding() {
+    const pendingWrites = [];
+    let writeCalls = 0;
+    return {
+      pendingWrites,
+      get writeCalls() {
+        return writeCalls;
+      },
+      async open() {
+        return {
+          isOpen: true,
+          async close() {},
+          async read() {
+            return new Promise(() => {});
+          },
+          write(buffer) {
+            writeCalls += 1;
+            return new Promise((resolve, reject) => {
+              pendingWrites.push({ buffer, resolve, reject });
+            });
+          },
+          async update() {},
+          async set() {},
+          async get() {
+            return { cts: false, dsr: false, dcd: false };
+          },
+          async flush() {},
+          async drain() {},
+        };
+      },
+    };
+  }
+
+  const bindingA = createStreamBinding();
+  const bindingB = createStreamBinding();
+  let portA = null;
+  let portB = null;
+  const h = await createConflictHost(t, {
+    serialTransportFactory: (options) => {
+      if (options.path === 'COM10') {
+        return new SerialPortTransport({
+          path: options.path,
+          baudRate: options.baudRate ?? 115200,
+          portFactory: (portOptions) => {
+            portA = new SerialPortStream({ ...portOptions, binding: bindingA });
+            return portA;
+          },
+        });
+      }
+      return new SerialPortTransport({
+        path: options.path,
+        baudRate: options.baudRate ?? 115200,
+        maxPendingWrites: 1024,
+        maxInFlightWrites: 1024,
+        portFactory: (portOptions) => {
+          portB = new SerialPortStream({ ...portOptions, binding: bindingB });
+          return portB;
+        },
+      });
+    },
+  });
+
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i273-bp-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const chunk4k = 'A'.repeat(4096);
+  for (let i = 0; i < 16; i += 1) {
+    const write = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: chunk4k });
+    assert.equal(write.ok, true, JSON.stringify(write));
+  }
+  assert.equal(bindingA.writeCalls, 1);
+  assert.equal(portA.writableNeedDrain, true);
+
+  // 单次背压拒写 + 连续 1025 次拒写：均必须保留 DriverBackpressure / submitted=false 且不进入接管账本。
+  for (let i = 0; i < 1026; i += 1) {
+    const rejected = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: chunk4k });
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.error?.code, 'session/write-failed');
+    assert.equal(rejected.error?.details?.cause, 'DriverBackpressure');
+    assert.equal(rejected.error?.details?.limitKind, 'stream-high-watermark');
+    assert.equal(rejected.error?.details?.submitted, false);
+  }
+  assert.equal(bindingA.writeCalls, 1);
+
+  // 在 Board B 上再挂满 1008 笔真实已接受操作（16 + 1008 = 1024，acceptedOperations 恰好满账本）。
+  for (let i = 0; i < 1008; i += 1) {
+    const write = await h.agentCall('serial.write', { devSessionId: serialB.session.id, data: 'b' });
+    assert.equal(write.ok, true, JSON.stringify(write));
+  }
+  assert.ok(portB);
+
+  // 满账本下再次触发 Board A 背压拒写：不得挤掉任何已接受操作，也不得产生账本溢出缺口。
+  const rejectedAtFull = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: chunk4k });
+  assert.equal(rejectedAtFull.ok, false, JSON.stringify(rejectedAtFull));
+  assert.equal(rejectedAtFull.error?.code, 'session/write-failed');
+  assert.equal(rejectedAtFull.error?.details?.cause, 'DriverBackpressure');
+  assert.equal(rejectedAtFull.error?.details?.submitted, false);
+
+  // 排空 A 与 B 全部真实已提交写入。
+  while (bindingA.pendingWrites.length > 0) {
+    bindingA.pendingWrites.shift().resolve();
+    await sleep(0);
+  }
+  while (bindingB.pendingWrites.length > 0) {
+    bindingB.pendingWrites.shift().resolve();
+    await sleep(0);
+  }
+  await sleep(0);
+
+  // 确认下一笔正常写入可成功并使 Board A 回到 settled=true、pending=0、无溢出缺口。
+  const nextWrite = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'ok' });
+  assert.equal(nextWrite.ok, true, JSON.stringify(nextWrite));
+  bindingA.pendingWrites.shift().resolve();
+  await sleep(0);
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i273-bp-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const settledObs = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(settledObs.takeover.settled, true, JSON.stringify(settledObs.takeover));
+  assert.equal(settledObs.takeover.acceptedOperations.state, 'settled');
+  assert.equal(settledObs.takeover.acceptedOperations.pending, 0);
+  assert.equal(settledObs.takeover.acceptedOperations.gap, undefined);
+
+  const released1 = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i273-bp-rel-1');
+  assert.equal(released1.ok, true, JSON.stringify(released1));
+
+  // 对照：实际已提交给驱动后再失败，仍必须保持 unknown / pending=1。
+  const failingWrite = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'boom' });
+  assert.equal(failingWrite.ok, true, JSON.stringify(failingWrite));
+  bindingA.pendingWrites.shift().reject(new Error('driver write failed after submit'));
+  await sleep(0);
+
+  const acquired2 = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i273-bp-acq-2');
+  assert.equal(acquired2.ok, true, JSON.stringify(acquired2));
+  const failedObs = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(failedObs.takeover.settled, true);
+  assert.equal(failedObs.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(failedObs.takeover.acceptedOperations.settled, null);
+  assert.equal(failedObs.takeover.acceptedOperations.pending, 1);
+  assert.equal(failedObs.takeover.acceptedOperations.unsettled[0].phase, 'failed');
+  assert.equal(failedObs.takeover.acceptedOperations.unsettled[0].evidence, 'transport-failed');
+
+  const released2 = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i273-bp-rel-2');
+  assert.equal(released2.ok, true, JSON.stringify(released2));
 });
 
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {

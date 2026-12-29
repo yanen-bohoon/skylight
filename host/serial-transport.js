@@ -146,7 +146,7 @@ function driverBackpressureError(message, details) {
   const error = new Error(message);
   error.name = 'SerialWriteBackpressureError';
   error.code = 'session/write-failed';
-  error.details = details;
+  error.details = { ...details, submitted: false };
   return error;
 }
 
@@ -225,7 +225,7 @@ export class SerialPortTransport extends SerialTransport {
     nativePurge = purgeNativeSerialInput,
     closeTimeoutMs = 1800,
     maxPendingWrites = DEFAULT_MAX_PENDING_WRITES,
-    maxInFlightWrites,
+    maxInFlightWrites = DEFAULT_MAX_IN_FLIGHT_WRITES,
   } = {}) {
     super();
     if (typeof path !== 'string' || path.length === 0) {
@@ -237,7 +237,7 @@ export class SerialPortTransport extends SerialTransport {
     if (!Number.isSafeInteger(maxPendingWrites) || maxPendingWrites <= 0) {
       throw new TypeError('SerialPortTransport maxPendingWrites must be a positive integer');
     }
-    if (maxInFlightWrites !== undefined && (!Number.isSafeInteger(maxInFlightWrites) || maxInFlightWrites <= 0)) {
+    if (!Number.isSafeInteger(maxInFlightWrites) || maxInFlightWrites <= 0) {
       throw new TypeError('SerialPortTransport maxInFlightWrites must be a positive integer');
     }
     if (typeof nativePurge !== 'function') {
@@ -256,7 +256,7 @@ export class SerialPortTransport extends SerialTransport {
     this.nativePurge = nativePurge;
     this.closeTimeoutMs = closeTimeoutMs;
     this.maxPendingWrites = maxPendingWrites;
-    this.maxInFlightWrites = maxInFlightWrites ?? null;
+    this.maxInFlightWrites = maxInFlightWrites;
   }
 
   get isOpen() {
@@ -648,22 +648,11 @@ export class SerialPortTransport extends SerialTransport {
     };
   }
 
-  /**
-   * Write a Buffer through serialport's callback API. Rejects when the port is
-   * not open or the write callback reports an error.
-   *
-   * @param {string | Buffer | Uint8Array} data
-   * @returns {Promise<{bytesWritten: number}>}
-   */
-  async write(data) {
+  checkWriteBackpressure() {
     const port = this.#port;
-    if (port === null || port.isOpen !== true) {
-      throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
-    }
-
+    if (port === null || port.isOpen !== true) return;
     const driverWriteState = this.#driverWriteState;
     const streamBacked = isBackpressurableStream(port);
-    const maxInFlight = this.maxInFlightWrites ?? (streamBacked ? DEFAULT_MAX_IN_FLIGHT_WRITES : null);
     if (streamBacked && (port.writableNeedDrain === true || port.writableLength >= port.writableHighWaterMark)) {
       throw driverBackpressureError(
         `Serial driver write buffer is backpressured (${port.writableLength}/${port.writableHighWaterMark} bytes queued)`,
@@ -677,18 +666,35 @@ export class SerialPortTransport extends SerialTransport {
         },
       );
     }
-    if (maxInFlight !== null && driverWriteState.inFlight >= maxInFlight) {
+    if (driverWriteState.inFlight >= this.maxInFlightWrites) {
       throw driverBackpressureError(
-        `Serial driver in-flight writes exceeded limit (${maxInFlight})`,
+        `Serial driver in-flight writes exceeded limit (${this.maxInFlightWrites})`,
         {
           cause: 'DriverBackpressure',
           limitKind: 'driver-in-flight',
           inFlightDriverWrites: driverWriteState.inFlight,
-          maxInFlightWrites: maxInFlight,
+          maxInFlightWrites: this.maxInFlightWrites,
           pendingConfirmations: this.#pendingWriteFailures.size,
         },
       );
     }
+  }
+
+  /**
+   * Write a Buffer through serialport's callback API. Rejects when the port is
+   * not open or the write callback reports an error.
+   *
+   * @param {string | Buffer | Uint8Array} data
+   * @returns {Promise<{bytesWritten: number}>}
+   */
+  async write(data) {
+    const port = this.#port;
+    if (port === null || port.isOpen !== true) {
+      throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
+    }
+
+    this.checkWriteBackpressure();
+    const driverWriteState = this.#driverWriteState;
 
     const buffer = toChunk(data);
     let completion = Promise.withResolvers();

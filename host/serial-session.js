@@ -104,6 +104,20 @@ function errorMessage(error) {
   return String(error);
 }
 
+function serialWriteErrorDetails(error) {
+  const sourceDetails = error !== null && typeof error === 'object'
+    && error.details !== null && typeof error.details === 'object' && !Array.isArray(error.details)
+    ? error.details
+    : null;
+  if (sourceDetails !== null && sourceDetails.cause === 'DriverBackpressure') {
+    const details = { ...sourceDetails };
+    if (sourceDetails.submitted === false) details.submitted = false;
+    else delete details.submitted;
+    return details;
+  }
+  return { cause: error instanceof Error ? error.name : undefined };
+}
+
 function normalizeError(error, fallbackCode) {
   const message = errorMessage(error);
   const code = error !== null && typeof error === 'object' && typeof error.code === 'string' && error.code.startsWith('session/')
@@ -1050,6 +1064,22 @@ export class SerialSession {
     this.#flushDataFrame();
   }
 
+  checkWriteBackpressure() {
+    if (this.#state !== 'connected') return;
+    const transport = this.#transport;
+    if (transport === null || typeof transport.checkWriteBackpressure !== 'function') return;
+    try {
+      transport.checkWriteBackpressure();
+    } catch (error) {
+      const code = error !== null && typeof error === 'object'
+        && typeof error.code === 'string'
+        && (error.code.startsWith('session/') || error.code.startsWith('port/'))
+        ? error.code
+        : WRITE_FAILED;
+      throw new SerialSessionError(code, errorMessage(error), serialWriteErrorDetails(error));
+    }
+  }
+
   /**
    * Write bytes to the open transport, then append the written text to the
    * shared log buffer as TX lines. TX lines are emitted through the normal
@@ -1112,9 +1142,7 @@ export class SerialSession {
         }
         this.#enterWaitingDevice(message);
       }
-      throw new SerialSessionError(code, message, {
-        cause: error instanceof Error ? error.name : undefined,
-      });
+      throw new SerialSessionError(code, message, serialWriteErrorDetails(error));
     } finally {
       if (writeTimer !== null) clearTimeout(writeTimer);
     }
