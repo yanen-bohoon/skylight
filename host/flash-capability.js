@@ -28,6 +28,7 @@ import {
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
 import { createFlashRecordStore } from './flash-records.js';
+import { sanitizeGeneratorEvidence } from './firmware-image.js';
 
 const errorMessageOf = (error) => (error instanceof Error ? error.message : String(error));
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -158,6 +159,13 @@ function sanitizeFingerprint(value) {
     if (chipObserved === null) return null;
   }
 
+  let generator = null;
+  if (value.generator !== null && value.generator !== undefined) {
+    const cleaned = sanitizeGeneratorEvidence(value.generator);
+    if (!cleaned.ok) return null;
+    generator = cleaned.value;
+  }
+
   return {
     format: value.format,
     sourceElfSha256,
@@ -169,6 +177,7 @@ function sanitizeFingerprint(value) {
     chip,
     flashParams,
     mapping,
+    ...(generator === null ? {} : { generator }),
     chipObserved,
   };
 }

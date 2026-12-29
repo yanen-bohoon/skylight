@@ -144,6 +144,74 @@ export const DEBUG_PROBE_ENUMERATION_STATES = Object.freeze({
   }),
 });
 
+/**
+ * 隔离调试门与 `debug_session` 关键引用的机器可读契约（L0 单一事实源）。
+ * - 门禁保留 `SKYLIGHT_DEBUG_OPENOCD=1` + 隔离 `SKYLIGHT_HOME` + 绝对路径 `SKYLIGHT_OPENOCD_PATH`，
+ *   不提供一键绕过；
+ * - 零人工审批：Host 从项目令牌自动授权，`grantRef` 既非必填也不被接受；
+ * - `profileRef`：`open`/`launch`/`attach` 必填，当前只支持 `esp32s3`；
+ * - `elfRef`：`launch`/`attach` 必填，`open` 可选（仅符号查询需要），须来自受控 ELF 配置表。
+ */
+export const DEBUG_GATE_REQUIREMENTS = freezeDeep({
+  enabledFlag: 'SKYLIGHT_DEBUG_OPENOCD',
+  enabledValue: '1',
+  isolatedHomeEnv: 'SKYLIGHT_HOME',
+  openOcdPathEnv: 'SKYLIGHT_OPENOCD_PATH',
+  forbiddenFlag: 'SKYLIGHT_DEBUG_SIM',
+  requiredEnv: [
+    'SKYLIGHT_DEBUG_OPENOCD=1',
+    'SKYLIGHT_HOME=<isolated-abs-dir>',
+    'SKYLIGHT_OPENOCD_PATH=<abs-path>',
+  ],
+  enableHint: 'SKYLIGHT_DEBUG_OPENOCD=1 + isolated SKYLIGHT_HOME + SKYLIGHT_OPENOCD_PATH',
+  minimalCalls: {
+    probes: { project: '<project>', action: 'probes' },
+    open: {
+      project: '<project>',
+      action: 'open',
+      requestId: '<req-id>',
+      deviceRef: '<device-ref>',
+      probeRef: '<probe-ref>',
+      profileRef: 'esp32s3',
+    },
+    launch: {
+      project: '<project>',
+      action: 'launch',
+      requestId: '<req-id>',
+      deviceRef: '<device-ref>',
+      probeRef: '<probe-ref>',
+      profileRef: 'esp32s3',
+      elfRef: '<elf-ref>',
+    },
+    attach: {
+      project: '<project>',
+      action: 'attach',
+      requestId: '<req-id>',
+      deviceRef: '<device-ref>',
+      probeRef: '<probe-ref>',
+      profileRef: 'esp32s3',
+      elfRef: '<elf-ref>',
+    },
+  },
+  refs: {
+    grantRef: {
+      required: false,
+      accepted: false,
+      mode: 'host-token-auto',
+      note: 'Host auto-authorizes from project token; do not pass grantRef',
+    },
+    profileRef: {
+      requiredFor: ['open', 'launch', 'attach'],
+      enum: ['esp32s3'],
+    },
+    elfRef: {
+      requiredFor: ['launch', 'attach'],
+      optionalFor: ['open'],
+      source: 'controlled-elf-registry',
+    },
+  },
+});
+
 /** `debug_control` 的动作名（阅读顺序 = tools/list enum 顺序）。 */
 export const DEBUG_CONTROL_ACTION_NAMES = DEBUG_ACTIONS.debug_control;
 
@@ -414,7 +482,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control' },
@@ -425,7 +498,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control', flashGrantAction: 'flash', flashImpact: 'write' },
@@ -436,7 +514,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control' },
@@ -497,7 +580,8 @@ const CONTROL_TEXT = (value) => (typeof value === 'string' && value.trim() !== '
 
 /** 取 action 的有效参数值：主名 → 别名（按表顺序）→ 默认值。 */
 export function debugFiveToolValue(toolName, action, params, key) {
-  const entry = DEBUG_FIVE_TOOL_ACTIONS[toolName]?.[action];
+  const table = Object.hasOwn(DEBUG_FIVE_TOOL_ACTIONS, toolName) ? DEBUG_FIVE_TOOL_ACTIONS[toolName] : undefined;
+  const entry = table !== undefined && Object.hasOwn(table, action) ? table[action] : undefined;
   if (entry === undefined) return undefined;
   const source = params !== null && typeof params === 'object' ? params : {};
   if (source[key] !== undefined && source[key] !== null) return source[key];
@@ -527,9 +611,10 @@ function controlRequiredProblem(toolName, action, key) {
     };
   }
   if (key === 'items') return { reason: 'items-required', message: 'read 需要非空 items' };
-  if (key === 'profileRef') return { reason: 'profile-ref-required', message: 'open 需要 profileRef' };
-  if (key === 'probeRef') return { reason: 'probe-ref-required', message: 'open 需要 probeRef' };
-  if (key === 'deviceRef') return { reason: 'device-ref-required', message: 'open 需要 deviceRef' };
+  if (key === 'profileRef') return { reason: 'profile-ref-required', message: `${action} 需要 profileRef（支持: esp32s3）` };
+  if (key === 'elfRef') return { reason: 'elf-ref-required', message: `${action} 需要受控 elfRef` };
+  if (key === 'probeRef') return { reason: 'probe-ref-required', message: `${action} 需要 probeRef` };
+  if (key === 'deviceRef') return { reason: 'device-ref-required', message: `${action} 需要 deviceRef` };
   if (key === 'planId') return { reason: 'plan-id-required', message: `${action} 需要 planId/experimentId` };
   if (key === 'traceId') return { reason: 'trace-id-required', message: `${action} 需要 traceId` };
   if (key === 'streamRef') return { reason: 'stream-ref-required', message: `${action} 需要 streamRef` };
@@ -547,12 +632,29 @@ function controlRequiredProblem(toolName, action, key) {
 export function debugFiveToolActionProblem(toolName, params) {
   if (params === null || typeof params !== 'object' || Array.isArray(params)) return null;
   const action = typeof params.action === 'string' ? params.action : null;
-  const table = DEBUG_FIVE_TOOL_ACTIONS[toolName];
-  const entry = action === null ? undefined : table?.[action];
+  const table = Object.hasOwn(DEBUG_FIVE_TOOL_ACTIONS, toolName) ? DEBUG_FIVE_TOOL_ACTIONS[toolName] : undefined;
+  const entry = action !== null && table !== undefined && Object.hasOwn(table, action) ? table[action] : undefined;
   if (entry === undefined) return null;
   const allowed = ['project', 'projectKey', 'action', ...entry.allowed];
   for (const key of Object.keys(params)) {
     if (!allowed.includes(key)) {
+      if (toolName === 'debug_session' && key === 'grantRef') {
+        const minimalCall = Object.hasOwn(DEBUG_GATE_REQUIREMENTS.minimalCalls, action)
+          ? DEBUG_GATE_REQUIREMENTS.minimalCalls[action]
+          : undefined;
+        return {
+          code: 'invalid_argument',
+          reason: 'unknown-argument',
+          argument: key,
+          message: `argument grantRef is not supported by ${toolName} action ${action}; Host auto-authorizes from project token`,
+          details: {
+            accepted: false,
+            mode: DEBUG_GATE_REQUIREMENTS.refs.grantRef.mode,
+            ...(minimalCall === undefined ? {} : { minimalCall }),
+          },
+          next: 'omit grantRef; Host auto-authorizes from the project token',
+        };
+      }
       return {
         code: 'invalid_argument',
         reason: 'unknown-argument',
@@ -569,7 +671,32 @@ export function debugFiveToolActionProblem(toolName, params) {
         : CONTROL_TEXT(params[key]) !== null;
     if (!present) {
       const detail = controlRequiredProblem(toolName, action, key);
-      return { code: 'invalid_argument', reason: detail.reason, argument: key, message: detail.message };
+      const minimalCall = toolName === 'debug_session' ? DEBUG_GATE_REQUIREMENTS.minimalCalls[action] : undefined;
+      const extraDetails = toolName === 'debug_session' && key === 'profileRef'
+        ? {
+          allowed: [...DEBUG_GATE_REQUIREMENTS.refs.profileRef.enum],
+          ...(minimalCall === undefined ? {} : { minimalCall }),
+        }
+        : toolName === 'debug_session' && key === 'elfRef'
+          ? {
+            source: DEBUG_GATE_REQUIREMENTS.refs.elfRef.source,
+            ...(minimalCall === undefined ? {} : { minimalCall }),
+          }
+          : minimalCall !== undefined
+            ? { minimalCall }
+            : undefined;
+      return {
+        code: 'invalid_argument',
+        reason: detail.reason,
+        argument: key,
+        message: detail.message,
+        ...(extraDetails === undefined ? {} : { details: extraDetails }),
+        ...(toolName === 'debug_session' && key === 'profileRef'
+          ? { next: 'set profileRef:"esp32s3" and retry with the minimalCall shape' }
+          : toolName === 'debug_session' && key === 'elfRef'
+            ? { next: 'provide a controlled elfRef from the configured ELF registry' }
+            : {}),
+      };
     }
   }
   for (const group of entry.oneOfRequired) {
@@ -596,7 +723,7 @@ export function debugFiveToolActionProblem(toolName, params) {
     }
   }
   for (const [key, constraint] of Object.entries(entry.constraints)) {
-    let value = debugControlValue(action, params, key);
+    let value = debugFiveToolValue(toolName, action, params, key);
     if (value === undefined || value === null) continue;
     if (typeof value === 'string' && constraint.normalize !== undefined && Object.hasOwn(constraint.normalize, value)) {
       value = constraint.normalize[value];
@@ -610,12 +737,26 @@ export function debugFiveToolActionProblem(toolName, params) {
       };
     }
     if (Array.isArray(constraint.enum) && !constraint.enum.includes(value)) {
+      const profileExtra = toolName === 'debug_session' && key === 'profileRef'
+        ? {
+          details: {
+            allowed: [...constraint.enum],
+            ...(DEBUG_GATE_REQUIREMENTS.minimalCalls[action] === undefined
+              ? {}
+              : { minimalCall: DEBUG_GATE_REQUIREMENTS.minimalCalls[action] }),
+          },
+          next: 'set profileRef:"esp32s3" (only esp32s3 is supported)',
+        }
+        : {};
       if (constraint.unsupportedOthers !== undefined) {
         return {
           code: 'unsupported',
           reason: constraint.unsupportedOthers.reason,
           argument: key,
-          message: constraint.unsupportedOthers.message,
+          message: toolName === 'debug_session' && key === 'profileRef'
+            ? `不支持的调试配置 ${value}`
+            : constraint.unsupportedOthers.message,
+          ...profileExtra,
         };
       }
       return {
@@ -623,6 +764,7 @@ export function debugFiveToolActionProblem(toolName, params) {
         reason: constraint.reason ?? `${action}-${key}-invalid`,
         argument: key,
         message: constraint.message ?? `${key} must be one of ${constraint.enum.join(', ')}`,
+        ...profileExtra,
       };
     }
     if (typeof constraint.pattern === 'string' && (typeof value !== 'string' || !new RegExp(constraint.pattern).test(value))) {

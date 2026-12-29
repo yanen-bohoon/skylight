@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -142,23 +143,103 @@ function probeFailure(error) {
  * 路径口径与 SSH/日志存储根共用 `host/storage-paths.js` 的那一份（不另算一遍
  * `LOCALAPPDATA` 的兜底）；这里原样转出，既有 import 不需要改。
  */
-export { hostStorageBase, resolveHostDirectory } from '../host/storage-paths.js';
+import { hostStorageBase, resolveHostDirectory } from '../host/storage-paths.js';
+export { hostStorageBase, resolveHostDirectory };
 
 /**
- * 管道名（§4.1）：`\\.\pipe\skylight.<sha256(homedir)[:12]>`。
+ * 解析当前平台用户主目录（与 Node `os.homedir()` 及 Rune `user_home()` 同口径）：
+ * Windows 优先 `USERPROFILE`，缺失时拼 `HOMEDRIVE`+`HOMEPATH`，再兜底 `os.homedir()`；
+ * 其它平台优先 `HOME`，缺失时兜底 `os.homedir()`。
+ */
+export function resolveUserHome({ env = process.env, platform = process.platform, fallback = os.homedir } = {}) {
+  if (platform === 'win32') {
+    const profile = typeof env?.USERPROFILE === 'string' ? env.USERPROFILE.trim() : '';
+    if (profile !== '') return profile;
+    const drive = typeof env?.HOMEDRIVE === 'string' ? env.HOMEDRIVE.trim() : '';
+    const tail = typeof env?.HOMEPATH === 'string' ? env.HOMEPATH.trim() : '';
+    if (drive !== '' && tail !== '') return `${drive}${tail}`;
+    return fallback();
+  }
+  const posixHome = typeof env?.HOME === 'string' ? env.HOME.trim() : '';
+  return posixHome !== '' ? posixHome : fallback();
+}
+
+/**
+ * 规范化用于派生管道名的用户主目录：Windows 下同目录的大小写、正反斜杠、尾部斜杠差异
+ * （如 `c:\users\alice` / `C:/Users/Alice/` / `C:\Users\Alice`）会算出不同哈希，导致桌面与
+ * MCP 共享 `host.lock.json` 却落到不同命名管道。对真实存在的 Windows 路径取磁盘规范路径
+ * （`realpathSync.native`），不存在的 Windows 盘符路径做斜杠与尾斜杠归一；POSIX 与合成
+ * 路径保持原样（向后兼容既有契约哈希）。
+ */
+export function canonicalizeHome(home, platform = process.platform) {
+  if (typeof home !== 'string') return '';
+  const trimmed = home.trim();
+  if (platform !== 'win32' || trimmed === '') return trimmed;
+  const isWinDrive = /^[A-Za-z]:(?:[\\/]|$)/.test(trimmed);
+  const isUnc = trimmed.startsWith('\\\\');
+  if (!isWinDrive && !isUnc) return trimmed;
+  if (process.platform === 'win32') {
+    try {
+      const real = realpathSync.native(trimmed);
+      if (real.startsWith('\\\\?\\UNC\\')) return `\\\\${real.slice(8)}`;
+      if (real.startsWith('\\\\?\\')) return real.slice(4);
+      return real;
+    } catch {
+      // 不存在的测试路径回退纯字符串规范化。
+    }
+  }
+  let normalized = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
+  if (/^[A-Za-z]:$/.test(normalized)) normalized += '\\';
+  return normalized;
+}
+
+/**
+ * 管道名（§4.1）：`\\.\pipe\skylight.<sha256(canonicalHome)[:12]>`。
  *
  * 管道本身**就是**锁（§4.3 锁定规则），所以它必须按操作系统用户区分——同名管道在两个
- * 用户之间会撞车；用 homedir 的哈希而不是用户名，是因为用户名大小写与域名写法不唯一。
+ * 用户之间会撞车；用规范化 homedir 的哈希而不是用户名，是因为用户名大小写与域名写法不唯一。
  *
  * `instance` 缺省为空 = 契约里那个名字。它只给测试用：一条命名管道在同一台机器上只能被
  * 监听一次，同机并行跑的几组用例互不相干地抢同一个名字没有意义。
  */
-export function pipePathFor({ platform = process.platform, home = os.homedir(), instance = '' } = {}) {
-  const id = createHash('sha256').update(home, 'utf8').digest('hex').slice(0, 12);
+export function pipePathFor({ platform = process.platform, home, env = process.env, instance = '' } = {}) {
+  const resolvedHome = home === undefined ? resolveUserHome({ env, platform }) : home;
+  const canonical = canonicalizeHome(resolvedHome, platform);
+  const id = createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 12);
   const suffix = instance === '' ? '' : `.${instance}`;
   return platform === 'win32'
     ? `\\\\.\\pipe\\skylight.${id}${suffix}`
     : path.join(os.tmpdir(), `skylight.${id}${suffix}.sock`);
+}
+
+/**
+ * 校验从 `host.lock.json` 读出的 `pipe` 是否属于本实例域的合法 Skylight 管道名：
+ * 绝不连任意外部管道/套接字，也不允许生产实例与隔离 `--instance` 跨界附着。
+ */
+export function isValidSkylightPipe(pipe, { platform = process.platform, instance = '' } = {}) {
+  if (typeof pipe !== 'string' || pipe === '') return false;
+  if (platform === 'win32') {
+    const match = /^\\\\\.\\pipe\\skylight\.([0-9a-f]{12})(?:\.([A-Za-z0-9._-]{1,64}))?$/.exec(pipe);
+    if (match === null) return false;
+    return (match[2] ?? '') === instance;
+  }
+  const base = path.basename(pipe);
+  if (path.dirname(pipe) !== os.tmpdir()) return false;
+  const match = /^skylight\.([0-9a-f]{12})(?:\.([A-Za-z0-9._-]{1,64}))?\.sock$/.exec(base);
+  if (match === null) return false;
+  return (match[2] ?? '') === instance;
+}
+
+/** 从一条 Skylight 管道名提取实例后缀（空串 = 生产默认实例；非 Skylight 管道返回 null）。 */
+export function pipeInstanceOf(pipe, { platform = process.platform } = {}) {
+  if (typeof pipe !== 'string' || pipe === '') return null;
+  if (platform === 'win32') {
+    const match = /^\\\\\.\\pipe\\skylight\.[0-9a-f]{12}(?:\.([A-Za-z0-9._-]{1,64}))?$/.exec(pipe);
+    return match === null ? null : (match[1] ?? '');
+  }
+  const base = path.basename(pipe);
+  const match = /^skylight\.[0-9a-f]{12}(?:\.([A-Za-z0-9._-]{1,64}))?\.sock$/.exec(base);
+  return match === null ? null : (match[1] ?? '');
 }
 
 /** 发现文件名（§3.7）：`host-<pid>-<token8>.json`。 */
@@ -167,12 +248,13 @@ export function discoveryFileName(pid, token) {
   return `host-${pid}-${suffix}.json`;
 }
 
-/** §3.7 全部落点：测试只换 `directory` 与 `instance`，其余由契约公式推出。 */
-export function resolveLockPaths({ directory, platform, home, instance } = {}) {
-  const dir = directory ?? resolveHostDirectory();
+/** §3.7 全部落点：测试可传 `directory` / `env` / `home` / `instance`，其余由契约公式推出。 */
+export function resolveLockPaths({ directory, env = process.env, platform = process.platform, home, instance = '' } = {}) {
+  const resolvedHome = home === undefined ? resolveUserHome({ env, platform }) : home;
+  const dir = directory ?? resolveHostDirectory({ env, platform, home: resolvedHome });
   return {
     directory: dir,
-    pipe: pipePathFor({ platform, home, instance }),
+    pipe: pipePathFor({ platform, home: resolvedHome, instance }),
     lockFile: join(dir, 'host.lock.json'),
   };
 }

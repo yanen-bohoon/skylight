@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve, win32 as win32Path } from 'node:path';
+import { basename as pathBasename, dirname as pathDirname, join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
@@ -24,9 +24,11 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { acquireP5MaintenanceLock, p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from './window-show.mjs';
-import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
+import { discoveryFileName, resolveHostDirectory, resolveLockPaths, resolveUserHome, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
 import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';
+import { resolveStorageRoot } from '../host/storage-paths.js';
+import { updateActivityPaths } from '../host/update-activity-lease.js';
 
 /**
  * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
@@ -416,8 +418,22 @@ async function defaultListen({ pipe, url = null, hello }) {
  */
 export const PRODUCT_SHELL_EXECUTABLE = fileURLToPath(new URL('../明窗.exe', import.meta.url));
 
-/** 存在安装根的 `明窗.exe` 就是产品布局；否则返回空串（没有可拉起的壳）。 */
-export function productShellExecutable({ exists = existsSync, candidate = PRODUCT_SHELL_EXECUTABLE } = {}) {
+/** 优先显式 `SKYLIGHT_SHELL_EXECUTABLE`，其次安装根的 `明窗.exe`；都不存在则返回空串。 */
+export function productShellExecutable({
+  exists = existsSync,
+  candidate = PRODUCT_SHELL_EXECUTABLE,
+  env = process.env,
+} = {}) {
+  const configured = typeof env?.SKYLIGHT_SHELL_EXECUTABLE === 'string'
+    ? env.SKYLIGHT_SHELL_EXECUTABLE.trim()
+    : '';
+  if (configured !== '') {
+    try {
+      if (exists(configured)) return configured;
+    } catch {
+      // 忽略异常，继续检查默认安装根。
+    }
+  }
   try {
     return exists(candidate) ? candidate : '';
   } catch {
@@ -428,15 +444,15 @@ export function productShellExecutable({ exists = existsSync, candidate = PRODUC
 /**
  * 主机侧「拉起一个壳进程」（§4.3 M7、§4.4 A `host.window.show`）。
  *
- * 只认产品布局：直接 spawn 安装根下的 `明窗.exe`（Rune GUI 子系统，无控制台）。
- * 找不到 `明窗.exe` 就抛错，由调用方报 `host/shell-failed`。
+ * 认产品布局：直接 spawn 安装根下的 `明窗.exe`（或显式 `SKYLIGHT_SHELL_EXECUTABLE`，
+ * Rune GUI 子系统，无控制台）。找不到就抛错，由调用方报 `host/shell-failed`。
  */
 export async function spawnShellProcess({
   spawn = nodeSpawn,
   env = process.env,
   exists = existsSync,
 } = {}) {
-  const command = productShellExecutable({ exists });
+  const command = productShellExecutable({ exists, env });
   if (command === '') {
     throw new Error('找不到壳可执行文件：安装根下没有 明窗.exe');
   }
@@ -511,7 +527,7 @@ export async function createMainHost({
   /** 锁/发现目录；缺省按 `env`/`platform`/`home` 解析（与 `SKYLIGHT_HOME` 一致）。 */
   directory,
   env = process.env,
-  home = homedir(),
+  home,
   platform = process.platform,
   dataDir,
   logsDir,
@@ -544,7 +560,8 @@ export async function createMainHost({
   if (shellMode !== 'never' && shellMode !== 'auto') {
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
-  const resolvedDirectory = directory ?? resolveHostDirectory({ env, platform, home });
+  const resolvedHome = home ?? resolveUserHome({ env, platform, fallback: homedir });
+  const resolvedDirectory = directory ?? resolveHostDirectory({ env, platform, home: resolvedHome });
   // 隔离护栏（第五批，评审问题①）：必须在任何迁移/建目录/拿锁之前拒绝，否则已经写了
   // 隔离外的东西再退出就晚了。instance 为空时行为与之前完全一致。
   const isolationRefusal = instanceIsolationRefusal({
@@ -552,7 +569,7 @@ export async function createMainHost({
     directory: resolvedDirectory,
     env,
     platform,
-    home,
+    home: resolvedHome,
   });
   if (isolationRefusal !== null) {
     const error = new TypeError(isolationRefusal);
@@ -560,13 +577,17 @@ export async function createMainHost({
     throw error;
   }
   const isolatedInstance = instance !== '';
-  const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home });
-  const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home });
+  const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home: resolvedHome });
+  const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home: resolvedHome });
+  const updateActivityRoot = dataDir === undefined
+    ? resolveStorageRoot({ env, platform, home: resolvedHome })
+    : (pathBasename(resolvedDataDir).toLowerCase() === 'ssh' ? pathDirname(resolvedDataDir) : resolvedDataDir);
+  const updateActivity = updateActivityPaths(updateActivityRoot);
   // 按目录分别决定是否迁：显式传了 dataDir 就不碰 ssh 旧源，显式传了 logsDir 就不碰 logs 旧源
   // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
   const migrateSsh = dataDir === undefined;
   const migrateLogs = logsDir === undefined;
-  const paths = resolveLockPaths({ directory: resolvedDirectory, instance });
+  const paths = resolveLockPaths({ directory: resolvedDirectory, env, platform, home: resolvedHome, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
   const aliveProbe = isProcessAlive === undefined ? defaultIsProcessAlive : isProcessAlive;
@@ -641,6 +662,7 @@ export async function createMainHost({
    * `IO_WORKBENCH_SHELL_SPAWN=never` 只给自动化用：`npm test` 里的代理会真实拉起
    * `--shell=auto` 的主机，不关掉就会在跑测试的机器上开一个没人收的窗口。
    */
+  const shellSpawnEnv = instance === '' ? env : { ...env, SKYLIGHT_INSTANCE: instance };
   const windowShow = shellMode === 'auto' && env.IO_WORKBENCH_SHELL_SPAWN !== 'never'
     ? createWindowShow({
       now,
@@ -652,6 +674,7 @@ export async function createMainHost({
       },
       spawnShell: (options) => spawnShell({
         reason: options?.reason ?? 'host-ready',
+        env: shellSpawnEnv,
       }),
     })
     : null;
@@ -701,7 +724,7 @@ export async function createMainHost({
   }
   if (!isolatedInstance && (migrateSsh || migrateLogs) && typeof storageMigration === 'function') {
     try {
-      await storageMigration({ env, platform, home, warn, migrateSsh, migrateLogs });
+      await storageMigration({ env, platform, home: resolvedHome, warn, migrateSsh, migrateLogs });
     } catch (error) {
       warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
     }
@@ -748,7 +771,7 @@ export async function createMainHost({
       now,
       warn,
       shellMode,
-      spawn: spawn ?? buildHostSpawn(),
+      spawn: spawn ?? buildHostSpawn({ env, instance }),
       ...(probeHealth === undefined ? {} : { probeHealth }),
       ...(readLock === undefined ? {} : { readLock }),
       ...(isProcessAlive === undefined ? {} : { isProcessAlive }),
@@ -848,6 +871,7 @@ export async function createMainHost({
     },
     now,
     ...(wired?.controlAuthorizer === undefined ? {} : { controlAuthorizer: wired.controlAuthorizer }),
+    updateActivity,
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;

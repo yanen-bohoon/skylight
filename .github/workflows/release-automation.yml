@@ -1,0 +1,114 @@
+name: Release Automation
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-automation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  DSH_REAL_SERIAL_PORT: __SKYLIGHT_CI_NO_DEVICE__
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Verify release prerequisites
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_sha=""
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            git fetch --no-tags origin main
+            main_sha="$(git rev-parse FETCH_HEAD)"
+          fi
+          node scripts/ci/release-automation.mjs verify \
+            --event "$EVENT_NAME" \
+            --tag "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" \
+            --main-sha "$main_sha" \
+            --repo "$RELEASE_REPO" \
+            --out "$RUNNER_TEMP/release-bundle"
+      - name: Run release automation verification tests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s test/release-automation.test.mjs
+          node --test --test-isolation=none test/release-automation.test.mjs
+      - name: Upload verified release bundle
+        if: steps.plan.outputs.publish == 'true'
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: skylight-release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-bundle
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: verify
+    if: needs.verify.outputs.publish == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: skylight-release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-bundle
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/release-automation.mjs
+          node scripts/ci/release-automation.mjs publish \
+            --bundle "$RUNNER_TEMP/release-bundle" \
+            --out "$RUNNER_TEMP/release-assets" \
+            --repo "$RELEASE_REPO"

@@ -63,7 +63,7 @@ const TOOL_PARAMETERS = {
   serial_flash: [
     'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
-    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'layout', 'sourceElf',
   ],
   serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
@@ -155,7 +155,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
     'serial_read.include', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
     'serial_wait.event',
-    'debug_session.action', 'debug_session.onClose', 'debug_inspect.action', 'debug_control.action',
+    'debug_session.action', 'debug_session.profileRef', 'debug_session.onClose', 'debug_inspect.action', 'debug_control.action',
     'debug_control.actionName', 'debug_control.stepLevel', 'debug_trace.action',
     'debug_experiment.action',
   ]);
