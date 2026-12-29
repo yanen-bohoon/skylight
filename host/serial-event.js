@@ -9,6 +9,8 @@
 export const PRESENCE_EVENT_TYPES = Object.freeze(['online', 'offline', 'ambiguous', 'suspended']);
 /** `serial_wait` 可等待事件：presence 四态 + 第三阶段关键字行等待。 */
 export const SERIAL_WAIT_EVENT_TYPES = Object.freeze([...PRESENCE_EVENT_TYPES, 'line']);
+/** `serial_read` 可按事件 `source` 过滤的取值（与 `lineEventOf` 归一后的 source 同源）。 */
+export const SERIAL_EVENT_SOURCE_VALUES = Object.freeze(['device', 'human', 'agent', 'flash']);
 
 /** 会话内部状态 → 可等待的 presence 事件；`connecting`/`disconnected` 没有事件。 */
 const PRESENCE_OF_STATE = Object.freeze({

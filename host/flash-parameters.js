@@ -110,6 +110,10 @@ export const FLASH_PARAMETERS = Object.freeze({
       type: 'object',
       description: 'BIN source ELF provenance binding: { path, sha256?, size?, partition?: { label, offset, size }, generator: { tool, version?, command?, args? } }.',
     },
+    summary: {
+      type: 'boolean',
+      description: 'Opt-in compact result: trims stdout/stderr and bootLog lines while keeping cursor/readback references; never deletes raw session logs or flash records.',
+    },
   },
   // 逐 action 目标要求：probe/plan/flash/erase/reset 必须显式 devSessionId；history 可省。
   // 分支不封闭 additionalProperties，其余字段仍只由顶层 properties 约束。

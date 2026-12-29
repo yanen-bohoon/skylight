@@ -16,7 +16,7 @@ import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
 import { FLASH_PARAMETERS } from './flash-parameters.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
-import { SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
+import { SERIAL_EVENT_SOURCE_VALUES, SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
 import {
   DEBUG_ACTIONS,
   DEBUG_CONTROL_PLAN_ACTION_NAMES,
@@ -252,8 +252,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_read',
-    description: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef. '
-      + 'Example: serial_read({project:"d"}).',
+    description: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -280,6 +279,11 @@ const TOOL_DEFINITIONS = [
           default: 'both',
           description: '"both" (default) | "text" | "events".',
         },
+        source: {
+          type: 'string',
+          enum: [...SERIAL_EVENT_SOURCE_VALUES],
+          description: 'Only lines normalized to this source (device/human/agent/flash).',
+        },
         roundId: { type: 'string', description: 'Persistent round id to lazy-load timeline.' },
         eventCursor: { type: 'string', description: 'Opaque round events page cursor.' },
         eventLimit: { type: 'integer', minimum: 1, maximum: 200, description: 'Round events page size.' },
@@ -289,7 +293,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_close',
-    description: 'Close serial session. Example: serial_close({project:"d",devSessionId:"s"}).',
+    description: 'Close serial session; devSessionId.',
     inputSchema: withProject({ type: 'object', properties: { devSessionId: devSessionIdSchema }, required: ['devSessionId'] }),
   },
   {
@@ -324,7 +328,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_close',
-    description: 'Close SSH. Example: ssh_close({project:"d",devSessionId:"s"}).',
+    description: 'Close SSH; devSessionId.',
     inputSchema: withProject({ type: 'object', properties: { devSessionId: devSessionIdSchema }, required: ['devSessionId'] }),
   },
   {
@@ -947,6 +951,9 @@ export function toolArgumentProblem(tool, args) {
     if (args.include !== undefined && !SERIAL_READ_INCLUDE_VALUES.includes(args.include)) {
       return `argument include must be one of ${SERIAL_READ_INCLUDE_VALUES.join(', ')}`;
     }
+    if (args.source !== undefined && !SERIAL_EVENT_SOURCE_VALUES.includes(args.source)) {
+      return `argument source must be one of ${SERIAL_EVENT_SOURCE_VALUES.join(', ')}`;
+    }
     if (args.roundId !== undefined && (typeof args.roundId !== 'string' || args.roundId.trim() === '')) {
       return 'argument roundId must be a non-empty string';
     }
@@ -964,6 +971,12 @@ export function toolArgumentProblem(tool, args) {
     if (args.roundId !== undefined
       && (args.cursor !== undefined || args.maxLines !== undefined || args.waitMs !== undefined || args.include !== undefined)) {
       return 'argument roundId cannot be combined with cursor/maxLines/waitMs/include';
+    }
+    if (args.roundId !== undefined && args.source !== undefined) {
+      return 'argument roundId cannot be combined with source';
+    }
+    if (args.offsetBytes !== undefined && args.source !== undefined) {
+      return 'argument source cannot be combined with offsetBytes';
     }
   }
   if (tool?.name === 'serial_raw_read') {

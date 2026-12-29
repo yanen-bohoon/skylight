@@ -304,6 +304,77 @@ test('serial.read: events mirror returned lines with normalized kinds and absolu
   await session.close();
 });
 
+test('serial.read: explicit source filter returns only matching lines with absolute cursors', async () => {
+  const { session, transport } = await openSession();
+  transport.emitData(Buffer.from('boot line\r\n'));
+  await session.write('help\n');
+  session.appendWorkflowEvent('plan ready', 'plan');
+  session.appendWorkflowEvent('设备上线', 'presence', { eventKind: 'online' });
+  session.appendFlashOutput('flash out\n');
+  const { call } = makeDispatcher(session);
+
+  const device = await call('serial.read', { devSessionId: session.id, source: 'device' });
+  assert.equal(device.ok, true, JSON.stringify(device));
+  assert.equal(device.value.text, 'boot line');
+  assert.equal(device.value.lineCount, 1);
+  assert.equal(device.value.totalLines, 5);
+  assert.deepEqual(device.value.events.map((event) => event.source), ['device']);
+  assert.deepEqual(device.value.events.map((event) => event.cursor), [1]);
+  assert.equal(device.value.nextCursor, 2, 'nextCursor 仍指向绝对行号');
+
+  const flash = await call('serial.read', { devSessionId: session.id, source: 'flash' });
+  assert.equal(flash.ok, true, JSON.stringify(flash));
+  assert.equal(flash.value.text, 'flash out');
+  assert.deepEqual(flash.value.events.map((event) => event.cursor), [5]);
+  assert.equal(flash.value.nextCursor, 6);
+
+  const agent = await call('serial.read', { devSessionId: session.id, source: 'agent' });
+  assert.equal(agent.ok, true, JSON.stringify(agent));
+  assert.equal(agent.value.text, 'plan ready\n设备上线');
+  assert.deepEqual(agent.value.events.map((event) => event.cursor), [3, 4]);
+  assert.equal(agent.value.nextCursor, 5);
+
+  const human = await call('serial.read', { devSessionId: session.id, source: 'human' });
+  assert.equal(human.ok, true, JSON.stringify(human));
+  assert.equal(human.value.text, 'help');
+  assert.deepEqual(human.value.events.map((event) => event.cursor), [2]);
+  assert.equal(human.value.nextCursor, 3);
+
+  // 起点之后没有匹配来源时：空结果把游标推进到已扫描末尾，避免在同一批旧行上打转。
+  const none = await call('serial.read', { devSessionId: session.id, source: 'device', cursor: 2 });
+  assert.equal(none.ok, true, JSON.stringify(none));
+  assert.equal(none.value.lineCount, 0);
+  assert.equal(none.value.text, '');
+  assert.deepEqual(none.value.events, []);
+  assert.equal(none.value.nextCursor, 6);
+
+  // 缺省（不传 source）行为逐字段不变。
+  const all = await call('serial.read', { devSessionId: session.id });
+  assert.equal(all.value.lineCount, 5);
+  assert.equal(Object.hasOwn(all.value, 'source'), false);
+
+  const invalid = await call('serial.read', { devSessionId: session.id, source: 'bogus' });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, 'session/validation-failed');
+  assert.match(invalid.error.message, /source/);
+
+  // waitMs 等的是匹配 source 的新行，不是任意新行。
+  const waiting = call('serial.read', {
+    devSessionId: session.id, source: 'device', cursor: 6, waitMs: 400,
+  });
+  setTimeout(() => {
+    session.appendFlashOutput('still flash\n');
+    transport.emitData(Buffer.from('late device\n'));
+  }, 30);
+  const got = await waiting;
+  assert.equal(got.ok, true, JSON.stringify(got));
+  assert.equal(got.value.lineCount, 1);
+  assert.equal(got.value.text, 'late device');
+  assert.deepEqual(got.value.events.map((event) => event.cursor), [7]);
+  assert.equal(got.value.nextCursor, 8);
+  await session.close();
+});
+
 test('serial.read: maxLines limits lines before the whole-line maxBytes budget', async () => {
   const { session, transport } = await openSession();
   transport.emitData(Buffer.from('abcd\nef\nghij\n'));
