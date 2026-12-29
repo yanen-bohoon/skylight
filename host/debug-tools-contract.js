@@ -580,7 +580,8 @@ const CONTROL_TEXT = (value) => (typeof value === 'string' && value.trim() !== '
 
 /** 取 action 的有效参数值：主名 → 别名（按表顺序）→ 默认值。 */
 export function debugFiveToolValue(toolName, action, params, key) {
-  const entry = DEBUG_FIVE_TOOL_ACTIONS[toolName]?.[action];
+  const table = Object.hasOwn(DEBUG_FIVE_TOOL_ACTIONS, toolName) ? DEBUG_FIVE_TOOL_ACTIONS[toolName] : undefined;
+  const entry = table !== undefined && Object.hasOwn(table, action) ? table[action] : undefined;
   if (entry === undefined) return undefined;
   const source = params !== null && typeof params === 'object' ? params : {};
   if (source[key] !== undefined && source[key] !== null) return source[key];
@@ -631,14 +632,16 @@ function controlRequiredProblem(toolName, action, key) {
 export function debugFiveToolActionProblem(toolName, params) {
   if (params === null || typeof params !== 'object' || Array.isArray(params)) return null;
   const action = typeof params.action === 'string' ? params.action : null;
-  const table = DEBUG_FIVE_TOOL_ACTIONS[toolName];
-  const entry = action === null ? undefined : table?.[action];
+  const table = Object.hasOwn(DEBUG_FIVE_TOOL_ACTIONS, toolName) ? DEBUG_FIVE_TOOL_ACTIONS[toolName] : undefined;
+  const entry = action !== null && table !== undefined && Object.hasOwn(table, action) ? table[action] : undefined;
   if (entry === undefined) return null;
   const allowed = ['project', 'projectKey', 'action', ...entry.allowed];
   for (const key of Object.keys(params)) {
     if (!allowed.includes(key)) {
       if (toolName === 'debug_session' && key === 'grantRef') {
-        const minimalCall = DEBUG_GATE_REQUIREMENTS.minimalCalls[action];
+        const minimalCall = Object.hasOwn(DEBUG_GATE_REQUIREMENTS.minimalCalls, action)
+          ? DEBUG_GATE_REQUIREMENTS.minimalCalls[action]
+          : undefined;
         return {
           code: 'invalid_argument',
           reason: 'unknown-argument',

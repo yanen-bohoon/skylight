@@ -431,6 +431,57 @@ test('three-path consistency: /mcp, stdio proxy, and service return structured e
       assert.equal(httpErr.error.next, stdioErr.error.next, `${entry.name} http vs stdio next`);
       assert.equal(httpErr.error.next, svcErr.error.next, `${entry.name} http vs service next`);
     }
+
+    // Re-review P2-1: inherited property name action="toString" must not throw TypeError
+    assert.equal(debugFiveToolActionProblem('debug_session', { action: 'toString' }), null);
+    const toStringArgs = { project: PROJECT, action: 'toString' };
+    const httpToString = await callMcpHttp(toStringArgs);
+    const stdioToString = await callStdio(toStringArgs);
+    const svcToString = await session('toString');
+    assert.equal(httpToString.ok, false);
+    assert.equal(httpToString.error.code, 'invalid_argument');
+    assert.match(httpToString.error.message, /action.*must be one of/i);
+    assert.equal(stdioToString.ok, false);
+    assert.equal(stdioToString.error.code, 'invalid_argument');
+    assert.match(stdioToString.error.message, /action.*must be one of/i);
+    assert.equal(svcToString.ok, false);
+    assert.equal(svcToString.error.code, 'invalid_argument');
+
+    // Re-review P2-2: unsupported profileRef must not bypass generic required/type validation
+    const missingProjectOther = {
+      action: 'open',
+      requestId: 'r-no-proj',
+      deviceRef: 'esp32s3:CC:68:C7:8D:B4:0C',
+      probeRef: 'usb-jtag:CC:68:C7:8D:B4:0C',
+      profileRef: 'other',
+    };
+    assert.match(toolArgumentProblem(debugSessionTool, missingProjectOther) ?? '', /missing required argument project/);
+    assert.notEqual(toolArgumentFailure(debugSessionTool, missingProjectOther), null);
+    const httpMissingProject = await callMcpHttp(missingProjectOther);
+    const stdioMissingProject = await callStdio(missingProjectOther);
+    assert.equal(httpMissingProject.ok, false);
+    assert.equal(httpMissingProject.error.code, 'invalid_argument');
+    assert.match(httpMissingProject.error.message, /missing required argument project/);
+    assert.equal(stdioMissingProject.ok, false);
+    assert.equal(stdioMissingProject.error.code, 'invalid_argument');
+    assert.match(stdioMissingProject.error.message, /missing required argument project/);
+    // Valid-shape request with unsupported profileRef still delegates to backend for structured error
+    assert.equal(toolArgumentProblem(debugSessionTool, { project: PROJECT, ...missingProjectOther }), null);
+    assert.equal(toolArgumentFailure(debugSessionTool, { project: PROJECT, ...missingProjectOther }), null);
+    const svcUnsupportedProfile = await session('open', {
+      requestId: 'r-other-proj',
+      deviceRef: 'esp32s3:CC:68:C7:8D:B4:0C',
+      probeRef: 'usb-jtag:CC:68:C7:8D:B4:0C',
+      profileRef: 'other',
+    });
+    assert.equal(svcUnsupportedProfile.ok, false);
+    assert.equal(svcUnsupportedProfile.error.code, 'unsupported');
+    assert.equal(svcUnsupportedProfile.error.details.reason, 'profile-unsupported');
+    assert.deepEqual(svcUnsupportedProfile.error.details.allowed, ['esp32s3']);
+    // Non-string profileRef still fails schema type validation instead of delegating
+    const badTypeProfile = { ...missingProjectOther, project: PROJECT, profileRef: 123 };
+    assert.notEqual(toolArgumentProblem(debugSessionTool, badTypeProfile), null);
+    assert.notEqual(toolArgumentFailure(debugSessionTool, badTypeProfile), null);
   } finally {
     await host.close();
   }

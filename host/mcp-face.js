@@ -790,6 +790,31 @@ const MCP_FORBIDDEN_ARGUMENTS = Object.freeze(new Set([
   'keyPath', 'identityFile', 'password', 'passphrase', 'privateKey', 'privateKeyPath', 'keyContent', 'passphraseFile',
 ]));
 
+function debugSchemaProblem(tool, args) {
+  const actionProblem = typeof tool?.name === 'string' && tool.name.startsWith('debug_')
+    ? debugFiveToolActionProblem(tool.name, args)
+    : null;
+  if (actionProblem !== null && actionProblem.code === 'unsupported'
+    && tool.name === 'debug_session' && actionProblem.argument === 'profileRef') {
+    const withoutBadProfile = { ...args, profileRef: 'esp32s3' };
+    const schemaProblem = argumentProblem(tool?.inputSchema, withoutBadProfile);
+    if (schemaProblem !== null) return schemaProblem;
+    const scalarProblem = debugScalarProblem(tool?.inputSchema, withoutBadProfile);
+    if (scalarProblem !== null) return scalarProblem;
+    if (typeof args.profileRef !== 'string') {
+      return argumentProblem(tool?.inputSchema, args) ?? debugScalarProblem(tool?.inputSchema, args);
+    }
+    return null;
+  }
+  const problem = argumentProblem(tool?.inputSchema, args);
+  if (problem !== null) return problem;
+  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
+    const scalar = debugScalarProblem(tool.inputSchema, args);
+    if (scalar !== null) return scalar;
+  }
+  return null;
+}
+
 export function toolArgumentFailure(tool, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return failure('tool/invalid-arguments', `${tool.name}: arguments must be an object`);
@@ -803,20 +828,38 @@ export function toolArgumentFailure(tool, args) {
     }
   }
   if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
-    // 五工具逐 action 参数问题先走单一事实表，保证 /mcp 与 stdio 与 service 直调返回
-    // 相同的 details / next / minimalCall；unsupported（如 profile-unsupported / core=1）
-    // 留给后端返回领域错误。
+    const schemaProblem = debugSchemaProblem(tool, args);
     const actionProblem = debugFiveToolActionProblem(tool.name, args);
+    if (schemaProblem !== null) {
+      if (actionProblem !== null && actionProblem.code === 'invalid_argument') {
+        const hasStructuredGuidance = actionProblem.details !== undefined || actionProblem.next !== undefined;
+        const message = hasStructuredGuidance ? actionProblem.message : schemaProblem;
+        return {
+          ok: false,
+          error: {
+            code: 'tool/invalid-arguments',
+            message: `${tool.name}: ${message}`,
+            stage: 'validate',
+            executed: false,
+            retryable: false,
+            ...(actionProblem.next === undefined ? {} : { next: actionProblem.next }),
+            details: {
+              reason: actionProblem.reason,
+              action: tool.name,
+              ...(actionProblem.argument === undefined ? {} : { argument: actionProblem.argument }),
+              ...(actionProblem.details === undefined ? {} : actionProblem.details),
+            },
+          },
+        };
+      }
+      return failure('tool/invalid-arguments', `${tool.name}: ${schemaProblem}`);
+    }
     if (actionProblem !== null && actionProblem.code === 'invalid_argument') {
-      const hasStructuredGuidance = actionProblem.details !== undefined || actionProblem.next !== undefined;
-      const message = hasStructuredGuidance
-        ? actionProblem.message
-        : (toolArgumentProblem(tool, args) ?? actionProblem.message);
       return {
         ok: false,
         error: {
           code: 'tool/invalid-arguments',
-          message: `${tool.name}: ${message}`,
+          message: `${tool.name}: ${actionProblem.message}`,
           stage: 'validate',
           executed: false,
           retryable: false,
@@ -849,16 +892,8 @@ export function toolArgumentProblem(tool, args) {
       : 'projectKey must be a non-empty string';
     if (problem !== null) return `project: ${problem}`;
   }
-  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
-    const actionProblem = debugFiveToolActionProblem(tool.name, args);
-    if (actionProblem !== null && actionProblem.code === 'unsupported') return null;
-  }
-  const problem = argumentProblem(tool?.inputSchema, args);
+  const problem = debugSchemaProblem(tool, args);
   if (problem !== null) return problem;
-  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
-    const scalar = debugScalarProblem(tool.inputSchema, args);
-    if (scalar !== null) return scalar;
-  }
   if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
     // 五工具逐 action 的未知参数/必填/别名/取值约束走同一张表；unsupported 留给后端返回
     // 领域错误（如 core=1 / source step / 软件断点），不在工具层改写成 invalid_argument。
