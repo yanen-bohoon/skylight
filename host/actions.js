@@ -1537,8 +1537,16 @@ async function runSerialWrite(ctx) {
   if (takeoverConflict !== null) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'serial' });
   }
-  const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
-  const operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
+  const takeoverSubmitGuard = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
+  let operation = null;
+  const beforeSubmit = (submitContext = null) => {
+    if (takeoverSubmitGuard !== null) takeoverSubmitGuard();
+    const session = submitContext?.session ?? null;
+    if (typeof session?.checkWriteBackpressure === 'function') session.checkWriteBackpressure();
+    if (operation === null) {
+      operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
+    }
+  };
   try {
     // TX 来源只认验证后的调用身份/能力（root shell 才是 human）；请求体自报的
     // source/actor/client.kind 一律不参与判定，既不能把 Agent 写标成 human，也不能反向伪造。
@@ -1546,11 +1554,14 @@ async function runSerialWrite(ctx) {
     const result = await service.write(sessionId, writeBytes(ctx.params), {
       scope: ctx.scope,
       source,
-      ...beforeSubmit === null ? {} : { beforeSubmit },
+      beforeSubmit,
     });
     if (result === false) {
       operation?.abandon();
       return notFound(sessionId);
+    }
+    if (operation === null) {
+      operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
     }
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
     // §6：agent 发起的串口写入成功后落一行主机级审计（数据本身不进文件）。
@@ -1572,6 +1583,10 @@ async function runSerialWrite(ctx) {
     if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
       operation?.abandon();
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'serial' });
+    }
+    if (error?.details?.cause === 'DriverBackpressure' && error?.details?.submitted === false) {
+      operation?.abandon();
+      return serviceFailure(error, 'session/write-failed');
     }
     operation?.fail(
       typeof error?.code === 'string' && error.code !== '' ? error.code : 'session/write-failed',
