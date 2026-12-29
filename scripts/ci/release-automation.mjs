@@ -187,19 +187,88 @@ export function assertAssetAllowlist(names, version, { exact = false } = {}) {
 
 /* ── GitHub Release 元数据 ──────────────────────────────────────────────── */
 
+const ASSET_DIGEST_SHA256_RE = /^sha256:([0-9a-f]{64})$/;
+
 export function normalizeReleaseRecord(release) {
   if (release === null || typeof release !== 'object') return null;
   const assets = Array.isArray(release.assets) ? release.assets : [];
+  const targetCommitish = String(release.target_commitish ?? release.targetCommitish ?? '').trim();
   return {
+    id: release.id ?? null,
     tagName: String(release.tag_name ?? release.tagName ?? '').trim(),
+    targetCommitish,
     name: String(release.name ?? '').trim(),
     isPrerelease: Boolean(release.prerelease ?? release.isPrerelease ?? false),
     isDraft: Boolean(release.draft ?? release.isDraft ?? false),
     publishedAt: String(release.published_at ?? release.publishedAt ?? release.created_at ?? release.createdAt ?? ''),
     assets: assets
       .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string')
-      .map((asset) => ({ name: asset.name })),
+      .map((asset) => {
+        const entry = { name: asset.name };
+        if (typeof asset.state === 'string' && asset.state.trim() !== '') {
+          entry.state = asset.state.trim();
+        }
+        if (typeof asset.size === 'number' && Number.isInteger(asset.size) && asset.size >= 0) {
+          entry.size = asset.size;
+        }
+        if (typeof asset.digest === 'string' && asset.digest.trim() !== '') {
+          entry.digest = asset.digest.trim().toLowerCase();
+        }
+        return entry;
+      }),
   };
+}
+
+function inspectNightlyReleaseAssets(release) {
+  const parsed = parseNightlyTag(release.tagName);
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const zipPattern = new RegExp(`^skylight-[0-9A-Za-z][0-9A-Za-z._-]*-nightly\\.${parsed.date}-windows-x64\\.zip$`);
+  const seen = new Set();
+  const unexpectedAssets = [];
+  const duplicateAssets = [];
+  const unreadyAssets = [];
+  let zipCount = 0;
+  for (const asset of assets) {
+    if (!isSafeAssetName(asset.name)) {
+      unexpectedAssets.push(asset.name);
+      continue;
+    }
+    if (seen.has(asset.name)) {
+      duplicateAssets.push(asset.name);
+      continue;
+    }
+    seen.add(asset.name);
+    if (asset.state !== undefined && asset.state !== 'uploaded') {
+      unreadyAssets.push(`${asset.name}:${asset.state}`);
+    }
+    if (zipPattern.test(asset.name)) {
+      zipCount += 1;
+      if (zipCount > 1) unexpectedAssets.push(asset.name);
+    } else if (asset.name !== CHECKSUMS_NAME && asset.name !== MANIFEST_NAME && asset.name !== MANIFEST_SIGNATURE_NAME) {
+      unexpectedAssets.push(asset.name);
+    }
+  }
+  const missingAssets = [];
+  if (zipCount === 0) missingAssets.push(`skylight-*-nightly.${parsed.date}-windows-x64.zip`);
+  for (const required of [CHECKSUMS_NAME, MANIFEST_NAME, MANIFEST_SIGNATURE_NAME]) {
+    if (!seen.has(required)) missingAssets.push(required);
+  }
+  const complete = release.isPrerelease
+    && !release.isDraft
+    && unexpectedAssets.length === 0
+    && duplicateAssets.length === 0
+    && unreadyAssets.length === 0
+    && missingAssets.length === 0;
+  return { complete, missingAssets, unexpectedAssets, duplicateAssets, unreadyAssets };
+}
+
+export function isCompleteNightlyRelease(release) {
+  const normalized = release !== null && typeof release === 'object' && Object.hasOwn(release, 'tagName')
+    ? release
+    : normalizeReleaseRecord(release);
+  if (normalized === null || !normalized.isPrerelease || normalized.isDraft) return false;
+  if (!NIGHTLY_TAG_RE.test(normalized.tagName)) return false;
+  return inspectNightlyReleaseAssets(normalized).complete;
 }
 
 export function normalizeReleaseList(raw) {
@@ -222,7 +291,7 @@ export function normalizeReleaseList(raw) {
 
 export function selectLatestNightlyRelease(releases) {
   const candidates = normalizeReleaseList(releases)
-    .filter((release) => release.isPrerelease && !release.isDraft && NIGHTLY_TAG_RE.test(release.tagName));
+    .filter((release) => isCompleteNightlyRelease(release));
   if (candidates.length === 0) return null;
   candidates.sort((left, right) => {
     const leftTime = Date.parse(left.publishedAt) || 0;
@@ -298,6 +367,182 @@ export function assertNoConflictingRelease(releases, { tag, name = null, payload
     `已存在同名 Release/标签（${conflict.kind}：${release.tagName} ${release.name}），拒绝覆盖`,
     { tag, name, conflict },
   );
+}
+
+export function planReleaseRecovery(releases, {
+  tag,
+  version,
+  sourceSha,
+  releaseName,
+  prerelease,
+  payloadAssetNames = null,
+  expectedAssets = null,
+} = {}) {
+  const targetTag = requireTagName(tag);
+  const targetVersion = requireVersion(version, 'version');
+  const targetSha = requireSha(sourceSha, 'sourceSha');
+  const targetName = String(releaseName ?? '').trim();
+  if (targetName === '') fail('INVALID_ARGUMENT', 'planReleaseRecovery 需要非空 releaseName');
+  const expectedPrerelease = Boolean(prerelease);
+  const allowlist = allowedPublicAssets(targetVersion);
+  const allowSet = new Set(allowlist);
+  const payloadNames = Array.isArray(payloadAssetNames)
+    ? payloadAssetNames
+    : [packageAssetName(targetVersion)];
+
+  const normalized = normalizeReleaseList(releases);
+  const sameTag = normalized.filter((release) => release.tagName === targetTag);
+  const others = normalized.filter((release) => release.tagName !== targetTag);
+  assertNoConflictingRelease(others, {
+    tag: targetTag,
+    name: targetName,
+    payloadAssetNames: payloadNames,
+  });
+
+  if (sameTag.length === 0) {
+    return {
+      mode: 'create',
+      existing: null,
+      reusedAssets: [],
+      missingAssets: [...allowlist],
+    };
+  }
+  if (sameTag.length > 1) {
+    fail(
+      'RELEASE_RECOVERY_REJECTED',
+      `标签 ${targetTag} 存在 ${sameTag.length} 个重复 Release，无法安全恢复，请人工清理`,
+      { tag: targetTag, count: sameTag.length, releaseState: 'duplicate', recoveryAllowed: false },
+    );
+  }
+
+  const existing = sameTag[0];
+  const seenNames = new Set();
+  const unexpectedAssets = [];
+  const duplicateAssets = [];
+  const unreadyAssets = [];
+  for (const asset of existing.assets) {
+    if (!isSafeAssetName(asset.name) || !allowSet.has(asset.name)) {
+      unexpectedAssets.push(asset.name);
+      continue;
+    }
+    if (seenNames.has(asset.name)) {
+      duplicateAssets.push(asset.name);
+      continue;
+    }
+    seenNames.add(asset.name);
+    if (asset.state !== undefined && asset.state !== 'uploaded') {
+      unreadyAssets.push(`${asset.name}:${asset.state}`);
+    }
+  }
+  const missingAssets = allowlist.filter((name) => !seenNames.has(name));
+  const nameMatches = existing.name === targetName;
+  const prereleaseMatches = existing.isPrerelease === expectedPrerelease;
+  const targetMatches = existing.targetCommitish === ''
+    || existing.targetCommitish.toLowerCase() === targetSha;
+
+  if (!existing.isDraft) {
+    if (nameMatches && prereleaseMatches
+      && unexpectedAssets.length === 0 && duplicateAssets.length === 0
+      && unreadyAssets.length === 0 && missingAssets.length === 0) {
+      fail(
+        'RELEASE_ALREADY_EXISTS',
+        `已存在完整发布的 Release（${existing.tagName} ${existing.name}），禁止覆盖`,
+        { tag: targetTag, name: targetName, releaseState: 'complete', recoveryAllowed: false, existing },
+      );
+    }
+    if (nameMatches && prereleaseMatches
+      && unexpectedAssets.length === 0 && duplicateAssets.length === 0
+      && (missingAssets.length > 0 || unreadyAssets.length > 0)) {
+      fail(
+        'INCOMPLETE_PUBLISHED_RELEASE',
+        `已存在未完成的公开 Release（${existing.tagName}），缺少附件或状态异常，禁止自动覆盖公开产物，请人工核查处理`,
+        {
+          tag: targetTag,
+          name: targetName,
+          releaseState: 'incomplete_published',
+          recoveryAllowed: false,
+          missingAssets,
+          unreadyAssets,
+          existing,
+        },
+      );
+    }
+    fail(
+      'RELEASE_ALREADY_EXISTS',
+      `已存在同名 Release/标签（tag：${existing.tagName} ${existing.name}），拒绝覆盖`,
+      {
+        tag: targetTag,
+        name: targetName,
+        releaseState: 'conflict',
+        recoveryAllowed: false,
+        existing,
+        unexpectedAssets,
+        duplicateAssets,
+      },
+    );
+  }
+
+  if (!targetMatches) {
+    fail(
+      'TAG_TARGET_MISMATCH',
+      `草稿 Release ${targetTag} 的 target_commitish=${existing.targetCommitish} 与预期 ${targetSha} 不一致，拒绝恢复`,
+      {
+        phase: 'recovery-preflight',
+        tag: targetTag,
+        expectedSha: targetSha,
+        observedSha: existing.targetCommitish,
+        recoveryAllowed: false,
+      },
+    );
+  }
+
+  const issues = [];
+  if (!nameMatches) issues.push(`name=${existing.name || '(empty)'} 预期 ${targetName}`);
+  if (!prereleaseMatches) issues.push(`prerelease=${String(existing.isPrerelease)} 预期 ${expectedPrerelease}`);
+  if (unexpectedAssets.length > 0) issues.push(`存在非白名单附件：${unexpectedAssets.join(',')}`);
+  if (duplicateAssets.length > 0) issues.push(`存在重复附件：${duplicateAssets.join(',')}`);
+
+  for (const asset of existing.assets) {
+    if (!allowSet.has(asset.name)) continue;
+    if (asset.state !== 'uploaded') {
+      issues.push(`已有附件 ${asset.name} 状态为 ${asset.state ?? 'unknown'}（需 uploaded）`);
+    }
+    if (typeof asset.digest !== 'string' || !ASSET_DIGEST_SHA256_RE.test(asset.digest)) {
+      issues.push(`已有附件 ${asset.name} 缺少可校验的 sha256 摘要，无法证明与已验证构建一致`);
+      continue;
+    }
+    if (expectedAssets !== null && Object.hasOwn(expectedAssets, asset.name)) {
+      const expected = expectedAssets[asset.name];
+      const expectedDigest = `sha256:${String(expected.sha256).toLowerCase()}`;
+      if (asset.digest !== expectedDigest) {
+        issues.push(`已有附件 ${asset.name} 摘要不一致（远端 ${asset.digest}，预期 ${expectedDigest}）`);
+      }
+      if (asset.size !== undefined && expected.size !== undefined && asset.size !== expected.size) {
+        issues.push(`已有附件 ${asset.name} 大小不一致（远端 ${asset.size}，预期 ${expected.size}）`);
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    fail(
+      'RELEASE_RECOVERY_REJECTED',
+      `草稿 Release ${targetTag} 不满足同一已验证版本的有界恢复条件，拒绝自动恢复（请人工清理）：${issues.join('；')}`,
+      {
+        tag: targetTag,
+        releaseState: 'unrecoverable_draft',
+        recoveryAllowed: false,
+        issues,
+        existing,
+      },
+    );
+  }
+
+  return {
+    mode: 'resume_draft',
+    existing,
+    reusedAssets: [...seenNames].sort(),
+    missingAssets,
+  };
 }
 
 /* ── gh 读取与 CI 全绿校验 ──────────────────────────────────────────────── */
@@ -468,7 +713,14 @@ export function assertRemoteTagTarget({
   return observed;
 }
 
-export function verifyPublishedRelease({ repo, tag, metadata, runGh, cwd = ROOT }) {
+export function verifyPublishedRelease({
+  repo,
+  tag,
+  metadata,
+  runGh,
+  cwd = ROOT,
+  expectedAssetDigests = null,
+}) {
   validateReleaseMetadata(metadata);
   const repository = requireRepo(repo);
   const tagName = requireTagName(tag ?? metadata.tag);
@@ -500,13 +752,30 @@ export function verifyPublishedRelease({ repo, tag, metadata, runGh, cwd = ROOT 
   if (raw.prerelease !== metadata.prerelease) {
     issues.push(`prerelease=${String(raw.prerelease)} 预期 ${metadata.prerelease}`);
   }
-  const assetNames = (Array.isArray(raw.assets) ? raw.assets : [])
-    .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string')
-    .map((asset) => asset.name);
+  const rawAssets = (Array.isArray(raw.assets) ? raw.assets : [])
+    .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string');
+  const assetNames = rawAssets.map((asset) => asset.name);
   try {
     assertAssetAllowlist(assetNames, metadata.version, { exact: true });
   } catch (error) {
     issues.push(`assets=${assetNames.join(',') || '(empty)'} 非法：${error.message}`);
+  }
+  for (const asset of rawAssets) {
+    if (typeof asset.state === 'string' && asset.state.trim() !== '' && asset.state.trim() !== 'uploaded') {
+      issues.push(`asset ${asset.name} state=${asset.state} 预期 uploaded`);
+    }
+    if (expectedAssetDigests !== null && Object.hasOwn(expectedAssetDigests, asset.name)) {
+      const expected = expectedAssetDigests[asset.name];
+      if (typeof asset.digest === 'string' && asset.digest.trim() !== '') {
+        const expectedDigest = `sha256:${String(expected.sha256).toLowerCase()}`;
+        if (asset.digest.trim().toLowerCase() !== expectedDigest) {
+          issues.push(`asset ${asset.name} digest=${asset.digest} 预期 ${expectedDigest}`);
+        }
+      }
+      if (typeof asset.size === 'number' && expected.size !== undefined && asset.size !== expected.size) {
+        issues.push(`asset ${asset.name} size=${asset.size} 预期 ${expected.size}`);
+      }
+    }
   }
   if (issues.length > 0) {
     fail('POST_PUBLISH_READBACK_MISMATCH', `发布后回读 Release ${tagName} 与签名清单不一致：${issues.join('；')}`, {
@@ -1271,6 +1540,80 @@ export function verifyRelease({
   if (event === 'schedule') {
     const day = requireDate(date ?? formatUtcDate(now()));
     const releases = listReleases({ repo: repository, runGh: gh, cwd });
+    const plannedTag = nightlyTag(day, targetSha);
+    const sameTagReleases = releases.filter((release) => release.tagName === plannedTag);
+    if (sameTagReleases.length > 1) {
+      fail(
+        'RELEASE_RECOVERY_REJECTED',
+        `标签 ${plannedTag} 存在 ${sameTagReleases.length} 个重复 Release，无法安全恢复，请人工清理`,
+        { tag: plannedTag, count: sameTagReleases.length, releaseState: 'duplicate', recoveryAllowed: false },
+      );
+    }
+    if (sameTagReleases.length === 1) {
+      const existing = sameTagReleases[0];
+      if (!existing.isDraft) {
+        const inspected = inspectNightlyReleaseAssets(existing);
+        if (!inspected.complete) {
+          if (existing.isPrerelease && inspected.unexpectedAssets.length === 0 && inspected.duplicateAssets.length === 0) {
+            fail(
+              'INCOMPLETE_PUBLISHED_RELEASE',
+              `当日已存在未完成的公开 Nightly Release（${plannedTag}），缺少附件或状态异常，禁止静默跳过或覆盖，请人工核查处理`,
+              {
+                tag: plannedTag,
+                releaseState: 'incomplete_published',
+                recoveryAllowed: false,
+                missingAssets: inspected.missingAssets,
+                unreadyAssets: inspected.unreadyAssets,
+                existing,
+              },
+            );
+          }
+          fail(
+            'RELEASE_ALREADY_EXISTS',
+            `已存在同名 Release/标签（tag：${existing.tagName} ${existing.name}），拒绝覆盖`,
+            { tag: plannedTag, releaseState: 'conflict', recoveryAllowed: false, existing },
+          );
+        }
+      } else {
+        const draftIssues = [];
+        if (!existing.isPrerelease) draftIssues.push('prerelease=false 与 nightly 不一致');
+        if (existing.targetCommitish !== '' && existing.targetCommitish.toLowerCase() !== targetSha) {
+          fail(
+            'TAG_TARGET_MISMATCH',
+            `草稿 Release ${plannedTag} 的 target_commitish=${existing.targetCommitish} 与预期 ${targetSha} 不一致，拒绝恢复`,
+            {
+              phase: 'recovery-preflight',
+              tag: plannedTag,
+              expectedSha: targetSha,
+              observedSha: existing.targetCommitish,
+              recoveryAllowed: false,
+            },
+          );
+        }
+        const inspected = inspectNightlyReleaseAssets(existing);
+        if (inspected.unexpectedAssets.length > 0) {
+          draftIssues.push(`存在非白名单附件：${inspected.unexpectedAssets.join(',')}`);
+        }
+        if (inspected.duplicateAssets.length > 0) {
+          draftIssues.push(`存在重复附件：${inspected.duplicateAssets.join(',')}`);
+        }
+        for (const asset of existing.assets) {
+          if (asset.state !== 'uploaded') {
+            draftIssues.push(`已有附件 ${asset.name} 状态为 ${asset.state ?? 'unknown'}（需 uploaded）`);
+          }
+          if (typeof asset.digest !== 'string' || !ASSET_DIGEST_SHA256_RE.test(asset.digest)) {
+            draftIssues.push(`已有附件 ${asset.name} 缺少可校验的 sha256 摘要`);
+          }
+        }
+        if (draftIssues.length > 0) {
+          fail(
+            'RELEASE_RECOVERY_REJECTED',
+            `草稿 Release ${plannedTag} 不满足同一已验证版本的有界恢复条件，拒绝自动恢复（请人工清理）：${draftIssues.join('；')}`,
+            { tag: plannedTag, releaseState: 'unrecoverable_draft', recoveryAllowed: false, issues: draftIssues, existing },
+          );
+        }
+      }
+    }
     const latest = selectLatestNightlyRelease(releases);
     const decision = nightlyChangeDecision({ mainSha: targetSha, latestNightly: latest });
     if (!decision.changed) {
@@ -1285,8 +1628,6 @@ export function verifyRelease({
         latestNightly: latest,
       };
     }
-    const plannedTag = nightlyTag(day, targetSha);
-    assertNoConflictingRelease(releases, { tag: plannedTag });
     assertRemoteTagTarget({
       repo: repository,
       tag: plannedTag,
@@ -1302,9 +1643,12 @@ export function verifyRelease({
       const validated = assertValidatedPackage({ packageResult: loaded.packageResult, sha: targetSha });
       const version = nightlyVersion(validated.manifest.version, day);
       const releaseName = `Skylight Nightly ${version}`;
-      assertNoConflictingRelease(releases, {
+      const plan = planReleaseRecovery(releases, {
         tag: plannedTag,
-        name: releaseName,
+        version,
+        sourceSha: targetSha,
+        releaseName,
+        prerelease: true,
         payloadAssetNames: [packageAssetName(version)],
       });
       const commits = collect({
@@ -1331,6 +1675,25 @@ export function verifyRelease({
         notes,
         packageVersion: validated.manifest.version,
       });
+      if (plan.mode === 'resume_draft') {
+        const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;
+        try {
+          planReleaseRecovery(releases, {
+            tag: plannedTag,
+            version,
+            sourceSha: targetSha,
+            releaseName,
+            prerelease: true,
+            payloadAssetNames: [packageAssetName(version)],
+            expectedAssets: {
+              [metadata.packageAsset.name]: { sha256: metadata.packageAsset.sha256, size: zipSize },
+            },
+          });
+        } catch (error) {
+          rmSync(path.resolve(outDir), { recursive: true, force: true });
+          throw error;
+        }
+      }
       return {
         ok: true,
         event,
@@ -1341,6 +1704,11 @@ export function verifyRelease({
         sourceSha: targetSha,
         releaseName,
         prerelease: true,
+        recovery: {
+          mode: plan.mode,
+          reusedAssets: plan.reusedAssets,
+          missingAssets: plan.missingAssets,
+        },
         ci,
         metadata,
       };
@@ -1377,9 +1745,12 @@ export function verifyRelease({
 
   const releases = listReleases({ repo: repository, runGh: gh, cwd });
   const releaseName = `Skylight ${parsedTag.version}`;
-  assertNoConflictingRelease(releases, {
+  const plan = planReleaseRecovery(releases, {
     tag: parsedTag.tag,
-    name: releaseName,
+    version: parsedTag.version,
+    sourceSha: targetSha,
+    releaseName,
+    prerelease: false,
     payloadAssetNames: [packageAssetName(parsedTag.version)],
   });
   const ci = verifyMainCiGreen({ sha: targetSha, runGh: gh, cwd });
@@ -1412,6 +1783,25 @@ export function verifyRelease({
       notes,
       packageVersion: validated.manifest.version,
     });
+    if (plan.mode === 'resume_draft') {
+      const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;
+      try {
+        planReleaseRecovery(releases, {
+          tag: parsedTag.tag,
+          version: parsedTag.version,
+          sourceSha: targetSha,
+          releaseName,
+          prerelease: false,
+          payloadAssetNames: [packageAssetName(parsedTag.version)],
+          expectedAssets: {
+            [metadata.packageAsset.name]: { sha256: metadata.packageAsset.sha256, size: zipSize },
+          },
+        });
+      } catch (error) {
+        rmSync(path.resolve(outDir), { recursive: true, force: true });
+        throw error;
+      }
+    }
     return {
       ok: true,
       event,
@@ -1422,6 +1812,11 @@ export function verifyRelease({
       sourceSha: targetSha,
       releaseName,
       prerelease: false,
+      recovery: {
+        mode: plan.mode,
+        reusedAssets: plan.reusedAssets,
+        missingAssets: plan.missingAssets,
+      },
       ci,
       metadata,
     };
@@ -1449,10 +1844,16 @@ export function publishRelease({
   if (outDir === null || String(outDir).trim() === '') fail('INVALID_ARGUMENT', '必须提供 --out');
 
   const releases = listReleases({ repo: repository, runGh, cwd });
-  assertNoConflictingRelease(releases, {
+  const preflightPlan = planReleaseRecovery(releases, {
     tag: metadata.tag,
-    name: metadata.releaseName,
+    version: metadata.version,
+    sourceSha: metadata.sourceSha,
+    releaseName: metadata.releaseName,
+    prerelease: metadata.prerelease,
     payloadAssetNames: [metadata.packageAsset.name],
+    expectedAssets: {
+      [metadata.packageAsset.name]: { sha256: metadata.packageAsset.sha256 },
+    },
   });
   const requireExistingTag = metadata.channel === 'stable';
   assertRemoteTagTarget({
@@ -1473,12 +1874,36 @@ export function publishRelease({
     publicKey,
   });
 
-  const assetPaths = artifacts.assets.map((name) => path.join(path.resolve(outDir), name));
-  for (const assetPath of assetPaths) {
+  const resolvedOut = path.resolve(outDir);
+  const expectedAssetDigests = {};
+  const assetPaths = artifacts.assets.map((name) => {
+    const assetPath = path.join(resolvedOut, name);
     if (!existsSync(assetPath) || !statSync(assetPath).isFile()) {
       fail('MISSING_RELEASE_ASSET', `待上传附件不存在：${assetPath}`, { assetPath });
     }
+    const bytes = readFileSync(assetPath);
+    expectedAssetDigests[name] = { sha256: sha256Hex(bytes), size: bytes.length };
+    return assetPath;
+  });
+
+  let plan = preflightPlan;
+  if (preflightPlan.mode === 'resume_draft') {
+    try {
+      plan = planReleaseRecovery(releases, {
+        tag: metadata.tag,
+        version: metadata.version,
+        sourceSha: metadata.sourceSha,
+        releaseName: metadata.releaseName,
+        prerelease: metadata.prerelease,
+        payloadAssetNames: [metadata.packageAsset.name],
+        expectedAssets: expectedAssetDigests,
+      });
+    } catch (error) {
+      rmSync(resolvedOut, { recursive: true, force: true });
+      throw error;
+    }
   }
+
   assertRemoteTagTarget({
     repo: repository,
     tag: metadata.tag,
@@ -1488,23 +1913,53 @@ export function publishRelease({
     cwd,
     phase: 'publish-preflight',
   });
-  const args = [
-    'release', 'create', metadata.tag,
-    '--repo', repository,
-    '--target', metadata.sourceSha,
-    '--title', metadata.releaseName,
-    '--notes', metadata.notes,
-  ];
-  if (metadata.channel === 'stable') args.push('--verify-tag');
-  if (metadata.prerelease) args.push('--prerelease');
-  args.push(...assetPaths);
-  runGh(args, { cwd });
+
+  if (plan.mode === 'create') {
+    const args = [
+      'release', 'create', metadata.tag,
+      '--repo', repository,
+      '--target', metadata.sourceSha,
+      '--title', metadata.releaseName,
+      '--notes', metadata.notes,
+    ];
+    if (metadata.channel === 'stable') args.push('--verify-tag');
+    if (metadata.prerelease) args.push('--prerelease');
+    args.push(...assetPaths);
+    runGh(args, { cwd });
+  } else {
+    if (plan.missingAssets.length > 0) {
+      const missingPaths = plan.missingAssets.map((name) => path.join(resolvedOut, name));
+      runGh(['release', 'upload', metadata.tag, ...missingPaths, '--repo', repository], { cwd });
+      assertRemoteTagTarget({
+        repo: repository,
+        tag: metadata.tag,
+        expectedSha: metadata.sourceSha,
+        requireExists: requireExistingTag,
+        runGh,
+        cwd,
+        phase: 'publish-preflight',
+      });
+    }
+    const editArgs = [
+      'release', 'edit', metadata.tag,
+      '--repo', repository,
+      '--draft=false',
+      '--target', metadata.sourceSha,
+      '--title', metadata.releaseName,
+      '--notes', metadata.notes,
+      `--prerelease=${metadata.prerelease ? 'true' : 'false'}`,
+    ];
+    if (metadata.channel === 'stable') editArgs.push('--verify-tag');
+    runGh(editArgs, { cwd });
+  }
+
   const readback = verifyPublishedRelease({
     repo: repository,
     tag: metadata.tag,
     metadata,
     runGh,
     cwd,
+    expectedAssetDigests,
   });
 
   return {
@@ -1517,6 +1972,11 @@ export function publishRelease({
     prerelease: metadata.prerelease,
     assets: artifacts.assets,
     manifest: artifacts.manifest,
+    recovery: {
+      mode: plan.mode,
+      reusedAssets: plan.reusedAssets,
+      uploadedAssets: plan.missingAssets,
+    },
     readback: {
       tag: readback.tagTarget.tag,
       sourceSha: readback.tagTarget.peeledSha,
