@@ -874,7 +874,58 @@ function createProbeFieldScanner() {
   };
 }
 
-function commandPreview(chip, port, baudRate, verify, offset, firmwarePath) {
+const ESPTOOL_COMMANDS_LEGACY = Object.freeze({
+  chipId: 'chip_id',
+  flashId: 'flash_id',
+  writeFlash: 'write_flash',
+  eraseFlash: 'erase_flash',
+  singleConnectionFlashProbe: false,
+});
+const ESPTOOL_COMMANDS_V5 = Object.freeze({
+  chipId: 'chip-id',
+  flashId: 'flash-id',
+  writeFlash: 'write-flash',
+  eraseFlash: 'erase-flash',
+  singleConnectionFlashProbe: true,
+});
+const ESPTOOL_VERSION_PROBE_TIMEOUT_MS = 5000;
+
+function esptoolCommandsForStyle(commandStyle) {
+  return commandStyle === 'v5' ? ESPTOOL_COMMANDS_V5 : ESPTOOL_COMMANDS_LEGACY;
+}
+
+function esptoolCommandsOf(esptool) {
+  if (esptool !== null && esptool !== undefined && typeof esptool === 'object'
+    && esptool.commands !== null && typeof esptool.commands === 'object') {
+    return esptool.commands;
+  }
+  return ESPTOOL_COMMANDS_LEGACY;
+}
+
+function normalizeCommandStyle(value) {
+  if (value === 'v5' || value === 'hyphen') return 'v5';
+  if (value === 'legacy' || value === 'underscore') return 'legacy';
+  return null;
+}
+
+function parseEsptoolVersion(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text === '') return null;
+  const match = /esptool(?:\.py)?\s+v?(\d+)\.(\d+)(?:\.(\d+))?/i.exec(text)
+    ?? /^v?(\d+)\.(\d+)(?:\.(\d+))?$/i.exec(text);
+  if (match === null) return null;
+  const version = match[3] === undefined ? `${match[1]}.${match[2]}` : `${match[1]}.${match[2]}.${match[3]}`;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? { version, major } : null;
+}
+
+function commandStyleFromVersion(parsed) {
+  if (parsed === null) return null;
+  return parsed.major >= 5 ? 'v5' : 'legacy';
+}
+
+function commandPreview(chip, port, baudRate, verify, offset, firmwarePath, writeCommand = 'write_flash') {
   return [
     'python',
     '-m',
@@ -885,7 +936,7 @@ function commandPreview(chip, port, baudRate, verify, offset, firmwarePath) {
     port,
     '--baud',
     String(baudRate),
-    'write_flash',
+    writeCommand,
     offset,
     firmwarePath,
   ].join(' ');
@@ -898,26 +949,178 @@ function esptoolArgs(esptool, extra) {
 function normalizeEsptool(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string' && value.trim() !== '') {
-    return { command: value.trim(), args: [], supportsVerify: true };
+    return {
+      command: value.trim(),
+      args: [],
+      supportsVerify: true,
+      version: null,
+      commandStyle: 'legacy',
+      autoDetect: false,
+      detectFromOutput: false,
+      capabilitySource: 'default-legacy',
+      commands: ESPTOOL_COMMANDS_LEGACY,
+    };
   }
   if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
-    return { command: value[0], args: value.slice(1), supportsVerify: true };
+    return {
+      command: value[0],
+      args: value.slice(1).map(String),
+      supportsVerify: true,
+      version: null,
+      commandStyle: 'legacy',
+      autoDetect: false,
+      detectFromOutput: false,
+      capabilitySource: 'default-legacy',
+      commands: ESPTOOL_COMMANDS_LEGACY,
+    };
   }
   if (typeof value === 'object' && typeof value.command === 'string' && value.command !== '') {
+    const parsedVersion = parseEsptoolVersion(value.version ?? null);
+    const version = parsedVersion?.version ?? null;
+    let commandStyle = normalizeCommandStyle(value.commandStyle)
+      ?? commandStyleFromVersion(parsedVersion);
+    const autoDetect = value.autoDetect === true;
+    const detectFromOutput = value.detectFromOutput === true;
+    if (commandStyle === null && autoDetect !== true) {
+      return {
+        command: value.command,
+        args: Array.isArray(value.args) ? value.args.map(String) : [],
+        supportsVerify: value.supportsVerify !== false,
+        version,
+        commandStyle: detectFromOutput ? null : 'legacy',
+        autoDetect: false,
+        detectFromOutput,
+        capabilitySource: detectFromOutput ? null : 'default-legacy',
+        commands: ESPTOOL_COMMANDS_LEGACY,
+      };
+    }
     return {
       command: value.command,
       args: Array.isArray(value.args) ? value.args.map(String) : [],
       supportsVerify: value.supportsVerify !== false,
+      version,
+      commandStyle,
+      autoDetect: commandStyle === null && autoDetect === true,
+      detectFromOutput: value.detectFromOutput === true,
+      capabilitySource: commandStyle !== null
+        ? (typeof value.capabilitySource === 'string' && value.capabilitySource !== ''
+          ? value.capabilitySource
+          : 'resolver')
+        : null,
+      commands: esptoolCommandsForStyle(commandStyle),
     };
   }
   return null;
 }
 
-async function resolveEsptoolSafe(resolveEsptool) {
+async function resolveEsptoolSafe(resolveEsptool, options = undefined) {
   try {
-    return normalizeEsptool(await resolveEsptool());
+    return normalizeEsptool(await resolveEsptool(options));
   } catch {
     return null;
+  }
+}
+
+/**
+ * 优先识别 esptool 版本/能力，再决定子命令拼写；无法证实是 v5 时一律沿用
+ * 旧下划线命令，绝不把未验证的新命令当默认。版本探测是离线小命令，按
+ * command+args 缓存一次，失败/未知只回退旧命令，不阻断实际烧录诊断。
+ */
+async function detectEsptoolCapabilities({ esptool, processRunner, cache }) {
+  if (esptool === null) return null;
+  if (esptool.commandStyle !== null) return esptool;
+  const cacheable = esptool.autoDetect === true || esptool.detectFromOutput === true;
+  const key = `${esptool.command}\0${esptool.args.join('\0')}`;
+  if (cacheable && cache instanceof Map && cache.has(key)) {
+    const cached = cache.get(key);
+    return { ...esptool, ...cached, commands: esptoolCommandsForStyle(cached.commandStyle) };
+  }
+  // detectFromOutput 只在真实工具输出里已验证过版本后才升级命令，不额外拉起探测进程。
+  if (esptool.autoDetect !== true) return esptool;
+  let capability = {
+    commandStyle: 'legacy',
+    version: null,
+    capabilitySource: 'fallback-legacy',
+  };
+  try {
+    const versionResult = await runEsptool({
+      processRunner,
+      esptool,
+      extraArgs: ['version'],
+      timeoutMs: ESPTOOL_VERSION_PROBE_TIMEOUT_MS,
+      offline: true,
+    });
+    if (versionResult.exitCode === 0 && versionResult.timedOut !== true && versionResult.aborted !== true) {
+      const parsed = parseEsptoolVersion(`${versionResult.stdout}\n${versionResult.stderr}`);
+      if (parsed !== null) {
+        capability = {
+          commandStyle: commandStyleFromVersion(parsed),
+          version: parsed.version,
+          capabilitySource: 'version-probe',
+        };
+      }
+    }
+    if (capability.capabilitySource === 'fallback-legacy' && !isEsptoolMissing(versionResult)) {
+      const helpResult = await runEsptool({
+        processRunner,
+        esptool,
+        extraArgs: ['--help'],
+        timeoutMs: ESPTOOL_VERSION_PROBE_TIMEOUT_MS,
+        offline: true,
+      });
+      if (helpResult.exitCode === 0 && helpResult.timedOut !== true && helpResult.aborted !== true) {
+        const helpText = `${helpResult.stdout}\n${helpResult.stderr}`;
+        if (/\bwrite-flash\b/.test(helpText) && /\berase-flash\b/.test(helpText)
+          && /\bflash-id\b/.test(helpText) && /\bchip-id\b/.test(helpText)) {
+          capability = { commandStyle: 'v5', version: null, capabilitySource: 'help-capability' };
+        } else if (/\bwrite_flash\b/.test(helpText) && /\berase_flash\b/.test(helpText)) {
+          capability = { commandStyle: 'legacy', version: null, capabilitySource: 'help-capability' };
+        }
+      }
+    }
+  } catch {
+    // 探测失败按能力未知处理：继续用已验证的旧命令，不改变烧录失败语义。
+  }
+  if (cacheable && cache instanceof Map) cache.set(key, capability);
+  return { ...esptool, ...capability, commands: esptoolCommandsForStyle(capability.commandStyle) };
+}
+
+function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
+  const cache = new Map();
+  const resolver = async (options = undefined) => {
+    const esptool = await resolveEsptoolSafe(resolveEsptool, options);
+    if (esptool === null) return null;
+    // plan/dryRun 与 ELF 离线转换不得为了预览/选项拼写额外拉起探测进程；只有实际
+    // 触碰硬件的探测/擦写路径才允许先跑版本/能力探测。
+    if (options?.capabilityProbe === false) return esptool;
+    return await detectEsptoolCapabilities({ esptool, processRunner, cache });
+  };
+  // 默认解析器不额外拉起 version/--help；从真实工具输出里的 esptool 版本横幅
+  // 观察到 v5 后缓存升级，后续操作自动改用连字符命令与单连接 flash-id。
+  resolver.observeOutput = (esptool, output) => {
+    if (esptool === null || typeof esptool !== 'object') return;
+    if (esptool.commandStyle === 'v5') return;
+    if (esptool.autoDetect !== true && esptool.detectFromOutput !== true) return;
+    const parsed = parseEsptoolVersion(String(output ?? ''));
+    if (parsed === null || parsed.major < 5) return;
+    const key = `${esptool.command}\0${Array.isArray(esptool.args) ? esptool.args.join('\0') : ''}`;
+    cache.set(key, {
+      commandStyle: 'v5',
+      version: parsed.version,
+      capabilitySource: 'output-probe',
+    });
+  };
+  return resolver;
+}
+
+function observeEsptoolResult(resolveEsptool, esptool, result) {
+  if (typeof resolveEsptool?.observeOutput !== 'function') return;
+  const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
+  const stderr = typeof result?.stderr === 'string' ? result.stderr : '';
+  try {
+    resolveEsptool.observeOutput(esptool, `${stdout}\n${stderr}`);
+  } catch {
+    // 能力观察永远不能改变命令结果。
   }
 }
 
@@ -1497,7 +1700,8 @@ function lockedPortOf(args, identity, port) {
   return locked;
 }
 
-async function buildPlan({ args, fileSystem, identity, port, prepared = null, converted = null, allowNoPort = false }) {
+async function buildPlan({ args, fileSystem, identity, port, prepared = null, converted = null, allowNoPort = false, esptool = null }) {
+  const writeCommand = esptoolCommandsOf(esptool).writeFlash;
   const targetPort = lockedPortOf(args, identity, port);
   if (targetPort === null && !allowNoPort) {
     return {
@@ -1588,12 +1792,12 @@ async function buildPlan({ args, fileSystem, identity, port, prepared = null, co
         targetPort,
         '--baud',
         String(args.baudRate),
-        'write_flash',
+        writeCommand,
         offset,
         firmwareMeta.path,
       ],
     },
-    commandPreview: commandPreview(chip, targetPort, args.baudRate, args.verify, offset, firmwareMeta.path),
+    commandPreview: commandPreview(chip, targetPort, args.baudRate, args.verify, offset, firmwareMeta.path, writeCommand),
   };
   return {
     ok: true,
@@ -1805,6 +2009,11 @@ function probeSummary(probe) {
     ...(probe.partial === true ? { partial: true } : {}),
     ...(probe.timedOut === true ? { timedOut: true } : {}),
     ...(typeof probe.capacityUnverifiedReason === 'string' ? { capacityUnverifiedReason: probe.capacityUnverifiedReason } : {}),
+    ...(Array.isArray(probe.probeCommands) ? { probeCommands: [...probe.probeCommands] } : {}),
+    ...(Number.isInteger(probe.probeProcesses) ? { probeProcesses: probe.probeProcesses } : {}),
+    ...(Number.isFinite(probe.probeDurationMs) ? { probeDurationMs: probe.probeDurationMs } : {}),
+    ...(typeof probe.commandStyle === 'string' ? { commandStyle: probe.commandStyle } : {}),
+    ...(typeof probe.esptoolVersion === 'string' ? { esptoolVersion: probe.esptoolVersion } : {}),
   };
 }
 
@@ -1936,12 +2145,49 @@ async function runProbe({
   submitOptions = undefined,
   probeCapacity = false,
   expectedChip = null,
+  now = Date.now,
 }) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) return failure('flash/esptool-missing', 'esptool is not available');
+  const commands = esptoolCommandsOf(esptool);
+  const clock = typeof now === 'function' ? now : Date.now;
+  const probeStartedAt = clock();
+  const probeMeta = { commands: [], processes: 0 };
+  const probeResult = await runProbeWithTool({
+    args, processRunner, esptool, commands, signal, output, beforeRun, beforeHardware,
+    hardwareCheck, submitOptions, probeCapacity, expectedChip, port, probeMeta,
+    onOutput: (result) => observeEsptoolResult(resolveEsptool, esptool, result),
+  });
+  const elapsed = clock() - probeStartedAt;
+  return {
+    ...probeResult,
+    probeCommands: [...probeMeta.commands],
+    probeProcesses: probeMeta.processes,
+    probeDurationMs: Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0,
+    commandStyle: esptool.commandStyle ?? 'legacy',
+    ...(typeof esptool.version === 'string' && esptool.version !== '' ? { esptoolVersion: esptool.version } : {}),
+  };
+}
 
+async function runProbeWithTool({
+  args,
+  processRunner,
+  esptool,
+  commands,
+  signal,
+  output,
+  beforeRun,
+  beforeHardware,
+  hardwareCheck,
+  submitOptions,
+  probeCapacity,
+  expectedChip,
+  port,
+  probeMeta,
+  onOutput = null,
+}) {
   const runOne = async (subcommand) => {
     const fields = createProbeFieldScanner();
     // DOT-001：每个物理子命令都必须重新通过当前绑定/身份核验，再同步 finalSubmit 后启动。
@@ -1965,6 +2211,9 @@ async function runProbe({
     if (submitted.blocked !== undefined) return { blocked: submitted.blocked };
     if (submitted.thrown !== undefined) return { thrown: submitted.thrown };
     const result = submitted.result;
+    probeMeta.commands.push(subcommand);
+    if (result?.notStarted !== true) probeMeta.processes += 1;
+    if (typeof onOutput === 'function') onOutput(result);
     if (output !== null && result.stdoutStreamed === false && result.stdout !== '') output(result.stdout);
     if (output !== null && result.stderrStreamed === false && result.stderr !== '') output(result.stderr);
     // runner 没走回调、只回静态 stdout/stderr 时，把（有界的）返回串补进扫描器；与回填同口径。
@@ -1973,7 +2222,13 @@ async function runProbe({
     return { result, parsed: fields.finish() };
   };
 
-  const first = await runOne('chip_id');
+  // esptool v5 的 flash-id 在连接横幅里先输出 Chip type/MAC，再输出命令自身的
+  // Detected flash size，因此一次物理连接即可同时保留芯片识别与容量证据，省掉
+  // 旧 v4 需要 chip_id -> flash_id 的第二次连接/复位。仅当版本/能力已证实为 v5
+  // 时走这条路径；未验证的一律保持旧双命令与跨进程身份核对。
+  const singleFlashIdProbe = probeCapacity === true && commands.singleConnectionFlashProbe === true;
+  const firstSubcommand = singleFlashIdProbe ? commands.flashId : commands.chipId;
+  const first = await runOne(firstSubcommand);
   if (first.blocked !== undefined) return first.blocked;
   if (first.thrown !== undefined) {
     if (first.thrown?.authorizationDenied === true) throw first.thrown;
@@ -1981,7 +2236,7 @@ async function runProbe({
   }
   let result = first.result;
   let parsed = { ...first.parsed };
-  let capacitySource = parsed.flashSize === null ? null : 'chip_id';
+  let capacitySource = parsed.flashSize === null ? null : firstSubcommand;
   const firstIdentity = { chip: first.parsed.chip ?? null, mac: first.parsed.mac ?? null, baseMac: first.parsed.baseMac ?? null };
   let secondIdentity = null;
   let usedFlashId = false;
@@ -1995,9 +2250,9 @@ async function runProbe({
   // 作为可写容量证据，仍无容量时按 capacity-unknown 拒绝写入，绝不猜最大值。
   const chipAlreadyMismatched = typeof expectedChip === 'string' && expectedChip.trim() !== ''
     && parsed.chip !== null && !chipsMatch(parsed.chip, expectedChip);
-  if (probeCapacity && parsed.flashSize === null && result.exitCode === 0
+  if (!singleFlashIdProbe && probeCapacity && parsed.flashSize === null && result.exitCode === 0
     && !result.timedOut && !result.aborted && !chipAlreadyMismatched) {
-    const second = await runOne('flash_id');
+    const second = await runOne(commands.flashId);
     if (second.blocked !== undefined) return second.blocked;
     if (second.thrown?.authorizationDenied === true) throw second.thrown;
     if (second.thrown === undefined) {
@@ -2041,7 +2296,7 @@ async function runProbe({
         result = mergeProbeResults(result, second.result);
         if (second.parsed.flashSize !== null) {
           parsed = { ...parsed, flashSize: second.parsed.flashSize };
-          capacitySource = 'flash_id';
+          capacitySource = commands.flashId;
         }
         capacityUnverifiedReason = 'flash-capacity-probe-incomplete';
       } else if (second.result.exitCode === 0) {
@@ -2051,7 +2306,7 @@ async function runProbe({
           baseMac: parsed.baseMac ?? second.parsed.baseMac,
           flashSize: parsed.flashSize ?? second.parsed.flashSize,
         };
-        if (second.parsed.flashSize !== null) capacitySource = 'flash_id';
+        if (second.parsed.flashSize !== null) capacitySource = commands.flashId;
         result = mergeProbeResults(result, second.result);
         identityVerified = identityCheck.verified;
         identityEvidenceMissing = identityCheck.missing ?? [];
@@ -2065,7 +2320,12 @@ async function runProbe({
   const flashSizeBytes = parseFlashCapacityBytes(parsed.flashSize);
   const timedOut = result.timedOut === true;
   if (!timedOut && result.exitCode === 0) {
-    if (!usedFlashId) {
+    if (singleFlashIdProbe) {
+      // 单条 v5 flash-id：同一物理连接内的芯片/容量证据，无跨进程换板间隙；
+      // 仍要求芯片字段可解析，缺失即不授权写入。
+      identityVerified = parsed.chip !== null;
+      if (!identityVerified) capacityUnverifiedReason = 'flash-capacity-identity-unverified';
+    } else if (!usedFlashId) {
       // 单条 chip_id 同时报告 chip 与容量：同一进程内证据，仍要求芯片字段可解析。
       identityVerified = parsed.chip !== null;
       if (flashSizeBytes !== null && !identityVerified) {
@@ -2080,7 +2340,9 @@ async function runProbe({
   const usableForWrite = capacityVerified;
   const probeEvidence = usedFlashId
     ? { first: firstIdentity, second: secondIdentity, missing: identityEvidenceMissing }
-    : null;
+    : (singleFlashIdProbe
+      ? { singleProcess: true, command: commands.flashId, identity: firstIdentity }
+      : null);
   if (timedOut) {
     if (parsed.chip !== null) {
       return {
@@ -2167,7 +2429,7 @@ function workflowEvent(service, text, kind, scope, sessionId = null) {
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, beforeHardware = null }) {
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, beforeHardware = null, now = Date.now }) {
   const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
   const target = resolveTarget({ args, service, scope });
@@ -2247,6 +2509,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         probeCapacity: true,
         expectedChip: args.expectedChip,
         beforeRun: probeSubmitGuard('preflight', false),
+        now,
       });
       if (!await identityStillMatches(session, identity, flash)) {
         const denied = failure(DEVICE_WAIT_CODES.ambiguous, '探测期间设备身份或端口发生变化，已中止', {
@@ -2467,6 +2730,7 @@ async function performFlashAction({
     workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope, identity.id);
     return notExecutedFailure('flash/esptool-missing', 'esptool is not available');
   }
+  const esptoolCommands = esptoolCommandsOf(esptool);
   if (action === 'flash' && args.verify === false && esptool.supportsVerify === false) {
     workflowEvent(service, `${action} failed: esptool does not support --verify; verify:false cannot be honored`, 'failure', scope, identity.id);
     return notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored');
@@ -2517,6 +2781,7 @@ async function performFlashAction({
       port: confirmedPort,
       prepared,
       converted,
+      esptool,
     });
     if (!built.ok) return ensureNotExecutedShape(built.result);
     plan = built.value.plan;
@@ -2590,6 +2855,7 @@ async function performFlashAction({
         cancelResult: () => notExecutedCancelled(exec?.operationId),
       });
       let probeExecuted = false;
+      let matchedProbe = null;
       // 写入（flash）必须探测芯片与实际物理容量；擦除保持原有 expectedChip 条件探测。
       const shouldProbe = action === 'flash' || args.expectedChip !== null;
       if (canWrite && shouldProbe) {
@@ -2626,8 +2892,9 @@ async function performFlashAction({
           output: flash.output,
           probeCapacity: action === 'flash',
           expectedChip: expectedChipForCheck,
-          // 每个物理子命令（chip_id 与后续 flash_id）都会各自调用一次并经过同步 finalSubmit。
+          // 每个物理子命令（chip-id/chip_id 与后续 flash-id/flash_id）都会各自调用一次并经过同步 finalSubmit。
           beforeRun: windowSubmitGuard('preflight', false),
+          now,
         }));
         if (!probe.ok) {
           operationResult = probe;
@@ -2660,13 +2927,15 @@ async function performFlashAction({
             flash.event(`${action} blocked: ${capacityFailure.error.message}`, 'failure');
             canWrite = false;
           } else {
-            // esptool 已实际执行过 chip_id / flash_id 探测：此后锁内失配属于执行后失配。
+            // esptool 已实际执行过 chip-id/chip_id / flash-id/flash_id 探测：此后锁内失配属于执行后失配。
             probeExecuted = true;
+            matchedProbe = probe;
             flash.event(`Chip probe matched ${probe.chip ?? 'unknown'}, flash capacity ${probe.flashSize ?? 'unknown'}.`, 'probe');
           }
         } else {
-          // esptool 已实际执行过 chip_id 探测：此后锁内失配属于执行后失配。
+          // esptool 已实际执行过 chip-id/chip_id 探测：此后锁内失配属于执行后失配。
           probeExecuted = true;
+          matchedProbe = probe;
           flash.event(`Chip probe matched ${probe.chip}.`, 'probe');
         }
       }
@@ -2705,9 +2974,9 @@ async function performFlashAction({
 
       if (canWrite) {
         const commandArgs = action === 'flash'
-          ? [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), 'write_flash',
+          ? [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), esptoolCommands.writeFlash,
               execPlan.offset, execPlan.writeFile]
-          : [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), 'erase_flash'];
+          : [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), esptoolCommands.eraseFlash];
         const grammar = checkEsptoolArgvOrder(commandArgs);
         if (!grammar.ok) {
           operationResult = notExecutedFailure('flash/invalid-plan', `invalid esptool argv: ${grammar.message}`);
@@ -2766,6 +3035,7 @@ async function performFlashAction({
             throw submitted.thrown;
           } else {
             result = submitted.result;
+            observeEsptoolResult(resolveEsptool, esptool, result);
           }
         } catch (error) {
           if (error?.authorizationDenied === true) throw error;
@@ -2843,6 +3113,9 @@ async function performFlashAction({
                 ...(plan.provenance ? { provenance: plan.provenance } : {}),
               },
             };
+          }
+          if (matchedProbe !== null) {
+            operationResult = { ...operationResult, probe: probeSummary(matchedProbe) };
           }
 
           if (resultIsDeviceLost(operationResult) || isDeviceLostOutput(`${result.stdout}\n${result.stderr}`)) {
@@ -3288,7 +3561,7 @@ async function prepareFirmwareForAction({
   if (firmware.format !== 'elf') {
     return { ok: true, value: { firmware, converted: null } };
   }
-  const esptool = await resolveEsptoolSafe(resolveEsptool);
+  const esptool = await resolveEsptoolSafe(resolveEsptool, { capabilityProbe: false });
   const converted = await convertPreparedElf({
     firmware,
     fileSystem,
@@ -3511,7 +3784,8 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
   return { ...attached, reset, bootLog, retry: { auto: false } };
 }
 
-function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope, records, timeline = null }) {
+function buildTool({ service, processRunner, fileSystem, resolveEsptool: rawResolveEsptool, now, resolveCallerScope, records, timeline = null }) {
+  const resolveEsptool = createEsptoolCapabilityResolver({ resolveEsptool: rawResolveEsptool, processRunner });
   // 单飞位：一个工具实例就是一台主机上的烧录面，同时只许一次烧录在飞。
   // 它在 `finally` 里放行——烧录失败、抛异常、被取消都算"这次结束了"，
   // 否则一次崩溃会把剩下的烧录全部永久拒成 busy。
@@ -3616,6 +3890,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     if (values.dryRun) {
       const targetPort = baseline?.port ?? values.portPath ?? null;
       const identity = baseline?.identity ?? null;
+      const esptool = await resolveEsptoolSafe(resolveEsptool, { capabilityProbe: false });
       const built = await buildPlan({
         args: { ...values, portPath: targetPort },
         fileSystem: undefined,
@@ -3624,6 +3899,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         prepared: firmware,
         converted,
         allowNoPort: true,
+        esptool,
       });
       if (!built.ok) return maybeSanitize(ensureNotExecutedShape(built.result));
       return maybeSanitize({
@@ -3674,11 +3950,9 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     session = live.session;
     identity = live.identity;
     port = live.port;
-    if (values.verify === false) {
-      const esptool = await resolveEsptoolSafe(resolveEsptool);
-      if (esptool !== null && esptool.supportsVerify === false) {
-        return maybeSanitize(notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored'));
-      }
+    const esptool = await resolveEsptoolSafe(resolveEsptool, { capabilityProbe: false });
+    if (values.verify === false && esptool !== null && esptool.supportsVerify === false) {
+      return maybeSanitize(notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored'));
     }
     const built = await buildPlan({
       args: { ...values, portPath: port },
@@ -3687,6 +3961,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       port,
       prepared: firmware,
       converted,
+      esptool,
     });
     if (!built.ok) return maybeSanitize(ensureNotExecutedShape(built.result));
     const after = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
@@ -3746,6 +4021,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         cancelRequested: exec?.cancelRequested,
         operationId: exec?.operationId,
         beforeHardware,
+        now,
       });
     }
 
@@ -4497,7 +4773,13 @@ function createDefaults(deps = {}) {
   return {
     processRunner: deps.processRunner ?? defaultProcessRunner,
     fileSystem: deps.fileSystem ?? { stat, readFile, readdir, mkdir, unlink },
-    resolveEsptool: deps.resolveEsptool ?? (async () => ({ command: 'python', args: ['-m', 'esptool'] })),
+    // 默认解析器保持已验证的旧下划线命令；调用方显式提供 version/commandStyle
+    // 或 autoDetect:true 时才先做离线版本/能力探测再选 v5 连字符命令。
+    resolveEsptool: deps.resolveEsptool ?? (async () => ({
+      command: 'python',
+      args: ['-m', 'esptool'],
+      detectFromOutput: true,
+    })),
     now: deps.now ?? Date.now,
   };
 }

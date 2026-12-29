@@ -1,0 +1,547 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
+import {
+  adaptEsptoolSubcommandOptions,
+  checkEsptoolArgvOrder,
+} from '../host/firmware-image.js';
+
+const FIRMWARE = Buffer.from('firmware-image');
+const FLASH_SCOPE = Object.freeze({ level: 'project', projectKey: 'test-project' });
+const FIRMWARE_SHA = createHash('sha256').update(FIRMWARE).digest('hex');
+
+const V5_FLASH_ID_OUTPUT = `esptool v5.7.0
+Serial port COM7
+Connecting...
+Connected to ESP32-S3 on COM7:
+Chip type:          ESP32-S3 (QFN56) (revision v0.2)
+Features:           WiFi, BLE
+Crystal frequency:  40MHz
+USB mode:           USB-Serial/JTAG
+MAC:                cc:68:c7:8d:b4:0c
+Manufacturer: ef
+Device: 4016
+Detected flash size: 8MB
+Hard resetting via RTS pin...
+`;
+
+const V5_CHIP_ID_OUTPUT = `esptool v5.7.0
+Connected to ESP32-S3 on COM7:
+Chip type:          ESP32-S3 (QFN56) (revision v0.2)
+MAC:                cc:68:c7:8d:b4:0c
+Hard resetting via RTS pin...
+`;
+
+const V4_CHIP_ID_OUTPUT = `esptool.py v4.14.0
+Connecting...
+Chip is ESP32-S3 (QFN56) (revision v0.2)
+MAC: cc:68:c7:8d:b4:0c
+Hard resetting via RTS pin...
+`;
+
+const V4_FLASH_ID_OUTPUT = `esptool.py v4.14.0
+Chip is ESP32-S3 (QFN56) (revision v0.2)
+MAC: cc:68:c7:8d:b4:0c
+Detected flash size: 8MB
+Hard resetting via RTS pin...
+`;
+
+const V5_HELP_OUTPUT = `esptool v5.7.0
+Basic commands:
+  write-flash
+  erase-flash
+  flash-id
+  chip-id
+`;
+
+function createTool({ version, autoDetect = false, detectFromOutput = false, runner, now = () => 1000, fileSystem } = {}) {
+  const calls = [];
+  const queue = [];
+  const defaultRunner = async (command, args) => {
+    if (args.includes('version')) return { exitCode: 0, stdout: 'esptool v5.7.0\n5.7.0\n', stderr: '' };
+    if (args.includes('--help')) return { exitCode: 0, stdout: V5_HELP_OUTPUT, stderr: '' };
+    const sub = ['flash-id', 'chip-id', 'write-flash', 'erase-flash', 'flash_id', 'chip_id', 'write_flash', 'erase_flash']
+      .find((name) => args.includes(name)) ?? null;
+    if (sub === 'flash-id') return { exitCode: 0, stdout: V5_FLASH_ID_OUTPUT, stderr: '' };
+    if (sub === 'chip-id') return { exitCode: 0, stdout: V5_CHIP_ID_OUTPUT, stderr: '' };
+    if (sub === 'chip_id') return { exitCode: 0, stdout: V4_CHIP_ID_OUTPUT, stderr: '' };
+    if (sub === 'flash_id') return { exitCode: 0, stdout: V4_FLASH_ID_OUTPUT, stderr: '' };
+    if (sub === 'write-flash' || sub === 'write_flash') {
+      return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    }
+    if (sub === 'erase-flash' || sub === 'erase_flash') return { exitCode: 0, stdout: 'Erasing flash\n', stderr: '' };
+    if (queue.length > 0) {
+      const next = queue.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  const processRunner = async (command, args, options) => {
+    calls.push({ command, args: [...args] });
+    if (runner !== undefined) {
+      const handled = await runner({ command, args: [...args], options, calls, queue });
+      if (handled !== undefined) return handled;
+    }
+    return await defaultRunner(command, args, options);
+  };
+  const session = {
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, stableId: 'USB\\TEST\\STABLE1', state: 'connected', generation: 1 }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: 'USB\\TEST\\STABLE1', generation: 1, state: 'connected' }),
+  };
+  let suspended = false;
+  const service = {
+    findSerialSession: ({ sessionId, scope } = {}) => {
+      if (sessionId !== 'session-1') return null;
+      if (scope && scope.level !== 'project') return null;
+      return session;
+    },
+    operationBindingOf: (id, { scope } = {}) => {
+      if (id !== 'session-1') return null;
+      if (scope && scope.level !== 'project') return null;
+      return { targetDeviceId: 'board-test', channelId: 'session-1:serial', generation: 1 };
+    },
+    isSuspended: () => suspended,
+    appendWorkflowEvent() {},
+    async withFlashSuspended(_label, work, { sessionId, identity } = {}) {
+      if (sessionId !== 'session-1' || identity?.id !== 'session-1') {
+        throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' });
+      }
+      suspended = true;
+      try {
+        return await work({
+          identity: async () => ({ ...session.getIdentity() }),
+          generation: 1,
+          output() {},
+          event() {},
+          markDeviceLost() {},
+        });
+      } finally {
+        suspended = false;
+      }
+    },
+  };
+  const esptool = version !== undefined
+    ? { command: 'python', args: ['-m', 'esptool'], version, ...(detectFromOutput ? { detectFromOutput: true } : {}) }
+    : {
+      command: 'python',
+      args: ['-m', 'esptool'],
+      ...(autoDetect ? { autoDetect: true } : {}),
+      ...(detectFromOutput ? { detectFromOutput: true } : {}),
+    };
+  const tool = createSerialFlashTool({
+    service,
+    processRunner,
+    fileSystem: fileSystem ?? {
+      async stat(path) {
+        if (path !== 'C:\\firmware.bin') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return { isFile: () => true, size: FIRMWARE.length };
+      },
+      async readFile(path) {
+        if (path !== 'C:\\firmware.bin') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return FIRMWARE;
+      },
+    },
+    resolveEsptool: async () => esptool,
+    now,
+  });
+  return { tool, calls };
+}
+
+function subcommandsOf(calls) {
+  return calls.map((entry) => entry.args.find((token) => [
+    'version', '--help', 'flash-id', 'chip-id', 'write-flash', 'erase-flash',
+    'flash_id', 'chip_id', 'write_flash', 'erase_flash', 'elf2image',
+  ].includes(token)) ?? 'other');
+}
+
+test('v5 probe：已识别版本时用单次 flash-id 取芯片/MAC/容量，不省复位也不丢芯片证据', async () => {
+  const { tool, calls } = createTool({ version: '5.7.0' });
+
+  const result = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.action, 'probe');
+  assert.equal(result.chip, 'ESP32-S3');
+  assert.equal(result.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(result.flashSize, '8MB');
+  assert.equal(result.flashSizeBytes, 8 * 1024 * 1024);
+  assert.equal(result.capacitySource, 'flash-id');
+  assert.equal(result.capacityVerified, true);
+  assert.equal(result.identityVerified, true);
+  assert.equal(result.usableForWrite, true);
+  assert.equal(result.probeCommands.length, 1);
+  assert.deepEqual(result.probeCommands, ['flash-id']);
+  assert.equal(result.probeProcesses, 1);
+  assert.equal(result.commandStyle, 'v5');
+  assert.equal(result.esptoolVersion, '5.7.0');
+  assert.deepEqual(result.probeEvidence, {
+    singleProcess: true,
+    command: 'flash-id',
+    identity: { chip: 'ESP32-S3', mac: 'cc:68:c7:8d:b4:0c', baseMac: null },
+  });
+  assert.deepEqual(calls.map((entry) => entry.args), [
+    ['-m', 'esptool', '--port', 'COM7', 'flash-id'],
+  ]);
+  const allArgs = calls.flatMap((entry) => entry.args);
+  assert.equal(allArgs.includes('--after'), false, '不得用 --after 跳过复位换取速度');
+  assert.equal(allArgs.includes('--before'), false, '不得用 --before 跳过复位换取速度');
+  assert.equal(allArgs.includes('--no-verify'), false, '不得关闭校验');
+  assert.equal(allArgs.some((token) => /no-reset/i.test(token)), false, '不得以省复位换取诊断信息丢失');
+});
+
+test('v5 能力探测：autoDetect 先离线跑 version，再选新命令并缓存；未验证默认保持旧命令', async () => {
+  const detected = createTool({ autoDetect: true });
+  const first = await detected.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.deepEqual(subcommandsOf(detected.calls), ['version', 'flash-id']);
+  assert.equal(first.commandStyle, 'v5');
+  assert.equal(first.verified, undefined);
+
+  const second = await detected.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.deepEqual(subcommandsOf(detected.calls), ['version', 'flash-id', 'flash-id'],
+    '同一工具实例内版本能力探测结果应缓存，不重复拉起 version');
+  assert.equal(detected.calls.filter((entry) => entry.args.includes('version')).length, 1);
+
+  // 版本命令失败后按 --help 能力探测确认新命令存在，才切到 v5。
+  const helpDetected = createTool({
+    autoDetect: true,
+    runner: async ({ args, calls }) => {
+      if (args.includes('version')) return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+      if (args.includes('--help')) return { exitCode: 0, stdout: V5_HELP_OUTPUT, stderr: '' };
+      const sub = ['flash-id', 'chip-id'].find((name) => args.includes(name));
+      if (sub === 'flash-id') return { exitCode: 0, stdout: V5_FLASH_ID_OUTPUT, stderr: '' };
+      return undefined;
+    },
+  });
+  const helpResult = await helpDetected.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(helpResult.ok, true, JSON.stringify(helpResult));
+  assert.equal(helpResult.commandStyle, 'v5');
+  assert.deepEqual(subcommandsOf(helpDetected.calls), ['version', '--help', 'flash-id']);
+
+  // 未提供版本且未启用自动探测：新命令不得作为默认，仍走旧下划线命令。
+  const unknown = createTool();
+  const legacy = await unknown.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(legacy.ok, true, JSON.stringify(legacy));
+  assert.equal(legacy.commandStyle, 'legacy');
+  assert.deepEqual(subcommandsOf(unknown.calls), ['chip_id', 'flash_id']);
+  assert.equal(unknown.calls.some((entry) => entry.args.includes('flash-id')), false);
+
+  // 自动探测版本命令与 help 都无法证实 v5：仍回退旧命令。
+  const fallback = createTool({
+    autoDetect: true,
+    runner: async ({ args }) => {
+      if (args.includes('version')) return { exitCode: 1, stdout: 'not version', stderr: '' };
+      if (args.includes('--help')) return { exitCode: 0, stdout: 'usage: legacy-esptool', stderr: '' };
+      return undefined;
+    },
+  });
+  const fallbackResult = await fallback.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(fallbackResult.ok, true, JSON.stringify(fallbackResult));
+  assert.equal(fallbackResult.commandStyle, 'legacy');
+  assert.deepEqual(subcommandsOf(fallback.calls), ['version', '--help', 'chip_id', 'flash_id']);
+});
+
+test('v5 输出观察：默认不额外探测，从真实输出观察到 v5 后缓存并升级后续连接', async () => {
+  const { tool, calls } = createTool({
+    detectFromOutput: true,
+    runner: async ({ args }) => {
+      if (args.includes('chip_id')) return { exitCode: 0, stdout: V5_CHIP_ID_OUTPUT, stderr: '' };
+      if (args.includes('flash_id')) return { exitCode: 0, stdout: V4_FLASH_ID_OUTPUT, stderr: '' };
+      return undefined;
+    },
+  });
+
+  const first = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id']);
+  assert.equal(calls.some((entry) => entry.args.includes('version')), false);
+
+  const second = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id', 'flash-id']);
+  assert.equal(second.commandStyle, 'v5');
+  assert.equal(second.esptoolVersion, '5.7.0');
+  assert.equal(second.probeProcesses, 1);
+  assert.deepEqual(second.probeCommands, ['flash-id']);
+  assert.equal(second.capacitySource, 'flash-id');
+});
+
+test('v5 flash：单次 flash-id 探测后 write-flash，保留写前容量/写后校验与失败结局证据', async () => {
+  const { tool, calls } = createTool({ version: '5.7.0' });
+
+  const result = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.action, 'flash');
+  assert.equal(result.executed, true);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.verification, 'passed');
+  assert.equal(result.outcome, 'succeeded');
+  assert.deepEqual(subcommandsOf(calls), ['flash-id', 'write-flash']);
+  const writeCall = calls.find((entry) => entry.args.includes('write-flash'));
+  const writeIndex = writeCall.args.indexOf('write-flash');
+  assert.equal(writeCall.args[writeIndex + 1], '0x10000');
+  assert.equal(writeCall.args[writeIndex + 2].endsWith('.bin'), true);
+  assert.equal(writeCall.args.includes('--no-verify'), false);
+  assert.equal(writeCall.args.includes('--trust-flash-content'), false);
+  assert.equal(result.plan.command.args.includes('write-flash'), true);
+  assert.equal(result.plan.commandPreview.includes('write-flash'), true);
+  assert.equal(result.probe.chip, 'ESP32-S3');
+  assert.equal(result.probe.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(result.probe.flashSize, '8MB');
+  assert.equal(result.probe.capacityVerified, true);
+  assert.equal(result.probe.identityVerified, true);
+  assert.deepEqual(result.probe.probeCommands, ['flash-id']);
+  assert.equal(result.probe.probeProcesses, 1);
+
+  // 写失败：退出码、输出、校验结局、探测证据都保留，且不自动重试。
+  const failing = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('write-flash')) {
+        return { exitCode: 1, stdout: 'partial write\n', stderr: 'Hash mismatch\n', timedOut: false, aborted: false };
+      }
+      return undefined;
+    },
+  });
+  const failed = await failing.tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'flash/write-failed');
+  assert.equal(failed.executed, true);
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.verification, 'failed');
+  assert.equal(failed.outcome, 'failed');
+  assert.equal(failed.stdout, 'partial write\n');
+  assert.equal(failed.stderr, 'Hash mismatch\n');
+  assert.equal(failed.probe.chip, 'ESP32-S3');
+  assert.equal(failed.probe.probeProcesses, 1);
+  assert.deepEqual(failed.retry, { auto: false });
+  assert.equal(failing.calls.filter((entry) => entry.args.includes('write-flash')).length, 1);
+});
+
+test('v5 flash/flash-id 失败与身份缺失：保留失败结局证据并零写入', async () => {
+  // 探测进程失败：只跑一次 flash-id，零 write-flash，保留 stdout/stderr/执行轴与耗时证据。
+  const probeFailed = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('flash-id')) {
+        return { exitCode: 1, stdout: 'Connecting...\n', stderr: 'A fatal error occurred: packet corrupted\n', timedOut: false, aborted: false };
+      }
+      return undefined;
+    },
+  });
+  const failed = await probeFailed.tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'flash/probe-failed');
+  assert.equal(failed.executed, false);
+  assert.equal(failed.outcome, 'not-executed');
+  assert.equal(failed.stdout, 'Connecting...\n');
+  assert.equal(failed.stderr, 'A fatal error occurred: packet corrupted\n');
+  assert.deepEqual(failed.probeCommands, ['flash-id']);
+  assert.equal(failed.probeProcesses, 1);
+  assert.equal(typeof failed.probeDurationMs, 'number');
+  assert.deepEqual(subcommandsOf(probeFailed.calls), ['flash-id']);
+
+  // 单次 flash-id 没有芯片识别字段：容量不可授权写入，零 write-flash。
+  const noIdentity = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('flash-id')) {
+        return { exitCode: 0, stdout: 'Manufacturer: ef\nDetected flash size: 8MB\n', stderr: '' };
+      }
+      return undefined;
+    },
+  });
+  const unverified = await noIdentity.tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(unverified.ok, false);
+  assert.equal(unverified.error.code, 'flash/capacity-unverified');
+  assert.equal(unverified.error.details.probe.identityVerified, false);
+  assert.equal(unverified.executed, false);
+  assert.equal(noIdentity.calls.some((entry) => entry.args.includes('write-flash')), false);
+  assert.deepEqual(subcommandsOf(noIdentity.calls), ['flash-id']);
+});
+
+test('v5 erase/expectedChip：使用 chip-id 与 erase-flash，芯片不匹配时零擦除', async () => {
+  const matched = createTool({ version: '5.7.0' });
+  const erased = await matched.tool.execute({
+    action: 'erase', devSessionId: 'session-1', portPath: 'COM7', expectedChip: 'esp32s3',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(erased.ok, true, JSON.stringify(erased));
+  assert.equal(erased.action, 'erase');
+  assert.deepEqual(subcommandsOf(matched.calls), ['chip-id', 'erase-flash']);
+  assert.equal(erased.probe.chip, 'ESP32-S3');
+
+  const mismatched = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('chip-id')) {
+        return {
+          exitCode: 0,
+          stdout: 'Chip type:          ESP32-C3 (QFN32)\nMAC: aa:bb:cc:dd:ee:ff\n',
+          stderr: '',
+        };
+      }
+      return undefined;
+    },
+  });
+  const blocked = await mismatched.tool.execute({
+    action: 'erase', devSessionId: 'session-1', portPath: 'COM7', expectedChip: 'esp32s3',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/chip-mismatch');
+  assert.equal(blocked.executed, false);
+  assert.deepEqual(subcommandsOf(mismatched.calls), ['chip-id']);
+});
+
+test('v5 plan：command/commandPreview 使用 write-flash，不启动进程并保持旧默认回退', async () => {
+  const v5 = createTool({ version: '5.7.0' });
+  const planned = await v5.tool.execute({
+    action: 'plan',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(planned.ok, true, JSON.stringify(planned));
+  assert.equal(planned.sha256, FIRMWARE_SHA);
+  assert.equal(planned.command.args.includes('write-flash'), true);
+  assert.equal(planned.command.args.includes('write_flash'), false);
+  assert.match(planned.commandPreview, /^python -m esptool --chip esp32 --port COM7 --baud 115200 write-flash 0x10000 C:\\firmware\.bin$/);
+  assert.equal(v5.calls.length, 0, '显式版本信息下的 plan 不启动任何进程');
+
+  const legacy = createTool();
+  const legacyPlanned = await legacy.tool.execute({
+    action: 'plan',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(legacyPlanned.ok, true, JSON.stringify(legacyPlanned));
+  assert.match(legacyPlanned.commandPreview, /write_flash 0x10000/);
+
+  // autoDetect 但尚未验证：plan 保持零进程，未验证的新命令不作默认。
+  const auto = createTool({ autoDetect: true });
+  const autoPlanned = await auto.tool.execute({
+    action: 'plan',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(autoPlanned.ok, true, JSON.stringify(autoPlanned));
+  assert.equal(auto.calls.length, 0, 'plan 不得为能力探测额外拉起进程');
+  assert.match(autoPlanned.commandPreview, /write_flash 0x10000/);
+});
+
+test('重复连接优化量测：v5 单次 flash-id 探测比旧双命令探测少一次连接耗时，同时保留全部证据', async () => {
+  const runProbe = async (version) => {
+    let clock = 1000;
+    const toolBundle = createTool({
+      version,
+      now: () => clock,
+      runner: async ({ args }) => {
+        const sub = ['flash-id', 'chip-id', 'chip_id', 'flash_id', 'version', '--help']
+          .find((name) => args.includes(name));
+        if (sub === undefined) return undefined;
+        clock += 350;
+        if (sub === 'flash-id') return { exitCode: 0, stdout: V5_FLASH_ID_OUTPUT, stderr: '' };
+        if (sub === 'chip-id') return { exitCode: 0, stdout: V5_CHIP_ID_OUTPUT, stderr: '' };
+        if (sub === 'chip_id') return { exitCode: 0, stdout: V4_CHIP_ID_OUTPUT, stderr: '' };
+        if (sub === 'flash_id') return { exitCode: 0, stdout: V4_FLASH_ID_OUTPUT, stderr: '' };
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    const result = await toolBundle.tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    return { result, calls: toolBundle.calls };
+  };
+
+  const v5 = await runProbe('5.7.0');
+  const legacy = await runProbe('4.14.0');
+  assert.equal(v5.result.ok, true, JSON.stringify(v5.result));
+  assert.equal(legacy.result.ok, true, JSON.stringify(legacy.result));
+  assert.equal(v5.result.probeProcesses, 1);
+  assert.equal(legacy.result.probeProcesses, 2);
+  assert.equal(v5.result.probeDurationMs, 350);
+  assert.equal(legacy.result.probeDurationMs, 700);
+  assert.equal(legacy.result.probeDurationMs - v5.result.probeDurationMs, 350,
+    '省掉一次 chip_id/chip-id 连接即省一次连接/复位耗时');
+  assert.equal(v5.result.chip, legacy.result.chip);
+  assert.equal(v5.result.mac, legacy.result.mac);
+  assert.equal(v5.result.flashSize, legacy.result.flashSize);
+  assert.equal(v5.result.capacityVerified, true);
+  assert.equal(v5.result.identityVerified, true);
+  assert.deepEqual(v5.result.probeCommands, ['flash-id']);
+  assert.deepEqual(legacy.result.probeCommands, ['chip_id', 'flash_id']);
+  const probeArgs = [...v5.calls, ...legacy.calls].flatMap((entry) => entry.args);
+  assert.equal(probeArgs.some((token) => /no-reset/i.test(token)), false);
+});
+
+test('esptool v5 argv：识别连字符子命令，并按已证实 v5 改写 elf2image 废弃选项', () => {
+  assert.equal(checkEsptoolArgvOrder([
+    '-m', 'esptool', '--chip', 'esp32s3', '--port', 'COM7', '--baud', '460800', 'write-flash', '0x10000', 'app.bin',
+  ]).ok, true);
+  assert.equal(checkEsptoolArgvOrder([
+    '-m', 'esptool', '--chip', 'esp32s3', '--port', 'COM7', 'erase-flash',
+  ]).subcommand, 'erase-flash');
+  assert.equal(checkEsptoolArgvOrder(['--chip', 'esp32s3', 'chip-id']).subcommand, 'chip-id');
+  assert.equal(checkEsptoolArgvOrder(['--chip', 'esp32s3', 'flash-id']).subcommand, 'flash-id');
+  assert.equal(checkEsptoolArgvOrder([
+    '--chip', 'esp32s3', 'elf2image', '--flash-mode', 'dio', '--flash-size', '4MB', '--flash-freq', '80m', '--output', 'a.bin',
+  ]).ok, true);
+  assert.equal(checkEsptoolArgvOrder(['--flash-mode', 'dio', 'elf2image']).ok, false);
+
+  const legacyOptions = ['--flash_mode', 'dio', '--flash_size', '4MB', '--flash_freq', '80m', '--elf-sha256-offset', '0xb0', '--pad-to-size', '1MB'];
+  assert.deepEqual(adaptEsptoolSubcommandOptions(legacyOptions, 'legacy'), legacyOptions);
+  assert.deepEqual(adaptEsptoolSubcommandOptions(legacyOptions, 'v5'), [
+    '--flash-mode', 'dio', '--flash-size', '4MB', '--flash-freq', '80m', '--elf-sha256-offset', '0xb0', '--pad-to-size', '1MB',
+  ]);
+  assert.deepEqual(adaptEsptoolSubcommandOptions(['--use_segments', '--fill-flash-size', '8MB'], 'v5'), [
+    '--use-segments', '--pad-to-size', '8MB',
+  ]);
+});
