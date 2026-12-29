@@ -184,9 +184,24 @@ async function readDiscoveryFile(discoveryFile) {
   }
 }
 
-/** 判断 hello 回应的协议/模型版本是否与当前启动器一致；不符时返回结构化拒绝对象。 */
+/** 判断 hello 回应的协议/模型版本是否与当前启动器一致；缺失或不符时返回结构化拒绝对象。 */
 function protocolMismatchOf(answer, pipe) {
-  if (answer?.protocol !== undefined && answer.protocol !== PROTOCOL_VERSION) {
+  const pid = Number.isInteger(answer?.pid) ? answer.pid : null;
+  if (answer?.protocol === undefined) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `hello 缺少 protocol（pipe=${pipe}）`,
+      details: {
+        reason: 'protocol-mismatch',
+        protocol: null,
+        expected: PROTOCOL_VERSION,
+        pid,
+        pipe,
+      },
+    };
+  }
+  if (answer.protocol !== PROTOCOL_VERSION) {
     return {
       outcome: 'rejected',
       code: 'host/protocol-mismatch',
@@ -195,12 +210,26 @@ function protocolMismatchOf(answer, pipe) {
         reason: 'protocol-mismatch',
         protocol: answer.protocol,
         expected: PROTOCOL_VERSION,
-        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pid,
         pipe,
       },
     };
   }
-  if (answer?.devSessionModelVersion !== undefined && answer.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
+  if (answer?.devSessionModelVersion === undefined) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `hello 缺少 devSessionModelVersion（pipe=${pipe}）`,
+      details: {
+        reason: 'dev-session-model-mismatch',
+        devSessionModelVersion: null,
+        expected: DEV_SESSION_MODEL_VERSION,
+        pid,
+        pipe,
+      },
+    };
+  }
+  if (answer.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
     return {
       outcome: 'rejected',
       code: 'host/protocol-mismatch',
@@ -209,7 +238,7 @@ function protocolMismatchOf(answer, pipe) {
         reason: 'dev-session-model-mismatch',
         devSessionModelVersion: answer.devSessionModelVersion,
         expected: DEV_SESSION_MODEL_VERSION,
-        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pid,
         pipe,
       },
     };
