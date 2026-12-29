@@ -884,14 +884,29 @@ function leaseReleaseFailureDetail(releaseError, released) {
 
 /**
  * 将收尾释放结果转换为可写入结果/状态文件的诊断字段：
- * 释放成功时显式标记 leaseReleasePending:false；失败时保留原业务结果并附带原因与 handoff 持久化状态。
+ * 仅当释放未确认且复核后租约仍归当前 owner 时报告 leaseReleasePending:true 并附带 handoff 持久化状态；
+ * released/confirmedAbsent 视为已完成，lostToOtherOwner 保留新 owner 并报告 lost。
  */
 function leaseReleaseDiagnostics(outcome) {
   if (outcome?.pending !== true) {
-    return { leaseReleasePending: false };
+    if (outcome?.outcome === 'lostToOtherOwner') {
+      return {
+        leaseReleasePending: false,
+        leaseReleaseOutcome: 'lostToOtherOwner',
+        leaseReleaseLost: true,
+        leaseReleaseReason: outcome.reason,
+        ...(outcome.detail ? { leaseReleaseDetail: outcome.detail } : {}),
+      };
+    }
+    return {
+      leaseReleasePending: false,
+      ...(outcome?.outcome ? { leaseReleaseOutcome: outcome.outcome } : {}),
+    };
   }
   return {
     leaseReleasePending: true,
+    leaseReleaseOutcome: 'pendingForCaller',
+    leaseReleaseStillOwnedByCaller: outcome.stillOwnedByCaller === true,
     leaseReleaseReason: outcome.reason,
     leaseReleaseDetail: outcome.detail,
     ...(outcome.handoffAttempted
@@ -947,7 +962,8 @@ function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recov
 /**
  * 事务已移除后的收尾释放：若释放因瞬时错误未确认成功且本 owner 仍持有租约，
  * 转为 recovering/handoff 供下次入口确认事务 ENOENT 后自清，避免无事务孤儿租约永久阻塞 Host。
- * 返回诊断对象供调用方保留已完成结果的同时向调用者与状态暴露 leaseReleasePending 及原因。
+ * 返回分类诊断（released/confirmedAbsent/pendingForCaller/lostToOtherOwner），
+ * 仅在复核后仍归当前 owner 时报告 pending 并尝试 handoff；文件消失确认完成，归其他 owner 报告 lost 且不触碰。
  */
 function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
   let released = null;
@@ -957,12 +973,51 @@ function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
   } catch (error) {
     releaseError = error;
   }
-  if (releaseError === null && (released?.released === true || released?.reason === 'not-found')) {
+  if (releaseError === null && released?.released === true) {
     return {
-      released: true,
+      outcome: 'released',
       pending: false,
+      stillOwnedByCaller: false,
       reason: null,
       detail: null,
+      handoffAttempted: false,
+      handoffPersisted: null,
+      handoffReason: null,
+    };
+  }
+  if (releaseError === null && released?.reason === 'not-found') {
+    return {
+      outcome: 'confirmedAbsent',
+      pending: false,
+      stillOwnedByCaller: false,
+      reason: null,
+      detail: null,
+      handoffAttempted: false,
+      handoffPersisted: null,
+      handoffReason: null,
+    };
+  }
+  const currentLease = readUpdateActivityLease(leasePaths);
+  if (!currentLease.active) {
+    return {
+      outcome: 'confirmedAbsent',
+      pending: false,
+      stillOwnedByCaller: false,
+      reason: null,
+      detail: null,
+      handoffAttempted: false,
+      handoffPersisted: null,
+      handoffReason: null,
+    };
+  }
+  const stillOwnedByCaller = currentLease.record !== null && currentLease.record.ownerId === ownerId;
+  if (!stillOwnedByCaller) {
+    return {
+      outcome: 'lostToOtherOwner',
+      pending: false,
+      stillOwnedByCaller: false,
+      reason: 'update-lease-lost',
+      detail: leaseReleaseFailureDetail(releaseError, released),
       handoffAttempted: false,
       handoffPersisted: null,
       handoffReason: null,
@@ -973,20 +1028,27 @@ function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
   let handoffAttempted = false;
   let handoffPersisted = null;
   let handoffReason = null;
-  if (isUpdateActivityLeaseOwnedBy(leasePaths, ownerId)) {
-    handoffAttempted = true;
-    try {
-      const handoff = handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
-      handoffPersisted = handoff?.persisted === true;
-      if (!handoffPersisted) {
-        handoffReason = handoff?.error?.code ?? handoff?.error?.message ?? handoff?.reason ?? 'handoff-not-persisted';
-      }
-    } catch (error) {
-      handoffPersisted = false;
-      handoffReason = error?.code ?? error?.message ?? 'handoff-failed';
+  handoffAttempted = true;
+  try {
+    const handoff = handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
+    handoffPersisted = handoff?.persisted === true;
+    if (!handoffPersisted) {
+      handoffReason = handoff?.error?.code ?? handoff?.error?.message ?? handoff?.reason ?? 'handoff-not-persisted';
     }
+  } catch (error) {
+    handoffPersisted = false;
+    handoffReason = error?.code ?? error?.message ?? 'handoff-failed';
   }
-  return { released: false, pending: true, reason, detail, handoffAttempted, handoffPersisted, handoffReason };
+  return {
+    outcome: 'pendingForCaller',
+    pending: true,
+    stillOwnedByCaller: true,
+    reason,
+    detail,
+    handoffAttempted,
+    handoffPersisted,
+    handoffReason,
+  };
 }
 
 /**
@@ -1505,6 +1567,7 @@ export async function applyStagedUpdate({
   let finalResult = null;
   const finish = (result) => {
     finalResult = result;
+    writeStatus(updateRoot, result);
     return result;
   };
   const unavailable = (reason, extra = {}) => finish({
@@ -1943,10 +2006,8 @@ export async function applyStagedUpdate({
       leaseHeld = false;
       if (finalResult !== null) {
         Object.assign(finalResult, leaseReleaseDiagnostics(leaseRelease));
+        writeStatus(updateRoot, finalResult);
       }
-    }
-    if (finalResult !== null) {
-      writeStatus(updateRoot, finalResult);
     }
     if (extractDir !== null) {
       try {

@@ -1062,6 +1062,7 @@ function loadHandleFs() {
       const createExclusiveChildFile = (pinnedDir, fileName, content) => {
         const childFd = cOpenAtMode(pinnedDir.dirFd, fileName, O_CREATE_EXCL_NOFOLLOW, 0o600);
         if (childFd < 0) return { ok: false, reason: 'create-failed', errorCode: koffi.errno() };
+        let completed = false;
         try {
           const st = fstatSync(childFd, { bigint: true });
           if (!st.isFile() || st.nlink !== 1n) return { ok: false, reason: 'invalid-created-file' };
@@ -1069,13 +1070,23 @@ function loadHandleFs() {
           let offset = 0;
           while (offset < payload.length) {
             const n = writeSync(childFd, payload, offset, payload.length - offset);
-            if (n <= 0) return { ok: false, reason: 'write-failed' };
+            if (!Number.isInteger(n) || n <= 0 || n > payload.length - offset) {
+              return { ok: false, reason: 'write-failed' };
+            }
             offset += n;
           }
+          const after = fstatSync(childFd, { bigint: true });
+          if (!after.isFile() || after.size !== BigInt(payload.length)) {
+            return { ok: false, reason: 'write-verification-failed' };
+          }
+          completed = true;
           return { ok: true, reason: null };
         } catch {
           return { ok: false, reason: 'write-failed' };
         } finally {
+          if (!completed) {
+            try { cUnlinkAt(pinnedDir.dirFd, fileName, 0); } catch { /* ignore */ }
+          }
           try { closeSync(childFd); } catch { /* ignore */ }
         }
       };
@@ -2048,6 +2059,31 @@ function assertLockHeld(lock) {
   }
 }
 
+function writeAllSync(fd, payload) {
+  const buffer = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+  let offset = 0;
+  while (offset < buffer.length) {
+    const remaining = buffer.length - offset;
+    const written = writeSync(fd, buffer, offset, remaining);
+    if (!Number.isInteger(written) || written <= 0 || written > remaining) {
+      const err = new Error('short write while persisting update activity file');
+      err.code = 'update-lease-write-failed';
+      throw err;
+    }
+    offset += written;
+  }
+  return buffer.length;
+}
+
+function verifyWrittenFileSize(fd, expectedBytes) {
+  const st = fstatSync(fd, { bigint: true });
+  if (!st.isFile() || st.size !== BigInt(expectedBytes)) {
+    const err = new Error('update activity file incomplete after write');
+    err.code = 'update-lease-write-failed';
+    throw err;
+  }
+}
+
 function writeJsonAtomic(filePath, value, lock = null) {
   const targetDir = lock !== null && lock.pinnedParent
     ? lock.pinnedParent.finalPath
@@ -2069,27 +2105,31 @@ function writeJsonAtomic(filePath, value, lock = null) {
   const temp = `${targetPath}.tmp-${process.pid}-${Date.now()}-${tokenSequence += 1}`;
   const tempName = path.basename(temp);
   const payload = `${JSON.stringify(value, null, 2)}\n`;
-  if (pinnedPosix) {
-    const handleFs = requireHandleFs();
-    const created = handleFs.createExclusiveChildFile(lock.pinnedParent, tempName, payload);
-    if (!created.ok) {
-      const err = new Error(`failed to create temp file: ${created.reason}`);
-      err.code = 'EIO';
-      throw err;
-    }
-  } else {
-    const exclFlags = (fsConstants.O_WRONLY ?? 1)
-      | (fsConstants.O_CREAT ?? 0)
-      | (fsConstants.O_EXCL ?? 0)
-      | (fsConstants.O_NOFOLLOW ?? 0);
-    const fd = openSync(temp, exclFlags, 0o600);
-    try {
-      writeSync(fd, payload);
-    } finally {
-      closeSync(fd);
-    }
-  }
+  let tempCreated = false;
   try {
+    if (pinnedPosix) {
+      const handleFs = requireHandleFs();
+      const created = handleFs.createExclusiveChildFile(lock.pinnedParent, tempName, payload);
+      if (!created.ok) {
+        const err = new Error(`failed to create temp file: ${created.reason}`);
+        err.code = 'EIO';
+        throw err;
+      }
+      tempCreated = true;
+    } else {
+      const exclFlags = (fsConstants.O_WRONLY ?? 1)
+        | (fsConstants.O_CREAT ?? 0)
+        | (fsConstants.O_EXCL ?? 0)
+        | (fsConstants.O_NOFOLLOW ?? 0);
+      const fd = openSync(temp, exclFlags, 0o600);
+      tempCreated = true;
+      try {
+        const written = writeAllSync(fd, payload);
+        verifyWrittenFileSize(fd, written);
+      } finally {
+        closeSync(fd);
+      }
+    }
     assertLockHeld(lock);
     if (pinnedPosix) {
       requireHandleFs().renameChildEntry(lock.pinnedParent, tempName, path.basename(targetPath));
@@ -2105,19 +2145,21 @@ function writeJsonAtomic(filePath, value, lock = null) {
       }
     }
   } catch (error) {
-    try {
-      if (pinnedPosix) {
-        const handleFs = loadHandleFs();
-        if (handleFs !== null && handleFs.verifyPinnedParent(lock.pinnedParent)) {
-          handleFs.deleteChildEntryNoFollow(lock.pinnedParent, tempName);
+    if (tempCreated) {
+      try {
+        if (pinnedPosix) {
+          const handleFs = loadHandleFs();
+          if (handleFs !== null && handleFs.verifyPinnedParent(lock.pinnedParent)) {
+            handleFs.deleteChildEntryNoFollow(lock.pinnedParent, tempName);
+          }
+        } else if (lock === null || !lock.pinnedParent) {
+          unlinkSync(temp);
+        } else {
+          const handleFs = loadHandleFs();
+          if (handleFs !== null && handleFs.verifyPinnedParent(lock.pinnedParent)) unlinkSync(temp);
         }
-      } else if (lock === null || !lock.pinnedParent) {
-        unlinkSync(temp);
-      } else {
-        const handleFs = loadHandleFs();
-        if (handleFs !== null && handleFs.verifyPinnedParent(lock.pinnedParent)) unlinkSync(temp);
-      }
-    } catch { /* ignore */ }
+      } catch { /* ignore */ }
+    }
     throw error;
   }
 }

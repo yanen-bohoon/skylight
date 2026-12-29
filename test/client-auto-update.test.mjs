@@ -62,6 +62,7 @@ import {
   beginHostHardwareOperation,
   endHostHardwareOperation,
   forceUpdateActivityLease,
+  handoffUpdateActivityLease,
   markUpdateActivityLease,
   readUpdateActivityLease,
   releaseUpdateActivityLease,
@@ -3359,6 +3360,346 @@ test('update release diagnostics (item 280): release and handoff persistence bot
   const host = beginHostHardwareOperation(env.paths, 'serial.flash');
   assert.equal(host.allowed, true);
   endHostHardwareOperation(env.paths, host.token);
+});
+
+test('update release diagnostics (item 280 rework): apply persists applied terminal status before lease release and supplements pending diagnostics after', async (t) => {
+  const env = await setupStagedApplyFixture(t, 'update-release-status-order-');
+  let statusDuringRelease = null;
+  let injected = false;
+  const result = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!injected && sameFsPath(targetPath, env.paths.leaseFile)) {
+        injected = true;
+        statusDuringRelease = JSON.parse(readFileSync(path.join(env.updateRoot, 'status.json'), 'utf8'));
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+  }, () => applyStagedUpdate({
+    config: env.config,
+    installDir: env.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(env),
+  }));
+
+  assert.equal(injected, true);
+  assert.notEqual(statusDuringRelease, null);
+  assert.equal(statusDuringRelease.ok, true, JSON.stringify(statusDuringRelease));
+  assert.equal(statusDuringRelease.status, 'applied', 'business terminal status must be durable before lease release');
+  assert.equal(statusDuringRelease.version, '0.6.0', JSON.stringify(statusDuringRelease));
+  assert.equal(statusDuringRelease.executed, true, JSON.stringify(statusDuringRelease));
+  assert.notEqual(statusDuringRelease.leaseReleasePending, true, 'pending diagnostics are only known after release');
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(result.leaseReleasePending, true, JSON.stringify(result));
+  assert.equal(result.leaseReleaseOutcome, 'pendingForCaller', JSON.stringify(result));
+  const finalStatus = JSON.parse(readFileSync(path.join(env.updateRoot, 'status.json'), 'utf8'));
+  assert.equal(finalStatus.status, 'applied', JSON.stringify(finalStatus));
+  assert.equal(finalStatus.executed, true, JSON.stringify(finalStatus));
+  assert.equal(finalStatus.leaseReleasePending, true, JSON.stringify(finalStatus));
+  assert.equal(finalStatus.leaseReleaseOutcome, 'pendingForCaller', JSON.stringify(finalStatus));
+});
+
+test('update release diagnostics (item 280 rework): lease deleted despite release error reports confirmedAbsent and no pending', async (t) => {
+  const env = await setupStagedApplyFixture(t, 'update-release-gone-');
+  let injected = false;
+  const result = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!injected && sameFsPath(targetPath, env.paths.leaseFile)) {
+        injected = true;
+        orig(targetPath);
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+  }, () => applyStagedUpdate({
+    config: env.config,
+    installDir: env.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(env),
+  }));
+
+  assert.equal(injected, true);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(result.executed, true);
+  assert.equal(result.leaseReleasePending, false, JSON.stringify(result));
+  assert.equal(result.leaseReleaseOutcome, 'confirmedAbsent', JSON.stringify(result));
+  assert.equal(result.leaseReleaseReason, undefined, JSON.stringify(result));
+  const status = JSON.parse(readFileSync(path.join(env.updateRoot, 'status.json'), 'utf8'));
+  assert.equal(status.status, 'applied', JSON.stringify(status));
+  assert.equal(status.executed, true, JSON.stringify(status));
+  assert.equal(status.leaseReleasePending, false, JSON.stringify(status));
+  assert.equal(status.leaseReleaseOutcome, 'confirmedAbsent', JSON.stringify(status));
+  assert.equal(existsSync(env.paths.leaseFile), false, 'lease file is actually gone');
+  const host = beginHostHardwareOperation(env.paths, 'serial.flash');
+  assert.equal(host.allowed, true, 'Host must not be blocked by a non-existent lease');
+  endHostHardwareOperation(env.paths, host.token);
+});
+
+test('update release diagnostics (item 280 rework): lease replaced by successor reports lostToOtherOwner and preserves successor lease', async (t) => {
+  const env = await setupStagedApplyFixture(t, 'update-release-successor-');
+  const txPath = path.join(env.updateRoot, 'update-transaction.json');
+  const successorOwnerId = 'successor-owner-id';
+  let replaced = false;
+  const result = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!replaced && sameFsPath(targetPath, txPath)) {
+        try {
+          orig(targetPath);
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
+        }
+        writeFileSync(env.paths.leaseFile, `${JSON.stringify({
+          schemaVersion: 1,
+          product: 'Skylight',
+          state: 'recovering',
+          ownerId: successorOwnerId,
+          pid: process.pid,
+          target: env.target,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }, null, 2)}\n`, 'utf8');
+        replaced = true;
+        return undefined;
+      }
+      return orig(targetPath);
+    });
+  }, () => applyStagedUpdate({
+    config: env.config,
+    installDir: env.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(env),
+  }));
+
+  assert.equal(replaced, true);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(result.executed, true);
+  assert.equal(result.leaseReleasePending, false, JSON.stringify(result));
+  assert.equal(result.leaseReleaseOutcome, 'lostToOtherOwner', JSON.stringify(result));
+  assert.equal(result.leaseReleaseLost, true, JSON.stringify(result));
+  assert.equal(result.leaseReleaseReason, 'update-lease-lost', JSON.stringify(result));
+  const status = JSON.parse(readFileSync(path.join(env.updateRoot, 'status.json'), 'utf8'));
+  assert.equal(status.status, 'applied', JSON.stringify(status));
+  assert.equal(status.leaseReleasePending, false, JSON.stringify(status));
+  assert.equal(status.leaseReleaseOutcome, 'lostToOtherOwner', JSON.stringify(status));
+  assert.equal(status.leaseReleaseLost, true, JSON.stringify(status));
+  const lease = readUpdateActivityLease(env.paths);
+  assert.equal(lease.active, true);
+  assert.equal(lease.record.ownerId, successorOwnerId, 'successor lease must be preserved');
+  assert.equal(lease.record.state, 'recovering');
+  assert.notEqual(lease.record.handoff, true, 'old owner must not modify successor lease');
+  assert.equal(beginHostHardwareOperation(env.paths, 'serial.flash').allowed, false, 'successor lease must remain protected');
+});
+
+test('update release diagnostics (item 280 rework): handoff short write is looped to a valid lease, while incomplete writes abort rename and recover same-process', async (t) => {
+  // Case A: partial writeSync (half per call) is looped to completion; handoff persisted with valid JSON.
+  const envA = await setupStagedApplyFixture(t, 'update-release-short-write-ok-');
+  let shortWrites = 0;
+  let injectedUnlinkA = false;
+  const resultA = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!injectedUnlinkA && sameFsPath(targetPath, envA.paths.leaseFile)) {
+        injectedUnlinkA = true;
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+    wrap('writeSync', (orig, fd, buffer, offset, length) => {
+      const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8');
+      const off = Number.isInteger(offset) ? offset : 0;
+      const len = Number.isInteger(length) ? length : buf.length - off;
+      if (len > 1) {
+        shortWrites += 1;
+        return orig(fd, buf, off, Math.max(1, Math.floor(len / 2)));
+      }
+      return orig(fd, buf, off, len);
+    });
+  }, () => applyStagedUpdate({
+    config: envA.config,
+    installDir: envA.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(envA),
+  }));
+
+  assert.equal(injectedUnlinkA, true);
+  assert.ok(shortWrites >= 2, `must exercise repeated short writes, got ${shortWrites}`);
+  assert.equal(resultA.status, 'applied', JSON.stringify(resultA));
+  assert.equal(resultA.leaseReleasePending, true, JSON.stringify(resultA));
+  assert.equal(resultA.leaseReleaseHandoffPersisted, true, JSON.stringify(resultA));
+  const leaseA = readUpdateActivityLease(envA.paths);
+  assert.equal(leaseA.active, true);
+  assert.equal(leaseA.reason, 'update-in-progress', 'handoff lease must be complete valid JSON');
+  assert.notEqual(leaseA.record, null);
+  assert.equal(leaseA.record.state, 'recovering');
+  assert.equal(leaseA.record.handoff, true);
+
+  // Case B: writeSync reports success without writing complete bytes -> post-write verification aborts rename;
+  // engine reports handoff not persisted, old lease stays valid (not invalid), and same-process recovery unblocks.
+  const envB = await setupStagedApplyFixture(t, 'update-release-short-write-fail-');
+  let injectedUnlinkB = false;
+  let injectedShortWriteB = false;
+  let handedOffRenamesB = 0;
+  const resultB = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!injectedUnlinkB && sameFsPath(targetPath, envB.paths.leaseFile)) {
+        injectedUnlinkB = true;
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+    wrap('writeSync', (orig, fd, buffer, offset, length) => {
+      const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8');
+      const off = Number.isInteger(offset) ? offset : 0;
+      const len = Number.isInteger(length) ? length : buf.length - off;
+      const text = buf.subarray(off, off + len).toString('utf8');
+      if (!injectedShortWriteB && text.includes('"handoff": true')) {
+        injectedShortWriteB = true;
+        orig(fd, buf, off, Math.max(1, Math.floor(len / 2)));
+        return len;
+      }
+      return orig(fd, buf, off, len);
+    });
+    wrap('renameSync', (orig, from, to) => {
+      if (injectedShortWriteB && sameFsPath(to, envB.paths.leaseFile)) {
+        handedOffRenamesB += 1;
+      }
+      return orig(from, to);
+    });
+  }, () => applyStagedUpdate({
+    config: envB.config,
+    installDir: envB.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(envB),
+  }));
+
+  assert.equal(injectedUnlinkB, true);
+  assert.equal(injectedShortWriteB, true);
+  assert.equal(handedOffRenamesB, 0, 'incomplete write must never be renamed onto the lease path');
+  assert.equal(resultB.status, 'applied', JSON.stringify(resultB));
+  assert.equal(resultB.leaseReleasePending, true, JSON.stringify(resultB));
+  assert.equal(resultB.leaseReleaseHandoffPersisted, false, JSON.stringify(resultB));
+  assert.equal(resultB.leaseReleaseHandoffReason, 'update-lease-write-failed', JSON.stringify(resultB));
+  const statusB = JSON.parse(readFileSync(path.join(envB.updateRoot, 'status.json'), 'utf8'));
+  assert.equal(statusB.status, 'applied', JSON.stringify(statusB));
+  assert.equal(statusB.leaseReleaseHandoffPersisted, false, JSON.stringify(statusB));
+  const leaseB = readUpdateActivityLease(envB.paths);
+  assert.equal(leaseB.active, true);
+  assert.equal(leaseB.reason, 'update-in-progress', 'previous applying lease must stay complete and valid');
+  assert.equal(leaseB.record.state, 'applying');
+  assert.notEqual(leaseB.record.handoff, true);
+  const hostAfterFail = beginHostHardwareOperation(envB.paths, 'serial.flash');
+  assert.equal(hostAfterFail.allowed, false);
+  assert.equal(hostAfterFail.reason, 'update-in-progress', 'Host must not see update-lease-invalid');
+  const retry = await recoverPendingUpdate({ updateRoot: envB.updateRoot, installDir: envB.target, platform: 'win32' });
+  assert.equal(retry, null, 'same-process recovery must self-clean after in-process handoff fallback');
+  assert.equal(existsSync(envB.paths.leaseFile), false);
+  const hostB = beginHostHardwareOperation(envB.paths, 'serial.flash');
+  assert.equal(hostB.allowed, true);
+  endHostHardwareOperation(envB.paths, hostB.token);
+});
+
+test('update lease write (item 280 rework): partial writes complete, open rejection and post-write verification failure abort rename and keep prior lease valid', (t) => {
+  const setup = (prefix) => {
+    const workspace = tempDir(t, prefix);
+    const paths = updateActivityPaths(path.join(workspace, 'storage'));
+    const acquired = acquireUpdateActivityLease(paths, { state: 'applying' });
+    assert.equal(acquired.ok, true, JSON.stringify(acquired));
+    return { workspace, paths, ownerId: acquired.ownerId };
+  };
+
+  // Partial writes across multiple writeSync calls are looped to full content.
+  {
+    const { paths, ownerId } = setup('update-lease-pipe-partial-');
+    let shortCalls = 0;
+    const handoff = withPatchedFs((wrap) => {
+      wrap('writeSync', (orig, fd, buffer, offset, length) => {
+        const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8');
+        const off = Number.isInteger(offset) ? offset : 0;
+        const len = Number.isInteger(length) ? length : buf.length - off;
+        if (len > 1) {
+          shortCalls += 1;
+          return orig(fd, buf, off, Math.max(1, Math.floor(len / 2)));
+        }
+        return orig(fd, buf, off, len);
+      });
+    }, () => handoffUpdateActivityLease(paths, 'recovering', {}, { ownerId }));
+    assert.ok(shortCalls >= 2, `must observe repeated short writes, got ${shortCalls}`);
+    assert.equal(handoff.persisted, true, JSON.stringify(handoff));
+    const lease = readUpdateActivityLease(paths);
+    assert.equal(lease.active, true);
+    assert.equal(lease.reason, 'update-in-progress');
+    assert.equal(lease.record.handoff, true);
+    assert.equal(lease.record.state, 'recovering');
+    assert.equal(releaseUpdateActivityLease(paths, { ownerId }).released, true);
+  }
+
+  const failureVariants = ['open-rejected', 'write-zero', 'post-write-mismatch'];
+  for (const variant of failureVariants) {
+    const { paths, ownerId } = setup(`update-lease-pipe-${variant}-`);
+    const beforeText = readFileSync(paths.leaseFile, 'utf8');
+    let injected = false;
+    let renameAttempts = 0;
+    const handoff = withPatchedFs((wrap) => {
+      if (variant === 'open-rejected') {
+        wrap('openSync', (orig, targetPath, ...rest) => {
+          if (!injected && path.basename(String(targetPath)).startsWith('activity-lease.json.tmp-')) {
+            injected = true;
+            const err = new Error('EACCES: permission denied, open');
+            err.code = 'EACCES';
+            throw err;
+          }
+          return orig(targetPath, ...rest);
+        });
+      } else {
+        wrap('writeSync', (orig, fd, buffer, offset, length) => {
+          const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8');
+          const off = Number.isInteger(offset) ? offset : 0;
+          const len = Number.isInteger(length) ? length : buf.length - off;
+          const text = buf.subarray(off, off + len).toString('utf8');
+          if (!injected && text.includes('"handoff": true')) {
+            injected = true;
+            if (variant === 'write-zero') return 0;
+            orig(fd, buf, off, Math.max(1, Math.floor(len / 2)));
+            return len;
+          }
+          return orig(fd, buf, off, len);
+        });
+      }
+      wrap('renameSync', (orig, from, to) => {
+        if (!injected || sameFsPath(to, paths.leaseFile)) {
+          if (injected && sameFsPath(to, paths.leaseFile)) renameAttempts += 1;
+        }
+        return orig(from, to);
+      });
+    }, () => handoffUpdateActivityLease(paths, 'recovering', {}, { ownerId }));
+    assert.equal(injected, true, `${variant}: injection must fire`);
+    assert.equal(renameAttempts, 0, `${variant}: incomplete content must not be renamed onto lease path`);
+    assert.equal(handoff.persisted, false, `${variant}: ${JSON.stringify(handoff)}`);
+    assert.equal(handoff.reason, 'write-failed', `${variant}: ${JSON.stringify(handoff)}`);
+    assert.equal(readFileSync(paths.leaseFile, 'utf8'), beforeText, `${variant}: prior valid lease must stay untouched`);
+    const lease = readUpdateActivityLease(paths);
+    assert.equal(lease.active, true);
+    assert.equal(lease.reason, 'update-in-progress', `${variant}: lease must not become invalid`);
+    assert.equal(lease.record.state, 'applying');
+    assert.notEqual(lease.record.handoff, true);
+    const leftovers = readdirSync(paths.directory).filter((name) => name.includes('.tmp-'));
+    assert.deepEqual(leftovers, [], `${variant}: failed temp file must be cleaned up`);
+    assert.equal(releaseUpdateActivityLease(paths, { ownerId }).released, true);
+  }
 });
 
 test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non-handoff orphan lease self-cleans while unknown/alive probes stay blocked', async (t) => {
