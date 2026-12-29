@@ -477,3 +477,148 @@ test('DOT-005: full-line echo arriving before the write callback is held behind 
 
   await service.dispose();
 });
+
+test('item 264: structured sleep telemetry rule accepts exact firmware RX line and rejects non-RX, wrong level, missing fields, and negation/failure', () => {
+  const realLine = 'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0';
+
+  // Positive structured telemetry cases (device RX).
+  for (const text of [
+    realLine,
+    `\u001b[32m${realLine}\u001b[0m`,
+    `${realLine}\r\n`,
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=1',
+    'INFO - sleep: awake=0 ms, until alarm=1000 ms',
+    'INFO - sleep: awake=60945ms, until alarm=239054ms, next tick=2, skipped=0',
+    'I (12345) sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0',
+    'sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next_tick=2, skipped=0',
+  ]) {
+    assert.equal(isSleepEnterEvidenceLine({ text }), true, text);
+  }
+  assert.equal(isSleepEnterEvidenceLine({ text: realLine, source: 'serial', direction: 'rx' }), true);
+
+  // Source / direction constraints: TX, echo, non-RX, human, agent, flash are rejected.
+  for (const line of [
+    { text: realLine, source: 'human' },
+    { text: realLine, source: 'agent' },
+    { text: realLine, source: 'flash' },
+    { text: realLine, kind: 'tx' },
+    { text: realLine, direction: 'tx' },
+    { text: realLine, direction: 'out' },
+    { text: realLine, kind: 'echo' },
+    { text: realLine, echo: true },
+  ]) {
+    assert.equal(isSleepEnterEvidenceLine(line), false, JSON.stringify(line));
+  }
+
+  // Non-INFO level, prose-embedded prefix, ordinary sleep text, missing paired fields, invalid values, negation/failure.
+  for (const text of [
+    `ERROR - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0`,
+    `WARN - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0`,
+    `I (10) app: ${realLine}`,
+    'I (10) app: sleep 60 seconds',
+    'I (10) app: sleep mode active',
+    'I (10) app: awake=60945 ms, until alarm=239054 ms',
+    'INFO - sleep: awake=60945 ms',
+    'INFO - sleep: until alarm=239054 ms',
+    'INFO - sleep: awake=60945 ms, until alarm=0 ms, next tick=2, skipped=0',
+    'INFO - sleep: awake=-1 ms, until alarm=239054 ms, next tick=2, skipped=0',
+    'INFO - sleep: awake=60945, until alarm=239054',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms,',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms; extra prose',
+    'INFO - not sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, failed',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, cancelled',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, aborted',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, error=1',
+    'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, not entering deep sleep',
+    'INFO - sleep: not entering deep sleep',
+  ]) {
+    assert.equal(isSleepEnterEvidenceLine({ text }), false, text);
+  }
+});
+
+test('item 264: real firmware sleep telemetry + 13 ms offline + wake confirms cross-cycle report matches timeline events', async () => {
+  const realLine = 'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0';
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('ESP-ROM:esp32s3-20210327');
+  h.line(realLine, { lineFields: { source: 'serial', direction: 'rx' } });
+  h.clock.value += 13;
+  h.offline();
+
+  const sleepEvents = h.timelineEvents().filter((event) => event.kind === 'sleep-enter');
+  assert.equal(sleepEvents.length, 1, 'structured sleep telemetry must record sleep-enter');
+  const offlineEvent = h.timelineEvents().find((event) => event.kind === 'offline');
+  assert.equal(offlineEvent?.details?.physicalSleep, true);
+  assert.equal(offlineEvent?.details?.sleepEvidence, 'enter-deep-sleep-log');
+
+  const midSleep = await h.report();
+  assert.equal(midSleep.cycles.wakeups, 0);
+  assert.equal(midSleep.cycles.complete, 0);
+  assert.equal(midSleep.cycles.items[0].sleepEnterObserved, true);
+  assert.equal(midSleep.cycles.items[0].deepSleepReason, 'missing-wake-boot-evidence');
+  assert.notEqual(midSleep.cycles.items[0].deepSleepReason, 'no-deep-sleep-evidence');
+  assert.equal(midSleep.cycles.items[0].sleepEnterEvidenceRefs.length > 0, true);
+  assert.equal(
+    midSleep.unverified.some((entry) => entry.kind === 'deep-sleep' && entry.reason === 'missing-wake-boot-evidence'),
+    true,
+  );
+  assert.equal(
+    midSleep.unverified.some((entry) => entry.kind === 'deep-sleep' && entry.reason === 'no-deep-sleep-evidence'),
+    false,
+  );
+
+  // Wake after alarm interval.
+  h.clock.value += 239_054;
+  h.nextGeneration();
+  h.online();
+  h.line('rst:0x5 (DEEPSLEEP_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)', { lineFields: { source: 'serial', direction: 'rx' } });
+  h.line('I (15) boot: wake up from deep sleep', { lineFields: { source: 'serial', direction: 'rx' } });
+
+  const afterWake = await h.report();
+  assert.equal(afterWake.cycles.wakeups, 1);
+  assert.equal(afterWake.cycles.complete, 1);
+  assert.equal(afterWake.cycles.items[0].sleepEnterObserved, true);
+  assert.equal(afterWake.cycles.items[0].wakeupConfirmed, true);
+  assert.equal(afterWake.cycles.items[0].complete, true);
+  assert.equal(afterWake.cycles.items[0].deepSleepReason, null);
+  assert.equal(afterWake.cycles.items[0].reason, null);
+  assert.equal(afterWake.cycles.items[0].sleepEnterEvidenceRefs.length > 0, true);
+  assert.equal(afterWake.cycles.items[0].wakeBootEvidenceRefs.length > 0, true);
+  assert.equal(afterWake.unverified.some((entry) => entry.kind === 'deep-sleep'), false);
+});
+
+test('item 264: TX echo, ordinary sleep text, and failed/negated structured lines never count as sleep-enter across report', async () => {
+  const realLine = 'INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0';
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('ESP-ROM:esp32s3-20210327');
+
+  // Host TX and immediate device echo of the exact structured line.
+  h.line(realLine, { lineFields: { source: 'human', kind: 'tx', direction: 'tx' } });
+  h.line(realLine, { lineFields: { source: 'serial', direction: 'rx' } });
+
+  // Non-matching sleep lines.
+  h.line('I (10) app: sleep 60 seconds');
+  h.line(`ERROR - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0`);
+  h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, failed');
+  h.line('INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0, error=1');
+  h.line('INFO - sleep: awake=60945 ms');
+  h.line('INFO - not sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0');
+
+  assert.equal(h.timelineEvents().some((event) => event.kind === 'sleep-enter'), false);
+
+  h.clock.value += 13;
+  h.offline();
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 0);
+  assert.equal(report.cycles.complete, 0);
+  assert.equal(report.cycles.items[0].sleepEnterObserved, false);
+  assert.equal(report.cycles.items[0].deepSleepReason, 'no-deep-sleep-evidence');
+  assert.equal(h.timelineEvents().find((event) => event.kind === 'offline')?.details?.physicalSleep, false);
+  assert.equal(
+    report.unverified.some((entry) => entry.kind === 'deep-sleep' && entry.reason === 'no-deep-sleep-evidence'),
+    true,
+  );
+});

@@ -29,11 +29,18 @@ const BOOT_LOG_GAP_REASON = 'boot-log-gap';
 const NON_WAKE_LOSS_CAUSES = new Set(['flash-suspension-abort', 'flash-recovery-unverified']);
 // 设备侧深睡证据（保守、有界、可文档化）：
 // - 进入睡眠：只认明确的“进入深睡”语句（如 ESP-IDF `I (2900) deep_sleep: Entering deep sleep for 300 seconds`），
-//   不把普通 boot:/应用日志或“wakeup from deep sleep”误当进入睡眠。
+//   或行首锚定的结构化深睡遥测行（如 `INFO - sleep: awake=60945 ms, until alarm=239054 ms, next tick=2, skipped=0`）；
+//   不把普通 boot:/应用日志、含 sleep 的任意文本或“wakeup from deep sleep”误当进入睡眠。
 const SLEEP_ENTER_LINE_PATTERN = /\b(?:entering|enter|enters|entered|going\s+to|go(?:es)?\s+to)\s+(?:into\s+)?deep[\s_-]*sleep\b/i;
 // 否定/失败语境（`not entering deep sleep`、`entering deep sleep failed`）只是普通文本，
 // 不是设备实际进入深睡的声明。
 const SLEEP_ENTER_NEGATION_PATTERN = /\b(?:not|never|no|without|avoid|prevent|skip|cancel(?:l?ed)?|abort(?:ed)?|fail(?:ed|ing)?|cannot|can't|won't|disabled?)\b/i;
+// 结构化深睡遥测行（受设备 RX 与行首级别约束）：
+// 仅接受可选 INFO/I 级别前缀 + `sleep:` + 全字段合法 `key=value` 列表，
+// 且必须同时包含带时间单位的 `awake`（>=0）与 `until alarm`（>0），拒绝 ERROR/WARN 与否定/失败字段。
+const STRUCTURED_SLEEP_PREFIX_PATTERN = /^(?:(?:\[\s*)?(?:INFO|I)(?:\s*\(\s*\d+\s*\))?(?:\s*\])?\s*[-:]\s*|(?:I\s*\(\s*\d+\s*\)\s+))?sleep\s*:\s*(.+)$/i;
+const STRUCTURED_SLEEP_FIELD_PATTERN = /^([a-z][a-z0-9 _-]*?)\s*=\s*(-?\d+(?:\.\d+)?)(?:\s*(ms|us|s))?$/i;
+const STRUCTURED_SLEEP_FAIL_KEY_PATTERN = /\b(?:err(?:or)?|fail(?:ed|ure)?|abort(?:ed)?|cancel(?:l?ed)?|skip_sleep|denied|disabled?)\b/i;
 // - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的
 //   `wakeup from deep sleep` / `wake up from deep sleep` / `woke up from deep sleep`；
 //   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset、light sleep 唤醒不是深睡唤醒。
@@ -49,10 +56,39 @@ function hasNegationContext(text, match) {
   return SLEEP_ENTER_NEGATION_PATTERN.test(`${before}${after}`);
 }
 
+function matchesStructuredSleepTelemetry(text) {
+  const normalized = normalizedLineText(text);
+  if (normalized === '') return false;
+  const match = STRUCTURED_SLEEP_PREFIX_PATTERN.exec(normalized);
+  if (match === null) return false;
+  const body = match[1].trim();
+  if (body === '' || SLEEP_ENTER_NEGATION_PATTERN.test(body)) return false;
+
+  const fields = new Map();
+  for (const rawPart of body.split(',')) {
+    const part = rawPart.trim();
+    if (part === '') return false;
+    const kv = STRUCTURED_SLEEP_FIELD_PATTERN.exec(part);
+    if (kv === null) return false;
+    const key = kv[1].trim().toLowerCase().replace(/\s+/g, ' ');
+    if (STRUCTURED_SLEEP_FAIL_KEY_PATTERN.test(key) || fields.has(key)) return false;
+    const value = Number(kv[2]);
+    if (!Number.isFinite(value) || value < 0) return false;
+    const unit = kv[3] ? kv[3].toLowerCase() : null;
+    fields.set(key, { value, unit });
+  }
+
+  const awake = fields.get('awake');
+  const untilAlarm = fields.get('until alarm') ?? fields.get('until_alarm') ?? fields.get('until-alarm');
+  if (awake === undefined || untilAlarm === undefined) return false;
+  if (awake.unit === null || untilAlarm.unit === null) return false;
+  return untilAlarm.value > 0;
+}
+
 function matchesSleepDeclaration(text) {
   const match = SLEEP_ENTER_LINE_PATTERN.exec(text);
-  if (match === null) return false;
-  return !hasNegationContext(text, match);
+  if (match !== null) return !hasNegationContext(text, match);
+  return matchesStructuredSleepTelemetry(text);
 }
 
 function matchesWakeDeclaration(text) {
@@ -227,6 +263,7 @@ function dedupeRefs(refs, cap = MAX_REPORT_REFS) {
 function isDeviceRxLine(line) {
   if (line === null || typeof line !== 'object' || typeof line.text !== 'string') return false;
   if (line.kind === 'tx' || line.direction === 'tx' || line.kind === 'echo' || line.echo === true) return false;
+  if (line.direction !== undefined && line.direction !== null && line.direction !== 'rx') return false;
   if (line.source === 'human' || line.source === 'agent' || line.source === 'flash') return false;
   return line.text.trim() !== '';
 }
