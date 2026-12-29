@@ -819,7 +819,7 @@ test('item265: 与 #61/#62 契约兼容（launch 拒绝自带 sourceElf、flash-
     requestId: 'req-1',
     deviceRef: 'esp32s3:CC:68:C7:8D:B4:0C',
     probeRef: 'usb-jtag:CC:68:C7:8D:B4:0C',
-    profileRef: 'esp32s3-jtag',
+    profileRef: 'esp32s3',
     elfRef: 'elf-1',
     flash: {
       backend: 'openocd-jtag',
