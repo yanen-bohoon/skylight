@@ -61,7 +61,14 @@ function createPortConnectionState(port, owner) {
     disconnectNotified: false,
     readDisconnectScheduled: false,
     detached: false,
+    internallyClosed: false,
     closing: false,
+    driverCloseStarted: false,
+    driverClosePending: false,
+    driverCloseSettled: false,
+    driverCloseSucceeded: false,
+    driverCloseOutcome: null,
+    nativeCloseSeen: false,
     restoreBinding: null,
   };
 }
@@ -83,6 +90,12 @@ function scheduleIndependentReadDisconnect(state) {
   setImmediate(() => {
     state.readDisconnectScheduled = false;
     if (state.closing || state.detached || state.disconnectNotified) return;
+    // A read rejection is only a synthetic loss signal; the driver-confirmed
+    // close event is what proves the OS handle was handed back. While the
+    // stream's own close is still waiting on the driver, let that close event
+    // do the single notification instead of announcing loss and reconnecting
+    // against a handle that is still held.
+    if (state.driverClosePending || (state.driverCloseStarted && !state.driverCloseSettled)) return;
     const owner = state.owner.deref();
     if (owner === null) return;
     const handler = owner[HANDLE_READ_FAILURE_DISCONNECT];
@@ -241,6 +254,7 @@ function installBindingFailureTracking(port, state) {
   const binding = port.port !== null && typeof port.port === 'object' ? port.port : null;
   if (binding === null) return null;
   const originalRead = typeof binding.read === 'function' ? binding.read : null;
+  const originalClose = typeof binding.close === 'function' ? binding.close : null;
   const originalPortWrite = typeof port.write === 'function' ? port.write : null;
   const originalWrite = typeof port._write === 'function' ? port._write : null;
   const originalWritev = typeof port._writev === 'function' ? port._writev : null;
@@ -248,16 +262,49 @@ function installBindingFailureTracking(port, state) {
     && originalPortWrite !== null
     && originalWrite !== null;
   let trackedRead = null;
+  let trackedClose = null;
   let trackedPortWrite = null;
   let trackedWrite = null;
   let trackedWritev = null;
   const restore = () => {
     if (trackedRead !== null && binding.read === trackedRead) binding.read = originalRead;
+    if (trackedClose !== null && binding.close === trackedClose) binding.close = originalClose;
     if (trackedPortWrite !== null && port.write === trackedPortWrite) port.write = originalPortWrite;
     if (trackedWrite !== null && port._write === trackedWrite) port._write = originalWrite;
     if (trackedWritev !== null && port._writev === trackedWritev) port._writev = originalWritev;
   };
   try {
+    if (originalClose !== null) {
+      trackedClose = function trackedBindingClose(...args) {
+        state.driverCloseStarted = true;
+        state.driverClosePending = true;
+        let result;
+        try {
+          result = originalClose.apply(this, args);
+        } catch (error) {
+          state.driverClosePending = false;
+          state.driverCloseSettled = true;
+          state.driverCloseSucceeded = false;
+          throw error;
+        }
+        state.driverCloseOutcome = Promise.resolve(result).then(
+          () => {
+            state.driverClosePending = false;
+            state.driverCloseSettled = true;
+            state.driverCloseSucceeded = true;
+            return { ok: true };
+          },
+          (error) => {
+            state.driverClosePending = false;
+            state.driverCloseSettled = true;
+            state.driverCloseSucceeded = false;
+            return { ok: false, error };
+          },
+        );
+        return result;
+      };
+      binding.close = trackedClose;
+    }
     if (originalRead !== null) {
       trackedRead = function trackedBindingRead(...args) {
         const result = originalRead.apply(this, args);
@@ -612,15 +659,25 @@ export class SerialPortTransport extends SerialTransport {
       for (const listener of this.#dataListeners) listener(chunk);
     };
     const onError = (error) => {
-      if (this.#port !== port) return;
+      // A driver-confirmed internal close releases #port, but a late
+      // independent error on that closed port still belongs to this transport
+      // until a new connection replaces it.
+      if (this.#port !== port && !(state.internallyClosed && this.#port === null)) return;
       if (isWriteFailureArtifact(state, error)) return;
       for (const listener of this.#errorListeners) listener(error);
     };
     const onClose = (disconnectError) => {
       if (this.#port !== port) return;
+      state.nativeCloseSeen = true;
       if (!shouldForwardClose(state, disconnectError)) return;
       if (state.disconnectNotified) return;
       state.disconnectNotified = true;
+      if (!state.closing && this.#closeRun === null && this.#openAttempt === null) {
+        // Driver-confirmed close initiated by the stream itself (e.g. a read
+        // failure): drop the held port and restore wrappers before notifying so
+        // the old handle is really released and collectable once close returns.
+        this.#releaseInternallyClosedPort(port, state);
+      }
       for (const listener of this.#closeListeners) listener();
     };
     const canAttachPortListeners = typeof port.on === 'function';
@@ -709,6 +766,15 @@ export class SerialPortTransport extends SerialTransport {
     const port = this.#port;
     if (port === null) return;
     const state = this.#connection !== null && this.#connection.port === port ? this.#connection : null;
+    // The stream's own close on a read failure may already be waiting on the
+    // driver. Re-sending port.close() there would only produce "Port is not
+    // open" while the handle is still held, so wait for that driver-confirmed
+    // close instead and report the same timeout honestly if it never finishes.
+    const internalCloseInFlight = state !== null
+      && !state.closing
+      && !state.nativeCloseSeen
+      && state.driverCloseStarted
+      && (state.driverClosePending || state.driverCloseSucceeded);
     if (state !== null) state.closing = true;
     try {
       this.#failPendingWrites();
@@ -732,7 +798,9 @@ export class SerialPortTransport extends SerialTransport {
       // The binding clears its own fd the moment close starts, so the native
       // handle has to be captured first or a timed-out close has nothing to retry.
       const nativeFd = this.#nativeFdOf(port);
-      this.#closeRun = this.#closePort(port, nativeFd);
+      this.#closeRun = internalCloseInFlight
+        ? this.#waitForInFlightDriverClose(port, nativeFd, state)
+        : this.#closePort(port, nativeFd);
       try {
         await this.#closeRun;
       } catch (error) {
@@ -753,6 +821,71 @@ export class SerialPortTransport extends SerialTransport {
     } finally {
       if (state !== null) state.closing = false;
     }
+  }
+
+  /**
+   * Wait for a driver close that the stream already started on a read failure.
+   * We must not issue a second port.close() while the native handle is still
+   * held; the driver-confirmed close event (or its rejected promise) settles
+   * this wait, bounded by closeTimeoutMs.
+   */
+  async #waitForInFlightDriverClose(port, nativeFd, state) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let removeCloseListener = () => {};
+
+      const onHandleReleased = () => {
+        if (this.#port !== port) return;
+        this.#port = null;
+        this.#handleHeld = false;
+        this.#closeRun = null;
+        this.#closeError = null;
+        this.#driverWriteState = { inFlight: 0 };
+      };
+
+      const finish = (error) => {
+        if (!error) {
+          onHandleReleased();
+          removeCloseListener();
+        }
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+
+      const onClose = () => finish();
+      if (typeof port.once === 'function') {
+        port.once('close', onClose);
+        removeCloseListener = () => {
+          if (typeof port.off === 'function') port.off('close', onClose);
+          else if (typeof port.removeListener === 'function') port.removeListener('close', onClose);
+        };
+      } else if (typeof port.on === 'function') {
+        port.on('close', onClose);
+        removeCloseListener = () => {
+          if (typeof port.off === 'function') port.off('close', onClose);
+          else if (typeof port.removeListener === 'function') port.removeListener('close', onClose);
+        };
+      } else {
+        finish();
+        return;
+      }
+
+      if (state !== null && state.driverCloseOutcome !== null) {
+        state.driverCloseOutcome.then((outcome) => {
+          if (outcome.ok === false) finish(outcome.error);
+        });
+      }
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        this.#abortPendingIo(port, nativeFd);
+        finish(closeTimeoutError());
+      }, this.closeTimeoutMs);
+    });
   }
 
   /**
@@ -1155,7 +1288,46 @@ export class SerialPortTransport extends SerialTransport {
     if (state.detached || state.closing || state.disconnectNotified) return;
     if (this.#connection !== state || this.#port !== state.port) return;
     state.disconnectNotified = true;
+    if (this.#closeRun === null && (state.driverCloseSucceeded || state.nativeCloseSeen)) {
+      this.#releaseInternallyClosedPort(state.port, state);
+    }
     for (const listener of this.#closeListeners) listener();
+  }
+
+  #releaseInternallyClosedPort(port, state) {
+    if (this.#port !== port) return;
+    const connection = this.#connection !== null && this.#connection.port === port
+      ? this.#connection
+      : (state !== null && state.port === port ? state : null);
+    if (connection !== null) {
+      connection.detached = true;
+      connection.internallyClosed = true;
+      const restore = connection.restoreBinding;
+      connection.restoreBinding = null;
+      if (typeof restore === 'function') restore();
+      connection.streamWriteRecords.length = 0;
+      if (this.#connection === connection) this.#connection = null;
+    }
+    if (state !== null) state.internallyClosed = true;
+    this.#port = null;
+    this.#handleHeld = false;
+    this.#closeRun = null;
+    this.#closeError = null;
+    this.#driverWriteState = { inFlight: 0 };
+    if (typeof port.off === 'function') {
+      for (const [event, listener] of this.#portListeners) {
+        if (event !== 'error') port.off(event, listener);
+      }
+    } else if (typeof port.removeListener === 'function') {
+      for (const [event, listener] of this.#portListeners) {
+        if (event !== 'error') port.removeListener(event, listener);
+      }
+    }
+    // Drop transport-held listener references so the closed transport does not
+    // keep the old port alive; the port-side error listener stays behind to
+    // forward a late independent driver error until a new connection replaces it.
+    this.#portListeners = [];
+    if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
   }
 
   #detachPortListeners(port) {
