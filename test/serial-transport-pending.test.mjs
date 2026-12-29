@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { SerialPort } from 'serialport';
 import { SerialPortStream } from '@serialport/stream';
 import {
   DEFAULT_MAX_IN_FLIGHT_WRITES,
@@ -418,6 +419,302 @@ test('item 258: constructor validates maxPendingWrites', () => {
       TypeError,
     );
   }
+});
+
+function createDeferredStreamPortFactory({ hangClose = false, failSetOnce = false } = {}) {
+  const heldWrites = [];
+  const ports = [];
+  let setFailuresRemaining = failSetOnce ? 1 : 0;
+  const factory = (options) => {
+    const queue = [];
+    heldWrites.push(queue);
+    const port = new SerialPort({
+      ...options,
+      binding: {
+        async open() {
+          return {
+            isOpen: true,
+            async close() {
+              if (hangClose) return new Promise(() => {});
+              this.isOpen = false;
+            },
+            async set() {
+              if (setFailuresRemaining > 0) {
+                setFailuresRemaining -= 1;
+                throw Object.assign(new Error('set failed'), { code: 'port/configure-failed' });
+              }
+            },
+            async flush() {},
+            read() {
+              return new Promise(() => {});
+            },
+            write(buffer) {
+              return new Promise((resolve, reject) => {
+                queue.push({ resolve, reject, length: buffer.length });
+              });
+            },
+          };
+        },
+      },
+    });
+    ports.push(port);
+    return port;
+  };
+  return { factory, heldWrites, ports };
+}
+
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+test('item 275: late binding.write rejections and stale events on closed SerialPort do not crash or pollute reopened connection', async () => {
+  const { factory, heldWrites, ports } = createDeferredStreamPortFactory();
+  const data = [];
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE275',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onData((chunk) => data.push(chunk.toString()));
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const oldWriteCanceled = await transport.write('old-canceled');
+  await transport.close();
+
+  const oldCanceledPort = ports[0];
+  assert.equal(oldCanceledPort.listenerCount('error'), 1, 'detached port must retain a single error sink');
+  assert.equal(oldCanceledPort.listenerCount('data'), 0, 'detached port must drop data listeners');
+  assert.equal(oldCanceledPort.listenerCount('close'), 0, 'detached port must drop close listeners');
+
+  await transport.open();
+  const oldWriteOther = await transport.write('old-io');
+  await transport.close();
+  const oldOtherPort = ports[1];
+  assert.equal(oldOtherPort.listenerCount('error'), 1, 'detached port must retain a single error sink');
+
+  await transport.open();
+  const freshPort = ports[2];
+  const freshWrite = await transport.write('fresh-ok');
+  heldWrites[2][0].resolve();
+  assert.deepEqual(await freshWrite[SERIAL_WRITE_COMPLETION], { ok: true, confirmed: true });
+
+  // Late rejections on the old SerialPort streams (both canceled and non-canceled)
+  // plus stale direct events must neither crash the process nor reach transport listeners.
+  const closesBeforeLate = closes;
+  assert.equal(heldWrites[0].length, 1);
+  assert.equal(heldWrites[1].length, 1);
+  heldWrites[0][0].reject(Object.assign(new Error('old binding canceled after close'), { canceled: true }));
+  heldWrites[1][0].reject(new Error('old binding io error after close'));
+  oldCanceledPort.emit('data', Buffer.from('stale-data'));
+  oldCanceledPort.emit('error', new Error('stale-direct-error'));
+  oldCanceledPort.emit('close');
+  await nextTurn();
+
+  assert.equal((await oldWriteCanceled[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-unconfirmed');
+  assert.equal((await oldWriteOther[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-unconfirmed');
+  assert.deepEqual(data, []);
+  assert.deepEqual(errors, []);
+  assert.equal(closes, closesBeforeLate);
+
+  // Valid events and errors on the reopened active connection must NOT be swallowed.
+  freshPort.emit('data', Buffer.from('fresh-data'));
+  const activeDirectError = new Error('active-port-error');
+  freshPort.emit('error', activeDirectError);
+  assert.deepEqual(data, ['fresh-data']);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0], activeDirectError);
+
+  const failingWrite = await transport.write('fresh-fail');
+  heldWrites[2][1].reject(Object.assign(new Error('active write canceled'), { canceled: true }));
+  const failingOutcome = await failingWrite[SERIAL_WRITE_COMPLETION];
+  await nextTurn();
+
+  assert.equal(failingOutcome.ok, false);
+  assert.equal(failingOutcome.error.code, 'session/write-failed');
+  assert.ok(errors.some((error) => error.code === 'session/write-failed'), 'active write error must reach onError');
+  assert.ok(errors.some((error) => error.message === 'active write canceled'), 'active stream error must not be swallowed');
+
+  await transport.close();
+});
+
+test('item 275: late binding.write rejection after close timeout does not crash or emit onError', async () => {
+  const { factory, heldWrites, ports } = createDeferredStreamPortFactory({ hangClose: true });
+  const errors = [];
+  const transport = new SerialPortTransport({
+    path: 'FAKE275-TIMEOUT',
+    closeTimeoutMs: 25,
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onError((error) => errors.push(error));
+
+  await transport.open();
+  const pendingWrite = await transport.write('pending-before-timeout');
+  await assert.rejects(transport.close(), (error) => error.code === 'session/close-timeout');
+
+  assert.equal(ports[0].listenerCount('error'), 1);
+  assert.equal((await pendingWrite[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-unconfirmed');
+
+  heldWrites[0][0].reject(Object.assign(new Error('canceled after close timeout'), { canceled: true }));
+  await nextTurn();
+  assert.deepEqual(errors, []);
+});
+
+test('item 275: open failure does not stack error sinks and reusing a SerialPort with pending write is rejected without corrupting a fresh port', async () => {
+  const { factory, ports } = createDeferredStreamPortFactory({ failSetOnce: true });
+  const openFailErrors = [];
+  const openFailTransport = new SerialPortTransport({
+    path: 'FAKE275-OPENFAIL',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  openFailTransport.onError((error) => openFailErrors.push(error));
+
+  await assert.rejects(openFailTransport.open(), (error) => error.code === 'port/configure-failed');
+  assert.equal(ports[0].listenerCount('error'), 1, 'repeated detach during open failure must install only one sink');
+  ports[0].emit('error', new Error('late error after failed open'));
+  await nextTurn();
+  assert.deepEqual(openFailErrors, []);
+
+  // Real SerialPort v13 instance returned again by portFactory while old binding.write
+  // is still pending must be rejected so the old rejected promise cannot pollute the
+  // next connection or fail a fresh write.
+  const stream = createDeferredStreamPortFactory();
+  let nextPort = null;
+  const errors = [];
+  const transport = new SerialPortTransport({
+    path: 'FAKE275-REUSE',
+    nativePurge: () => false,
+    portFactory: (options) => nextPort ?? stream.factory(options),
+  });
+  transport.onError((error) => errors.push(error));
+
+  await transport.open();
+  const reusedPort = stream.ports[0];
+  const oldWrite = await transport.write('old-pending');
+  await transport.close();
+  assert.equal((await oldWrite[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-unconfirmed');
+  assert.equal(reusedPort.listenerCount('error'), 1);
+
+  nextPort = reusedPort;
+  await assert.rejects(transport.open(), (error) => {
+    assert.equal(error.code, 'session/port-reused');
+    assert.equal(error.details?.cause, 'DetachedPortReused');
+    return true;
+  });
+  assert.equal(transport.isOpen, false);
+  assert.equal(reusedPort.listenerCount('error'), 1, 'rejected reuse must leave the error sink untouched');
+
+  // Cross-transport reuse of the same detached SerialPort instance is also rejected.
+  const otherTransport = new SerialPortTransport({
+    path: 'FAKE275-REUSE-OTHER',
+    nativePurge: () => false,
+    portFactory: () => reusedPort,
+  });
+  await assert.rejects(otherTransport.open(), (error) => error.code === 'session/port-reused');
+  assert.equal(otherTransport.isOpen, false);
+
+  // Returning a fresh SerialPort succeeds and is completely isolated when the old
+  // pending binding.write rejects with canceled: true.
+  nextPort = null;
+  await transport.open();
+  const freshWrite = await transport.write('fresh-ok');
+  stream.heldWrites[0][0].reject(Object.assign(new Error('old binding canceled after reopen'), { canceled: true }));
+  await nextTurn();
+
+  assert.deepEqual(errors, [], 'old canceled rejection must not emit onError on the reopened connection');
+  assert.equal(transport.isOpen, true);
+  stream.heldWrites[1][0].resolve();
+  assert.deepEqual(await freshWrite[SERIAL_WRITE_COMPLETION], { ok: true, confirmed: true });
+
+  await transport.close();
+});
+
+test('item 275: duck-typed port without off/removeListener rejects reuse without accumulating listeners and stale close does not clear a new port', async () => {
+  const createDuckPort = () => {
+    const handlers = new Map();
+    const port = {
+      isOpen: false,
+      on(event, fn) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of [...(handlers.get(event) ?? [])]) fn(...args);
+      },
+      listenerCount(event) {
+        return (handlers.get(event) ?? []).length;
+      },
+      open(callback) { port.isOpen = true; callback(null); },
+      set(_options, callback) { callback(null); },
+      flush(callback) { callback(null); },
+      close(callback) { port.isOpen = false; callback(null); },
+    };
+    return port;
+  };
+
+  const first = createDuckPort();
+  const second = createDuckPort();
+  let nextPort = first;
+
+  const data = [];
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE275-NO-OFF',
+    nativePurge: () => false,
+    portFactory: () => nextPort,
+  });
+  transport.onData((chunk) => data.push(chunk.toString()));
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  await transport.close();
+  assert.deepEqual(
+    [first.listenerCount('data'), first.listenerCount('error'), first.listenerCount('close')],
+    [1, 1, 2],
+  );
+
+  // Repeated reopen attempts returning the same detached object must be rejected
+  // instead of stacking listeners to 2,2,4 -> 3,3,6.
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(transport.open(), (error) => {
+      assert.equal(error.code, 'session/port-reused');
+      assert.equal(error.details?.cause, 'DetachedPortReused');
+      return true;
+    });
+    assert.equal(transport.isOpen, false);
+    assert.deepEqual(
+      [first.listenerCount('data'), first.listenerCount('error'), first.listenerCount('close')],
+      [1, 1, 2],
+    );
+  }
+
+  nextPort = second;
+  await transport.open();
+  assert.deepEqual(
+    [second.listenerCount('data'), second.listenerCount('error'), second.listenerCount('close')],
+    [1, 1, 1],
+  );
+
+  first.emit('data', Buffer.from('stale'));
+  first.emit('error', new Error('stale'));
+  first.emit('close');
+  assert.deepEqual(data, []);
+  assert.deepEqual(errors, []);
+  assert.equal(closes, 0);
+  assert.equal(transport.isOpen, true, 'stale close from old port must not clear current #port');
+
+  second.emit('data', Buffer.from('live'));
+  const liveError = new Error('live');
+  second.emit('error', liveError);
+  assert.deepEqual(data, ['live']);
+  assert.deepEqual(errors, [liveError]);
+  await transport.close();
 });
 
 function createControllableBinding() {

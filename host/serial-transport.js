@@ -25,6 +25,12 @@ export const DEFAULT_MAX_IN_FLIGHT_WRITES = 1024;
 // observation code keep an accepted write unsettled until the driver callback
 // proves the transfer actually finished.
 const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
+// Keep a stateless error sink on detached ports so late stream errors (e.g. a
+// canceled binding.write rejection after close) neither crash the process with
+// an unhandled 'error' event nor leak into a reopened connection.
+const ignoreDetachedPortError = () => {};
+const detachedPorts = new WeakSet();
+const detachedErrorPorts = new WeakSet();
 
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
   let value;
@@ -297,16 +303,29 @@ export class SerialPortTransport extends SerialTransport {
     const port = this.portFactory === null
       ? new this.SerialPortClass(options)
       : this.portFactory(options);
+    // A detached port cannot safely be reused: a SerialPort stream may still
+    // carry pending binding promises/internal state, and a duck-typed port
+    // without off/removeListener cannot drop prior listeners or close hooks.
+    if (detachedPorts.has(port)) {
+      const error = new Error('Cannot reopen a previously detached serial port instance; return a new port instance from portFactory');
+      error.name = 'SerialPortReuseError';
+      error.code = 'session/port-reused';
+      error.details = { cause: 'DetachedPortReused' };
+      throw error;
+    }
     this.#port = port;
     this.#driverWriteState = { inFlight: 0 };
 
     const onData = (chunk) => {
+      if (this.#port !== port) return;
       for (const listener of this.#dataListeners) listener(chunk);
     };
     const onError = (error) => {
+      if (this.#port !== port) return;
       for (const listener of this.#errorListeners) listener(error);
     };
     const onClose = () => {
+      if (this.#port !== port) return;
       for (const listener of this.#closeListeners) listener();
     };
 
@@ -810,12 +829,22 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   #detachPortListeners(port) {
-    if (port !== null && typeof port.off === 'function') {
+    if (port === null) return;
+    const hadListeners = this.#portListeners.length > 0;
+    const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
+    if (typeof port.off === 'function') {
       for (const [event, listener] of this.#portListeners) port.off(event, listener);
-    } else if (port !== null && typeof port.removeListener === 'function') {
+    } else if (typeof port.removeListener === 'function') {
       for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
     }
     this.#portListeners = [];
+    if (hadListeners && (typeof port === 'object' || typeof port === 'function')) {
+      detachedPorts.add(port);
+    }
+    if (hadListeners && canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
+      detachedErrorPorts.add(port);
+      port.on('error', ignoreDetachedPortError);
+    }
   }
 }
 
