@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LineAssembler } from '../host/line-assembler.js';
+import { SshTerminalSession } from '../host/ssh-terminal-session.js';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 
 function run(chunks, times) {
   const assembler = new LineAssembler();
@@ -10,6 +12,62 @@ function run(chunks, times) {
   });
   lines.push(...assembler.flush(9000));
   return lines;
+}
+
+function coveredByteLength(line) {
+  return Number.isInteger(line.byteLength)
+    ? line.byteLength
+    : Buffer.byteLength(line.text, 'utf8');
+}
+
+function summarizeLines(lines) {
+  return lines.map((line) => ({
+    text: line.text,
+    byteOffset: line.byteOffset,
+    byteLength: coveredByteLength(line),
+  }));
+}
+
+function cutPartitions(length) {
+  const partitions = [];
+  for (let mask = 0; mask < (1 << (length - 1)); mask += 1) {
+    const cuts = [];
+    let start = 0;
+    for (let index = 0; index < length - 1; index += 1) {
+      if (mask & (1 << index)) {
+        cuts.push(index + 1 - start);
+        start = index + 1;
+      }
+    }
+    cuts.push(length - start);
+    partitions.push(cuts);
+  }
+  return partitions;
+}
+
+function assembleCuts(bytes, cuts, options = {}) {
+  const assembler = new LineAssembler(options);
+  const lines = [];
+  let offset = 0;
+  for (const size of cuts) {
+    lines.push(...assembler.pushWithOffsets(bytes.subarray(offset, offset + size), 1));
+    offset += size;
+  }
+  lines.push(...assembler.flushWithOffsets(2));
+  return summarizeLines(lines);
+}
+
+function assertWholeSplitConsistency(bytes, options, expected) {
+  const whole = assembleCuts(bytes, [bytes.length], options);
+  if (expected !== undefined) assert.deepEqual(whole, expected);
+  for (const cuts of cutPartitions(bytes.length)) {
+    assert.deepEqual(
+      assembleCuts(bytes, cuts, options),
+      whole,
+      `whole/split mismatch for cuts=${cuts.join('|')} bytes=${bytes.toString('hex')}`,
+    );
+  }
+  return whole;
 }
 
 const CASES = [
@@ -370,6 +428,130 @@ test('LineAssembler: overwrite mode flush handles an incomplete UTF-8 tail after
       { text: 'next', hostTime: 30, byteOffset: 4 + n },
     ]);
   }
+});
+
+test('LineAssembler: overwrite mode after bare CR overwrite matches whole-chunk input', () => {
+  assertWholeSplitConsistency(
+    Buffer.from('old\rx\n', 'utf8'),
+    { crMode: 'overwrite' },
+    [{ text: 'x', byteOffset: 4, byteLength: 1 }],
+  );
+});
+
+test('LineAssembler: overwrite mode keeps offsets across consecutive CR and truncated UTF-8', () => {
+  const you = Buffer.from('你', 'utf8');
+  const cases = [
+    {
+      name: 'completed character',
+      bytes: Buffer.concat([Buffer.from('old\r\r', 'utf8'), you, Buffer.from('\n')]),
+      expected: [{ text: '你', byteOffset: 5, byteLength: 3 }],
+    },
+    ...([1, 2].map((n) => ({
+      name: `truncated tail ${n} byte(s)`,
+      bytes: Buffer.concat([Buffer.from('old\r\r', 'utf8'), you.subarray(0, n)]),
+      expected: [{ text: '\uFFFD', byteOffset: 5, byteLength: n }],
+    }))),
+  ];
+  for (const testCase of cases) {
+    assertWholeSplitConsistency(testCase.bytes, { crMode: 'overwrite' }, testCase.expected);
+    const explicitCuts = [4, 1, 1, testCase.bytes.length - 6].filter((size) => size > 0);
+    assert.deepEqual(
+      assembleCuts(testCase.bytes, explicitCuts, { crMode: 'overwrite' }),
+      testCase.expected,
+      testCase.name,
+    );
+  }
+});
+
+test('LineAssembler: overwrite mode keeps empty CRLF lines across chunk splits', () => {
+  assertWholeSplitConsistency(
+    Buffer.from('\r\n', 'utf8'),
+    { crMode: 'overwrite' },
+    [{ text: '', byteOffset: 0, byteLength: 0 }],
+  );
+  assertWholeSplitConsistency(
+    Buffer.from('a\r\n\r\nb\n', 'utf8'),
+    { crMode: 'overwrite' },
+    [
+      { text: 'a', byteOffset: 0, byteLength: 1 },
+      { text: '', byteOffset: 3, byteLength: 0 },
+      { text: 'b', byteOffset: 5, byteLength: 1 },
+    ],
+  );
+});
+
+test('LineAssembler: default newline mode matches whole-chunk input across CR, CRLF and split UTF-8', () => {
+  const you = Buffer.from('你', 'utf8');
+  const cases = [
+    {
+      name: 'bare CR redraw split before next line',
+      bytes: Buffer.from('old\rx\n', 'utf8'),
+      expected: [
+        { text: 'old', byteOffset: 0, byteLength: 3 },
+        { text: 'x', byteOffset: 4, byteLength: 1 },
+      ],
+    },
+    {
+      name: 'blank CRLF split across chunks',
+      bytes: Buffer.from('\r\n', 'utf8'),
+      expected: [{ text: '', byteOffset: 0, byteLength: 0 }],
+    },
+    {
+      name: 'consecutive CR before split UTF-8',
+      bytes: Buffer.concat([Buffer.from('old\r\r', 'utf8'), you, Buffer.from('\n')]),
+      expected: [
+        { text: 'old', byteOffset: 0, byteLength: 3 },
+        { text: '', byteOffset: 4, byteLength: 0 },
+        { text: '你', byteOffset: 5, byteLength: 3 },
+      ],
+    },
+    {
+      name: 'consecutive CR before truncated UTF-8',
+      bytes: Buffer.concat([Buffer.from('old\r\r', 'utf8'), you.subarray(0, 2)]),
+      expected: [
+        { text: 'old', byteOffset: 0, byteLength: 3 },
+        { text: '', byteOffset: 4, byteLength: 0 },
+        { text: '\uFFFD', byteOffset: 5, byteLength: 2 },
+      ],
+    },
+  ];
+  for (const testCase of cases) {
+    assertWholeSplitConsistency(testCase.bytes, {}, testCase.expected);
+  }
+});
+
+test('LineAssembler: simulated SSH transcript stays consistent across overwrite and split reads', async () => {
+  const fake = createFakeTerminalTransportFactory();
+  const session = new SshTerminalSession({
+    id: 'ssh-line-assembler-regression',
+    host: 'buildbox.example',
+    user: 'dev',
+    port: 2222,
+    cols: 120,
+    rows: 30,
+    transportFactory: fake.factory,
+  });
+  await session.open();
+  const transport = fake.transports[0];
+  const transcriptText = () => session.getSnapshot().lines.map((line) => line.text);
+
+  transport.emitData('old\r');
+  transport.emitData('x\n');
+  assert.deepEqual(transcriptText(), ['x']);
+
+  transport.emitData('\r');
+  assert.deepEqual(transcriptText(), ['x']);
+  transport.emitData('\n');
+  assert.deepEqual(transcriptText(), ['x', '']);
+
+  const you = Buffer.from('你', 'utf8');
+  transport.emitData(Buffer.from('old\r', 'utf8'));
+  transport.emitData(Buffer.from('\r', 'utf8'));
+  transport.emitData(you.subarray(0, 1));
+  transport.emitData(Buffer.concat([you.subarray(1), Buffer.from('\n', 'utf8')]));
+  assert.deepEqual(transcriptText(), ['x', '', '你']);
+
+  await session.close();
 });
 
 test('LineAssembler: rejects an invalid maxLineChars', () => {
