@@ -321,6 +321,11 @@ struct State {
     sidebar_drag_base: f32,
     /// 启动体验：Host 确认前状态未知（host_sessions_loaded=false 时不显示空态/不报在线）。
     host_sessions_loaded: bool,
+    /// 最近一次可信 Host 会话快照的到达时刻（`s.now` 时钟）；未知/陈旧不得视为空闲。
+    host_sessions_updated_at: Option<f64>,
+    /// 更新空闲门触发的会话快照刷新节流与序号。
+    host_sessions_refresh_at: f64,
+    host_sessions_refresh_seq: u64,
     host_stopped: bool,
     /// 启动体验：进程启动时刻（`s.now` 时钟；首拍 poll 对齐进程启动）与分级提示状态。
     /// UI 就绪：首个 poll 已完成——本地布局已在 `State::default` 恢复、视图状态已同步，
@@ -966,6 +971,9 @@ impl Default for State {
             sidebar_resizer_hover: false,
             sidebar_drag_base: 320.0,
             host_sessions_loaded: false,
+            host_sessions_updated_at: None,
+            host_sessions_refresh_at: 0.0,
+            host_sessions_refresh_seq: 0,
             host_stopped: false,
             ui_ready: false,
             ui_ready_ms: 0.0,

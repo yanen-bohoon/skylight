@@ -115,6 +115,15 @@ pub fn failure(code: &str) -> String {
     format!("{label} · {code}")
 }
 fn enqueue(s: &mut State, id: String, op: Op) -> bool {
+    if crate::update::hardware_update_block_reason(s).is_some() {
+        s.ssh.error = Some(format!(
+            "{} · {}",
+            crate::update::UPDATE_IN_PROGRESS_MESSAGE,
+            crate::update::UPDATE_IN_PROGRESS_CODE
+        ));
+        s.host_action_error = Some(crate::update::UPDATE_IN_PROGRESS_MESSAGE.to_string());
+        return false;
+    }
     if !crate::startup::can_operate(s) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.into());
         return false;

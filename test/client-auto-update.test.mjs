@@ -11,6 +11,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -40,6 +41,14 @@ import {
 } from '../app/update/contract.mjs';
 import { extractZip } from '../app/update/archive.mjs';
 import { applyStagedUpdate, checkForUpdate, loadUpdateConfig } from '../app/update/engine.mjs';
+import {
+  acquireUpdateActivityLease,
+  beginHostHardwareOperation,
+  endHostHardwareOperation,
+  releaseUpdateActivityLease,
+  updateActivityPaths,
+} from '../host/update-activity-lease.js';
+import { actionHarness } from './action-harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER = path.join(ROOT, 'app', 'update', 'runner.mjs');
@@ -243,16 +252,22 @@ function startFeedServer(t, routes) {
     const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
     const body = routes[pathname];
     if (body === undefined || body === null) {
-      res.writeHead(404);
+      res.writeHead(404, { connection: 'close' });
       res.end('not found');
       return;
     }
-    res.writeHead(200, { 'content-type': pathname.endsWith('.json') ? 'application/json' : 'application/octet-stream' });
+    res.writeHead(200, {
+      'content-type': pathname.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+      connection: 'close',
+    });
     res.end(body);
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      t.after(() => new Promise((done) => server.close(done)));
+      t.after(() => new Promise((done) => {
+        server.closeAllConnections?.();
+        server.close(done);
+      }));
       resolve(`http://127.0.0.1:${server.address().port}`);
     });
   });
@@ -307,12 +322,32 @@ function findPowerShell() {
   return existsSync(full) ? full : 'powershell.exe';
 }
 
-function runPowerShellFile(script, args = []) {
+function runPowerShellFile(script, args = [], extraEnv = {}, timeoutMs = 120_000) {
   const powershell = findPowerShell();
   assert.ok(powershell !== null, 'PowerShell is required');
   return spawnSync(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], {
     encoding: 'utf8',
     windowsHide: true,
+    timeout: timeoutMs,
+    env: { ...process.env, ...extraEnv },
+  });
+}
+
+function waitFor(predicate, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() > deadline) {
+        reject(new Error(`timed out waiting for ${label}`));
+        return;
+      }
+      setTimeout(tick, 25);
+    };
+    tick();
   });
 }
 
@@ -983,7 +1018,7 @@ test('update config: default channel stable, nightly opt-in, and env/key parsing
 
 // ────────────────────────────── isolated rehearsal (Windows PowerShell scripts) ──────────────────────────────
 
-function setupWindowsRehearsal(t, { keys, version = '0.6.0', sourceSha = SOURCE_SHA_V2, channel = 'stable' }) {
+function setupWindowsRehearsal(t, { keys, version = '0.6.0', packageVersion = version, sourceSha = SOURCE_SHA_V2, channel = 'stable' }) {
   const workspace = tempDir(t, 'update-rehearsal-');
   const storageRoot = path.join(workspace, 'storage');
   const target = path.join(workspace, 'install', 'app');
@@ -1001,7 +1036,7 @@ function setupWindowsRehearsal(t, { keys, version = '0.6.0', sourceSha = SOURCE_
   const userDataBefore = snapshotTree(storageRoot);
 
   const v2Pkg = createPackage(workspace, 'pkg-v2', {
-    version,
+    version: packageVersion,
     sourceHead: sourceSha,
     exeBytes: Buffer.from('MZ-SKYLIGHT-V2-NEW'),
     extra: { 'new-only.txt': 'new-version-file' },
@@ -1106,4 +1141,398 @@ test('update rehearsal (Windows): post-install failure restores previous version
   assert.equal(readFileSync(path.join(env.storageRoot, 'ssh', 'profiles.json'), 'utf8'), JSON.stringify({ version: 1, profiles: [{ id: 'keep-me' }] }));
   const leftovers = readdirSync(path.dirname(env.target)).filter((name) => name.includes('.rune-backup-') || name.includes('.rune-rollback-current-'));
   assert.deepEqual(leftovers, [], 'rollback must clean its own backup container');
+});
+
+
+test('update rehearsal (Windows): interrupted install at backup-ready/target-created/mid-copy auto-rolls back through transaction and preserves user data', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  const env = setupWindowsRehearsal(t, { keys });
+  const base = await startFeedServer(t, feedRoutes(env.fixture));
+  write(env.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }));
+  const envVars = {
+    ...process.env,
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const config = loadUpdateConfig({ env: envVars });
+  for (const abortAt of ['backup-ready', 'target-created', 'mid-copy']) {
+    const staged = await checkForUpdate({ config, installDir: env.target });
+    assert.equal(staged.status, 'ready', `${abortAt}: ${JSON.stringify(staged)}`);
+    const result = await applyStagedUpdate({
+      config,
+      installDir: env.target,
+      idle: true,
+      runPowerShell: ({ script, args, timeoutMs }) => runPowerShellFile(
+        script,
+        args,
+        { SKYLIGHT_TEST_INSTALL_ABORT_AT: abortAt },
+        timeoutMs,
+      ),
+    });
+    assert.equal(result.ok, false, `${abortAt}: ${JSON.stringify(result)}`);
+    assert.equal(result.status, 'rolled-back', `${abortAt}: ${JSON.stringify(result)}`);
+    assert.equal(result.rollbackInvoked, true, `${abortAt}: rollback must be invoked`);
+    assert.equal(result.restored, true, `${abortAt}: old tree must be restored`);
+    assert.equal(result.restoredVersion, '0.5.0', `${abortAt}: ${JSON.stringify(result)}`);
+    assert.deepEqual(snapshotTree(env.target), env.installedBefore, `${abortAt}: old tree must match byte-for-byte`);
+    assert.equal(existsSync(path.join(env.storageRoot, 'update', 'update-transaction.json')), false, `${abortAt}: transaction must be cleared`);
+    assert.equal(existsSync(path.join(env.storageRoot, 'update', 'recovery-rollback.ps1')), false, `${abortAt}: recovery rollback copy must be cleared`);
+    assert.equal(existsSync(path.join(env.storageRoot, 'update', 'activity-lease.json')), false, `${abortAt}: activity lease must be released after rollback`);
+    assert.equal(existsSync(path.join(env.storageRoot, 'update', 'host-hardware-active.json')), false);
+    const leftovers = readdirSync(path.dirname(env.target)).filter((name) => name.includes('.rune-backup-') || name.includes('.rune-rollback-current-'));
+    assert.deepEqual(leftovers, [], `${abortAt}: rollback must clean its backup container`);
+    assert.equal(readFileSync(path.join(env.storageRoot, 'logs', 'serial-archive.ndjson'), 'utf8'), '{"round":"keep-history"}\n');
+    assert.equal(readFileSync(path.join(env.storageRoot, 'shell.layout'), 'utf8'), '{"sidebar_open":true}\n');
+    assert.equal(readFileSync(path.join(env.storageRoot, 'ssh', 'profiles.json'), 'utf8'), JSON.stringify({ version: 1, profiles: [{ id: 'keep-me' }] }));
+  }
+});
+
+test('update rehearsal (Windows): restart entry recovers an interrupted transaction with target missing/partial and completes an installed one', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  // 1) Crash with transaction left behind and partial target: check entry must restore old tree.
+  const env = setupWindowsRehearsal(t, { keys });
+  const base = await startFeedServer(t, feedRoutes(env.fixture));
+  write(env.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }));
+  const envVars = {
+    ...process.env,
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const config = loadUpdateConfig({ env: envVars });
+  const txPath = path.join(env.storageRoot, 'update', 'update-transaction.json');
+  const aborted = runPowerShellFile(
+    path.join(env.workspace, 'pkg-v2', 'install.ps1'),
+    ['-Target', env.target, '-Force', '-NoShortcuts', '-Transaction', txPath, '-ReleaseVersion', '0.6.0', '-ReleaseChannel', 'stable', '-SourceSha', SOURCE_SHA_V2],
+    { SKYLIGHT_TEST_INSTALL_ABORT_AT: 'mid-copy' },
+  );
+  assert.equal(aborted.status, 97, `${aborted.stdout}\n${aborted.stderr}`);
+  assert.equal(existsSync(txPath), true, 'aborted install must leave a durable transaction');
+  assert.notDeepEqual(snapshotTree(env.target), env.installedBefore, 'aborted mid-copy target must be partial');
+  const recovered = await checkForUpdate({ config, installDir: env.target });
+  assert.equal(recovered.status, 'rolled-back', JSON.stringify(recovered));
+  assert.equal(recovered.recovered, true, JSON.stringify(recovered));
+  assert.equal(recovered.restored, true, JSON.stringify(recovered));
+  assert.equal(recovered.rollbackInvoked, true, JSON.stringify(recovered));
+  assert.deepEqual(snapshotTree(env.target), env.installedBefore, 'restart recovery must restore old tree byte-for-byte');
+  assert.equal(existsSync(txPath), false);
+  assert.equal(existsSync(path.join(env.storageRoot, 'update', 'activity-lease.json')), false);
+  assert.equal(readFileSync(path.join(env.storageRoot, 'ssh', 'profiles.json'), 'utf8'), JSON.stringify({ version: 1, profiles: [{ id: 'keep-me' }] }));
+
+  // 2) Crash after install script committed but before engine mirror/cleanup: check entry completes the transaction.
+  const env2 = setupWindowsRehearsal(t, { keys });
+  const base2 = await startFeedServer(t, feedRoutes(env2.fixture));
+  write(env2.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base2}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }));
+  const config2 = loadUpdateConfig({
+    env: {
+      ...process.env,
+      SKYLIGHT_HOME: env2.storageRoot,
+      SKYLIGHT_UPDATE_CONFIG: env2.configPath,
+      SKYLIGHT_UPDATE_TEST_MODE: '1',
+    },
+  });
+  const txPath2 = path.join(env2.storageRoot, 'update', 'update-transaction.json');
+  const committed = runPowerShellFile(
+    path.join(env2.workspace, 'pkg-v2', 'install.ps1'),
+    ['-Target', env2.target, '-Force', '-NoShortcuts', '-Transaction', txPath2, '-ReleaseVersion', '0.6.0', '-ReleaseChannel', 'stable', '-SourceSha', SOURCE_SHA_V2],
+  );
+  assert.equal(committed.status, 0, `${committed.stdout}\n${committed.stderr}`);
+  assert.equal(existsSync(txPath2), true);
+  assert.equal(existsSync(path.join(env2.target, 'update-release.json')), true);
+  assert.equal(existsSync(path.join(env2.storageRoot, 'update', 'installed-release.json')), false);
+  const completed = await checkForUpdate({ config: config2, installDir: env2.target });
+  assert.equal(completed.status, 'applied', JSON.stringify(completed));
+  assert.equal(completed.recovered, true, JSON.stringify(completed));
+  assert.equal(completed.version, '0.6.0');
+  assert.equal(existsSync(txPath2), false, 'completed recovery must clean the transaction');
+  assert.equal(existsSync(path.join(env2.storageRoot, 'update', 'activity-lease.json')), false);
+  const mirror = JSON.parse(readFileSync(path.join(env2.storageRoot, 'update', 'installed-release.json'), 'utf8'));
+  assert.equal(mirror.version, '0.6.0');
+  assert.equal(mirror.channel, 'stable');
+  assert.equal(mirror.sourceSha, SOURCE_SHA_V2);
+});
+
+test('update activity lease: delayed install blocks Host flash/debug with the shared reason until completion', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  const env = setupWindowsRehearsal(t, { keys });
+  const base = await startFeedServer(t, feedRoutes(env.fixture));
+  write(env.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }));
+  const envVars = {
+    ...process.env,
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const config = loadUpdateConfig({ env: envVars });
+  const staged = await checkForUpdate({ config, installDir: env.target });
+  assert.equal(staged.status, 'ready', JSON.stringify(staged));
+  const paths = updateActivityPaths(env.storageRoot);
+  // 旧操作经真实 Host 分派器尚未结算时，即使空闲标志为真也必须延后；结算后才允许安装。
+  let releaseInFlightFlash;
+  let flashEnteredResolve;
+  const flashEntered = new Promise((resolve) => { flashEnteredResolve = resolve; });
+  const delayedHarness = actionHarness({
+    services: {
+      flash: {
+        execute: async () => {
+          flashEnteredResolve();
+          await new Promise((resolve) => { releaseInFlightFlash = resolve; });
+          return { ok: true, value: { action: 'probe', executed: false, outcome: 'not-executed' } };
+        },
+      },
+    },
+    updateActivity: paths,
+  });
+  const projectKey = 'C:/work/update-gate';
+  const delayedToken = delayedHarness.tokenForProject(projectKey, 'cli');
+  const inFlightFlashPromise = delayedHarness.call(
+    'serial.flash',
+    { action: 'probe', devSessionId: 's1' },
+    { token: delayedToken },
+  );
+  const entered = await Promise.race([
+    flashEntered.then(() => ({ entered: true })),
+    inFlightFlashPromise.then((early) => ({ entered: false, early })),
+  ]);
+  assert.equal(entered.entered, true, `expected serial.flash to enter service: ${JSON.stringify(entered.early)}`);
+  const deferredByOld = await applyStagedUpdate({ config, installDir: env.target, idle: true });
+  assert.equal(deferredByOld.ok, true, JSON.stringify(deferredByOld));
+  assert.equal(deferredByOld.status, 'deferred', JSON.stringify(deferredByOld));
+  assert.equal(deferredByOld.reason, 'host-operation-in-progress');
+  assert.deepEqual(snapshotTree(env.target), env.installedBefore, 'deferred apply must not touch target');
+  assert.equal(existsSync(paths.leaseFile), false, 'deferred apply must not keep a lease');
+  releaseInFlightFlash();
+  const settledFlash = await inFlightFlashPromise;
+  assert.equal(settledFlash.ok, true, JSON.stringify(settledFlash));
+  assert.equal(existsSync(paths.activeFile), false, 'settled dispatcher operation must clear active ledger');
+  const harness = actionHarness({ services: {}, updateActivity: paths });
+  const cliToken = harness.tokenForProject(projectKey, 'cli');
+  const mcpToken = harness.tokenForProject(projectKey, 'mcp');
+  const flashCall = () => harness.call('serial.flash', { action: 'probe', devSessionId: 's1' }, { token: cliToken });
+  const writeCall = () => harness.call('serial.write', { devSessionId: 's1', data: 'aGk=', encoding: 'base64' }, { token: cliToken });
+  const readCall = () => harness.call('serial.read', { devSessionId: 's1' }, { token: cliToken });
+  const debugCall = () => harness.dispatcher.dispatchDebug(
+    {
+      action: 'debug.control',
+      params: { projectKey, action: 'halt' },
+      client: { kind: 'mcp', pid: 1 },
+    },
+    { token: mcpToken },
+  );
+  const applyPromise = runRunnerAsync(
+    ['--mode', 'apply', '--install-dir', env.target, '--idle'],
+    {
+      ...envVars,
+      SKYLIGHT_TEST_INSTALL_PAUSE_AT: 'backup-ready',
+      SKYLIGHT_TEST_INSTALL_PAUSE_MS: '3000',
+    },
+  );
+  await waitFor(() => existsSync(paths.leaseFile), 8000, 'activity lease');
+  const lease = JSON.parse(readFileSync(paths.leaseFile, 'utf8'));
+  assert.equal(lease.state, 'applying');
+  const blockedFlash = await flashCall();
+  assert.equal(blockedFlash.ok, false, JSON.stringify(blockedFlash));
+  assert.equal(blockedFlash.error.code, 'device/busy', JSON.stringify(blockedFlash));
+  assert.equal(blockedFlash.error.details.reason, 'update-in-progress');
+  for (const blocked of [await writeCall(), await readCall()]) {
+    assert.equal(blocked.ok, false, JSON.stringify(blocked));
+    assert.equal(blocked.error.code, 'device/busy', JSON.stringify(blocked));
+    assert.equal(blocked.error.details.reason, 'update-in-progress');
+  }
+  const blockedDebug = await debugCall();
+  assert.equal(blockedDebug.ok, false, JSON.stringify(blockedDebug));
+  assert.equal(blockedDebug.error.code, 'device/busy', JSON.stringify(blockedDebug));
+  assert.equal(blockedDebug.error.details.reason, 'update-in-progress');
+  assert.equal(existsSync(paths.activeFile), false, 'blocked operations must not enter the active ledger');
+  const applied = await applyPromise;
+  assert.equal(applied.status, 0, `${applied.stdout}\n${applied.stderr}`);
+  assert.equal(applied.json.status, 'applied', JSON.stringify(applied.json));
+  assert.equal(existsSync(paths.leaseFile), false, 'lease must be released after apply completes');
+  const afterFlash = await flashCall();
+  assert.notEqual(afterFlash.error?.details?.reason, 'update-in-progress', JSON.stringify(afterFlash));
+  const afterDebug = await debugCall();
+  assert.notEqual(afterDebug.error?.details?.reason, 'update-in-progress', JSON.stringify(afterDebug));
+});
+
+test('update activity gate: in-flight hardware operation defers lease acquisition and corrupt lease fails closed', (t) => {
+  const workspace = tempDir(t, 'update-gate-');
+  const paths = updateActivityPaths(path.join(workspace, 'storage'));
+  const active = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(active.allowed, true);
+  const deferred = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(deferred.ok, false);
+  assert.equal(deferred.reason, 'host-operation-in-progress');
+  assert.equal(deferred.active.length, 1);
+  endHostHardwareOperation(paths, active.token);
+  assert.equal(existsSync(paths.activeFile), false, 'settling the last operation clears the active ledger');
+  const acquired = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(acquired.ok, true);
+  const gateBlocked = beginHostHardwareOperation(paths, 'serial.write');
+  assert.equal(gateBlocked.allowed, false);
+  assert.equal(gateBlocked.reason, 'update-in-progress');
+  releaseUpdateActivityLease(paths);
+  writeFileSync(paths.leaseFile, '{not-json', 'utf8');
+  const corruptAcquire = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(corruptAcquire.ok, false);
+  assert.equal(corruptAcquire.reason, 'update-lease-invalid');
+  const corruptGate = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(corruptGate.allowed, false);
+  assert.equal(corruptGate.reason, 'update-lease-invalid');
+});
+
+test('update rehearsal (Windows nightly): release record mirror failure still detects up-to-date after restart and repairs when writable', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  const version = '0.6.0-nightly.20261229';
+  // 与 #63 nightly 发布包一致：payload/VERSION 保持基础版本 0.6.0，精确 nightly 版本只落在安装树 update-release.json 与镜像记录。
+  const env = setupWindowsRehearsal(t, { keys, version, packageVersion: '0.6.0', channel: 'nightly' });
+  const base = await startFeedServer(t, feedRoutes(env.fixture, '/feed', 'nightly'));
+  write(env.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'nightly',
+  }));
+  const envVars = {
+    ...process.env,
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const config = loadUpdateConfig({ env: envVars });
+  const staged = await checkForUpdate({ config, installDir: env.target, channel: 'nightly' });
+  assert.equal(staged.status, 'ready', JSON.stringify(staged));
+  const mirrorPath = path.join(env.storageRoot, 'update', 'installed-release.json');
+  mkdirSync(mirrorPath, { recursive: true });
+  const applied = await applyStagedUpdate({ config, installDir: env.target, idle: true, channel: 'nightly' });
+  assert.equal(applied.ok, true, JSON.stringify(applied));
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(applied.mirrorPersisted, false, JSON.stringify(applied));
+  assert.equal(applied.warning, 'release-record-mirror-failed');
+  const installedVersionText = readFileSync(path.join(env.target, 'VERSION'), 'utf8');
+  assert.equal(installedVersionText.includes('version=0.6.0'), true);
+  assert.equal(installedVersionText.includes('0.6.0-nightly.20261229'), false, 'payload VERSION keeps base version 0.6.0');
+  const treeRelease = JSON.parse(readFileSync(path.join(env.target, 'update-release.json'), 'utf8'));
+  assert.equal(treeRelease.version, version);
+  assert.equal(treeRelease.channel, 'nightly');
+  assert.equal(treeRelease.sourceSha, SOURCE_SHA_V2);
+  assert.equal(treeRelease.installId, readInstallManifest(env.target).installId);
+  const runnerEnv = {
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const check1 = await runRunnerAsync(['--mode', 'check', '--install-dir', env.target, '--channel', 'nightly'], runnerEnv);
+  assert.equal(check1.status, 0, `${check1.stdout}\n${check1.stderr}`);
+  assert.equal(check1.json.status, 'up-to-date', JSON.stringify(check1.json));
+  assert.equal(check1.json.currentVersion, version, JSON.stringify(check1.json));
+  rmdirSync(mirrorPath);
+  const check2 = await runRunnerAsync(['--mode', 'check', '--install-dir', env.target, '--channel', 'nightly'], runnerEnv);
+  assert.equal(check2.status, 0, `${check2.stdout}\n${check2.stderr}`);
+  assert.equal(check2.json.status, 'up-to-date', JSON.stringify(check2.json));
+  const repaired = JSON.parse(readFileSync(mirrorPath, 'utf8'));
+  assert.equal(repaired.version, version);
+  assert.equal(repaired.channel, 'nightly');
+  assert.equal(repaired.sourceSha, SOURCE_SHA_V2);
+});
+
+test('update contract (#63 alignment): release directory layout serves stable/nightly manifests with raw 64-byte sig and clean defaults stay disabled', async (t) => {
+  const keys = testKeys();
+  const root = tempDir(t, 'update-pr63-layout-');
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+
+  // 干净安装默认不带假公钥或测试源，必须显式保持不可用。
+  const cleanStorage = path.join(root, 'clean-storage');
+  const cleanConfig = loadUpdateConfig({ env: { SKYLIGHT_HOME: cleanStorage } });
+  assert.equal(cleanConfig.feedUrl, '');
+  assert.equal(cleanConfig.publicKey, '');
+  assert.equal(cleanConfig.channel, 'stable');
+  assert.equal(cleanConfig.testMode, false);
+  const cleanCheck = await checkForUpdate({ config: cleanConfig, installDir });
+  assert.equal(cleanCheck.ok, true);
+  assert.equal(cleanCheck.status, 'unavailable');
+  assert.equal(cleanCheck.reason, 'trusted-public-key-missing');
+
+  // 按 PR #63 白名单目录布局落盘：skylight-<version>-windows-x64.zip + release-manifest.json + release-manifest.json.sig + SHA256SUMS.txt。
+  const feedRoot = path.join(root, 'feed-dir');
+  const writeChannelDir = (channel, version, packageVersion) => {
+    const pkg = createPackage(root, `pkg-${channel}`, { version: packageVersion, sourceHead: SOURCE_SHA_V2 });
+    const fixture = createReleaseFixture({ keys, packageDir: pkg, version, sourceSha: SOURCE_SHA_V2, channel });
+    const dir = path.join(feedRoot, channel);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, fixture.assetName), fixture.assetBytes);
+    writeFileSync(path.join(dir, 'release-manifest.json'), fixture.manifestBytes);
+    writeFileSync(path.join(dir, 'release-manifest.json.sig'), fixture.signatureBytes);
+    const sums = [
+      `${sha256Hex(fixture.assetBytes)}  ${fixture.assetName}`,
+      `${sha256Hex(fixture.manifestBytes)}  release-manifest.json`,
+      `${sha256Hex(fixture.signatureBytes)}  release-manifest.json.sig`,
+      '',
+    ].join('\n');
+    writeFileSync(path.join(dir, 'SHA256SUMS.txt'), sums, 'utf8');
+    return fixture;
+  };
+  const stableFixture = writeChannelDir('stable', '0.6.0', '0.6.0');
+  const nightlyFixture = writeChannelDir('nightly', '0.6.0-nightly.20261229', '0.6.0');
+  assert.equal(stableFixture.signatureBytes.length, 64);
+  assert.equal(nightlyFixture.signatureBytes.length, 64);
+
+  // 直接从真实磁盘目录提供静态路由，验证客户端与 #63 产物目录契约一致。
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname.replace(/^\/+/, '');
+    const full = path.resolve(feedRoot, pathname);
+    if (!full.startsWith(`${path.resolve(feedRoot)}${path.sep}`) || !existsSync(full)) {
+      res.writeHead(404, { connection: 'close' });
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': full.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+      connection: 'close',
+    });
+    res.end(readFileSync(full));
+  });
+  const base = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      t.after(() => new Promise((done) => {
+        server.closeAllConnections?.();
+        server.close(done);
+      }));
+      resolve(`http://127.0.0.1:${server.address().port}`);
+    });
+  });
+
+  const stableCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 's-stable'), { feedUrl: base, publicKey: publicKeyPem(keys), channel: 'stable' }),
+    installDir,
+  });
+  assert.equal(stableCheck.ok, true, JSON.stringify(stableCheck));
+  assert.equal(stableCheck.status, 'ready');
+  assert.equal(stableCheck.version, '0.6.0');
+  assert.equal(stableCheck.asset.name, 'skylight-0.6.0-windows-x64.zip');
+
+  const nightlyCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 's-nightly'), { feedUrl: base, publicKey: publicKeyPem(keys), channel: 'nightly' }),
+    installDir,
+  });
+  assert.equal(nightlyCheck.ok, true, JSON.stringify(nightlyCheck));
+  assert.equal(nightlyCheck.status, 'ready');
+  assert.equal(nightlyCheck.version, '0.6.0-nightly.20261229');
+  assert.equal(nightlyCheck.asset.name, 'skylight-0.6.0-nightly.20261229-windows-x64.zip');
 });

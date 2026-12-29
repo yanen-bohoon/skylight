@@ -1,6 +1,7 @@
 ﻿param(
   [Parameter(Mandatory = $true)][string]$Target,
-  [string]$Backup = ''
+  [string]$Backup = '',
+  [string]$Transaction = ''
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -393,7 +394,7 @@ function Assert-BackupPath([string]$backupFull, [string]$targetFull) {
   if ($backupLeaf -notmatch $pattern) {
     throw "backup name is not an install-owned sibling backup: $backupFull"
   }
-  Assert-NoReparseAncestors $targetFull 'install target'
+  Assert-NoReparseAncestors $targetFull 'install target' -AllowMissingFinal
   Assert-NoReparseAncestors $backupFull 'backup container' -AllowMissingFinal
 }
 
@@ -522,10 +523,273 @@ function Get-ValidatedShortcutPaths($manifest, [string]$targetFull, [string]$ins
   return $paths
 }
 
+function Read-UpdateTransactionFile([string]$path, [string]$targetFull) {
+  Assert-NoReparseAncestors $path 'update transaction'
+  Assert-RegularFile $path 'update transaction'
+  try {
+    $raw = [SkylightFs]::ReadAllTextNoFollow($path)
+    $tx = $raw | ConvertFrom-Json
+  } catch {
+    throw "update transaction is not valid JSON: $path"
+  }
+  if ($null -eq $tx -or -not ($tx -is [System.Management.Automation.PSCustomObject])) {
+    throw "update transaction must be an object: $path"
+  }
+  foreach ($name in @('schemaVersion', 'product', 'target', 'oldInstallId', 'oldVersion', 'newInstallId', 'backup', 'sourcePackage', 'treeIdentity', 'backupContainerIdentity', 'state', 'createdAt', 'updatedAt')) {
+    if (-not (Has-Property $tx $name)) { throw "update transaction missing field: $name" }
+  }
+  if ($tx.schemaVersion -ne 1) { throw "unsupported update transaction schema: $($tx.schemaVersion)" }
+  if (-not ($tx.product -is [string]) -or $tx.product -cne 'Skylight') { throw "update transaction product mismatch: $path" }
+  if (-not ($tx.target -is [string])) { throw "update transaction target is invalid: $path" }
+  $txTarget = Normalize-Dir ([string]$tx.target)
+  if (-not [string]::Equals($txTarget, $targetFull, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "update transaction target does not match rollback target: $txTarget"
+  }
+  if (-not ($tx.oldInstallId -is [string]) -or ($tx.oldInstallId -ne '' -and $tx.oldInstallId -cnotmatch '^[0-9a-f]{32}$')) {
+    throw "update transaction oldInstallId is invalid: $path"
+  }
+  if (-not ($tx.newInstallId -is [string]) -or $tx.newInstallId -cnotmatch '^[0-9a-f]{32}$') {
+    throw "update transaction newInstallId is invalid: $path"
+  }
+  if (-not ($tx.oldVersion -is [string])) { throw "update transaction oldVersion is invalid: $path" }
+  if (-not ($tx.backup -is [string]) -or [string]::IsNullOrWhiteSpace($tx.backup)) { throw "update transaction backup is invalid: $path" }
+  $backupFull = Normalize-Dir ([string]$tx.backup)
+  Assert-BackupPath $backupFull $targetFull
+  if (-not ($tx.treeIdentity -is [string]) -or [string]::IsNullOrWhiteSpace($tx.treeIdentity)) { throw "update transaction treeIdentity is invalid: $path" }
+  if (-not ($tx.backupContainerIdentity -is [string]) -or [string]::IsNullOrWhiteSpace($tx.backupContainerIdentity)) { throw "update transaction backupContainerIdentity is invalid: $path" }
+  if (-not ($tx.sourcePackage -is [string])) { throw "update transaction sourcePackage is invalid: $path" }
+  if (-not ($tx.state -is [string]) -or @('prepared', 'tree-moved', 'backup-ready', 'target-created', 'copying', 'installed') -notcontains $tx.state) {
+    throw "update transaction state is invalid: $($tx.state)"
+  }
+  if ((Has-Property $tx 'newTargetIdentity') -and $null -ne $tx.newTargetIdentity) {
+    if (-not ($tx.newTargetIdentity -is [string]) -or [string]::IsNullOrWhiteSpace($tx.newTargetIdentity)) {
+      throw "update transaction newTargetIdentity is invalid: $path"
+    }
+  }
+  return [pscustomobject][ordered]@{
+    path = $path
+    raw = $tx
+    backupFull = $backupFull
+  }
+}
+
+function Invoke-TransactionRecovery([string]$transactionPath, [string]$targetFull) {
+  $parsed = Read-UpdateTransactionFile $transactionPath $targetFull
+  $tx = $parsed.raw
+  $backupFull = $parsed.backupFull
+  $targetParentFull = Normalize-Dir ([IO.Path]::GetDirectoryName($targetFull))
+  Assert-NoReparseAncestors $targetParentFull 'install parent'
+  Assert-Container $targetParentFull 'install parent'
+  $backupTreePath = Join-Path $backupFull $backupTreeName
+  $backupMarkerPath = Join-Path $backupFull $backupMarkerName
+
+  $targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+  if ($targetAttrs -ge 0) {
+    Assert-NoReparseAncestors $targetFull 'current install target'
+    Assert-Container $targetFull 'current install target'
+    Assert-NoReparseTree $targetFull 'current install target'
+    $currentManifestPath = Join-Path $targetFull $manifestName
+    $currentManifest = $null
+    if ([SkylightFs]::TryGetAttributes($currentManifestPath) -ge 0) {
+      try {
+        $currentManifestRaw = [SkylightFs]::ReadAllTextNoFollow($currentManifestPath)
+        $currentManifest = $currentManifestRaw | ConvertFrom-Json
+      } catch {
+        $currentManifest = $null
+      }
+    }
+    if ($null -ne $currentManifest -and $null -ne $currentManifest.PSObject.Properties['installId'] -and
+        [string]::Equals([string]$currentManifest.installId, [string]$tx.oldInstallId, [StringComparison]::OrdinalIgnoreCase)) {
+      # Old tree is already in place (e.g. crash right after 'prepared' or installer restored it); finish cleanup.
+      $alreadyCleanupWarning = $null
+      try {
+        if ([SkylightFs]::TryGetAttributes($backupFull) -ge 0) {
+          Assert-NoReparseAncestors $backupFull 'backup container'
+          Assert-Container $backupFull 'backup container'
+          $currentBackupId = [SkylightFs]::GetIdentityNoFollow($backupFull)
+          if ([string]::Equals($currentBackupId, [string]$tx.backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase) -and
+              @([IO.Directory]::EnumerateFileSystemEntries($backupFull)).Count -eq 0) {
+            [SkylightFs]::DeleteEmptyDirectory($backupFull)
+          }
+        }
+      } catch {
+        $alreadyCleanupWarning = $_.Exception.Message
+      }
+      if ([SkylightFs]::TryGetAttributes($transactionPath) -ge 0) {
+        Assert-RegularFile $transactionPath 'update transaction'
+        [IO.File]::Delete($transactionPath)
+      }
+      return [ordered]@{
+        ok = $true
+        target = $targetFull
+        installId = [string]$tx.oldInstallId
+        restoredFrom = $backupFull
+        restored = $true
+        alreadyRestored = $true
+        transactionRecovered = $true
+        restoredVersion = [string]$tx.oldVersion
+        shortcutsRemoved = @()
+        shortcutsAlreadyMissing = @()
+        previousInstallRemoved = $true
+        previousInstallPath = $null
+        backupContainerRemoved = ([SkylightFs]::TryGetAttributes($backupFull) -lt 0)
+        backupCleanupWarning = $alreadyCleanupWarning
+        cleanupWarning = $null
+      }
+    }
+    $currentIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+    if (Has-Property $tx 'newTargetIdentity' -and $null -ne $tx.newTargetIdentity) {
+      if (-not [string]::Equals($currentIdentity, [string]$tx.newTargetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "current install target identity does not match update transaction: $targetFull"
+      }
+    } else {
+      $entries = @([IO.Directory]::EnumerateFileSystemEntries($targetFull))
+      if ($entries.Count -ne 0) {
+        throw "current install target changed before update transaction recovery: $targetFull"
+      }
+    }
+    $movedCurrent = $null
+    try {
+      Remove-Item -LiteralPath $targetFull -Recurse -Force
+      if ([SkylightFs]::TryGetAttributes($targetFull) -ge 0) {
+        throw "partial target could not be removed before recovery: $targetFull"
+      }
+    } catch {
+      throw "failed to remove partial install target during recovery: $($_.Exception.Message)"
+    }
+  }
+
+  Assert-NoReparseAncestors $backupFull 'backup container'
+  if ([SkylightFs]::TryGetAttributes($backupFull) -lt 0) { throw "update transaction backup is missing: $backupFull" }
+  Assert-Container $backupFull 'backup container'
+  $backupContainerIdentity = [SkylightFs]::GetIdentityNoFollow($backupFull)
+  if (-not [string]::Equals($backupContainerIdentity, [string]$tx.backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "update transaction backup container identity changed: $backupFull"
+  }
+  if ([SkylightFs]::TryGetAttributes($backupTreePath) -lt 0) { throw "update transaction backup tree is missing: $backupTreePath" }
+  Assert-Container $backupTreePath 'backup tree'
+  $treeIdentity = [SkylightFs]::GetIdentityNoFollow($backupTreePath)
+  if (-not [string]::Equals($treeIdentity, [string]$tx.treeIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "update transaction backup tree identity changed: $backupTreePath"
+  }
+  $entries = @([IO.Directory]::EnumerateFileSystemEntries($backupFull))
+  $hasMarker = $false
+  foreach ($entry in $entries) {
+    $leaf = [IO.Path]::GetFileName($entry)
+    if ([string]::Equals($leaf, $backupMarkerName, [StringComparison]::OrdinalIgnoreCase)) { $hasMarker = $true }
+    elseif ([string]::Equals($leaf, $backupTreeName, [StringComparison]::OrdinalIgnoreCase)) { }
+    else { throw "update transaction backup container has unexpected entry: $entry" }
+  }
+  if ($hasMarker) {
+    Assert-RegularFile $backupMarkerPath 'backup marker'
+    Assert-BackupMarkerContent $backupMarkerPath $targetFull ([string]$tx.newInstallId)
+  }
+  $backupGuard = $null
+  $parentGuard = $null
+  try {
+    $parentGuard = [SkylightFs]::OpenDirectoryGuard($targetParentFull)
+    $backupGuard = [SkylightFs]::OpenDirectoryGuard($backupFull)
+    $restoredIdentity = [SkylightFs]::MoveDirectoryVerified($backupTreePath, $targetFull, [string]$tx.treeIdentity)
+    if (-not [string]::Equals($restoredIdentity, [string]$tx.treeIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "restored backup tree identity mismatch: $targetFull"
+    }
+  } finally {
+    if ($null -ne $backupGuard) { $backupGuard.Close() }
+    if ($null -ne $parentGuard) { $parentGuard.Close() }
+  }
+  Assert-NoReparseAncestors $targetFull 'restored install target'
+  Assert-Container $targetFull 'restored install target'
+  Assert-NoReparseTree $targetFull 'restored install target'
+  $restoredManifestPath = Join-Path $targetFull $manifestName
+  if ([SkylightFs]::TryGetAttributes($restoredManifestPath) -ge 0 -and $tx.oldInstallId -ne '') {
+    Assert-RegularFile $restoredManifestPath 'restored install manifest'
+    $restoredManifest = ([SkylightFs]::ReadAllTextNoFollow($restoredManifestPath) | ConvertFrom-Json)
+    if ($null -eq $restoredManifest -or -not [string]::Equals([string]$restoredManifest.installId, [string]$tx.oldInstallId, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "restored install manifest installId mismatch: $restoredManifestPath"
+    }
+  }
+  $restoredVersion = [string]$tx.oldVersion
+  $restoredVersionPath = Join-Path $targetFull 'VERSION'
+  if ([SkylightFs]::TryGetAttributes($restoredVersionPath) -ge 0) {
+    Assert-RegularFile $restoredVersionPath 'restored install VERSION'
+    $restoredLine = Get-Content -LiteralPath $restoredVersionPath -Encoding UTF8 | Where-Object { $_ -like 'version=*' } | Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($restoredLine)) {
+      $restoredVersion = $restoredLine.Substring('version='.Length).Trim()
+      if ($tx.oldVersion -ne '' -and -not [string]::Equals($restoredVersion, [string]$tx.oldVersion, [StringComparison]::Ordinal)) {
+        throw "restored VERSION does not match update transaction oldVersion: $restoredVersionPath"
+      }
+    }
+  }
+  $backupCleanupWarning = $null
+  try {
+    if ($hasMarker) {
+      Assert-RegularFile $backupMarkerPath 'backup marker'
+      Assert-BackupMarkerContent $backupMarkerPath $targetFull ([string]$tx.newInstallId)
+      [IO.File]::Delete($backupMarkerPath)
+    }
+    if ([SkylightFs]::TryGetAttributes($backupFull) -ge 0) {
+      [SkylightFs]::DeleteEmptyDirectory($backupFull)
+    }
+  } catch {
+    $backupCleanupWarning = $_.Exception.Message
+  }
+  if ([SkylightFs]::TryGetAttributes($transactionPath) -ge 0) {
+    Assert-RegularFile $transactionPath 'update transaction'
+    [IO.File]::Delete($transactionPath)
+  }
+  return [ordered]@{
+    ok = $true
+    target = $targetFull
+    installId = [string]$tx.oldInstallId
+    restoredFrom = $backupFull
+    restored = $true
+    alreadyRestored = $false
+    transactionRecovered = $true
+    restoredVersion = $restoredVersion
+    shortcutsRemoved = @()
+    shortcutsAlreadyMissing = @()
+    previousInstallRemoved = $true
+    previousInstallPath = $null
+    backupContainerRemoved = ([SkylightFs]::TryGetAttributes($backupFull) -lt 0)
+    backupCleanupWarning = $backupCleanupWarning
+    cleanupWarning = $null
+  }
+}
+
 Ensure-FsHelper
 $targetFull = Normalize-Dir $Target
 $root = Normalize-Dir ([IO.Path]::GetPathRoot($targetFull))
 if ([string]::Equals($targetFull, $root, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to roll back a filesystem root: $targetFull" }
+$transactionFull = ''
+if (-not [string]::IsNullOrWhiteSpace($Transaction)) {
+  $transactionFull = Normalize-Dir $Transaction
+  $transactionAttrs = [SkylightFs]::TryGetAttributes($transactionFull)
+  if ($transactionAttrs -ge 0) {
+    $parsedTransaction = Read-UpdateTransactionFile $transactionFull $targetFull
+    $targetProbeAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+    $targetHasNewManifest = $false
+    if ($targetProbeAttrs -ge 0 -and -not (Test-EntryReparse $targetProbeAttrs) -and
+        (($targetProbeAttrs -band [int][IO.FileAttributes]::Directory) -ne 0)) {
+      $probeManifestPath = Join-Path $targetFull $manifestName
+      if ([SkylightFs]::TryGetAttributes($probeManifestPath) -ge 0) {
+        try {
+          $probeManifest = ([SkylightFs]::ReadAllTextNoFollow($probeManifestPath) | ConvertFrom-Json)
+          if ($null -ne $probeManifest -and $null -ne $probeManifest.PSObject.Properties['installId'] -and
+              [string]::Equals([string]$probeManifest.installId, [string]$parsedTransaction.raw.newInstallId, [StringComparison]::OrdinalIgnoreCase)) {
+            $targetHasNewManifest = $true
+          }
+        } catch {
+          $targetHasNewManifest = $false
+        }
+      }
+    }
+    if (-not $targetHasNewManifest) {
+      $recovered = Invoke-TransactionRecovery $transactionFull $targetFull
+      $recovered | ConvertTo-Json -Depth 8
+      exit 0
+    }
+  }
+}
 Assert-NoReparseAncestors $targetFull 'current install target'
 Assert-Container $targetFull 'current install target'
 $targetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
@@ -548,6 +812,15 @@ if (-not (Has-Property $manifest 'installId') -or -not ($manifest.installId -is 
   throw "install-manifest.json installId metadata is invalid"
 }
 $installId = [string]$manifest.installId
+if ($transactionFull -ne '') {
+  $transactionAttrsForNormal = [SkylightFs]::TryGetAttributes($transactionFull)
+  if ($transactionAttrsForNormal -ge 0) {
+    $normalTransaction = Read-UpdateTransactionFile $transactionFull $targetFull
+    if (-not [string]::Equals($installId, [string]$normalTransaction.raw.newInstallId, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "install-manifest.json installId does not match update transaction: $installId"
+    }
+  }
+}
 if (-not (Has-Property $manifest 'target') -or -not ($manifest.target -is [string])) {
   throw "install-manifest.json target metadata is invalid"
 }
@@ -731,6 +1004,13 @@ try {
 
 $previousInstallPath = $null
 if (-not $previousInstallRemoved) { $previousInstallPath = $rollbackTemp }
+if ($transactionFull -ne '') {
+  $txFinalAttrs = [SkylightFs]::TryGetAttributes($transactionFull)
+  if ($txFinalAttrs -ge 0) {
+    Assert-RegularFile $transactionFull 'update transaction'
+    [IO.File]::Delete($transactionFull)
+  }
+}
 [ordered]@{
   ok = $true
   target = $targetFull

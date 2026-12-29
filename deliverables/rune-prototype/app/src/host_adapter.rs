@@ -250,6 +250,18 @@ fn reset_buffer(s: &mut State, id: &str) {
 }
 
 fn send_command(s: &mut State, command: HostCommand) -> bool {
+    if matches!(
+        command,
+        HostCommand::Ssh(..)
+            | HostCommand::Serial(..)
+            | HostCommand::Retry { .. }
+            | HostCommand::SessionEdit { .. }
+            | HostCommand::DebugTakeover { .. }
+    ) && crate::update::hardware_update_block_reason(s).is_some()
+    {
+        s.host_action_error = Some(crate::update::UPDATE_IN_PROGRESS_MESSAGE.to_string());
+        return false;
+    }
     if !crate::startup::can_operate(s) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
         return false;
@@ -709,6 +721,15 @@ pub(crate) fn debug_request_with_options(
         return false;
     }
     let Some(id) = s.host_selected.clone() else { return false };
+    if crate::update::hardware_update_block_reason(s).is_some() {
+        s.debug_error = Some(crate::DebugError {
+            session_id: id,
+            code: crate::update::UPDATE_IN_PROGRESS_CODE.to_string(),
+            reason: crate::update::UPDATE_IN_PROGRESS_MESSAGE.to_string(),
+        });
+        s.mark_dirty(region::OVERLAY | region::STATUS);
+        return false;
+    }
     let Some(session) = s
         .host_sessions
         .iter()
@@ -1542,6 +1563,7 @@ fn note_first_log_line(s: &mut State, session_id: &str, lines: usize) {
 
 fn apply_sessions(s: &mut State, mut list: Vec<SessionInfo>) {
     s.host_sessions_loaded = true;
+    s.host_sessions_updated_at = Some(s.now);
     let previous = s.host_selected.clone();
     let previous_cleanup = s.debug_cleanup_failed.clone();
     // 断开请求在途时，session.closed 事件可能先于 /rpc 结果到达：暂时保留该待断开
@@ -1959,6 +1981,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             } else {
                 // 未知态：运行中标志/会话确认失效，保留已有内容直到重新确认。
                 s.host_sessions_loaded = false;
+                s.host_sessions_updated_at = None;
             }
             s.host_running = running;
             s.host_version = version.clone();
@@ -2315,6 +2338,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.host_stopped = true;
             s.host_running = false;
             s.host_sessions_loaded = false;
+            s.host_sessions_updated_at = None;
             s.host_projects_requested = false;
             crate::startup::reset_cycle_metrics(s);
             crate::startup::push_diag(s, format!("host_stopped reason={reason}"));
@@ -2326,6 +2350,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.host_error = Some(message.clone());
             s.host_running = false;
             s.host_sessions_loaded = false;
+            s.host_sessions_updated_at = None;
             s.host_projects_requested = false;
             crate::startup::reset_cycle_metrics(s);
             crate::startup::push_diag(s, format!("error: {message}"));

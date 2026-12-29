@@ -697,6 +697,8 @@ pub(crate) enum HostCommand {
     B6(B6Request),
     /// R5 §5：新建会话打开期间的端口目录轮询（只读 `shell.ports`，独立线程）。
     PortsList { request_id: u64 },
+    /// 自动更新空闲门前刷新 Host 会话快照（确认无在途设备操作/状态可信）。
+    RefreshSessions,
     /// 项目注册表查询/创建/重命名（壳专用，经独立单槽线程，不阻塞会话命令）。
     ProjectsList { request_id: u64 },
     ProjectCreate { request_id: u64, name: String, folders: Vec<String> },
@@ -998,6 +1000,14 @@ fn run_commands(
     let stream_generation=Arc::new(AtomicU64::new(0));
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
+        if let HostCommand::RefreshSessions = command {
+            if let Some(ep) = current {
+                if let Ok(list) = fetch_sessions(&ep.host, ep.port, &ep.token) {
+                    send_main(&tx, HostEvent::Sessions(list));
+                }
+            }
+            continue;
+        }
         if let HostCommand::B6(request) = command {
             let request_id = request.request_id;
             match current {
@@ -1314,7 +1324,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } | HostCommand::DebugTakeover { .. } | HostCommand::PersistentRounds { .. } | HostCommand::PersistentTimeline { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::RefreshSessions | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } | HostCommand::DebugTakeover { .. } | HostCommand::PersistentRounds { .. } | HostCommand::PersistentTimeline { .. } => unreachable!(),
         HostCommand::Activate(id) => {
             let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())

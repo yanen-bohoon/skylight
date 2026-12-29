@@ -2,6 +2,10 @@
   [Parameter(Mandatory = $true)][string]$Target,
   [string]$DesktopShortcutDir = '',
   [string]$StartMenuShortcutDir = '',
+  [string]$Transaction = '',
+  [string]$ReleaseVersion = '',
+  [string]$ReleaseChannel = '',
+  [string]$SourceSha = '',
   [switch]$NoShortcuts,
   [switch]$Force
 )
@@ -140,6 +144,10 @@ public static class SkylightFs {
   static extern bool CreateDirectoryW(string name, IntPtr sa);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandle(SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
+  const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+  const uint MOVEFILE_WRITE_THROUGH = 0x8;
 
   [StructLayout(LayoutKind.Sequential)]
   struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }
@@ -268,6 +276,12 @@ public static class SkylightFs {
         Marshal.FreeHGlobal(buffer);
       }
       return identity;
+    }
+  }
+
+  public static void ReplaceFileAtomic(string sourceTemp, string destination) {
+    if (!MoveFileExW(sourceTemp, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "atomic file replace failed: " + sourceTemp + " -> " + destination);
     }
   }
 
@@ -458,6 +472,86 @@ function Assert-BackupOwnership([string]$backupFull, [string]$targetFull, [strin
   }
 }
 
+function Write-UpdateTransactionRecord([string]$path, [System.Collections.IDictionary]$record) {
+  $txParent = [IO.Path]::GetDirectoryName($path)
+  if (-not [string]::IsNullOrWhiteSpace($txParent)) {
+    [void](Ensure-DirectoryChainExclusive $txParent 'update transaction parent')
+    Assert-NoReparseAncestors $txParent 'update transaction parent'
+    Assert-Container $txParent 'update transaction parent'
+  }
+  $existingAttrs = [SkylightFs]::TryGetAttributes($path)
+  if ($existingAttrs -ge 0) {
+    Assert-RegularFile $path 'update transaction'
+  }
+  $json = ($record | ConvertTo-Json -Depth 8)
+  $bytes = $utf8.GetBytes($json)
+  $tempPath = "$path.tmp-$PID-$([guid]::NewGuid().ToString('N'))"
+  $stream = $null
+  try {
+    $stream = New-Object -TypeName System.IO.FileStream -ArgumentList @(
+      $tempPath,
+      [IO.FileMode]::CreateNew,
+      [IO.FileAccess]::Write,
+      [IO.FileShare]::None
+    )
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush($true)
+    $stream.Dispose()
+    $stream = $null
+    [SkylightFs]::ReplaceFileAtomic($tempPath, $path)
+  } catch {
+    if ($null -ne $stream) { $stream.Dispose(); $stream = $null }
+    try {
+      if ([SkylightFs]::TryGetAttributes($tempPath) -ge 0) { [IO.File]::Delete($tempPath) }
+    } catch {
+    }
+    throw
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
+
+function New-UpdateTransactionRecord([string]$state, [string]$newTargetIdentity = '') {
+  $record = [ordered]@{
+    schemaVersion = 1
+    product = 'Skylight'
+    target = $targetFull
+    oldInstallId = $oldInstallId
+    oldVersion = $oldVersion
+    newInstallId = $installId
+    backup = $backup
+    sourcePackage = $packageFull
+    treeIdentity = $targetIdentity
+    backupContainerIdentity = $backupContainerIdentity
+    state = $state
+    createdAt = $transactionCreatedAt
+    updatedAt = (Get-Date).ToString('o')
+  }
+  if (-not [string]::IsNullOrWhiteSpace($newTargetIdentity)) {
+    $record.newTargetIdentity = $newTargetIdentity
+  }
+  if ($null -ne $ReleaseVersion -and $ReleaseVersion -ne '') {
+    $record.newVersion = $ReleaseVersion
+    $record.newChannel = $ReleaseChannel
+    $record.sourceSha = $SourceSha
+  }
+  return $record
+}
+
+function Invoke-TestAbort([string]$point) {
+  if ([Environment]::GetEnvironmentVariable('SKYLIGHT_TEST_INSTALL_ABORT_AT') -eq $point) {
+    [Environment]::Exit(97)
+  }
+  if ([Environment]::GetEnvironmentVariable('SKYLIGHT_TEST_INSTALL_PAUSE_AT') -eq $point) {
+    $rawMs = [Environment]::GetEnvironmentVariable('SKYLIGHT_TEST_INSTALL_PAUSE_MS')
+    $ms = 0
+    if ($null -ne $rawMs) { [void][int]::TryParse($rawMs, [ref]$ms) }
+    if ($ms -gt 0 -and $ms -le 30000) {
+      Start-Sleep -Milliseconds $ms
+    }
+  }
+}
+
 if (-not (Test-Path -LiteralPath $payload -PathType Container)) {
   throw "package payload is missing: $payload"
 }
@@ -467,6 +561,35 @@ if (-not (Test-Path -LiteralPath (Join-Path $payload $exeName) -PathType Leaf)) 
 Ensure-FsHelper
 $targetFull = Normalize-Dir $Target
 $packageFull = Normalize-Dir $packageRoot
+$utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+$transactionFull = ''
+if (-not [string]::IsNullOrWhiteSpace($Transaction)) {
+  $transactionFull = Normalize-Dir $Transaction
+  if ([string]::Equals($transactionFull, $targetFull, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "transaction path must not be the install target: $transactionFull"
+  }
+  if ($transactionFull.StartsWith($targetFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "transaction path must not be inside the install target: $transactionFull"
+  }
+  if ($transactionFull.StartsWith($packageFull + '\', [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($transactionFull, $packageFull, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "transaction path must not be inside the package: $transactionFull"
+  }
+}
+$releaseMetadataRequested = (-not [string]::IsNullOrWhiteSpace($ReleaseVersion)) -or (-not [string]::IsNullOrWhiteSpace($ReleaseChannel)) -or (-not [string]::IsNullOrWhiteSpace($SourceSha))
+if ($releaseMetadataRequested) {
+  if ([string]::IsNullOrWhiteSpace($ReleaseVersion) -or [string]::IsNullOrWhiteSpace($ReleaseChannel) -or [string]::IsNullOrWhiteSpace($SourceSha)) {
+    throw "release metadata requires ReleaseVersion, ReleaseChannel and SourceSha together"
+  }
+  if ($ReleaseVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
+    throw "release version is invalid: $ReleaseVersion"
+  }
+  if ($ReleaseChannel -cne 'stable' -and $ReleaseChannel -cne 'nightly') {
+    throw "release channel is invalid: $ReleaseChannel"
+  }
+  if ($SourceSha -cnotmatch '^[0-9a-f]{40}$') {
+    throw "release sourceSha is invalid: $SourceSha"
+  }
+}
 $root = Normalize-Dir ([IO.Path]::GetPathRoot($targetFull))
 if ([string]::Equals($targetFull, $root, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to install into a filesystem root: $targetFull" }
 if ([string]::Equals($targetFull, $packageFull, [StringComparison]::OrdinalIgnoreCase)) {
@@ -501,7 +624,30 @@ if (-not [string]::Equals($installParentGuard.Identity, $parentIdentityBefore, [
 }
 
 $installId = [guid]::NewGuid().ToString('N')
-$utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+$transactionCreatedAt = (Get-Date).ToString('o')
+$oldInstallId = ''
+$oldVersion = ''
+if ($targetExists) {
+  $oldManifestPath = Join-Path $targetFull $manifestName
+  if ([SkylightFs]::TryGetAttributes($oldManifestPath) -ge 0) {
+    try {
+      $oldManifestRaw = [SkylightFs]::ReadAllTextNoFollow($oldManifestPath)
+      $oldManifest = $oldManifestRaw | ConvertFrom-Json
+      if ($null -ne $oldManifest -and $null -ne $oldManifest.PSObject.Properties['installId']) {
+        $oldInstallId = [string]$oldManifest.installId
+      }
+    } catch {
+    }
+  }
+  $oldVersionPath = Join-Path $targetFull 'VERSION'
+  if ([SkylightFs]::TryGetAttributes($oldVersionPath) -ge 0) {
+    try {
+      $oldVersionLine = Get-Content -LiteralPath $oldVersionPath -Encoding UTF8 | Where-Object { $_ -like 'version=*' } | Select-Object -First 1
+      if (-not [string]::IsNullOrWhiteSpace($oldVersionLine)) { $oldVersion = $oldVersionLine.Substring('version='.Length).Trim() }
+    } catch {
+    }
+  }
+}
 
 $backup = $null
 $backupTreePath = $null
@@ -509,6 +655,7 @@ $backupMarkerPath = $null
 $backupContainerIdentity = $null
 $targetIdentity = $null
 $skipBackupCleanup = $false
+$transactionWritten = $false
 if ($targetExists) {
   $targetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
   $items = @([IO.Directory]::EnumerateFileSystemEntries($targetFull))
@@ -542,8 +689,15 @@ if ($targetExists) {
       if (@([IO.Directory]::EnumerateFileSystemEntries($backup)).Count -ne 0) {
         throw "backup container is not empty: $backup"
       }
+      if ($transactionFull -ne '') {
+        Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'prepared')
+        $transactionWritten = $true
+      }
       $movedIdentity = [SkylightFs]::MoveDirectoryVerified($targetFull, $backupTreePath, $targetIdentity)
       $treeMoved = $true
+      if ($transactionFull -ne '') {
+        Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'tree-moved')
+      }
       if (-not [string]::Equals($movedIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
         throw "moved old tree identity does not match validated target: $backupTreePath"
       }
@@ -588,6 +742,10 @@ if ($targetExists) {
       if (-not [string]::Equals($afterIdentity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
         throw "backup container changed while writing its marker: $backup"
       }
+      if ($transactionFull -ne '') {
+        Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'backup-ready')
+      }
+      Invoke-TestAbort 'backup-ready'
     } catch {
       $backupError = $_
       try {
@@ -611,6 +769,11 @@ if ($targetExists) {
         if ($null -ne $containerGuard) { $containerGuard.Close(); $containerGuard = $null }
         if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
           [SkylightFs]::DeleteEmptyDirectory($backup)
+        }
+        if ($transactionWritten -and $transactionFull -ne '') {
+          $txAttrs = [SkylightFs]::TryGetAttributes($transactionFull)
+          if ($txAttrs -ge 0) { [IO.File]::Delete($transactionFull) }
+          $transactionWritten = $false
         }
       } catch {
         $cleanupError = $_
@@ -643,6 +806,10 @@ try {
     [SkylightFs]::CreateDirectoryExclusive($targetFull)
     $installTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
     $targetCreatedByInstall = $true
+    if ($transactionFull -ne '') {
+      Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'target-created' $installTargetIdentity)
+    }
+    Invoke-TestAbort 'target-created'
   } elseif ($targetExists) {
     if ($targetNowAttrs -lt 0) { throw "install target disappeared before installation: $targetFull" }
     $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
@@ -661,8 +828,16 @@ try {
   Assert-Container $targetFull 'install target'
   Assert-InstallTargetIdentity $targetFull $installTargetIdentity
 
-  Get-ChildItem -LiteralPath $payload -Force | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $targetFull -Recurse -Force
+  if ($transactionFull -ne '') {
+    Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'copying' $installTargetIdentity)
+  }
+  $copiedPayloadItems = 0
+  foreach ($payloadItem in @(Get-ChildItem -LiteralPath $payload -Force)) {
+    Copy-Item -LiteralPath $payloadItem.FullName -Destination $targetFull -Recurse -Force
+    $copiedPayloadItems += 1
+    if ($copiedPayloadItems -eq 1) {
+      Invoke-TestAbort 'mid-copy'
+    }
   }
   Assert-InstallTargetIdentity $targetFull $installTargetIdentity
 
@@ -731,6 +906,35 @@ try {
   if ($manifestAttrs -ge 0) {
     Assert-RegularFile $manifestPath 'install manifest'
   }
+  if ($releaseMetadataRequested) {
+    $releaseMetadataPath = Join-Path $targetFull 'update-release.json'
+    $releaseMetadataAttrs = [SkylightFs]::TryGetAttributes($releaseMetadataPath)
+    if ($releaseMetadataAttrs -ge 0) { Assert-RegularFile $releaseMetadataPath 'release metadata' }
+    $releaseMetadata = [ordered]@{
+      schemaVersion = 1
+      product = 'Skylight'
+      installId = $installId
+      version = $ReleaseVersion
+      channel = $ReleaseChannel
+      sourceSha = $SourceSha
+      installedAt = (Get-Date).ToString('o')
+    }
+    $releaseBytes = $utf8.GetBytes(($releaseMetadata | ConvertTo-Json -Depth 6))
+    $releaseStream = $null
+    try {
+      $releaseStream = New-Object -TypeName System.IO.FileStream -ArgumentList @(
+        $releaseMetadataPath,
+        [IO.FileMode]::Create,
+        [IO.FileAccess]::Write,
+        [IO.FileShare]::None
+      )
+      $releaseStream.Write($releaseBytes, 0, $releaseBytes.Length)
+      $releaseStream.Flush($true)
+    } finally {
+      if ($null -ne $releaseStream) { $releaseStream.Dispose() }
+    }
+    Assert-InstallTargetIdentity $targetFull $installTargetIdentity
+  }
   $manifestStream = $null
   try {
     $manifestBytes = $utf8.GetBytes(($manifest | ConvertTo-Json -Depth 8))
@@ -747,6 +951,9 @@ try {
   }
   Assert-InstallTargetIdentity $targetFull $installTargetIdentity
   $installCompleted = $true
+  if ($transactionFull -ne '') {
+    Write-UpdateTransactionRecord $transactionFull (New-UpdateTransactionRecord 'installed' $installTargetIdentity)
+  }
 } catch {
   $installError = $_
   foreach ($lnk in @($createdShortcuts)) {
@@ -802,6 +1009,11 @@ try {
         if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
           [SkylightFs]::DeleteEmptyDirectory($backup)
         }
+        if ($transactionWritten -and $transactionFull -ne '') {
+          $txAttrs = [SkylightFs]::TryGetAttributes($transactionFull)
+          if ($txAttrs -ge 0) { [IO.File]::Delete($transactionFull) }
+          $transactionWritten = $false
+        }
       }
     } catch {
       $cleanupFailure = $_
@@ -813,6 +1025,11 @@ try {
       throw "install failed: $($installError.Exception.Message); restoring previous install also failed: $($cleanupFailure.Exception.Message); complete backup preserved at $backup"
     }
     throw "install failed: $($installError.Exception.Message); previous install restored to $targetFull"
+  }
+  if ($transactionWritten -and $transactionFull -ne '') {
+    $txAttrs = [SkylightFs]::TryGetAttributes($transactionFull)
+    if ($txAttrs -ge 0) { [IO.File]::Delete($transactionFull) }
+    $transactionWritten = $false
   }
   if ($targetCreatedByInstall -and $null -ne $installTargetIdentity) {
     try {

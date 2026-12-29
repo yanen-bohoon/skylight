@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +17,13 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveStorageRoot } from '../../host/storage-paths.js';
+import {
+  acquireUpdateActivityLease,
+  markUpdateActivityLease,
+  releaseUpdateActivityLease,
+  takeoverUpdateActivityLease,
+  updateActivityPaths,
+} from '../../host/update-activity-lease.js';
 import { extractZip, findPackageRoot } from './archive.mjs';
 import {
   DEFAULT_CHANNEL,
@@ -53,6 +61,9 @@ export const UPDATE_DIR_NAME = 'update';
 export const STAGED_FILE_NAME = 'staged.json';
 export const STATUS_FILE_NAME = 'status.json';
 export const INSTALLED_RELEASE_FILE = 'installed-release.json';
+export const INSTALLED_TREE_RELEASE_FILE = 'update-release.json';
+export const TRANSACTION_FILE_NAME = 'update-transaction.json';
+export const RECOVERY_ROLLBACK_BASE = 'recovery-rollback';
 export const EXE_NAME = '\u660e\u7a97.exe';
 const SCRIPT_SUFFIX = '.ps1';
 const scriptFile = (base) => `${base}${SCRIPT_SUFFIX}`;
@@ -298,18 +309,76 @@ function writeInstalledReleaseRecord(updateRoot, record) {
   try {
     mkdirSync(updateRoot, { recursive: true });
     writeFileAtomic(path.join(updateRoot, INSTALLED_RELEASE_FILE), `${JSON.stringify(record, null, 2)}\n`);
-  } catch {
-    // 记录只用于区分同基础版本的 nightly 顺序；写失败不得把成功安装改判为失败。
+    return { ok: true, error: null };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
   }
+}
+
+/** 读取安装树内由 install 事务原子写入的精确发布元数据（nightly 版本/通道唯一事实来源）。 */
+function loadInstalledReleaseFromTree(installDir, installId) {
+  if (typeof installId !== 'string' || !INSTALL_ID_RE.test(installId)) return null;
+  try {
+    const record = readJsonFile(path.join(path.resolve(installDir), INSTALLED_TREE_RELEASE_FILE));
+    if (record === null || typeof record !== 'object' || record.schemaVersion !== 1 || record.product !== 'Skylight') return null;
+    if (typeof record.installId !== 'string' || record.installId.toLowerCase() !== installId.toLowerCase()) return null;
+    if (typeof record.version !== 'string' || record.version.trim() === '') return null;
+    compareSemver(record.version, record.version);
+    if (record.channel !== 'stable' && record.channel !== 'nightly') return null;
+    if (typeof record.sourceSha !== 'string' || !/^[0-9a-f]{40}$/i.test(record.sourceSha)) return null;
+    return {
+      version: record.version.trim(),
+      channel: record.channel,
+      sourceSha: record.sourceSha.toLowerCase(),
+      installId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function syncInstalledReleaseMirror(updateRoot, treeRelease) {
+  const existing = loadInstalledReleaseRecord(updateRoot, treeRelease.installId);
+  if (existing !== null
+    && existing.version === treeRelease.version
+    && existing.channel === treeRelease.channel
+    && String(existing.sourceSha ?? '').toLowerCase() === treeRelease.sourceSha) {
+    return { ok: true, error: null };
+  }
+  return writeInstalledReleaseRecord(updateRoot, {
+    schemaVersion: 1,
+    version: treeRelease.version,
+    channel: treeRelease.channel,
+    sourceSha: treeRelease.sourceSha,
+    installId: treeRelease.installId,
+    installedAt: new Date().toISOString(),
+  });
 }
 
 function currentReleaseInfo(updateRoot, installDir, baseVersion) {
   const installId = tryReadInstallId(installDir);
+  const treeRelease = loadInstalledReleaseFromTree(installDir, installId);
+  if (treeRelease !== null) {
+    syncInstalledReleaseMirror(updateRoot, treeRelease);
+    return {
+      version: treeRelease.version,
+      channel: treeRelease.channel,
+      sourceSha: treeRelease.sourceSha,
+      installId,
+      baseVersion,
+      fromInstallTree: true,
+    };
+  }
   const recorded = loadInstalledReleaseRecord(updateRoot, installId);
   if (recorded !== null) {
-    return { version: recorded.version, channel: recorded.channel, installId, baseVersion };
+    return { version: recorded.version, channel: recorded.channel, installId, baseVersion, fromInstallTree: false };
   }
-  return { version: baseVersion, channel: null, installId, baseVersion };
+  return { version: baseVersion, channel: null, installId, baseVersion, fromInstallTree: false };
+}
+
+function leasePathsOf(updateRoot) {
+  const directory = path.resolve(updateRoot);
+  return updateActivityPaths(path.dirname(directory));
 }
 
 function parseJsonOutput(stdout) {
@@ -436,7 +505,7 @@ export async function checkForUpdate({
   })();
   const finish = (result) => {
     if (updateRoot !== null) {
-      if (result.status !== 'ready') clearStaged(updateRoot);
+      if (result.status !== 'ready' && result.status !== 'deferred') clearStaged(updateRoot);
       writeStatus(updateRoot, result);
     }
     return result;
@@ -460,6 +529,20 @@ export async function checkForUpdate({
 
   try {
     if (updateRoot === null) return unavailable('invalid-update-config');
+    try {
+      const recovered = await recoverPendingUpdate({ updateRoot, installDir });
+      if (recovered !== null) return finish(recovered);
+    } catch (error) {
+      return finish({
+        ok: false,
+        status: 'rollback-failed',
+        reason: error?.code ?? 'update-recovery-failed',
+        detail: error?.message ?? String(error),
+        restored: false,
+        rollbackInvoked: false,
+        executed: false,
+      });
+    }
     if (!config || typeof config.publicKey !== 'string' || config.publicKey.trim() === '') {
       return unavailable('trusted-public-key-missing');
     }
@@ -617,6 +700,266 @@ export async function checkForUpdate({
   }
 }
 
+function transactionFileOf(updateRoot) {
+  return path.join(path.resolve(updateRoot), TRANSACTION_FILE_NAME);
+}
+
+function recoveryRollbackFileOf(updateRoot) {
+  return path.join(path.resolve(updateRoot), scriptFile(RECOVERY_ROLLBACK_BASE));
+}
+
+function readUpdateTransaction(updateRoot) {
+  const txPath = transactionFileOf(updateRoot);
+  if (!isRegularFile(txPath)) return null;
+  let record;
+  try {
+    record = readJsonFile(txPath);
+  } catch (error) {
+    fail('update-transaction-invalid', `更新事务文件解析失败：${error.message}`);
+  }
+  const validStates = new Set(['prepared', 'tree-moved', 'backup-ready', 'target-created', 'copying', 'installed']);
+  if (record === null || typeof record !== 'object' || Array.isArray(record)
+    || record.schemaVersion !== 1 || record.product !== 'Skylight'
+    || typeof record.target !== 'string' || record.target.trim() === ''
+    || typeof record.oldVersion !== 'string'
+    || typeof record.newInstallId !== 'string' || !INSTALL_ID_RE.test(record.newInstallId)
+    || !(typeof record.oldInstallId === 'string' && (record.oldInstallId === '' || INSTALL_ID_RE.test(record.oldInstallId)))
+    || typeof record.backup !== 'string' || record.backup.trim() === ''
+    || typeof record.sourcePackage !== 'string'
+    || typeof record.treeIdentity !== 'string' || record.treeIdentity.trim() === ''
+    || typeof record.backupContainerIdentity !== 'string' || record.backupContainerIdentity.trim() === ''
+    || typeof record.state !== 'string' || !validStates.has(record.state)) {
+    fail('update-transaction-invalid', '更新事务文件字段非法');
+  }
+  return record;
+}
+
+function removeFileQuiet(filePath) {
+  try { unlinkSync(filePath); } catch { /* ignore */ }
+}
+
+function removeTransaction(updateRoot) {
+  removeFileQuiet(transactionFileOf(updateRoot));
+  removeFileQuiet(recoveryRollbackFileOf(updateRoot));
+}
+
+function sameInstallId(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * 重启/崩溃后的未决更新事务恢复：安装已完成则补齐精确发布记录；否则用事务 + rollback.ps1
+ * 在目标缺失或新清单未产生时恢复旧树。恢复期间持有活动租约阻止新硬件操作，成功后释放。
+ */
+export async function recoverPendingUpdate({
+  updateRoot,
+  installDir,
+  runPowerShell = defaultRunPowerShell,
+  platform = process.platform,
+  timeoutMs = DEFAULT_INSTALL_TIMEOUT_MS,
+} = {}) {
+  const txPath = transactionFileOf(updateRoot);
+  if (!isRegularFile(txPath)) return null;
+  let tx;
+  try {
+    tx = readUpdateTransaction(updateRoot);
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'rollback-failed',
+      reason: 'update-transaction-invalid',
+      detail: error?.message ?? String(error),
+      restored: false,
+      rollbackInvoked: false,
+      executed: false,
+    };
+  }
+  const resolvedInstall = path.resolve(installDir);
+  const targetMatches = path.resolve(tx.target).toLowerCase() === resolvedInstall.toLowerCase();
+  if (!targetMatches) {
+    return {
+      ok: false,
+      status: 'rollback-failed',
+      reason: 'update-transaction-target-mismatch',
+      restored: false,
+      rollbackInvoked: false,
+      executed: false,
+    };
+  }
+  const leasePaths = leasePathsOf(updateRoot);
+  // 在同一把锁内检查在途硬件操作并原子接管恢复租约：旧操作未结算（或台账不可读）时延后。
+  let takeover;
+  try {
+    takeover = takeoverUpdateActivityLease(leasePaths, {
+      state: 'recovering',
+      target: resolvedInstall,
+      newInstallId: tx.newInstallId,
+      oldInstallId: tx.oldInstallId,
+      version: tx.newVersion ?? null,
+      channel: tx.newChannel ?? null,
+    });
+  } catch {
+    return {
+      ok: true,
+      status: 'deferred',
+      reason: 'host-operation-in-progress',
+      recovered: false,
+      pendingRecovery: true,
+      executed: false,
+    };
+  }
+  if (takeover.ok !== true) {
+    return {
+      ok: true,
+      status: 'deferred',
+      reason: takeover.reason ?? 'host-operation-in-progress',
+      recovered: false,
+      pendingRecovery: true,
+      executed: false,
+    };
+  }
+
+  const current = tryReadInstallState(resolvedInstall);
+  const installedComplete = current !== null && sameInstallId(current.installId, tx.newInstallId);
+  const alreadyOld = current !== null && tx.oldInstallId !== '' && sameInstallId(current.installId, tx.oldInstallId);
+  if (installedComplete) {
+    const treeRelease = loadInstalledReleaseFromTree(resolvedInstall, current.installId);
+    const expectedVersion = typeof tx.newVersion === 'string' ? tx.newVersion : null;
+    const expectedChannel = typeof tx.newChannel === 'string' ? tx.newChannel : null;
+    const expectedSource = typeof tx.sourceSha === 'string' ? tx.sourceSha.toLowerCase() : null;
+    const releaseMatches = treeRelease !== null
+      && (expectedVersion === null || treeRelease.version === expectedVersion)
+      && (expectedChannel === null || treeRelease.channel === expectedChannel)
+      && (expectedSource === null || treeRelease.sourceSha === expectedSource);
+    if (releaseMatches) {
+      const mirror = syncInstalledReleaseMirror(updateRoot, treeRelease);
+      removeTransaction(updateRoot);
+      try {
+        const stagedPath = path.join(path.resolve(updateRoot), STAGED_FILE_NAME);
+        if (isRegularFile(stagedPath)) {
+          const staged = readJsonFile(stagedPath);
+          if (staged && typeof staged.stageDir === 'string') removeStage(updateRoot, staged.stageDir);
+        }
+      } catch {
+        // Stage cleanup is best effort after the install tree and release record are durable.
+      }
+      try { releaseUpdateActivityLease(leasePaths); } catch { /* best effort */ }
+      return {
+        ok: true,
+        status: 'applied',
+        recovered: true,
+        version: treeRelease.version,
+        currentVersion: treeRelease.version,
+        channel: treeRelease.channel,
+        sourceSha: treeRelease.sourceSha,
+        installDir: resolvedInstall,
+        installId: current.installId,
+        backup: current.backup,
+        rollbackInvoked: false,
+        restartRequired: true,
+        executed: true,
+        mirrorPersisted: mirror.ok,
+        ...(mirror.ok ? {} : { warning: 'release-record-mirror-failed' }),
+      };
+    }
+  }
+  if (alreadyOld) {
+    removeTransaction(updateRoot);
+    try { releaseUpdateActivityLease(leasePaths); } catch { /* best effort */ }
+    return {
+      ok: false,
+      status: 'rolled-back',
+      recovered: true,
+      reason: 'update-recovered-old-tree',
+      restored: true,
+      rollbackInvoked: false,
+      restoredVersion: current.version,
+      currentVersion: current.version,
+      version: typeof tx.newVersion === 'string' ? tx.newVersion : tx.newInstallId,
+      channel: typeof tx.newChannel === 'string' ? tx.newChannel : null,
+      executed: true,
+    };
+  }
+
+  if (platform !== 'win32') {
+    return {
+      ok: false,
+      status: 'rollback-failed',
+      reason: 'unsupported-platform',
+      detail: '未决更新事务只能在 Windows 上通过 rollback.ps1 恢复',
+      restored: false,
+      rollbackInvoked: false,
+      executed: false,
+    };
+  }
+  const sourceRollback = path.join(path.resolve(tx.sourcePackage), scriptFile('rollback'));
+  const savedRollback = recoveryRollbackFileOf(updateRoot);
+  const rollbackScript = isRegularFile(sourceRollback) ? sourceRollback : savedRollback;
+  if (!isRegularFile(rollbackScript)) {
+    return {
+      ok: false,
+      status: 'rollback-failed',
+      reason: 'update-rollback-script-missing',
+      restored: false,
+      rollbackInvoked: false,
+      executed: false,
+    };
+  }
+  try {
+    markUpdateActivityLease(leasePaths, 'rolling-back', { newInstallId: tx.newInstallId, oldInstallId: tx.oldInstallId });
+  } catch {
+    // keep lease as-is
+  }
+  let rollbackInvoked = false;
+  try {
+    rollbackInvoked = true;
+    runScriptResult(runPowerShell, {
+      script: rollbackScript,
+      args: ['-Target', resolvedInstall, '-Transaction', txPath],
+      timeoutMs,
+    });
+    const restored = readInstallState(resolvedInstall);
+    if (tx.oldInstallId !== '' && !sameInstallId(restored.installId, tx.oldInstallId)) {
+      fail('rollback-failed', '事务恢复后 installId 未回到旧安装');
+    }
+    if (typeof tx.oldVersion === 'string' && tx.oldVersion !== '' && restored.version !== tx.oldVersion) {
+      fail('rollback-failed', '事务恢复后版本未回到旧安装');
+    }
+    removeTransaction(updateRoot);
+    try { releaseUpdateActivityLease(leasePaths); } catch { /* best effort */ }
+    return {
+      ok: false,
+      status: 'rolled-back',
+      recovered: true,
+      reason: 'update-transaction-recovered',
+      rollbackInvoked,
+      restored: true,
+      restoredVersion: restored.version,
+      currentVersion: restored.version,
+      version: typeof tx.newVersion === 'string' ? tx.newVersion : tx.newInstallId,
+      channel: typeof tx.newChannel === 'string' ? tx.newChannel : null,
+      installDir: resolvedInstall,
+      installId: restored.installId,
+      executed: true,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'rollback-failed',
+      recovered: true,
+      reason: 'rollback-failed',
+      failure: 'update-transaction-recovery-failed',
+      detail: error?.message ?? String(error),
+      rollbackInvoked,
+      restored: false,
+      currentVersion: typeof tx.oldVersion === 'string' ? tx.oldVersion : null,
+      version: typeof tx.newVersion === 'string' ? tx.newVersion : null,
+      channel: typeof tx.newChannel === 'string' ? tx.newChannel : null,
+      executed: true,
+    };
+  }
+}
+
 function defaultRunPowerShell({ script, args, timeoutMs = DEFAULT_INSTALL_TIMEOUT_MS }) {
   const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
   const bundled = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -669,7 +1012,19 @@ function verifyPostInstall(installDir, manifest, before) {
   if (state.backup === null || !isDirectory(state.backup)) {
     fail('post-install-verification-failed', '安装后缺少可回滚的上一版本备份');
   }
-  return state;
+  const treeRelease = loadInstalledReleaseFromTree(installDir, state.installId);
+  if (treeRelease === null) {
+    fail('post-install-verification-failed', '安装树内缺少精确发布元数据 update-release.json');
+  }
+  if (treeRelease.version !== manifest.version
+    || treeRelease.channel !== manifest.channel
+    || treeRelease.sourceSha !== String(manifest.sourceSha).toLowerCase()) {
+    fail(
+      'post-install-verification-failed',
+      `安装树发布元数据不一致：${treeRelease.version}/${treeRelease.channel} != ${manifest.version}/${manifest.channel}`,
+    );
+  }
+  return { ...state, treeRelease };
 }
 
 /**
@@ -716,7 +1071,30 @@ export async function applyStagedUpdate({
   let extractDir = null;
   let stageName = null;
   let packageRoot = null;
+  let leasePaths = null;
+  let leaseHeld = false;
+  let keepLease = false;
   try {
+    try {
+      const recovered = await recoverPendingUpdate({
+        updateRoot,
+        installDir,
+        runPowerShell,
+        platform,
+        timeoutMs,
+      });
+      if (recovered !== null) return finish(recovered);
+    } catch (error) {
+      return finish({
+        ok: false,
+        status: 'rollback-failed',
+        reason: error?.code ?? 'update-recovery-failed',
+        detail: error?.message ?? String(error),
+        restored: false,
+        rollbackInvoked: false,
+        executed: false,
+      });
+    }
     if (!config || typeof config.publicKey !== 'string' || config.publicKey.trim() === '') {
       return unavailable('trusted-public-key-missing');
     }
@@ -845,16 +1223,68 @@ export async function applyStagedUpdate({
 
     const installScript = path.join(packageRoot, scriptFile('install'));
     const rollbackScript = path.join(packageRoot, scriptFile('rollback'));
+    const txPath = transactionFileOf(updateRoot);
+    const recoveryRollback = recoveryRollbackFileOf(updateRoot);
+    leasePaths = leasePathsOf(updateRoot);
+    const lease = acquireUpdateActivityLease(leasePaths, {
+      state: 'applying',
+      target: before.installDir,
+      oldInstallId: before.installId,
+      version: manifest.version,
+      channel: manifest.channel,
+      sourceSha: manifest.sourceSha,
+    });
+    if (lease.ok !== true) {
+      if (lease.reason === 'host-operation-in-progress') {
+        return finish({
+          ok: true,
+          status: 'deferred',
+          reason: 'host-operation-in-progress',
+          version: manifest.version,
+          channel: manifest.channel,
+          executed: false,
+        });
+      }
+      return finish({
+        ok: false,
+        status: 'rejected',
+        reason: lease.reason === 'update-in-progress' ? 'update-in-progress' : 'update-lease-unavailable',
+        detail: lease.reason ?? 'update-lease-unavailable',
+        version: manifest.version,
+        channel: manifest.channel,
+        executed: false,
+      });
+    }
+    leaseHeld = true;
+    try {
+      copyFileSync(rollbackScript, recoveryRollback);
+    } catch (error) {
+      return finish({
+        ok: false,
+        status: 'rejected',
+        reason: 'update-rollback-persist-failed',
+        detail: error?.message ?? String(error),
+        executed: false,
+      });
+    }
     let installFailure = null;
     let installOutput = null;
     try {
       installOutput = runScriptResult(runPowerShell, {
         script: installScript,
-        args: ['-Target', before.installDir, '-Force', '-NoShortcuts'],
+        args: [
+          '-Target', before.installDir,
+          '-Force',
+          '-NoShortcuts',
+          '-Transaction', txPath,
+          '-ReleaseVersion', manifest.version,
+          '-ReleaseChannel', manifest.channel,
+          '-SourceSha', manifest.sourceSha,
+        ],
         timeoutMs,
       });
       if (typeof hooks?.afterInstall === 'function') {
-        hooks.afterInstall({ installDir: before.installDir, manifest, installOutput, packageRoot });
+        hooks.afterInstall({ installDir: before.installDir, manifest, installOutput, packageRoot, transaction: txPath });
       }
       verifyPostInstall(before.installDir, manifest, before);
     } catch (error) {
@@ -872,9 +1302,14 @@ export async function applyStagedUpdate({
       if (needsRollback) {
         try {
           rollbackInvoked = true;
+          if (leasePaths !== null) {
+            try { markUpdateActivityLease(leasePaths, 'rolling-back', { target: before.installDir }); } catch { /* keep lease */ }
+          }
+          const rollbackArgs = ['-Target', before.installDir];
+          if (isRegularFile(txPath)) rollbackArgs.push('-Transaction', txPath);
           runScriptResult(runPowerShell, {
             script: rollbackScript,
-            args: ['-Target', before.installDir],
+            args: rollbackArgs,
             timeoutMs,
           });
           const restoredState = readInstallState(before.installDir);
@@ -890,6 +1325,8 @@ export async function applyStagedUpdate({
         restored = true;
       }
       if (rollbackFailure !== null) {
+        // 回滚未完成时保留事务与租约，阻止新硬件操作，交由下次入口恢复。
+        keepLease = true;
         return finish({
           ok: false,
           status: 'rollback-failed',
@@ -904,6 +1341,7 @@ export async function applyStagedUpdate({
           executed: true,
         });
       }
+      removeTransaction(updateRoot);
       removeStage(updateRoot, stageName);
       return finish({
         ok: false,
@@ -921,14 +1359,15 @@ export async function applyStagedUpdate({
     }
 
     const after = verifyPostInstall(before.installDir, manifest, before);
-    writeInstalledReleaseRecord(updateRoot, {
+    const mirror = writeInstalledReleaseRecord(updateRoot, {
       schemaVersion: 1,
-      version: manifest.version,
-      channel: manifest.channel,
-      sourceSha: manifest.sourceSha,
+      version: after.treeRelease.version,
+      channel: after.treeRelease.channel,
+      sourceSha: after.treeRelease.sourceSha,
       installId: after.installId,
       installedAt: new Date().toISOString(),
     });
+    removeTransaction(updateRoot);
     removeStage(updateRoot, stageName);
     return finish({
       ok: true,
@@ -943,6 +1382,9 @@ export async function applyStagedUpdate({
       backup: after.backup,
       rollbackInvoked: false,
       restartRequired: true,
+      recordPersisted: true,
+      mirrorPersisted: mirror.ok,
+      ...(mirror.ok ? {} : { warning: 'release-record-mirror-failed' }),
       executed: true,
     });
   } catch (error) {
@@ -952,6 +1394,9 @@ export async function applyStagedUpdate({
     }
     return rejected('update-apply-failed', { detail: error?.message ?? String(error) });
   } finally {
+    if (leaseHeld && !keepLease && leasePaths !== null) {
+      try { releaseUpdateActivityLease(leasePaths); leaseHeld = false; } catch { /* best effort */ }
+    }
     if (extractDir !== null) {
       try {
         rmSync(extractDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
