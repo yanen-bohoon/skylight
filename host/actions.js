@@ -641,6 +641,8 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
+  layout: () => null,
+  sourceElf: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
