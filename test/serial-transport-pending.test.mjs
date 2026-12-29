@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { SerialPort } from 'serialport';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { SerialSession } from '../host/serial-session.js';
@@ -555,7 +554,7 @@ test('item 275: late binding.write rejection after close timeout does not crash 
   assert.deepEqual(errors, []);
 });
 
-test('item 275: open failure does not stack error sinks and reused port restores active error delivery', async () => {
+test('item 275: open failure does not stack error sinks and reusing a SerialPort with pending write is rejected without corrupting a fresh port', async () => {
   const { factory, ports } = createDeferredStreamPortFactory({ failSetOnce: true });
   const openFailErrors = [];
   const openFailTransport = new SerialPortTransport({
@@ -571,41 +570,62 @@ test('item 275: open failure does not stack error sinks and reused port restores
   await nextTurn();
   assert.deepEqual(openFailErrors, []);
 
-  // Reusing the exact same port instance must remove the detached sink before re-attaching.
-  class ReusableEventPort extends EventEmitter {
-    constructor() {
-      super();
-      this.isOpen = false;
-    }
-    open(callback) { this.isOpen = true; callback(null); }
-    set(_options, callback) { callback(null); }
-    flush(callback) { callback(null); }
-    close(callback) { this.isOpen = false; callback(null); }
-  }
-  const reusable = new ReusableEventPort();
+  // Real SerialPort v13 instance returned again by portFactory while old binding.write
+  // is still pending must be rejected so the old rejected promise cannot pollute the
+  // next connection or fail a fresh write.
+  const stream = createDeferredStreamPortFactory();
+  let nextPort = null;
   const errors = [];
   const transport = new SerialPortTransport({
     path: 'FAKE275-REUSE',
     nativePurge: () => false,
-    portFactory: () => reusable,
+    portFactory: (options) => nextPort ?? stream.factory(options),
   });
   transport.onError((error) => errors.push(error));
 
   await transport.open();
+  const reusedPort = stream.ports[0];
+  const oldWrite = await transport.write('old-pending');
   await transport.close();
-  assert.equal(reusable.listenerCount('error'), 1);
+  assert.equal((await oldWrite[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-unconfirmed');
+  assert.equal(reusedPort.listenerCount('error'), 1);
 
+  nextPort = reusedPort;
+  await assert.rejects(transport.open(), (error) => {
+    assert.equal(error.code, 'session/port-reused');
+    assert.equal(error.details?.cause, 'DetachedPortReused');
+    return true;
+  });
+  assert.equal(transport.isOpen, false);
+  assert.equal(reusedPort.listenerCount('error'), 1, 'rejected reuse must leave the error sink untouched');
+
+  // Cross-transport reuse of the same detached SerialPort instance is also rejected.
+  const otherTransport = new SerialPortTransport({
+    path: 'FAKE275-REUSE-OTHER',
+    nativePurge: () => false,
+    portFactory: () => reusedPort,
+  });
+  await assert.rejects(otherTransport.open(), (error) => error.code === 'session/port-reused');
+  assert.equal(otherTransport.isOpen, false);
+
+  // Returning a fresh SerialPort succeeds and is completely isolated when the old
+  // pending binding.write rejects with canceled: true.
+  nextPort = null;
   await transport.open();
-  assert.equal(reusable.listenerCount('error'), 1, 'reopen must not leave stale sink alongside active listener');
-  const liveError = new Error('live-after-reuse');
-  reusable.emit('error', liveError);
-  assert.deepEqual(errors, [liveError]);
+  const freshWrite = await transport.write('fresh-ok');
+  stream.heldWrites[0][0].reject(Object.assign(new Error('old binding canceled after reopen'), { canceled: true }));
+  await nextTurn();
+
+  assert.deepEqual(errors, [], 'old canceled rejection must not emit onError on the reopened connection');
+  assert.equal(transport.isOpen, true);
+  stream.heldWrites[1][0].resolve();
+  assert.deepEqual(await freshWrite[SERIAL_WRITE_COMPLETION], { ok: true, confirmed: true });
+
   await transport.close();
 });
 
-test('item 275: stale events from a port without off/removeListener are ignored after close and reopen', async () => {
-  const ports = [];
-  const makePort = () => {
+test('item 275: duck-typed port without off/removeListener rejects reuse without accumulating listeners and stale close does not clear a new port', async () => {
+  const createDuckPort = () => {
     const handlers = new Map();
     const port = {
       isOpen: false,
@@ -615,16 +635,22 @@ test('item 275: stale events from a port without off/removeListener are ignored 
         handlers.set(event, list);
       },
       emit(event, ...args) {
-        for (const fn of handlers.get(event) ?? []) fn(...args);
+        for (const fn of [...(handlers.get(event) ?? [])]) fn(...args);
+      },
+      listenerCount(event) {
+        return (handlers.get(event) ?? []).length;
       },
       open(callback) { port.isOpen = true; callback(null); },
       set(_options, callback) { callback(null); },
       flush(callback) { callback(null); },
       close(callback) { port.isOpen = false; callback(null); },
     };
-    ports.push(port);
     return port;
   };
+
+  const first = createDuckPort();
+  const second = createDuckPort();
+  let nextPort = first;
 
   const data = [];
   const errors = [];
@@ -632,7 +658,7 @@ test('item 275: stale events from a port without off/removeListener are ignored 
   const transport = new SerialPortTransport({
     path: 'FAKE275-NO-OFF',
     nativePurge: () => false,
-    portFactory: makePort,
+    portFactory: () => nextPort,
   });
   transport.onData((chunk) => data.push(chunk.toString()));
   transport.onError((error) => errors.push(error));
@@ -640,18 +666,44 @@ test('item 275: stale events from a port without off/removeListener are ignored 
 
   await transport.open();
   await transport.close();
-  await transport.open();
+  assert.deepEqual(
+    [first.listenerCount('data'), first.listenerCount('error'), first.listenerCount('close')],
+    [1, 1, 2],
+  );
 
-  ports[0].emit('data', Buffer.from('stale'));
-  ports[0].emit('error', new Error('stale'));
-  ports[0].emit('close');
+  // Repeated reopen attempts returning the same detached object must be rejected
+  // instead of stacking listeners to 2,2,4 -> 3,3,6.
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(transport.open(), (error) => {
+      assert.equal(error.code, 'session/port-reused');
+      assert.equal(error.details?.cause, 'DetachedPortReused');
+      return true;
+    });
+    assert.equal(transport.isOpen, false);
+    assert.deepEqual(
+      [first.listenerCount('data'), first.listenerCount('error'), first.listenerCount('close')],
+      [1, 1, 2],
+    );
+  }
+
+  nextPort = second;
+  await transport.open();
+  assert.deepEqual(
+    [second.listenerCount('data'), second.listenerCount('error'), second.listenerCount('close')],
+    [1, 1, 1],
+  );
+
+  first.emit('data', Buffer.from('stale'));
+  first.emit('error', new Error('stale'));
+  first.emit('close');
   assert.deepEqual(data, []);
   assert.deepEqual(errors, []);
   assert.equal(closes, 0);
+  assert.equal(transport.isOpen, true, 'stale close from old port must not clear current #port');
 
-  ports[1].emit('data', Buffer.from('live'));
+  second.emit('data', Buffer.from('live'));
   const liveError = new Error('live');
-  ports[1].emit('error', liveError);
+  second.emit('error', liveError);
   assert.deepEqual(data, ['live']);
   assert.deepEqual(errors, [liveError]);
   await transport.close();

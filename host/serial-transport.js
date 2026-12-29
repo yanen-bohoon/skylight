@@ -25,6 +25,7 @@ const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
 // canceled binding.write rejection after close) neither crash the process with
 // an unhandled 'error' event nor leak into a reopened connection.
 const ignoreDetachedPortError = () => {};
+const detachedPorts = new WeakSet();
 const detachedErrorPorts = new WeakSet();
 
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
@@ -275,6 +276,16 @@ export class SerialPortTransport extends SerialTransport {
     const port = this.portFactory === null
       ? new this.SerialPortClass(options)
       : this.portFactory(options);
+    // A detached port cannot safely be reused: a SerialPort stream may still
+    // carry pending binding promises/internal state, and a duck-typed port
+    // without off/removeListener cannot drop prior listeners or close hooks.
+    if (detachedPorts.has(port)) {
+      const error = new Error('Cannot reopen a previously detached serial port instance; return a new port instance from portFactory');
+      error.name = 'SerialPortReuseError';
+      error.code = 'session/port-reused';
+      error.details = { cause: 'DetachedPortReused' };
+      throw error;
+    }
     this.#port = port;
 
     const onData = (chunk) => {
@@ -291,11 +302,6 @@ export class SerialPortTransport extends SerialTransport {
     };
 
     if (typeof port.on === 'function') {
-      if (detachedErrorPorts.has(port)) {
-        if (typeof port.off === 'function') port.off('error', ignoreDetachedPortError);
-        else if (typeof port.removeListener === 'function') port.removeListener('error', ignoreDetachedPortError);
-        detachedErrorPorts.delete(port);
-      }
       port.on('data', onData);
       port.on('error', onError);
       port.on('close', onClose);
@@ -745,6 +751,9 @@ export class SerialPortTransport extends SerialTransport {
       for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
     }
     this.#portListeners = [];
+    if (hadListeners && (typeof port === 'object' || typeof port === 'function')) {
+      detachedPorts.add(port);
+    }
     if (hadListeners && canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
       detachedErrorPorts.add(port);
       port.on('error', ignoreDetachedPortError);
