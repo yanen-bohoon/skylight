@@ -414,6 +414,12 @@ test('P1 schema: five-tool per-action consistency — tools/list ↔ tool valida
     debug_session: {
       probes: { action: 'probes' },
       open: { action: 'open', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`, profileRef: 'esp32s3', elfRef: 'elf-1', onClose: 'leave' },
+      launch: {
+        action: 'launch', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`,
+        profileRef: 'esp32s3', elfRef: 'elf-1', onClose: 'leave',
+        flash: { backend: 'openocd-jtag', firmwarePath: 'fw.bin', offset: '0x10000', format: 'bin' },
+      },
+      attach: { action: 'attach', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`, profileRef: 'esp32s3', elfRef: 'elf-1', onClose: 'leave' },
       state: { action: 'state', devSessionId: 'sess-1', generation: 1, refresh: true },
       capabilities: { action: 'capabilities', devSessionId: 'sess-1', generation: 1 },
       close: { action: 'close', devSessionId: 'sess-1', generation: 1, reason: 'done' },
