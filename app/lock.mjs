@@ -5,7 +5,14 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
-import { discoveryFileName, isProcessAlive as defaultIsProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
+import {
+  discoveryFileName,
+  isProcessAlive as defaultIsProcessAlive,
+  isValidSkylightPipe,
+  pipeInstanceOf,
+  probeHostHealth,
+  writeFileAtomically,
+} from './announce.mjs';
 import { waitForHost, readDiscovery } from './launch.mjs';
 
 /**
@@ -25,6 +32,8 @@ import { waitForHost, readDiscovery } from './launch.mjs';
 export const HELLO_RETRY_COUNT = 1;
 /** 两次 hello 之间给对面一个应答窗口（不等满 1.5s 是因为重试本身也受 1.5s 约束）。 */
 const HELLO_RETRY_GAP_MS = 150;
+/** 管道回应 `state:"starting"` 时最多等待它进入 `running` 的轮询次数（50 × 100ms = 5s）。 */
+const STARTING_POLL_LIMIT = 50;
 
 const sleepOf = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
@@ -41,21 +50,18 @@ function yieldTurn() {
 }
 
 /**
- * 连一次管道、发一条 hello、等一行回应。任何失败（没有管道、连不上、超时、回的不是 hello）
- * 都返回 null——对启动器来说它们只有一种含义："这道门没人应"。
- *
- * @returns {Promise<object | null>} 回应对象，或 null
+ * 连一次管道、发一条 hello、等一行回应，并保留可诊断的失败分类：
+ * - `{ ok: true, reply }`：拿到合法 v1 hello 回应；
+ * - `{ ok: false, kind: 'permission-denied', code, message }`：`EACCES`/`EPERM`（权限不符，绝不可当"无主"删锁或重复启动）；
+ * - `{ ok: false, kind: 'not-found', code }`：`ENOENT`/`ECONNREFUSED`（没有管道在听）；
+ * - `{ ok: false, kind: 'no-answer', code }`：超时、EOF 或非 hello 形状。
  */
-export async function helloOnPipe(pipePath, {
+export async function helloOnPipeDetailed(pipePath, {
   connectTimeoutMs = TIMEOUTS.PIPE_CONNECT_MS,
   helloTimeoutMs = TIMEOUTS.PIPE_HELLO_MS,
 } = {}) {
   const socket = createConnection(pipePath);
   try {
-    // 结构：`data` / 错误 / 超时在**同一次同步**里挂好，请求在 connect 回调里发（管道拒绝在
-    // 连接前写），之后只等 `lineSignal`——超时与错误都从这里结算成空行（= 这道门没人应）。
-    // 这是"请求只能连着发、应答只能连着收"的正确写法，不是为了修某个已知漏包：早先那条
-    // exit 2 用例的 `null` 其实是**赢家还没 listening 就去 hello**，与挂 `data` 的早晚无关。
     let buffered = '';
     let helloDeadline = null;
     let lineResolve = () => {};
@@ -80,20 +86,45 @@ export async function helloOnPipe(pipePath, {
     socket.once('end', () => { clearTimeout(helloDeadline); lineResolve(''); });
     helloDeadline = setTimeout(() => lineResolve(''), helloTimeoutMs);
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('connect timeout')), connectTimeoutMs);
+      const timer = setTimeout(() => reject(Object.assign(new Error('connect timeout'), { code: 'ETIMEDOUT' })), connectTimeoutMs);
       socket.once('connect', () => { clearTimeout(timer); resolve(); });
       socket.once('error', (error) => { clearTimeout(timer); reject(error); });
     });
     const line = await lineSignal;
-    if (line === '') return null;
+    if (line === '') return { ok: false, kind: 'no-answer' };
     const reply = JSON.parse(line);
     // 只认 v1 的 hello 形状：别的形状不是我们的管道主人（可能是别人的管道被复用了）。
-    return reply?.v === 1 && reply?.op === 'hello' && reply?.ok === true ? reply : null;
-  } catch {
-    return null;
+    return reply?.v === 1 && reply?.op === 'hello' && reply?.ok === true
+      ? { ok: true, reply }
+      : { ok: false, kind: 'no-answer' };
+  } catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return {
+        ok: false,
+        kind: 'permission-denied',
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (code === 'ENOENT' || code === 'ECONNREFUSED') {
+      return { ok: false, kind: 'not-found', code };
+    }
+    return { ok: false, kind: 'no-answer', ...(code === undefined ? {} : { code }) };
   } finally {
     socket.destroy();
   }
+}
+
+/**
+ * 连一次管道、发一条 hello、等一行回应。任何失败（没有管道、连不上、超时、回的不是 hello）
+ * 都返回 null——对外部直接调用方保持既有返回值形状。
+ *
+ * @returns {Promise<object | null>} 回应对象，或 null
+ */
+export async function helloOnPipe(pipePath, options) {
+  const result = await helloOnPipeDetailed(pipePath, options);
+  return result.ok ? result.reply : null;
 }
 
 /**
@@ -153,11 +184,87 @@ async function readDiscoveryFile(discoveryFile) {
   }
 }
 
+/** 判断 hello 回应的协议/模型版本是否与当前启动器一致；不符时返回结构化拒绝对象。 */
+function protocolMismatchOf(answer, pipe) {
+  if (answer?.protocol !== undefined && answer.protocol !== PROTOCOL_VERSION) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `主机 protocol 是 ${answer.protocol}，启动器要 ${PROTOCOL_VERSION}`,
+      details: {
+        reason: 'protocol-mismatch',
+        protocol: answer.protocol,
+        expected: PROTOCOL_VERSION,
+        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pipe,
+      },
+    };
+  }
+  if (answer?.devSessionModelVersion !== undefined && answer.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `主机 devSessionModelVersion 是 ${answer.devSessionModelVersion}，启动器要 ${DEV_SESSION_MODEL_VERSION}`,
+      details: {
+        reason: 'dev-session-model-mismatch',
+        devSessionModelVersion: answer.devSessionModelVersion,
+        expected: DEV_SESSION_MODEL_VERSION,
+        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pipe,
+      },
+    };
+  }
+  return null;
+}
+
+/** 锁文件记录的备用管道是否合法且属于同一实例域（绝不跨生产/隔离实例，也不连非 Skylight 管道）。 */
+function isCompatibleLockPipe(lockPipe, expectedPipe) {
+  if (typeof lockPipe !== 'string' || lockPipe === '' || lockPipe === expectedPipe) return false;
+  const expectedInstance = pipeInstanceOf(expectedPipe);
+  if (expectedInstance === null) return false;
+  return isValidSkylightPipe(lockPipe, { instance: expectedInstance });
+}
+
+/** 统一执行一次管道 hello，区分权限拒绝（EACCES/EPERM）与无应答。 */
+async function invokeHello(hello, targetPipe) {
+  if (hello === helloOnPipe) return helloOnPipeDetailed(targetPipe);
+  try {
+    const reply = await hello(targetPipe);
+    return reply !== null && reply !== undefined ? { ok: true, reply } : { ok: false, kind: 'no-answer' };
+  } catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return {
+        ok: false,
+        kind: 'permission-denied',
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    throw error;
+  }
+}
+
+function permissionDeniedOutcome(targetPipe, probeResult) {
+  const code = probeResult?.code ?? 'EACCES';
+  return {
+    outcome: 'rejected',
+    code: 'host/already-running',
+    message: `无权访问 Host 管道 ${targetPipe}（${code}）；请确认桌面与 MCP 使用同一用户与权限级别`,
+    details: { reason: 'permission-denied', pipe: targetPipe, code },
+  };
+}
+
 /**
- * L1 → L2：门有没有人应；没人应的话主人死没死。
+ * L1 → L2：门有没有人应；没人应的话先核对锁文件记录的同域管道（解决同用户不同 USERPROFILE
+ * 写法或自定义 USERPROFILE 共享 LOCALAPPDATA 时的管道分裂），再判主人死没死。
  *
- * @returns {Promise<{ outcome: 'attach', hello: object } | { outcome: 'takeover', clues: object | undefined }
- *   | { outcome: 'alive', reason: string }>}
+ * @returns {Promise<
+ *   | { outcome: 'attach', hello: object, viaLockPipe?: string }
+ *   | { outcome: 'takeover', clues: object | undefined, reason: string }
+ *   | { outcome: 'alive', reason: string, details?: object }
+ *   | { outcome: 'rejected', code: string, message: string, details?: object }
+ * >}
  */
 export async function probeInstance({
   pipe,
@@ -169,22 +276,84 @@ export async function probeInstance({
   sleep = sleepOf,
   isProcessAlive = defaultIsProcessAlive,
 }) {
-  for (let attempt = 0; attempt <= retry; attempt += 1) {
-    if (attempt > 0) await sleep(HELLO_RETRY_GAP_MS);
-    const answer = await hello(pipe);
+  const evaluateAnswer = async (initialAnswer, targetPipe, extra = {}) => {
+    let answer = initialAnswer;
+    const initialMismatch = protocolMismatchOf(answer, targetPipe);
+    if (initialMismatch !== null) return initialMismatch;
+    // 主机刚绑上管道、尚在写发现文件/切 running 时：短暂轮询等它切到 running，不误判异常。
+    if (answer?.state === 'starting') {
+      for (let poll = 0; poll < STARTING_POLL_LIMIT; poll += 1) {
+        await sleep(TIMEOUTS.HOST_READY_POLL_MS);
+        const next = await invokeHello(hello, targetPipe);
+        if (next.ok !== true) {
+          if (next.kind === 'permission-denied') return permissionDeniedOutcome(targetPipe, next);
+          break;
+        }
+        answer = next.reply;
+        const mismatch = protocolMismatchOf(answer, targetPipe);
+        if (mismatch !== null) return mismatch;
+        if (answer?.state !== 'starting') break;
+      }
+    }
     // 门有人应，但答的 pid 与 /health 矛盾（条件 2）：两条证据只可能一来一假，
     // /health 是端点自己报的、必须真在服务，所以取 /health。
-    if (answer !== null && answer !== undefined && await contradicts(answer, probeHealth)) {
-      return { outcome: 'alive', reason: 'health-pid-mismatch' };
+    if (await contradicts(answer, probeHealth)) {
+      return {
+        outcome: 'alive',
+        reason: 'health-pid-mismatch',
+        details: { reason: 'health-pid-mismatch', pid: answer?.pid ?? null, pipe: targetPipe },
+      };
     }
-    if (answer !== null && answer !== undefined) return { outcome: 'attach', hello: answer };
+    return { outcome: 'attach', hello: answer, ...extra };
+  };
+
+  for (let attempt = 0; attempt <= retry; attempt += 1) {
+    if (attempt > 0) await sleep(HELLO_RETRY_GAP_MS);
+    const probed = await invokeHello(hello, pipe);
+    if (probed.ok !== true) {
+      if (probed.kind === 'permission-denied') return permissionDeniedOutcome(pipe, probed);
+      continue;
+    }
+    return evaluateAnswer(probed.reply, pipe);
   }
   const clues = await readLock(lockFile);
   // 条件 3：线索读不出来 = 不知道它是谁，不许按"死人"处理。
-  if (clues.error !== undefined) return { outcome: 'alive', reason: 'lock-file-unreadable' };
+  if (clues.error !== undefined) {
+    return {
+      outcome: 'alive',
+      reason: 'lock-file-unreadable',
+      details: {
+        reason: 'lock-file-unreadable',
+        lockFile,
+        pipe,
+        error: clues.error?.code ?? clues.error?.message ?? 'invalid',
+      },
+    };
+  }
+  // 同一锁目录里记录了另一条同域 Skylight 管道（例如 MCP 与桌面共享 LOCALAPPDATA 但 USERPROFILE 不同）：
+  // 先通过该管道做完整 hello + pid + 协议 + /health 核验，全部通过则直接附着，不重复起实例也不报误杀。
+  const lockPipe = clues.value?.pipe;
+  if (clues.value !== undefined && isCompatibleLockPipe(lockPipe, pipe)) {
+    const alt = await invokeHello(hello, lockPipe);
+    if (alt.ok !== true) {
+      if (alt.kind === 'permission-denied') return permissionDeniedOutcome(lockPipe, alt);
+    } else if (alt.reply?.pid === clues.value.pid) {
+      return evaluateAnswer(alt.reply, lockPipe, { viaLockPipe: lockPipe });
+    }
+  }
   const verdict = await ownerIsDead(clues.value, probeHealth, isProcessAlive);
   if (verdict.dead) return { outcome: 'takeover', clues: clues.value, reason: verdict.reason };
-  return { outcome: 'alive', reason: 'owner-alive' };
+  return {
+    outcome: 'alive',
+    reason: 'owner-alive',
+    details: {
+      reason: 'owner-alive',
+      pid: clues.value?.pid ?? null,
+      expectedPipe: pipe,
+      lockPipe: typeof lockPipe === 'string' ? lockPipe : null,
+      lockFile,
+    },
+  };
 }
 
 /** hello 说 running，而它自己的发现文件指向的 `/health` 报了别的 pid。 */
@@ -254,6 +423,8 @@ export function buildHostSpawn({
   node = defaultNodeExecutable(),
   spawn = nodeSpawn,
   installDirectory = defaultInstallDirectory(),
+  env: defaultEnv,
+  instance = '',
   /**
    * 壳（Electron 主进程）里 `process.execPath` 是 electron.exe：只换可执行文件会让主机变成
    * 第二个 Electron 应用（不再有 Node 的语义，GUI 进程也可能不退出）。带上
@@ -263,12 +434,16 @@ export function buildHostSpawn({
    */
   electronRunAsNode = process.versions.electron !== undefined && node === process.execPath,
 } = {}) {
-  return ({ shellMode, cwd = installDirectory, env = process.env } = {}) => {
+  return ({ shellMode, cwd = installDirectory, env = defaultEnv ?? process.env } = {}) => {
     if (shellMode !== 'never' && shellMode !== 'auto') {
       throw new TypeError('host spawn shell switch must be --shell=never|auto');
     }
     const args = Array.isArray(entry) ? [...entry] : [entry];
-    return spawn(node, [...args, `--shell=${shellMode}`], {
+    const spawnArgs = [...args, `--shell=${shellMode}`];
+    if (typeof instance === 'string' && instance !== '') {
+      spawnArgs.push(`--instance=${instance}`);
+    }
+    return spawn(node, spawnArgs, {
       cwd,
       // 不改写调用方的 env 对象：接管/等就绪的那一侧还在用它。
       env: electronRunAsNode ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env,
@@ -421,10 +596,18 @@ export async function acquireInstance({
   const attach = (answer, extra = {}) => ({ ok: true, mode: 'attach', hello: answer, pid: answer.pid, ...extra });
 
   const probe = await probeInstance({ pipe, lockFile, hello, probeHealth, readLock, sleep, isProcessAlive });
-  if (probe.outcome === 'attach') return attach(probe.hello, { state: probe.hello.state });
+  if (probe.outcome === 'attach') {
+    return attach(probe.hello, {
+      state: probe.hello.state,
+      ...(probe.viaLockPipe === undefined ? {} : { viaLockPipe: probe.viaLockPipe }),
+    });
+  }
+  if (probe.outcome === 'rejected') {
+    return failure(probe.code, probe.message, { details: probe.details });
+  }
   if (probe.outcome === 'alive') {
     return failure('host/already-running', alreadyRunningCopy(probe.reason), {
-      details: { reason: probe.reason },
+      details: probe.details ?? { reason: probe.reason },
     });
   }
 
