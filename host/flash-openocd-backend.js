@@ -745,6 +745,7 @@ export function createOpenOcdFlashBackend({
     return await resolveTrustedImageBinding({
       fileSystem: activeFileSystem,
       firmwarePath: request.firmwarePath,
+      imageBuffer: validated.meta.buffer,
       imageSha256: validated.meta.sha256,
       imageSize: validated.meta.size,
       expectedSourceElfSha256: request.sourceElfSha256,
@@ -763,13 +764,24 @@ export function createOpenOcdFlashBackend({
       ...base,
       sourceElfSha256: binding.value.sourceElfSha256,
       sourceElfSize,
+      sourceElfProvenance: {
+        relation: 'verified',
+        verified: true,
+        evidence: 'trusted-manifest',
+        ...(typeof binding.value?.manifestName === 'string' && binding.value.manifestName !== ''
+          ? { manifestName: binding.value.manifestName }
+          : {}),
+      },
     };
   }
 
   function bindingRequiredFailure({ binding, action, plan, fingerprint, request }) {
+    const isCorrupt = binding?.reason === 'binding-image-corrupt';
     return flashBackendNotExecuted(
-      'flash/firmware-mismatch',
-      '受控 ELF 与固件镜像缺少可信绑定或绑定不再匹配，拒绝写入',
+      isCorrupt ? 'flash/image-invalid' : 'flash/firmware-mismatch',
+      isCorrupt
+        ? '固件镜像带 esp_app_desc_t 但完整性校验失败，拒绝写入'
+        : '受控 ELF 与固件镜像缺少可信绑定或绑定存在冲突，拒绝写入',
       {
         reason: 'elf-binding-unproven',
         bindingReason: binding?.reason ?? 'binding-unavailable',
@@ -1548,7 +1560,7 @@ export function createOpenOcdFlashBackend({
         sourceElfSize: binding.value.sourceElfSize,
       } : {}),
     };
-    if (request.sourceElfSha256 !== null && binding.ok !== true) {
+    if ((request.sourceElfSha256 !== null && binding.ok !== true) || binding.conflict === true) {
       return bindingRequiredFailure({ binding, action, plan, fingerprint, request });
     }
     return {
@@ -1731,7 +1743,7 @@ export function createOpenOcdFlashBackend({
         sourceElfSize: imageBinding.value.sourceElfSize,
       } : {}),
     };
-    if (request.sourceElfSha256 !== null && imageBinding.ok !== true) {
+    if ((request.sourceElfSha256 !== null && imageBinding.ok !== true) || imageBinding.conflict === true) {
       return bindingRequiredFailure({ binding: imageBinding, action: 'flash', plan, fingerprint, request });
     }
     trace.plan = plan;
@@ -1742,7 +1754,7 @@ export function createOpenOcdFlashBackend({
       if (fresh.value.sha256 !== validated.meta.sha256 || fresh.value.size !== validated.meta.size) {
         return { ok: false, reason: 'firmware-mismatch' };
       }
-      if (request.sourceElfSha256 !== null) {
+      if (request.sourceElfSha256 !== null || imageBinding.ok === true) {
         const freshBinding = await requestImageBinding({ request, validated, activeFileSystem, context });
         if (freshBinding.ok !== true) return { ok: false, reason: 'firmware-mismatch' };
       }
