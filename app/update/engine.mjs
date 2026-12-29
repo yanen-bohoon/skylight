@@ -871,6 +871,38 @@ function isDeadLeaseOwnerPid(pid, aliveCheck) {
   }
 }
 
+function leaseReleaseFailureReason(releaseError, released) {
+  if (releaseError?.code === 'update-lease-lock-busy' || releaseError?.code === 'update-lease-lock-lost') {
+    return releaseError.code;
+  }
+  return released?.reason === 'owner-mismatch' ? 'update-lease-lost' : 'update-lease-release-failed';
+}
+
+function leaseReleaseFailureDetail(releaseError, released) {
+  return releaseError?.message ?? released?.reason ?? 'update-lease-release-failed';
+}
+
+/**
+ * 将收尾释放结果转换为可写入结果/状态文件的诊断字段：
+ * 释放成功时显式标记 leaseReleasePending:false；失败时保留原业务结果并附带原因与 handoff 持久化状态。
+ */
+function leaseReleaseDiagnostics(outcome) {
+  if (outcome?.pending !== true) {
+    return { leaseReleasePending: false };
+  }
+  return {
+    leaseReleasePending: true,
+    leaseReleaseReason: outcome.reason,
+    leaseReleaseDetail: outcome.detail,
+    ...(outcome.handoffAttempted
+      ? {
+        leaseReleaseHandoffPersisted: outcome.handoffPersisted === true,
+        ...(outcome.handoffPersisted === true ? {} : { leaseReleaseHandoffReason: outcome.handoffReason }),
+      }
+      : {}),
+  };
+}
+
 /**
  * 释放确认无未决事务后的恢复租约：
  * 仅当 release 明确返回 released:true 或 not-found（ENOENT）时返回 null；
@@ -888,6 +920,8 @@ function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recov
   if (releaseError === null && (released?.released === true || released?.reason === 'not-found')) {
     return null;
   }
+  const reason = leaseReleaseFailureReason(releaseError, released);
+  const detail = leaseReleaseFailureDetail(releaseError, released);
   const currentLease = readUpdateActivityLease(leasePaths);
   const stillOwned = currentLease.active
     && currentLease.record !== null
@@ -898,23 +932,12 @@ function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recov
     } catch {
       // handoffUpdateActivityLease records in-process handoff fallback when still owned on disk
     }
-    return {
-      ok: true,
-      status: 'deferred',
-      reason: releaseError?.code === 'update-lease-lock-busy' || releaseError?.code === 'update-lease-lock-lost'
-        ? releaseError.code
-        : 'update-lease-release-failed',
-      detail: releaseError?.message ?? released?.reason ?? 'update-lease-release-failed',
-      recovered: false,
-      pendingRecovery: true,
-      executed: false,
-    };
   }
   return {
     ok: true,
     status: 'deferred',
-    reason: released?.reason === 'owner-mismatch' ? 'update-lease-lost' : 'update-lease-release-failed',
-    detail: releaseError?.message ?? released?.reason ?? 'update-lease-release-failed',
+    reason,
+    detail,
     recovered: false,
     pendingRecovery: true,
     executed: false,
@@ -924,6 +947,7 @@ function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recov
 /**
  * 事务已移除后的收尾释放：若释放因瞬时错误未确认成功且本 owner 仍持有租约，
  * 转为 recovering/handoff 供下次入口确认事务 ENOENT 后自清，避免无事务孤儿租约永久阻塞 Host。
+ * 返回诊断对象供调用方保留已完成结果的同时向调用者与状态暴露 leaseReleasePending 及原因。
  */
 function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
   let released = null;
@@ -934,14 +958,35 @@ function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
     releaseError = error;
   }
   if (releaseError === null && (released?.released === true || released?.reason === 'not-found')) {
-    return true;
+    return {
+      released: true,
+      pending: false,
+      reason: null,
+      detail: null,
+      handoffAttempted: false,
+      handoffPersisted: null,
+      handoffReason: null,
+    };
   }
+  const reason = leaseReleaseFailureReason(releaseError, released);
+  const detail = leaseReleaseFailureDetail(releaseError, released);
+  let handoffAttempted = false;
+  let handoffPersisted = null;
+  let handoffReason = null;
   if (isUpdateActivityLeaseOwnedBy(leasePaths, ownerId)) {
+    handoffAttempted = true;
     try {
-      handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
-    } catch { /* best effort */ }
+      const handoff = handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
+      handoffPersisted = handoff?.persisted === true;
+      if (!handoffPersisted) {
+        handoffReason = handoff?.error?.code ?? handoff?.error?.message ?? handoff?.reason ?? 'handoff-not-persisted';
+      }
+    } catch (error) {
+      handoffPersisted = false;
+      handoffReason = error?.code ?? error?.message ?? 'handoff-failed';
+    }
   }
-  return false;
+  return { released: false, pending: true, reason, detail, handoffAttempted, handoffPersisted, handoffReason };
 }
 
 /**
@@ -971,8 +1016,11 @@ export async function recoverPendingUpdate({
       if (existingLease.active
         && existingLease.record !== null
         && sameTargetPath(existingLease.record.target, resolvedInstall, { platform })) {
-        const handedOffRecovering = existingLease.record.state === 'recovering'
-          && isUpdateActivityLeaseHandedOff(existingLease.record);
+        // 持久化的 handoff 记录通常为 recovering；本进程在磁盘写回失败时会登记内存交接回退，
+        // 此时磁盘 state 可能仍为 applying/rolling-back，同一进程重试也必须允许接管自清。
+        const handedOff = isUpdateActivityLeaseHandedOff(existingLease.record);
+        const handedOffRecovering = handedOff
+          && (existingLease.record.state === 'recovering' || existingLease.record.pid === process.pid);
         const deadOrphanOwner = isDeadLeaseOwnerPid(existingLease.record.pid, aliveCheck);
         if (handedOffRecovering || deadOrphanOwner) {
           let cleanupTakeover;
@@ -1191,7 +1239,7 @@ export async function recoverPendingUpdate({
       } catch {
         // Stage cleanup is best effort after the install tree and release record are durable.
       }
-      releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
+      const leaseRelease = releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
       return {
         ok: true,
         status: 'applied',
@@ -1208,6 +1256,7 @@ export async function recoverPendingUpdate({
         executed: true,
         mirrorPersisted: mirror.ok,
         ...(mirror.ok ? {} : { warning: 'release-record-mirror-failed' }),
+        ...leaseReleaseDiagnostics(leaseRelease),
       };
     }
   }
@@ -1223,7 +1272,7 @@ export async function recoverPendingUpdate({
       };
     }
     removeTransaction(updateRoot);
-    releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
+    const leaseRelease = releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
     return {
       ok: false,
       status: 'rolled-back',
@@ -1236,6 +1285,7 @@ export async function recoverPendingUpdate({
       version: typeof tx.newVersion === 'string' ? tx.newVersion : tx.newInstallId,
       channel: typeof tx.newChannel === 'string' ? tx.newChannel : null,
       executed: true,
+      ...leaseReleaseDiagnostics(leaseRelease),
     };
   }
 
@@ -1329,7 +1379,7 @@ export async function recoverPendingUpdate({
       };
     }
     removeTransaction(updateRoot);
-    releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
+    const leaseRelease = releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
     return {
       ok: false,
       status: 'rolled-back',
@@ -1344,6 +1394,7 @@ export async function recoverPendingUpdate({
       installDir: resolvedInstall,
       installId: restored.installId,
       executed: true,
+      ...leaseReleaseDiagnostics(leaseRelease),
     };
   } catch (error) {
     handoffRecoveryLease('rolling-back');
@@ -1451,8 +1502,9 @@ export async function applyStagedUpdate({
   } catch (error) {
     return { ok: true, status: 'unavailable', reason: error?.code ?? 'invalid-update-config', executed: false };
   }
+  let finalResult = null;
   const finish = (result) => {
-    writeStatus(updateRoot, result);
+    finalResult = result;
     return result;
   };
   const unavailable = (reason, extra = {}) => finish({
@@ -1887,8 +1939,14 @@ export async function applyStagedUpdate({
     return rejected('update-apply-failed', { detail: error?.message ?? String(error) });
   } finally {
     if (leaseHeld && !keepLease && leasePaths !== null && leaseOwnerId !== null) {
-      releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
+      const leaseRelease = releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
       leaseHeld = false;
+      if (finalResult !== null) {
+        Object.assign(finalResult, leaseReleaseDiagnostics(leaseRelease));
+      }
+    }
+    if (finalResult !== null) {
+      writeStatus(updateRoot, finalResult);
     }
     if (extractDir !== null) {
       try {
