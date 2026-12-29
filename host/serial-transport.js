@@ -1162,6 +1162,34 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   /**
+   * Finish release bookkeeping for a driver-confirmed close event that arrives
+   * after an earlier close attempt failed or timed out. The closed port must
+   * notify close listeners exactly once and clear the same-path quarantine;
+   * until this event (or a successful close) the handle stays occupied.
+   */
+  #completeLateClose(state) {
+    if (state !== null) {
+      clearUnconfirmedClose(state);
+      this.#clearClosePendingWatchdog(state);
+      if (state.disconnectNotified) return;
+      state.disconnectNotified = true;
+      state.releaseConfirmed = true;
+      state.nativeCloseSeen = true;
+      state.driverClosePending = false;
+      state.driverCloseSettled = true;
+      state.driverCloseSucceeded = true;
+      state.driverCloseError = null;
+    }
+    for (const listener of [...this.#closeListeners]) {
+      try {
+        listener();
+      } catch {
+        // A close observer must not break release bookkeeping.
+      }
+    }
+  }
+
+  /**
    * Wait for a driver close that the stream already started on a read failure.
    * We must not issue a second port.close() while the native handle is still
    * held; the driver-confirmed close event (or its rejected promise) settles
@@ -1171,6 +1199,7 @@ export class SerialPortTransport extends SerialTransport {
     return new Promise((resolve, reject) => {
       let settled = false;
       let timedOut = false;
+      let closeFailed = false;
       let timer = null;
       let removeCloseListener = () => {};
 
@@ -1197,14 +1226,11 @@ export class SerialPortTransport extends SerialTransport {
             error: null,
           });
           // A driver-confirmed close that completes after an earlier
-          // active-close timeout still earns its single close notification.
-          if (timedOut && state !== null && !state.disconnectNotified) {
-            state.releaseConfirmed = true;
-            state.nativeCloseSeen = true;
-            state.disconnectNotified = true;
-            for (const listener of this.#closeListeners) listener();
-          }
-        } else {
+          // active-close timeout or rejection still earns its single close
+          // notification and clears the same-path quarantine.
+          if (timedOut || closeFailed) this.#completeLateClose(state);
+        } else if (!settled) {
+          closeFailed = true;
           this.#setCloseState({
             status: 'failed',
             pending: false,
@@ -1282,6 +1308,7 @@ export class SerialPortTransport extends SerialTransport {
     return new Promise((resolve, reject) => {
       let settled = false;
       let timedOut = false;
+      let closeFailed = false;
       let timer = null;
       let removeCloseListener = () => {};
 
@@ -1312,15 +1339,12 @@ export class SerialPortTransport extends SerialTransport {
             startedAt: null,
             error: null,
           });
-          // A native close that arrives after a timeout still counts as the
-          // driver-confirmed release and notifies close listeners once.
-          if (timedOut && state !== null && !state.disconnectNotified) {
-            state.releaseConfirmed = true;
-            state.nativeCloseSeen = true;
-            state.disconnectNotified = true;
-            for (const listener of this.#closeListeners) listener();
-          }
-        } else {
+          // A native close event that arrives after a timeout or rejected
+          // close still counts as the driver-confirmed release: notify close
+          // listeners once and clear the same-path quarantine.
+          if (timedOut || closeFailed) this.#completeLateClose(state);
+        } else if (!settled) {
+          closeFailed = true;
           this.#setCloseState({
             status: 'failed',
             pending: false,
