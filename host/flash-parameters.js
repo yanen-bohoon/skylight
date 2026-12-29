@@ -16,7 +16,7 @@ export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'era
 /** 固件格式枚举。 */
 export const FLASH_FORMAT_VALUES = Object.freeze(['auto', 'bin', 'elf']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit devSessionId pins a serial session in the caller project; sha256 checked before execution; ELF is confirmed by project flash config + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({devSessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
+export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit devSessionId pins a serial session in the caller project; sha256 checked before execution; ELF is confirmed by project flash config or explicit layout + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF; BIN may bind verifiable sourceElf provenance + layout. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({devSessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
@@ -101,6 +101,14 @@ export const FLASH_PARAMETERS = Object.freeze({
     resumeTimeoutMs: {
       type: 'integer',
       description: `Max ms to wait for the serial session to resume after esptool. Default ${DEFAULT_RESUME_TIMEOUT_MS}.`,
+    },
+    layout: {
+      type: 'object',
+      description: 'Explicit verifiable flash layout: { partitionTablePath, flashSize, chip?, flashMode?, flashFreq?, partitionTableOffset?, appPartition?, appOffset? }.',
+    },
+    sourceElf: {
+      type: 'object',
+      description: 'BIN source ELF provenance binding: { path, sha256?, size?, partition?: { label, offset, size }, generator: { tool, version?, command?, args? } }.',
     },
   },
   // 逐 action 目标要求：probe/plan/flash/erase/reset 必须显式 devSessionId；history 可省。
