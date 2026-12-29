@@ -131,6 +131,7 @@ function createPortConnectionState(port, owner, path) {
     driverCloseSucceeded: false,
     driverCloseError: null,
     driverCloseLateError: null,
+    driverCloseFailureNotified: false,
     driverCloseOutcome: null,
     nativeCloseSeen: false,
     releaseConfirmed: false,
@@ -402,6 +403,7 @@ function installBindingFailureTracking(port, state) {
         state.driverCloseSucceeded = false;
         state.driverCloseError = null;
         state.driverCloseLateError = null;
+        state.driverCloseFailureNotified = false;
         registerUnconfirmedClose(state);
         const recordedError = (error) => (
           priorFailure !== null && isPortAlreadyClosedError(error) ? priorFailure : error
@@ -702,6 +704,7 @@ export class SerialPortTransport extends SerialTransport {
   #closeFailedListeners = new Set();
   #closeState = null;
   #portListeners = [];
+  #portListenersPort = null;
   #pendingWriteFailures = new Set();
   #driverWriteState = { inFlight: 0 };
   #connection = null;
@@ -889,27 +892,45 @@ export class SerialPortTransport extends SerialTransport {
 
   #onDriverCloseSettled(state, outcome) {
     this.#clearClosePendingWatchdog(state);
-    // The binding promise may settle after its connection has already been
-    // replaced (same transport reopened a new port). Keep the old state's
-    // per-state diagnostic fields only and leave the current close metadata
-    // untouched.
-    if (!this.#isCurrentConnectionState(state)) return;
-    if (outcome?.ok === true || isReleaseConfirmed(state)) {
-      if (state !== null) {
-        state.driverCloseSucceeded = true;
-        state.driverCloseError = null;
+    if (this.#isCurrentConnectionState(state)) {
+      if (outcome?.ok === true || isReleaseConfirmed(state)) {
+        if (state !== null) {
+          state.driverCloseSucceeded = true;
+          state.driverCloseError = null;
+        }
+        this.#setCloseState({
+          status: 'released',
+          pending: false,
+          degraded: false,
+          timedOut: false,
+          released: true,
+          startedAt: null,
+          error: null,
+        });
+        return;
       }
       this.#setCloseState({
-        status: 'released',
+        status: 'failed',
         pending: false,
         degraded: false,
         timedOut: false,
-        released: true,
+        released: false,
         startedAt: null,
-        error: null,
+        error: describeCloseError(outcome?.error ?? closePendingError()),
       });
+      this.#notifyCloseFailed(state);
       return;
     }
+    // An explicit close can time out and detach the connection while the
+    // driver still owns the same unconfirmed handle. Surface a late real
+    // rejection once for that still-held handle without changing the
+    // already-settled timeout result or releasing the handle. Settlements
+    // belonging to a superseded or already released connection stay ignored.
+    if (outcome?.ok !== false || state === null) return;
+    if (isReleaseConfirmed(state)) return;
+    if (this.#port === null || this.#port !== state.port) return;
+    if (this.#handleHeld !== true) return;
+    if (this.#connection !== null && this.#connection !== state) return;
     this.#setCloseState({
       status: 'failed',
       pending: false,
@@ -917,8 +938,16 @@ export class SerialPortTransport extends SerialTransport {
       timedOut: false,
       released: false,
       startedAt: null,
-      error: describeCloseError(outcome?.error ?? closePendingError()),
+      error: describeCloseError(outcome.error ?? closePendingError()),
     });
+    this.#notifyCloseFailed(state);
+  }
+
+  #notifyCloseFailed(state) {
+    if (state !== null) {
+      if (state.driverCloseFailureNotified) return;
+      state.driverCloseFailureNotified = true;
+    }
     for (const listener of [...this.#closeFailedListeners]) {
       try {
         listener(this.getCloseState());
@@ -1044,6 +1073,7 @@ export class SerialPortTransport extends SerialTransport {
         ['error', onError],
         ['close', onClose],
       ];
+      this.#portListenersPort = port;
       if (attachDataBeforeOpen) {
         port.on('data', onData);
         this.#portListeners.push(['data', onData]);
@@ -1164,8 +1194,10 @@ export class SerialPortTransport extends SerialTransport {
             this.#detachPortListeners(port);
             return;
           }
-          this.#closeError = error;
-          this.#handleHeld = true;
+          if (this.#port === port) {
+            this.#closeError = error;
+            this.#handleHeld = true;
+          }
           throw error;
         }
       }
@@ -1202,17 +1234,21 @@ export class SerialPortTransport extends SerialTransport {
           const effectiveError = priorCloseFailureError !== null && isPortAlreadyClosedError(error)
             ? priorCloseFailureError
             : error;
-          this.#closeError = effectiveError;
-          this.#handleHeld = true;
-          this.#setCloseState({
-            status: 'failed',
-            pending: false,
-            degraded: false,
-            timedOut: false,
-            released: false,
-            startedAt: null,
-            error: describeCloseError(effectiveError),
-          });
+          // A stale attempt whose port was already replaced must not rewrite
+          // the new connection's close metadata or revive its held-handle bit.
+          if (this.#port === port) {
+            this.#closeError = effectiveError;
+            this.#handleHeld = true;
+            this.#setCloseState({
+              status: 'failed',
+              pending: false,
+              degraded: false,
+              timedOut: false,
+              released: false,
+              startedAt: null,
+              error: describeCloseError(effectiveError),
+            });
+          }
           throw effectiveError;
         }
       } finally {
@@ -1251,6 +1287,10 @@ export class SerialPortTransport extends SerialTransport {
       state.driverCloseSucceeded = true;
       state.driverCloseError = null;
     }
+    // A re-entrant close may already have released this port (or reopened a
+    // new connection) before an outer close finishes. Only the attempt that
+    // still owns the port may update the global close metadata.
+    if (this.#port !== port) return;
     this.#setCloseState({
       status: 'released',
       pending: false,
@@ -1260,13 +1300,11 @@ export class SerialPortTransport extends SerialTransport {
       startedAt: null,
       error: null,
     });
-    if (this.#port === port) {
-      this.#port = null;
-      this.#handleHeld = false;
-      this.#closeRun = null;
-      this.#closeError = null;
-      this.#driverWriteState = { inFlight: 0 };
-    }
+    this.#port = null;
+    this.#handleHeld = false;
+    this.#closeRun = null;
+    this.#closeError = null;
+    this.#driverWriteState = { inFlight: 0 };
   }
 
   /**
@@ -1317,43 +1355,50 @@ export class SerialPortTransport extends SerialTransport {
 
       const finish = (error) => {
         if (!error) {
-          // Once this port has been released (and possibly replaced by a newer
-          // connection), a duplicate/late success callback must not rewrite the
-          // current connection's close metadata.
-          if (this.#port !== port) return;
-          onHandleReleased();
           removeCloseListener();
-          this.#setCloseState({
-            status: 'released',
-            pending: false,
-            degraded: false,
-            timedOut: false,
-            released: true,
-            startedAt: null,
-            error: null,
-          });
-          // A driver-confirmed close that completes after an earlier
-          // active-close timeout or rejection still earns its single close
-          // notification and clears the same-path quarantine.
-          if ((timedOut || closeFailed) && !lateReleaseHandled) {
-            lateReleaseHandled = true;
-            this.#completeLateClose(state);
+          // A confirmed release always settles this wait and cancels its
+          // timer, even if a re-entrant close has already cleared or replaced
+          // the port. Only the attempt that still owns the port updates the
+          // current connection's close metadata.
+          if (this.#port === port) {
+            onHandleReleased();
+            this.#setCloseState({
+              status: 'released',
+              pending: false,
+              degraded: false,
+              timedOut: false,
+              released: true,
+              startedAt: null,
+              error: null,
+            });
+            // A driver-confirmed close that completes after an earlier
+            // active-close timeout or rejection still earns its single close
+            // notification and clears the same-path quarantine.
+            if ((timedOut || closeFailed) && !lateReleaseHandled) {
+              lateReleaseHandled = true;
+              this.#completeLateClose(state);
+            }
           }
         } else if (!settled) {
           closeFailed = true;
-          this.#setCloseState({
-            status: 'failed',
-            pending: false,
-            degraded: false,
-            timedOut: false,
-            released: false,
-            startedAt: null,
-            error: describeCloseError(error),
-          });
+          if (this.#port === port) {
+            this.#setCloseState({
+              status: 'failed',
+              pending: false,
+              degraded: false,
+              timedOut: false,
+              released: false,
+              startedAt: null,
+              error: describeCloseError(error),
+            });
+          }
         }
         if (settled) return;
         settled = true;
-        if (timer !== null) clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         if (error) reject(error);
         else resolve();
       };
@@ -1446,43 +1491,50 @@ export class SerialPortTransport extends SerialTransport {
 
       const finish = (error) => {
         if (!error) {
-          // Once this port has been released (and possibly replaced by a newer
-          // connection), a duplicate/late success callback must not rewrite the
-          // current connection's close metadata.
-          if (this.#port !== port) return;
-          onHandleReleased();
           removeCloseListener();
-          this.#setCloseState({
-            status: 'released',
-            pending: false,
-            degraded: false,
-            timedOut: false,
-            released: true,
-            startedAt: null,
-            error: null,
-          });
-          // A native close event that arrives after a timeout or rejected
-          // close still counts as the driver-confirmed release: notify close
-          // listeners once and clear the same-path quarantine.
-          if ((timedOut || closeFailed) && !lateReleaseHandled) {
-            lateReleaseHandled = true;
-            this.#completeLateClose(state);
+          // A confirmed release always settles this wait and cancels its
+          // timer, even if a re-entrant close has already cleared or replaced
+          // the port. Only the attempt that still owns the port updates the
+          // current connection's close metadata.
+          if (this.#port === port) {
+            onHandleReleased();
+            this.#setCloseState({
+              status: 'released',
+              pending: false,
+              degraded: false,
+              timedOut: false,
+              released: true,
+              startedAt: null,
+              error: null,
+            });
+            // A native close event that arrives after a timeout or rejected
+            // close still counts as the driver-confirmed release: notify close
+            // listeners once and clear the same-path quarantine.
+            if ((timedOut || closeFailed) && !lateReleaseHandled) {
+              lateReleaseHandled = true;
+              this.#completeLateClose(state);
+            }
           }
         } else if (!settled) {
           closeFailed = true;
-          this.#setCloseState({
-            status: 'failed',
-            pending: false,
-            degraded: false,
-            timedOut: false,
-            released: false,
-            startedAt: null,
-            error: describeCloseError(error),
-          });
+          if (this.#port === port) {
+            this.#setCloseState({
+              status: 'failed',
+              pending: false,
+              degraded: false,
+              timedOut: false,
+              released: false,
+              startedAt: null,
+              error: describeCloseError(error),
+            });
+          }
         }
         if (settled) return;
         settled = true;
-        if (timer !== null) clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         if (error) reject(error);
         else resolve();
       };
@@ -1889,19 +1941,22 @@ export class SerialPortTransport extends SerialTransport {
     this.#closeRun = null;
     this.#closeError = null;
     this.#driverWriteState = { inFlight: 0 };
-    if (typeof port.off === 'function') {
-      for (const [event, listener] of this.#portListeners) {
-        if (event !== 'error') port.off(event, listener);
+    if (this.#portListenersPort === port) {
+      if (typeof port.off === 'function') {
+        for (const [event, listener] of this.#portListeners) {
+          if (event !== 'error') port.off(event, listener);
+        }
+      } else if (typeof port.removeListener === 'function') {
+        for (const [event, listener] of this.#portListeners) {
+          if (event !== 'error') port.removeListener(event, listener);
+        }
       }
-    } else if (typeof port.removeListener === 'function') {
-      for (const [event, listener] of this.#portListeners) {
-        if (event !== 'error') port.removeListener(event, listener);
-      }
+      // Drop transport- and state-held listener/port references so the closed
+      // resources become collectable; the port-side error listener stays behind to
+      // forward a late independent driver error until a new connection replaces it.
+      this.#portListeners = [];
+      this.#portListenersPort = null;
     }
-    // Drop transport- and state-held listener/port references so the closed
-    // resources become collectable; the port-side error listener stays behind to
-    // forward a late independent driver error until a new connection replaces it.
-    this.#portListeners = [];
     if (connection !== null) connection.port = null;
     if (state !== null) state.port = null;
     if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
@@ -1921,6 +1976,9 @@ export class SerialPortTransport extends SerialTransport {
       connection.streamWriteRecords.length = 0;
       if (this.#connection === connection) this.#connection = null;
     }
+    // A stale close attempt must not remove or clear the listener list that
+    // now belongs to a newer connection on this transport.
+    if (this.#portListenersPort !== port) return;
     const hadListeners = this.#portListeners.length > 0;
     const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
     if (typeof port.off === 'function') {
@@ -1929,6 +1987,7 @@ export class SerialPortTransport extends SerialTransport {
       for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
     }
     this.#portListeners = [];
+    this.#portListenersPort = null;
     if (hadListeners && (typeof port === 'object' || typeof port === 'function')) {
       detachedPorts.add(port);
     }
