@@ -16,11 +16,21 @@ const PURGE_TIMEOUT_MS = 300;
 // transport instance. Kept below the takeover ledger limit so a hanging driver
 // converges its oldest entries to unconfirmed before saturating upper layers.
 export const DEFAULT_MAX_PENDING_WRITES = 512;
+// Independent bound on unreturned driver write calls for stream-backed ports
+// (aligned with the 1024 upper-layer operation ledger so 512-entry confirmation
+// overflow still triggers before tiny writes fill the driver queue without bound).
+export const DEFAULT_MAX_IN_FLIGHT_WRITES = 1024;
 // Internal (non-enumerable) hand-off of real driver write completion to callers.
 // `write()` still returns as soon as the OS accepts the bytes; this symbol lets
 // observation code keep an accepted write unsettled until the driver callback
 // proves the transfer actually finished.
 const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
+// Keep a stateless error sink on detached ports so late stream errors (e.g. a
+// canceled binding.write rejection after close) neither crash the process with
+// an unhandled 'error' event nor leak into a reopened connection.
+const ignoreDetachedPortError = () => {};
+const detachedPorts = new WeakSet();
+const detachedErrorPorts = new WeakSet();
 
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
   let value;
@@ -130,6 +140,22 @@ function annotateOpenFailure(closeError, openError) {
   return closeError;
 }
 
+function isBackpressurableStream(port) {
+  return port !== null
+    && typeof port === 'object'
+    && typeof port.writableLength === 'number'
+    && typeof port.writableHighWaterMark === 'number'
+    && port.writableHighWaterMark > 0;
+}
+
+function driverBackpressureError(message, details) {
+  const error = new Error(message);
+  error.name = 'SerialWriteBackpressureError';
+  error.code = 'session/write-failed';
+  error.details = { ...details, submitted: false };
+  return error;
+}
+
 function closeTimeoutError(cause) {
   // The message is what the user sees when the OS never gave the handle back;
   // it must not read like a successful disconnect.
@@ -183,8 +209,10 @@ export class SerialPortTransport extends SerialTransport {
   #closeListeners = new Set();
   #portListeners = [];
   #pendingWriteFailures = new Set();
+  #driverWriteState = { inFlight: 0 };
   closeTimeoutMs;
   maxPendingWrites;
+  maxInFlightWrites;
 
   constructor({
     path,
@@ -203,6 +231,7 @@ export class SerialPortTransport extends SerialTransport {
     nativePurge = purgeNativeSerialInput,
     closeTimeoutMs = 1800,
     maxPendingWrites = DEFAULT_MAX_PENDING_WRITES,
+    maxInFlightWrites = DEFAULT_MAX_IN_FLIGHT_WRITES,
   } = {}) {
     super();
     if (typeof path !== 'string' || path.length === 0) {
@@ -213,6 +242,9 @@ export class SerialPortTransport extends SerialTransport {
     }
     if (!Number.isSafeInteger(maxPendingWrites) || maxPendingWrites <= 0) {
       throw new TypeError('SerialPortTransport maxPendingWrites must be a positive integer');
+    }
+    if (!Number.isSafeInteger(maxInFlightWrites) || maxInFlightWrites <= 0) {
+      throw new TypeError('SerialPortTransport maxInFlightWrites must be a positive integer');
     }
     if (typeof nativePurge !== 'function') {
       throw new TypeError('SerialPortTransport nativePurge must be a function');
@@ -230,6 +262,7 @@ export class SerialPortTransport extends SerialTransport {
     this.nativePurge = nativePurge;
     this.closeTimeoutMs = closeTimeoutMs;
     this.maxPendingWrites = maxPendingWrites;
+    this.maxInFlightWrites = maxInFlightWrites;
   }
 
   get isOpen() {
@@ -270,15 +303,29 @@ export class SerialPortTransport extends SerialTransport {
     const port = this.portFactory === null
       ? new this.SerialPortClass(options)
       : this.portFactory(options);
+    // A detached port cannot safely be reused: a SerialPort stream may still
+    // carry pending binding promises/internal state, and a duck-typed port
+    // without off/removeListener cannot drop prior listeners or close hooks.
+    if (detachedPorts.has(port)) {
+      const error = new Error('Cannot reopen a previously detached serial port instance; return a new port instance from portFactory');
+      error.name = 'SerialPortReuseError';
+      error.code = 'session/port-reused';
+      error.details = { cause: 'DetachedPortReused' };
+      throw error;
+    }
     this.#port = port;
+    this.#driverWriteState = { inFlight: 0 };
 
     const onData = (chunk) => {
+      if (this.#port !== port) return;
       for (const listener of this.#dataListeners) listener(chunk);
     };
     const onError = (error) => {
+      if (this.#port !== port) return;
       for (const listener of this.#errorListeners) listener(error);
     };
     const onClose = () => {
+      if (this.#port !== port) return;
       for (const listener of this.#closeListeners) listener();
     };
 
@@ -328,6 +375,7 @@ export class SerialPortTransport extends SerialTransport {
             this.#handleHeld = false;
             this.#closeRun = null;
             this.#closeError = null;
+            this.#driverWriteState = { inFlight: 0 };
           }
         } else {
           throw annotateOpenFailure(closeError, openFailure);
@@ -386,6 +434,7 @@ export class SerialPortTransport extends SerialTransport {
       this.#handleHeld = false;
       this.#closeRun = null;
       this.#closeError = null;
+      this.#driverWriteState = { inFlight: 0 };
     }
   }
 
@@ -413,6 +462,7 @@ export class SerialPortTransport extends SerialTransport {
         this.#handleHeld = false;
         this.#closeRun = null;
         this.#closeError = null;
+        this.#driverWriteState = { inFlight: 0 };
       };
 
       const finish = (error) => {
@@ -617,6 +667,38 @@ export class SerialPortTransport extends SerialTransport {
     };
   }
 
+  checkWriteBackpressure() {
+    const port = this.#port;
+    if (port === null || port.isOpen !== true) return;
+    const driverWriteState = this.#driverWriteState;
+    const streamBacked = isBackpressurableStream(port);
+    if (streamBacked && (port.writableNeedDrain === true || port.writableLength >= port.writableHighWaterMark)) {
+      throw driverBackpressureError(
+        `Serial driver write buffer is backpressured (${port.writableLength}/${port.writableHighWaterMark} bytes queued)`,
+        {
+          cause: 'DriverBackpressure',
+          limitKind: 'stream-high-watermark',
+          writableLength: port.writableLength,
+          writableHighWaterMark: port.writableHighWaterMark,
+          inFlightDriverWrites: driverWriteState.inFlight,
+          pendingConfirmations: this.#pendingWriteFailures.size,
+        },
+      );
+    }
+    if (driverWriteState.inFlight >= this.maxInFlightWrites) {
+      throw driverBackpressureError(
+        `Serial driver in-flight writes exceeded limit (${this.maxInFlightWrites})`,
+        {
+          cause: 'DriverBackpressure',
+          limitKind: 'driver-in-flight',
+          inFlightDriverWrites: driverWriteState.inFlight,
+          maxInFlightWrites: this.maxInFlightWrites,
+          pendingConfirmations: this.#pendingWriteFailures.size,
+        },
+      );
+    }
+  }
+
   /**
    * Write a Buffer through serialport's callback API. Rejects when the port is
    * not open or the write callback reports an error.
@@ -630,25 +712,40 @@ export class SerialPortTransport extends SerialTransport {
       throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
     }
 
+    this.checkWriteBackpressure();
+    const driverWriteState = this.#driverWriteState;
+
     const buffer = toChunk(data);
-    const completion = Promise.withResolvers();
+    let completion = Promise.withResolvers();
+    const completionPromise = completion.promise;
+    let owner = this;
     let writeDone = false;
     let errorNotified = false;
-    const notifyWriteError = (error) => {
-      if (errorNotified) return;
+    let driverSettled = false;
+    const releaseInFlight = () => {
+      if (driverSettled) return;
+      driverSettled = true;
+      if (driverWriteState.inFlight > 0) driverWriteState.inFlight -= 1;
+    };
+    const notifyWriteError = (target, error) => {
+      if (errorNotified || target === null) return;
       errorNotified = true;
       const normalized = toTransportError(error, 'session/write-failed');
       // 写回调的失败一律归到 write 这一族：底层驱动可能给 EPIPE/EIO 之类的杂码，
       // 会话层只认 `session/write-failed` 才不会把一次 TX 误判成掉线（见
       // SerialSession.#handleError）。真掉线仍由 close/error 事件单独报。
       normalized.code = 'session/write-failed';
-      for (const listener of this.#errorListeners) listener(normalized);
+      for (const listener of target.#errorListeners) listener(normalized);
     };
     const finishWrite = (outcome) => {
       if (writeDone) return;
       writeDone = true;
-      completion.resolve(outcome);
-      this.#pendingWriteFailures.delete(failPending);
+      const currentOwner = owner;
+      const currentCompletion = completion;
+      owner = null;
+      completion = null;
+      if (currentOwner !== null) currentOwner.#pendingWriteFailures.delete(failPending);
+      if (currentCompletion !== null) currentCompletion.resolve(outcome);
     };
     const failPending = (code, message, details) => {
       if (writeDone) return;
@@ -657,7 +754,9 @@ export class SerialPortTransport extends SerialTransport {
       finishWrite({ ok: false, error });
     };
     const onWriteCallback = (error) => {
+      releaseInFlight();
       if (writeDone) return;
+      const currentOwner = owner;
       if (error === null || error === undefined) {
         finishWrite({ ok: true, confirmed: true });
         return;
@@ -665,9 +764,10 @@ export class SerialPortTransport extends SerialTransport {
       const normalized = toTransportError(error, 'session/write-failed');
       normalized.code = 'session/write-failed';
       finishWrite({ ok: false, error: normalized });
-      notifyWriteError(error);
+      notifyWriteError(currentOwner, error);
     };
     this.#pendingWriteFailures.add(failPending);
+    driverWriteState.inFlight += 1;
     try {
       // Acknowledge once the OS accepts the bytes. Waiting for serialport's
       // flush callback hangs forever on ESP32 USB Serial/JTAG. The callback's
@@ -676,17 +776,23 @@ export class SerialPortTransport extends SerialTransport {
       const result = port.write(buffer, onWriteCallback);
       if (result !== null && result !== undefined && typeof result.then === 'function') {
         result.then(
-          () => finishWrite({ ok: true, confirmed: true }),
+          () => {
+            releaseInFlight();
+            finishWrite({ ok: true, confirmed: true });
+          },
           (error) => {
+            releaseInFlight();
             if (writeDone) return;
+            const currentOwner = owner;
             const normalized = toTransportError(error, 'session/write-failed');
             normalized.code = 'session/write-failed';
             finishWrite({ ok: false, error: normalized });
-            notifyWriteError(error);
+            notifyWriteError(currentOwner, error);
           },
         );
       }
     } catch (error) {
+      releaseInFlight();
       const normalized = toTransportError(error, 'session/write-failed');
       failPending(normalized.code, normalized.message);
       throw normalized;
@@ -695,7 +801,7 @@ export class SerialPortTransport extends SerialTransport {
 
     const result = { bytesWritten: buffer.length };
     Object.defineProperty(result, SERIAL_WRITE_COMPLETION, {
-      value: completion.promise,
+      value: completionPromise,
       enumerable: false,
       configurable: false,
       writable: false,
@@ -723,12 +829,22 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   #detachPortListeners(port) {
-    if (port !== null && typeof port.off === 'function') {
+    if (port === null) return;
+    const hadListeners = this.#portListeners.length > 0;
+    const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
+    if (typeof port.off === 'function') {
       for (const [event, listener] of this.#portListeners) port.off(event, listener);
-    } else if (port !== null && typeof port.removeListener === 'function') {
+    } else if (typeof port.removeListener === 'function') {
       for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
     }
     this.#portListeners = [];
+    if (hadListeners && (typeof port === 'object' || typeof port === 'function')) {
+      detachedPorts.add(port);
+    }
+    if (hadListeners && canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
+      detachedErrorPorts.add(port);
+      port.on('error', ignoreDetachedPortError);
+    }
   }
 }
 

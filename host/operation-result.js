@@ -112,7 +112,16 @@ export function errorDetails(error) {
   const fields = Array.isArray(own?.fields)
     ? own.fields.filter((field) => typeof field === 'string' && field !== '')
     : [];
-  return fields.length === 0 ? { cause } : { cause, fields };
+  const details = { cause };
+  if (fields.length > 0) details.fields = fields;
+  // 背压未提交拒写的结构化分类仅按白名单透出，避免任意 details 键进入信封。
+  if (cause === 'DriverBackpressure') {
+    if (own?.limitKind === 'stream-high-watermark' || own?.limitKind === 'driver-in-flight') {
+      details.limitKind = own.limitKind;
+    }
+    if (own?.submitted === false) details.submitted = false;
+  }
+  return details;
 }
 
 /** The message to show for a service error: curated copy first, raw text second. */
