@@ -25,7 +25,7 @@ import { parseElf } from '../host/firmware-image.js';
 import { resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
-import { createActionDispatcher } from '../host/actions.js';
+import { createActionDispatcher, FLASH_LIVE_AUTH } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
 import * as protocol from '../host/protocol.js';
 import * as face from '../host/mcp-face.js';
@@ -1434,7 +1434,7 @@ test('S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device mi
 test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 esptool；复位重连超时保留执行结果', async (t) => {
   // ① 独立 reset 成功：有独立超时字段，先监听再复位，零 esptool 进程。
   {
-    const { service } = await createFastService(t, {
+    const { service, transports } = await createFastService(t, {
       initialPorts: [pnp('A', 'COM7')],
       onSetSignals: (transport, signal) => {
         if (signal.rts === true) transport.emitData('I (10) boot: reset ok\r\n');
@@ -1442,6 +1442,7 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     });
     const session = await openSession(service);
     const id = session.getInfo().id;
+    transports[0].emitData('I (9) old: pre-reset half');
     const calls = [];
     const runner = async (...args) => { calls.push(args); return { exitCode: 0, stdout: '', stderr: '' }; };
     const { tool } = createToolFor(service, { processRunner: runner });
@@ -1466,6 +1467,18 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     assert.equal(result.bootLog?.truncated, false);
     assert.equal(result.bootLog?.lost, false);
     assert.equal(result.bootLog?.complete, true);
+    const bootLines = result.bootLog?.lines ?? [];
+    assert.ok(bootLines.length > 0);
+    assert.equal(bootLines.some((line) => /pre-reset half/.test(line.text)), false, '旧半行不得混入本次启动日志');
+    assert.deepEqual(
+      session.getSnapshot().lines.map((line) => line.text),
+      ['I (9) old: pre-reset half', 'I (10) boot: reset ok'],
+      '旧半行独立成行，不与复位后的启动行粘连',
+    );
+    assert.equal(bootLines.every((line) => Number.isInteger(line.cursor)), true, '每行必须有整数 cursor');
+    assert.equal(bootLines.every((line, index) => index === 0 || line.cursor > bootLines[index - 1].cursor), true, 'cursor 稳定递增');
+    assert.equal(Number.isInteger(result.bootLog?.lastEventCursor), true);
+    assert.ok(result.bootLog.lastEventCursor >= bootLines[bootLines.length - 1].cursor);
     assert.equal(result.sessionId, id);
     assert.equal(calls.length, 0, '独立复位不调用 esptool');
     assert.equal(session.getInfo().id, id);
@@ -1591,6 +1604,31 @@ test('S2-05 启动日志捕获有界：超过 200 行截断并如实记 truncate
   assert.equal(result.bootLog?.complete, false, '截断/丢行不得当成完整启动日志验证');
   const chars = (result.bootLog?.lines ?? []).reduce((sum, line) => sum + line.text.length, 0);
   assert.ok(chars <= 16 * 1024, `字符数必须有界：${chars}`);
+  const cursors = (result.bootLog?.lines ?? []).map((line) => line.cursor);
+  assert.equal(cursors.every((cursor) => Number.isInteger(cursor)), true, '截断视图每行仍有整数 cursor');
+  assert.equal(cursors.every((cursor, index) => index === 0 || cursor > cursors[index - 1]), true);
+  assert.equal(Number.isInteger(result.bootLog?.lastEventCursor), true);
+  assert.ok(result.bootLog.lastEventCursor >= cursors[cursors.length - 1], 'lastEventCursor 覆盖被省略的后续行');
+  assert.ok(result.bootLog.lastEventCursor >= lineCount);
+
+  // 摘要模式：只回有界关键启动行，但保留 cursor 与可回读引用；原始会话日志仍在。
+  const summarized = await tool.execute({
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 150, summary: true,
+  }, { scope: SCOPE });
+  assert.equal(summarized.ok, true, JSON.stringify(summarized));
+  assert.equal(summarized.summary, true);
+  assert.ok(summarized.bootLog?.lines?.length <= 24);
+  assert.equal(summarized.bootLog?.summaryLinesTruncated, true);
+  assert.ok(summarized.bootLog?.lineCount > 24);
+  assert.equal(
+    summarized.bootLog?.summaryLinesOmitted,
+    summarized.bootLog.lineCount - summarized.bootLog.lines.length,
+  );
+  assert.equal(summarized.bootLog?.lines?.every((line) => Number.isInteger(line.cursor)), true);
+  assert.equal(Number.isInteger(summarized.bootLog?.lastEventCursor), true);
+  assert.equal(summarized.readback?.sessionId, id);
+  assert.equal(summarized.readback?.bootLog?.lastEventCursor, summarized.bootLog?.lastEventCursor);
+  assert.equal(summarized.readback?.history?.action, 'history');
 });
 
 /* S2-06：独占端口与离线写入语义。 */
@@ -1669,7 +1707,7 @@ test('S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期�
 
 /* S2-07：真实入口（MCP HTTP、stdio 代理、shell RPC）与 18 KB 预算实测。 */
 
-async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } = {}) {
+async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')], spawnHook = null, onSetSignals = null } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 's2-prod-'));
   const catalog = createCatalog(initialPorts);
   const transports = [];
@@ -1685,6 +1723,10 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
     transportFactory: () => {
       const transport = new FakeTransport({
         onSetSignals: (current, signal) => {
+          if (typeof onSetSignals === 'function') {
+            onSetSignals(current, signal);
+            return;
+          }
           if (signal.rts === true) current.emitData('I (10) boot: RX ready\r\n');
         },
       });
@@ -1711,6 +1753,10 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
       kill() {},
     });
     queueMicrotask(() => {
+      if (typeof spawnHook === 'function') {
+        spawnHook(list, child);
+        return;
+      }
       if (list.includes('chip_id')) child.stdout.emit('data', 'Chip is ESP32-S3\nFlash size: 4MB\n');
       if (list.includes('write_flash')) child.stdout.emit('data', 'Wrote\nHash of data verified.\n');
       child.emit('close', 0);
@@ -1809,6 +1855,9 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   assert.equal(flashed.payload.reset?.applied, true);
   assert.equal(flashed.payload.bootLog?.armOrder, 'before-reset');
   assert.ok(flashed.payload.bootLog?.lines?.some((line) => /RX ready/.test(line.text)));
+  assert.equal(flashed.payload.bootLog?.lines?.every((line) => Number.isInteger(line.cursor)), true);
+  assert.equal(Number.isInteger(flashed.payload.bootLog?.lastEventCursor), true);
+  assert.ok(flashed.payload.bootLog.lastEventCursor >= flashed.payload.bootLog.lines.at(-1).cursor);
   assert.equal(JSON.stringify(flashed.payload).includes(h.firmwarePath), false, 'MCP 载荷不含固件宿主路径');
 
   const history = await h.callMcp('serial_flash', { action: 'history', devSessionId: id });
@@ -1903,4 +1952,228 @@ test('S2-07 18KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 18,432'
   assert.deepEqual(flash.inputSchema.properties.resetAfter.enum, [false, 'hard']);
   assert.equal(flash.inputSchema.required.includes('action'), true);
   assert.equal(face.TOOLS.some((tool) => tool.name === 'serial_flash' && tool.description.includes('no auto-retry')), true);
+});
+
+test('S2-05 返修回归：最终授权拒绝不修改日志；通过后同步开启捕获并隔离旧行', async (t) => {
+  for (const allow of [false, true]) {
+    const { service, transports } = await createFastService(t, {
+      initialPorts: [pnp('A', 'COM7')],
+      onSetSignals: (transport, signal) => {
+        if (signal.rts === true) transport.emitData('boot\n');
+      },
+    });
+    const session = await openSession(service);
+    const id = session.getInfo().id;
+    const { tool } = createToolFor(service, {
+      processRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    });
+    transports[0].emitData('first-');
+    const result = await tool.execute(
+      { action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 80 },
+      {
+        scope: SCOPE,
+        [FLASH_LIVE_AUTH]: async (_request, options = null) => {
+          transports[0].emitData('second\nlate-');
+          if (!allow) return { ok: false, reason: 'binding-mismatch' };
+          return { ok: true, finalResult: options.finalSubmit({ ok: true }) };
+        },
+      },
+    );
+    if (!allow) {
+      assert.equal(result.ok, false, '最终授权拒绝必须失败');
+      assert.deepEqual(result.bootLog?.lines ?? [], [], '拒绝路径不得生成启动日志条目');
+      assert.equal(result.bootLog?.complete, false);
+      assert.deepEqual(
+        session.getSnapshot().lines.map((line) => line.text),
+        ['first-second'],
+        '拒绝路径不得提前 flush 切断原有半行',
+      );
+    } else {
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.deepEqual(
+        result.bootLog?.lines?.map((line) => line.text),
+        ['boot'],
+        '通过后捕获只记录脉冲后的启动行',
+      );
+      assert.equal(result.bootLog?.complete, true);
+      const texts = session.getSnapshot().lines.map((line) => line.text);
+      assert.deepEqual(texts.slice(0, 2), ['first-second', 'late-'], '旧行保持原有边界且不进入新 bootLog');
+      assert.equal(texts.includes('boot'), true);
+    }
+    transports[0].emitData('tail\n');
+    await service.dispose();
+  }
+});
+
+test('S2-07 生产入口返修回归：捕获时序、UTF-8 原始偏移、摘要回读引用与尾帧游标', async (t) => {
+  let signalHandler = () => {};
+  const h = await createProductionHarness(t, {
+    onSetSignals: (current, signal) => signalHandler(current, signal),
+    spawnHook: (list, child) => {
+      if (list.includes('chip_id')) {
+        child.stdout.emit('data', `PROBE-HEAD\n${'p'.repeat(1000)}\nChip is ESP32-S3\nFlash size: 4MB\n`);
+      }
+      child.emit('close', 0);
+    },
+  });
+  const opened = await h.callMcp('serial_open', { port: 'COM7', stableId: 'A', baudRate: 115200 });
+  assert.equal(opened.payload.ok, true, JSON.stringify(opened));
+  const id = opened.payload.session.id;
+  const session = h.root.sessions.getSession(id, { scope: SCOPE });
+  await waitFor(() => session.getState() === 'connected', 3000);
+  const emitData = (data) => h.transports.at(-1).emitData(data);
+
+  // ① P1：复核期间到达的旧数据与旧半行不进入新 bootLog，也不被提前切断。
+  signalHandler = (current, signal) => {
+    if (signal.rts === true) current.emitData('BOOT\n');
+  };
+  emitData('OLD1-');
+  const originalResolve = h.root.sessions.resolvePhysicalSerialTarget.bind(h.root.sessions);
+  let injected = false;
+  h.root.sessions.resolvePhysicalSerialTarget = async function resolveAndInject(query) {
+    if (!injected) {
+      injected = true;
+      emitData('OLD2\nOLD3-');
+    }
+    return originalResolve(query);
+  };
+  const resetOld = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 165,
+  });
+  assert.equal(injected, true, '生产入口应经过最终身份复核');
+  assert.equal(resetOld.payload.ok, true, JSON.stringify(resetOld));
+  assert.deepEqual(resetOld.payload.bootLog?.lines?.map((line) => line.text), ['BOOT'], '旧日志不得进入本次 bootLog');
+  assert.equal(resetOld.payload.bootLog?.complete, true);
+  assert.equal(Object.hasOwn(resetOld.payload.bootLog ?? {}, 'firstEventCursor'), false, '内部捕获元数据不外泄');
+  const oldTexts = session.getSnapshot().lines.map((line) => line.text);
+  assert.equal(oldTexts.includes('OLD1-OLD2'), true, '复核前旧半行不得被提前切行');
+  assert.equal(oldTexts.includes('OLD3-'), true);
+  assert.equal(oldTexts.includes('OLD1-'), false);
+
+  // ② P2 UTF-8 原始偏移：拆分的 2 字节 + 复位后新行偏移与 raw 证据跨度按真实 RX 字节计。
+  signalHandler = (current, signal) => {
+    if (signal.rts === true) current.emitData(Buffer.from('NEXT\nlater\n', 'utf8'));
+  };
+  const prefix = Buffer.concat([Buffer.from('old'), Buffer.from('你', 'utf8').subarray(0, 2)]);
+  const streamBeforeOld = session.getRawStatus().streamBytes;
+  const cursorBeforeOld = session.getStats().totalLines;
+  emitData(prefix);
+  const byteStart = session.getRawStatus().streamBytes;
+  assert.equal(byteStart, streamBeforeOld + prefix.length);
+  const resetRaw = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 120,
+  });
+  assert.equal(resetRaw.payload.ok, true, JSON.stringify(resetRaw));
+  assert.deepEqual(resetRaw.payload.bootLog?.lines?.map((line) => line.text), ['NEXT', 'later']);
+  const oldCursor = cursorBeforeOld + 1;
+  assert.equal(session.getLineRawOffset(oldCursor), streamBeforeOld, '替换字符行起点按真实 RX 字节计');
+  assert.equal(session.getLineRawLength(oldCursor), prefix.length, '替换字符行证据跨度按已消费真实 RX 字节计');
+  const rawEvidence = session.getRawEvidence(streamBeforeOld, prefix.length);
+  assert.equal(rawEvidence?.length, prefix.length);
+  assert.equal(rawEvidence?.sha256, sha256(prefix));
+  const snapshotAfterRaw = session.getSnapshot().lines;
+  const nextCursor = snapshotAfterRaw.findIndex((line) => line.text === 'NEXT') + 1;
+  const laterCursor = snapshotAfterRaw.findIndex((line) => line.text === 'later') + 1;
+  assert.equal(session.getLineRawOffset(nextCursor), byteStart);
+  assert.equal(session.getLineRawOffset(laterCursor), byteStart + 5);
+  const rawRead = await h.callMcp('serial_raw_read', { devSessionId: id, byteOffset: byteStart, maxBytes: 11 });
+  assert.equal(rawRead.payload.ok, true, JSON.stringify(rawRead));
+  assert.equal(Buffer.from(rawRead.payload.bytes, 'base64').toString('utf8'), 'NEXT\nlater\n');
+  assert.equal(rawRead.payload.lostBytes, 0);
+
+  // ③ P2 独立 probe 摘要：从已验证会话补回读引用，默认 probe 形状不变。
+  const defaultProbe = await h.callMcp('serial_flash', { action: 'probe', devSessionId: id });
+  assert.equal(defaultProbe.payload.ok, true, JSON.stringify(defaultProbe));
+  assert.equal(Object.hasOwn(defaultProbe.payload, 'readback'), false, '默认 probe 形状不变');
+  assert.equal(Object.hasOwn(defaultProbe.payload, 'sessionId'), false, '默认 probe 不长出 sessionId');
+  const probeSummary = await h.callMcp('serial_flash', { action: 'probe', devSessionId: id, summary: true });
+  assert.equal(probeSummary.payload.ok, true, JSON.stringify(probeSummary));
+  assert.equal(probeSummary.payload.summary, true);
+  assert.ok(probeSummary.payload.stdout.length <= 512);
+  assert.equal(probeSummary.payload.readback?.sessionId, id);
+  assert.deepEqual(probeSummary.payload.readback?.flashOutput, {
+    tool: 'serial_read', devSessionId: id, source: 'flash',
+  });
+  assert.deepEqual(probeSummary.payload.readback?.deviceLog, {
+    tool: 'serial_read', devSessionId: id, source: 'device',
+  });
+  const probeReplay = await h.callMcp('serial_read', { devSessionId: id, source: 'flash', maxBytes: 1048576 });
+  assert.equal(probeReplay.payload.ok, true, JSON.stringify(probeReplay));
+  assert.ok(probeReplay.payload.text.includes('PROBE-HEAD'), '摘要截断的探测输出可从会话 flash 源读回');
+
+  // ④ P2 回读起点：空窗口无无效引用；超长首行被裁剪时仍从首条设备行游标开始。
+  signalHandler = () => {};
+  const emptyReset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 80, summary: true,
+  });
+  assert.equal(emptyReset.payload.ok, true, JSON.stringify(emptyReset));
+  assert.deepEqual(emptyReset.payload.bootLog?.lines ?? [], []);
+  assert.equal(emptyReset.payload.readback?.bootLog, null, '真正空窗口返回空引用');
+
+  signalHandler = (current, signal) => {
+    if (signal.rts === true) current.emitData(`${'X'.repeat(17000)}\ngood\n`);
+  };
+  const oversizeReset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 120, summary: true,
+  });
+  assert.equal(oversizeReset.payload.ok, true, JSON.stringify(oversizeReset));
+  assert.deepEqual(oversizeReset.payload.bootLog?.lines?.map((line) => line.text), ['good']);
+  assert.equal(Number.isInteger(oversizeReset.payload.readback?.bootLog?.cursor), true, '超长首行仍保留首条设备行游标');
+  const { tool: bootTool, ...bootRef } = oversizeReset.payload.readback.bootLog;
+  assert.equal(bootTool, 'serial_read');
+  assert.equal(Object.hasOwn(oversizeReset.payload.bootLog, 'firstEventCursor'), false);
+  const oversizeRead = await h.callMcp(bootTool, { devSessionId: id, ...bootRef, maxBytes: 1048576 });
+  assert.equal(oversizeRead.payload.ok, true, JSON.stringify(oversizeRead));
+  assert.equal(oversizeRead.payload.lineCount, 2, '从首条设备行游标可回读超长首行和后续行');
+  assert.ok(oversizeRead.payload.text.endsWith('good'));
+
+  signalHandler = (current, signal) => {
+    if (signal.rts === true) current.emitData(`${'x'.repeat(17000)}\n`);
+  };
+  const allOversize = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 120, summary: true,
+  });
+  assert.equal(allOversize.payload.ok, true, JSON.stringify(allOversize));
+  assert.equal(allOversize.payload.bootLog?.lineCount, 0);
+  assert.equal(Number.isInteger(allOversize.payload.readback?.bootLog?.cursor), true, '全超长窗口引用不得为 null');
+  const allOversizeRead = await h.callMcp('serial_read', allOversize.payload.readback.bootLog);
+  assert.notEqual(allOversizeRead.payload?.error?.code, 'tool/invalid-arguments');
+  assert.ok(!String(allOversizeRead.payload?.error?.message ?? '').includes('cursor must be integer'));
+
+  // ⑤ P2 尾帧与末游标：默认合并帧尾部完整行在 settle 前交付，末游标与会话一致；续读不重复。
+  signalHandler = (current, signal) => {
+    if (signal.rts === true) current.emitData('A\n');
+    else current.emitData('B\n');
+  };
+  const tailReset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 105,
+  });
+  assert.equal(tailReset.payload.ok, true, JSON.stringify(tailReset));
+  assert.deepEqual(tailReset.payload.bootLog?.lines?.map((line) => line.text), ['A', 'B']);
+  assert.equal(tailReset.payload.bootLog?.complete, true);
+  const tailCursor = tailReset.payload.bootLog?.lastEventCursor;
+  assert.equal(Number.isInteger(tailCursor), true);
+  assert.equal(tailCursor, session.getStats().totalLines, '末游标覆盖已入账尾帧');
+  const inclusiveRead = await h.callMcp('serial_read', {
+    devSessionId: id, source: 'device', cursor: tailCursor, maxLines: 1,
+  });
+  assert.equal(inclusiveRead.payload.ok, true, JSON.stringify(inclusiveRead));
+  assert.equal(inclusiveRead.payload.events?.[0]?.cursor, tailCursor, 'serial_read cursor 为包含起点');
+  assert.equal(inclusiveRead.payload.events?.[0]?.text, 'B');
+  const continueRead = await h.callMcp('serial_read', {
+    devSessionId: id, source: 'device', cursor: tailCursor + 1, maxLines: 5,
+  });
+  assert.equal(continueRead.payload.ok, true, JSON.stringify(continueRead));
+  assert.equal((continueRead.payload.events ?? []).some((event) => event.cursor === tailCursor), false, '续读不得重复尾行');
+
+  signalHandler = (current, signal) => {
+    if (signal.rts !== true) current.emitData('on-release\n');
+  };
+  const releaseReset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1100, bootLogMs: 90, summary: true,
+  });
+  assert.equal(releaseReset.payload.ok, true, JSON.stringify(releaseReset));
+  assert.deepEqual(releaseReset.payload.bootLog?.lines?.map((line) => line.text), ['on-release']);
+  assert.equal(releaseReset.payload.bootLog?.lastEventCursor, session.getStats().totalLines);
+  assert.equal(releaseReset.payload.readback?.bootLog?.lastEventCursor, releaseReset.payload.bootLog?.lastEventCursor);
 });

@@ -66,7 +66,12 @@ import {
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
-import { lineEventOf, PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
+import {
+  lineEventOf,
+  PRESENCE_EVENT_TYPES,
+  SERIAL_EVENT_SOURCE_VALUES,
+  SERIAL_WAIT_EVENT_TYPES,
+} from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
@@ -596,6 +601,9 @@ const P_SERIAL_READ = {
   include: (p) => (p?.include === undefined || SERIAL_READ_INCLUDE_VALUES.includes(p.include)
     ? null
     : `include 必须是 ${SERIAL_READ_INCLUDE_VALUES.join('/')} 之一`),
+  source: (p) => (p?.source === undefined || SERIAL_EVENT_SOURCE_VALUES.includes(p.source)
+    ? null
+    : `source 必须是 ${SERIAL_EVENT_SOURCE_VALUES.join('/')} 之一`),
   roundId: (p) => (p?.roundId === undefined ? null : nonEmptyString(p.roundId, 'roundId')),
   eventCursor: (p) => opaqueCursorProblem(p?.eventCursor, 'eventCursor'),
   eventLimit: (p) => persistentPageLimitProblem(p?.eventLimit, 'eventLimit'),
@@ -643,6 +651,7 @@ const P_SERIAL_FLASH = {
   resumeTimeoutMs: () => null,
   layout: () => null,
   sourceElf: () => null,
+  summary: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -1626,6 +1635,7 @@ export async function runSerialRead(ctx) {
     maxLines,
     waitMs,
     include = 'both',
+    source,
     offsetBytes,
     roundId,
     eventCursor,
@@ -1639,6 +1649,9 @@ export async function runSerialRead(ctx) {
   if (roundId !== undefined) {
     if (cursor !== undefined || maxLines !== undefined || waitMs !== undefined || ctx.params.include !== undefined) {
       return validationFailure('roundId 不能与 cursor/maxLines/waitMs/include 同时使用');
+    }
+    if (source !== undefined) {
+      return validationFailure('roundId 不能与 source 同时使用');
     }
     const service = ctx.services.sessions;
     if (service === null || typeof service?.readPersistentRoundTimeline !== 'function') {
@@ -1662,6 +1675,9 @@ export async function runSerialRead(ctx) {
   }
   // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
   if (offsetBytes !== undefined) {
+    if (source !== undefined) {
+      return validationFailure('source 不能与 offsetBytes 同时使用');
+    }
     const archive = ctx.services.logs?.archive;
     if (archive === null || typeof archive?.read !== 'function') {
       return failure('session/log-archive-unavailable', '日志归档不可用');
@@ -1700,8 +1716,20 @@ export async function runSerialRead(ctx) {
         seq: firstSeq + index,
       };
     });
+    const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+    const port = typeof info?.path === 'string'
+      ? info.path
+      : (typeof session.path === 'string' ? session.path : '');
+    const fallbackHostTime = ctx.now();
     const visible = absolute.filter((line) => line.seq >= from);
-    const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
+    let matched = visible;
+    if (source !== undefined) {
+      matched = [];
+      for (const line of visible) {
+        if (lineEventOf(line, { port, fallbackHostTime }).source === source) matched.push(line);
+      }
+    }
+    const limited = maxLines === undefined ? matched : matched.slice(0, maxLines);
 
     // maxBytes 是整行预算：换行计入字节；首行自身超预算时按 UTF-8 边界截断该行
     // 并标记 truncated，保证调用方拿到 1 行且游标前进（剩余内容仍在会话缓冲/归档）。
@@ -1726,15 +1754,13 @@ export async function runSerialRead(ctx) {
       }
     }
 
-    const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
-    const port = typeof info?.path === 'string'
-      ? info.path
-      : (typeof session.path === 'string' ? session.path : '');
-    const fallbackHostTime = ctx.now();
     const events = returned.map((line) => lineEventOf(line, { port, fallbackHostTime }));
     return {
       text: returned.map((line) => line.text).join('\n'),
-      nextCursor: returned.length === 0 ? from : returned[returned.length - 1].seq + 1,
+      // 无匹配时推进到本次已扫描的末尾，避免 source 过滤下在同一批旧行上打转。
+      nextCursor: returned.length === 0
+        ? Math.max(from, totalLines + 1)
+        : returned[returned.length - 1].seq + 1,
       lineCount: returned.length,
       totalLines,
       // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。

@@ -4441,7 +4441,12 @@ export class SerialLogService {
     }
     if (rawOffset !== null && typeof context?.session?.getRawEvidence === 'function') {
       const text = typeof line?.text === 'string' ? line.text : '';
-      const byteLength = Buffer.byteLength(text, 'utf8');
+      const rawLengthValue = typeof context.session.getLineRawLength === 'function'
+        ? context.session.getLineRawLength(lineCursor)
+        : null;
+      const byteLength = Number.isInteger(rawLengthValue) && rawLengthValue >= 0
+        ? rawLengthValue
+        : Buffer.byteLength(text, 'utf8');
       try {
         const evidence = context.session.getRawEvidence(rawOffset, byteLength);
         if (evidence !== null && typeof evidence === 'object'

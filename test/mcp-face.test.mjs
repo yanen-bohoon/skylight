@@ -55,7 +55,7 @@ const TOOL_PARAMETERS = {
   serial_list: ['project', 'groupByWorkspace', 'devSessionId', 'cursor', 'limit'],
   serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId', 'workspaceDevSessionId', 'targetDeviceId'],
   serial_write: ['project', 'devSessionId', 'text'],
-  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include', 'roundId', 'eventCursor', 'eventLimit'],
+  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include', 'source', 'roundId', 'eventCursor', 'eventLimit'],
   serial_close: ['project', 'devSessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'profileId', 'name', 'workspaceDevSessionId', 'targetDeviceId'],
   ssh_exec: ['project', 'devSessionId', 'command', 'timeoutMs'],
@@ -63,7 +63,7 @@ const TOOL_PARAMETERS = {
   serial_flash: [
     'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
-    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'layout', 'sourceElf',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'layout', 'sourceElf', 'summary',
   ],
   serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
@@ -153,7 +153,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   }
   assert.deepEqual(enums, [
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
-    'serial_read.include', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
+    'serial_read.include', 'serial_read.source', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
     'serial_wait.event',
     'debug_session.action', 'debug_session.profileRef', 'debug_session.onClose', 'debug_inspect.action', 'debug_control.action',
     'debug_control.actionName', 'debug_control.stepLevel', 'debug_trace.action',
@@ -468,6 +468,28 @@ test('tools: serial_read.include keeps its enum; serial_raw_read drops mode and 
     face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include: 1 }),
     'argument include must be string',
     '非字符串先被通用类型校验挡住',
+  );
+  assert.deepEqual(read.inputSchema.properties.source.enum, ['device', 'human', 'agent', 'flash']);
+  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', source: 'device' }), null);
+  assert.equal(
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', source: 'bogus' }),
+    'argument source must be one of device, human, agent, flash',
+  );
+  assert.equal(
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', roundId: 'r1', source: 'device' }),
+    'argument roundId cannot be combined with source',
+  );
+  assert.equal(
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', offsetBytes: 0, source: 'device' }),
+    'argument source cannot be combined with offsetBytes',
+  );
+
+  const flash = byName().get('serial_flash');
+  assert.equal(flash.inputSchema.properties.summary.type, 'boolean');
+  assert.equal(face.toolArgumentProblem(flash, { project: PROJECT, action: 'probe', devSessionId: 's1', summary: true }), null);
+  assert.equal(
+    face.toolArgumentProblem(flash, { project: PROJECT, action: 'probe', devSessionId: 's1', summary: 'yes' }),
+    'argument summary must be boolean',
   );
 
   const raw = byName().get('serial_raw_read');
