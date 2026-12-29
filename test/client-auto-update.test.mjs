@@ -79,6 +79,63 @@ const SOURCE_SHA_V2 = 'b'.repeat(40);
 
 const sha256Hex = (buffer) => createHash('sha256').update(buffer).digest('hex');
 
+const origRealpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+
+function stripWinExtendedPrefix(rawPath) {
+  const value = String(rawPath);
+  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`;
+  if (value.startsWith('\\\\?\\')) return value.slice(4);
+  return value;
+}
+
+function canonicalFsPath(rawPath) {
+  let current = path.resolve(stripWinExtendedPrefix(rawPath));
+  const tail = [];
+  for (;;) {
+    try {
+      let resolved = stripWinExtendedPrefix(origRealpathNative(current));
+      if (tail.length > 0) resolved = path.join(resolved, ...tail.reverse());
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        const fallback = tail.length > 0 ? path.join(current, ...tail.reverse()) : current;
+        return process.platform === 'win32' ? fallback.toLowerCase() : fallback;
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function sameFsPath(left, right) {
+  return canonicalFsPath(left) === canonicalFsPath(right);
+}
+
+const CHILD_CANONICAL_PATH_SRC = [
+  'const _origRealpathNative = typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;',
+  'const _stripWinExt = (v) => { const s = String(v); if (s.startsWith("\\\\\\\\?\\\\UNC\\\\")) return "\\\\\\\\" + s.slice(8); if (s.startsWith("\\\\\\\\?\\\\")) return s.slice(4); return s; };',
+  'const canonicalFsPath = (rawPath) => {',
+  '  let cur = path.resolve(_stripWinExt(rawPath));',
+  '  const tail = [];',
+  '  for (;;) {',
+  '    try {',
+  '      let res = _stripWinExt(_origRealpathNative(cur));',
+  '      if (tail.length > 0) res = path.join(res, ...tail.reverse());',
+  '      return process.platform === "win32" ? res.toLowerCase() : res;',
+  '    } catch {',
+  '      const parent = path.dirname(cur);',
+  '      if (parent === cur) {',
+  '        const fb = tail.length > 0 ? path.join(cur, ...tail.reverse()) : cur;',
+  '        return process.platform === "win32" ? fb.toLowerCase() : fb;',
+  '      }',
+  '      tail.push(path.basename(cur));',
+  '      cur = parent;',
+  '    }',
+  '  }',
+  '};',
+].join('\n');
+
 function tempDir(t, prefix) {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -2063,11 +2120,11 @@ test('update recovery fault injection: post-takeover non-ENOENT stat/read error 
   const blockedResult = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
       const res = orig(from, to);
-      if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) takeoverSeen = true;
+      if (sameFsPath(to, paths.leaseFile)) takeoverSeen = true;
       return res;
     });
     wrap('statSync', (orig, targetPath, ...rest) => {
-      if (takeoverSeen && !injectedStatErr && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+      if (takeoverSeen && !injectedStatErr && sameFsPath(targetPath, txPath)) {
         injectedStatErr = true;
         const err = new Error('EACCES: permission denied, stat');
         err.code = 'EACCES';
@@ -2100,17 +2157,17 @@ test('update recovery fault injection: post-takeover non-ENOENT stat/read error 
   const emptyReadResult = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
       const res = orig(from, to);
-      if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) secondTakeoverSeen = true;
+      if (sameFsPath(to, paths.leaseFile)) secondTakeoverSeen = true;
       return res;
     });
     wrap('statSync', (orig, targetPath, ...rest) => {
-      if (secondTakeoverSeen && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+      if (secondTakeoverSeen && sameFsPath(targetPath, txPath)) {
         postStatCount += 1;
       }
       return orig(targetPath, ...rest);
     });
     wrap('readFileSync', (orig, targetPath, ...rest) => {
-      if (secondTakeoverSeen && postStatCount >= 1 && !injectedSecondReadNull && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+      if (secondTakeoverSeen && postStatCount >= 1 && !injectedSecondReadNull && sameFsPath(targetPath, txPath)) {
         injectedSecondReadNull = true;
         const err = new Error('ENOENT: transient read race');
         err.code = 'ENOENT';
@@ -2160,7 +2217,7 @@ test('update recovery fault injection: post-takeover non-ENOENT stat/read error 
   const dirResult = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
       const res = orig(from, to);
-      if (!replacedWithDir && path.resolve(String(to)) === path.resolve(pDir.leaseFile)) {
+      if (!replacedWithDir && sameFsPath(to, pDir.leaseFile)) {
         replacedWithDir = true;
         rmSync(txDirPath, { force: true });
         mkdirSync(txDirPath);
@@ -2198,7 +2255,7 @@ test('update recovery fault injection: transient EPERM on rolling-back lease ren
     let rollbackCalls = 0;
     const first = await withPatchedFs((wrap) => {
       wrap('renameSync', (orig, from, to) => {
-        if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) {
+        if (sameFsPath(to, paths.leaseFile)) {
           leaseRenames += 1;
           if (leaseRenames === 2 || (persistentDuringFirstCall && leaseRenames >= 2)) {
             injectedEperm += 1;
@@ -2268,7 +2325,8 @@ test('update recovery dual-process lock pause (>5s stale timeout): real lock and
     'import path from "node:path";',
     'const [name, storageRoot, target, rollbackLog, pauseMsRaw] = process.argv.slice(1);',
     'const pauseMs = Number(pauseMsRaw);',
-    'const leaseFile = path.resolve(storageRoot, "update", "activity-lease.json");',
+    CHILD_CANONICAL_PATH_SRC,
+    'const leaseFile = canonicalFsPath(path.resolve(storageRoot, "update", "activity-lease.json"));',
     'const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);',
     'if (pauseMs > 0) {',
     '  const req = createRequire(import.meta.url);',
@@ -2276,7 +2334,7 @@ test('update recovery dual-process lock pause (>5s stale timeout): real lock and
     '  const origRename = cjsFs.renameSync;',
     '  let paused = false;',
     '  cjsFs.renameSync = (from, to) => {',
-    '    if (!paused && path.resolve(String(to)) === leaseFile) {',
+    '    if (!paused && canonicalFsPath(to) === leaseFile) {',
     '      paused = true;',
     '      process.stdout.write(`${JSON.stringify({ event: "paused", name, pid: process.pid, at: Date.now() })}\\n`);',
     '      sleep(pauseMs);',
@@ -2313,8 +2371,14 @@ test('update recovery dual-process lock pause (>5s stale timeout): real lock and
     );
     const lines = [];
     let stderr = '';
+    let pauseResolved = false;
     let pauseResolve;
-    const pausedPromise = new Promise((resolve) => { pauseResolve = resolve; });
+    let pauseReject;
+    const pausedPromise = new Promise((resolve, reject) => {
+      pauseResolve = resolve;
+      pauseReject = reject;
+    });
+    pausedPromise.catch(() => {});
     let buf = '';
     child.stdout.on('data', (chunk) => {
       buf += chunk.toString('utf8');
@@ -2326,12 +2390,19 @@ test('update recovery dual-process lock pause (>5s stale timeout): real lock and
         if (!line) continue;
         const parsed = JSON.parse(line);
         lines.push(parsed);
-        if (parsed.event === 'paused') pauseResolve(parsed);
+        if (parsed.event === 'paused' && !pauseResolved) {
+          pauseResolved = true;
+          pauseResolve(parsed);
+        }
       }
     });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
     const donePromise = new Promise((resolve, reject) => {
       child.once('exit', (code) => {
+        if (!pauseResolved) {
+          pauseResolved = true;
+          pauseReject(new Error(`worker ${name} exited (${code}) before emitting paused: ${stderr}`));
+        }
         if (code !== 0) {
           reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
           return;
@@ -2470,7 +2541,7 @@ test('update apply ownership loss and mark failure: stops rollback and preserves
   let leaseRenames2 = 0;
   const markFailResult = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
-      if (path.resolve(String(to)) === path.resolve(paths2.leaseFile)) {
+      if (sameFsPath(to, paths2.leaseFile)) {
         leaseRenames2 += 1;
         if (leaseRenames2 >= 2) {
           const err = new Error('EPERM: operation not permitted, rename');
@@ -2530,12 +2601,14 @@ test('update lock atomic publish (dual-process >5s pause at mkdir/publish): stri
   // at either the lock mkdir stage or immediately after lockDir rename publish.
   const spawnGateProc = (storageRoot, action, { pauseAt = 'none', pauseMs = 0, holdAfterMs = 0 } = {}) => {
     const script = [
+      'import fs from "node:fs";',
       'import { createRequire, syncBuiltinESMExports } from "node:module";',
       'import path from "node:path";',
       'const [storageRoot, action, pauseAt, pauseMsRaw, holdAfterMsRaw] = process.argv.slice(1);',
       'const pauseMs = Number(pauseMsRaw);',
       'const holdAfterMs = Number(holdAfterMsRaw);',
-      'const lockDir = path.resolve(storageRoot, "update", "activity-lease.json.lock");',
+      CHILD_CANONICAL_PATH_SRC,
+      'const lockDir = canonicalFsPath(path.resolve(storageRoot, "update", "activity-lease.json.lock"));',
       'const lockParent = path.dirname(lockDir);',
       'const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);',
       'if (pauseMs > 0 && pauseAt !== "none") {',
@@ -2546,7 +2619,7 @@ test('update lock atomic publish (dual-process >5s pause at mkdir/publish): stri
       '    const origMkdir = cjsFs.mkdirSync;',
       '    cjsFs.mkdirSync = (targetPath, opts) => {',
       '      const res = origMkdir(targetPath, opts);',
-      '      const resolved = path.resolve(String(targetPath));',
+      '      const resolved = canonicalFsPath(targetPath);',
       '      const isLockMkdir = resolved === lockDir || (path.dirname(resolved) === lockParent && path.basename(resolved).startsWith(".activity-lease.json.lock.stage-"));',
       '      if (!paused && isLockMkdir) {',
       '        paused = true;',
@@ -2559,7 +2632,7 @@ test('update lock atomic publish (dual-process >5s pause at mkdir/publish): stri
       '    const origRename = cjsFs.renameSync;',
       '    cjsFs.renameSync = (from, to) => {',
       '      const res = origRename(from, to);',
-      '      if (!paused && path.resolve(String(to)) === lockDir) {',
+      '      if (!paused && canonicalFsPath(to) === lockDir) {',
       '        paused = true;',
       '        process.stdout.write(`${JSON.stringify({ event: "paused", pid: process.pid, action, pauseAt })}\\n`);',
       '        sleep(pauseMs);',
@@ -2589,10 +2662,22 @@ test('update lock atomic publish (dual-process >5s pause at mkdir/publish): stri
       ['--input-type=module', '-e', script, storageRoot, action, pauseAt, String(pauseMs), String(holdAfterMs)],
       { stdio: ['ignore', 'pipe', 'pipe'] },
     );
+    let pausedSettled = false;
+    let resultSettled = false;
     let pausedResolve;
+    let pausedReject;
     let resultResolve;
-    const pausedPromise = new Promise((resolve) => { pausedResolve = resolve; });
-    const resultPromise = new Promise((resolve) => { resultResolve = resolve; });
+    let resultReject;
+    const pausedPromise = new Promise((resolve, reject) => {
+      pausedResolve = resolve;
+      pausedReject = reject;
+    });
+    const resultPromise = new Promise((resolve, reject) => {
+      resultResolve = resolve;
+      resultReject = reject;
+    });
+    pausedPromise.catch(() => {});
+    resultPromise.catch(() => {});
     let stderr = '';
     let buf = '';
     child.stdout.on('data', (chunk) => {
@@ -2604,13 +2689,27 @@ test('update lock atomic publish (dual-process >5s pause at mkdir/publish): stri
         buf = buf.slice(idx + 1);
         if (!line) continue;
         const msg = JSON.parse(line);
-        if (msg.event === 'paused') pausedResolve(msg);
-        if (msg.event === 'result') resultResolve(msg);
+        if (msg.event === 'paused' && !pausedSettled) {
+          pausedSettled = true;
+          pausedResolve(msg);
+        }
+        if (msg.event === 'result' && !resultSettled) {
+          resultSettled = true;
+          resultResolve(msg);
+        }
       }
     });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
     const exitPromise = new Promise((resolve, reject) => {
       child.once('exit', (code) => {
+        if (!pausedSettled) {
+          pausedSettled = true;
+          pausedReject(new Error(`gate proc (${action}/${pauseAt}) exited (${code}) before emitting paused: ${stderr}`));
+        }
+        if (!resultSettled) {
+          resultSettled = true;
+          resultReject(new Error(`gate proc (${action}/${pauseAt}) exited (${code}) before emitting result: ${stderr}`));
+        }
         if (code !== 0) reject(new Error(`gate proc (${action}/${pauseAt}) exited ${code}: ${stderr}`));
         else resolve({ code, stderr });
       });
@@ -2740,12 +2839,12 @@ test('update recovery self-cleanup: handed-off recovering lease clears cleanly o
   const first = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
       const res = orig(from, to);
-      if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) takeoverSeen = true;
+      if (sameFsPath(to, paths.leaseFile)) takeoverSeen = true;
       return res;
     });
     wrap('statSync', (orig, targetPath, ...rest) => {
       const res = orig(targetPath, ...rest);
-      if (takeoverSeen && !unlinkedAfterPostProbe && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+      if (takeoverSeen && !unlinkedAfterPostProbe && sameFsPath(targetPath, txPath)) {
         unlinkedAfterPostProbe = true;
         unlinkSync(txPath);
       }
@@ -2783,7 +2882,7 @@ test('update recovery self-cleanup: handed-off recovering lease clears cleanly o
   let injectedConfirmEacces = false;
   const eaccesConfirm = await withPatchedFs((wrap) => {
     wrap('statSync', (orig, targetPath, ...rest) => {
-      if (path.resolve(String(targetPath)) === path.resolve(txPath)) {
+      if (sameFsPath(targetPath, txPath)) {
         statCount += 1;
         if (statCount === 2) {
           injectedConfirmEacces = true;
@@ -2835,7 +2934,7 @@ test('update recovery release failure (P2-1): unlink EPERM during self-clean or 
   let injectedEperm1 = false;
   const first1 = await withPatchedFs((wrap) => {
     wrap('unlinkSync', (orig, targetPath) => {
-      if (!injectedEperm1 && path.resolve(String(targetPath)) === path.resolve(paths1.leaseFile)) {
+      if (!injectedEperm1 && sameFsPath(targetPath, paths1.leaseFile)) {
         injectedEperm1 = true;
         const err = new Error('EPERM: operation not permitted, unlink');
         err.code = 'EPERM';
@@ -2879,7 +2978,7 @@ test('update recovery release failure (P2-1): unlink EPERM during self-clean or 
   const first2 = await withPatchedFs((wrap) => {
     wrap('renameSync', (orig, from, to) => {
       const res = orig(from, to);
-      if (!takeoverDone && path.resolve(String(to)) === path.resolve(paths2.leaseFile)) {
+      if (!takeoverDone && sameFsPath(to, paths2.leaseFile)) {
         takeoverDone = true;
         // Simulate previous coordinator finishing and removing tx right before postProbe.
         unlinkSync(txPath2);
@@ -2887,7 +2986,7 @@ test('update recovery release failure (P2-1): unlink EPERM during self-clean or 
       return res;
     });
     wrap('unlinkSync', (orig, targetPath) => {
-      if (takeoverDone && !injectedEperm2 && path.resolve(String(targetPath)) === path.resolve(paths2.leaseFile)) {
+      if (takeoverDone && !injectedEperm2 && sameFsPath(targetPath, paths2.leaseFile)) {
         injectedEperm2 = true;
         const err = new Error('EPERM: operation not permitted, unlink');
         err.code = 'EPERM';
@@ -2933,15 +3032,17 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   // right before unlinkSync(activity-lease.json).
   const engineUrl = pathToFileURL(path.join(ROOT, 'app', 'update', 'engine.mjs')).href;
   const crashScript = [
+    'import fs from "node:fs";',
     'import { createRequire, syncBuiltinESMExports } from "node:module";',
     'import path from "node:path";',
     'const [storageRoot, target] = process.argv.slice(1);',
-    'const leaseFile = path.resolve(storageRoot, "update", "activity-lease.json");',
+    CHILD_CANONICAL_PATH_SRC,
+    'const leaseFile = canonicalFsPath(path.resolve(storageRoot, "update", "activity-lease.json"));',
     'const req = createRequire(import.meta.url);',
     'const cjsFs = req("node:fs");',
     'const origUnlink = cjsFs.unlinkSync;',
     'cjsFs.unlinkSync = (p) => {',
-    '  if (path.resolve(String(p)) === leaseFile) process.exit(86);',
+    '  if (canonicalFsPath(p) === leaseFile) process.exit(86);',
     '  return origUnlink(p);',
     '};',
     'syncBuiltinESMExports();',
@@ -3122,7 +3223,7 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
     () => withPatchedFs((wrap) => {
       wrap('readdirSync', (orig, dirPath, ...rest) => {
         const res = orig(dirPath, ...rest);
-        if (!evictSwapped && path.resolve(String(dirPath)) === path.resolve(evictPaths.lockDir)) {
+        if (!evictSwapped && sameFsPath(dirPath, evictPaths.lockDir)) {
           evictSwapped = true;
           renameSync(evictPaths.lockDir, evictSaved);
           symlinkSync(evictVictim, evictPaths.lockDir, process.platform === 'win32' ? 'junction' : 'dir');
@@ -3163,7 +3264,7 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   withPatchedFs((wrap) => {
     wrap('readdirSync', (orig, dirPath, ...rest) => {
       const res = orig(dirPath, ...rest);
-      if (!raceSwapAttempted && path.resolve(String(dirPath)) === path.resolve(raceStageDir)) {
+      if (!raceSwapAttempted && sameFsPath(dirPath, raceStageDir)) {
         raceSwapAttempted = true;
         try {
           renameSync(raceStageDir, path.join(workspace, 'moved-race-stage'));
@@ -3201,7 +3302,7 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
     () => withPatchedFs((wrap) => {
       wrap('renameSync', (orig, from, to) => {
         if (!swappedOwnStage
-          && path.resolve(String(to)) === path.resolve(cleanPaths.lockDir)
+          && sameFsPath(to, cleanPaths.lockDir)
           && path.basename(String(from)).startsWith('.activity-lease.json.lock.stage-')) {
           swappedOwnStage = true;
           ownStagePath = String(from);
@@ -3233,7 +3334,7 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
     () => withPatchedFs((wrap) => {
       wrap('renameSync', (orig, from, to) => {
         if (!swappedRealDir
-          && path.resolve(String(to)) === path.resolve(cleanPaths2.lockDir)
+          && sameFsPath(to, cleanPaths2.lockDir)
           && path.basename(String(from)).startsWith('.activity-lease.json.lock.stage-')) {
           swappedRealDir = true;
           const stageP = String(from);
@@ -3278,7 +3379,7 @@ test('update lock release contention (P1): concurrent open owner handle cannot l
   withPatchedFs((wrap) => {
     wrap('readFileSync', (orig, targetPath, ...rest) => {
       const res = orig(targetPath, ...rest);
-      if (!injected && path.resolve(String(targetPath)) === path.resolve(paths.leaseFile)) {
+      if (!injected && sameFsPath(targetPath, paths.leaseFile)) {
         injected = true;
         const entries = readdirSync(paths.lockDir);
         assert.equal(entries.length, 1, 'published lockDir must contain exactly one owner entry');
@@ -3319,7 +3420,8 @@ test('update lock six-process race (P1): each acquire/takeover round has one liv
     'const mod = await import(modUrl);',
     'const paths = mod.updateActivityPaths(storageRoot);',
     'const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);',
-    'while (!fs.existsSync(barrierPath)) sleep(2);',
+    'const barrierDeadline = Date.now() + 30000;',
+    'while (!fs.existsSync(barrierPath) && Date.now() < barrierDeadline) sleep(2);',
     'let outcome;',
     'try {',
     '  if (action === "acquire") outcome = mod.acquireUpdateActivityLease(paths, { state: "applying" });',
@@ -3328,7 +3430,8 @@ test('update lock six-process race (P1): each acquire/takeover round has one liv
     '  outcome = { ok: false, thrown: error?.code ?? error?.message ?? String(error) };',
     '}',
     'process.stdout.write(`${JSON.stringify({ ok: outcome?.ok === true, reason: outcome?.reason ?? null, thrown: outcome?.thrown ?? null, ownerId: outcome?.ownerId ?? null })}\\n`);',
-    'while (!fs.existsSync(donePath)) sleep(2);',
+    'const doneDeadline = Date.now() + 30000;',
+    'while (!fs.existsSync(donePath) && Date.now() < doneDeadline) sleep(2);',
     'if (outcome?.ok && action === "acquire") {',
     '  try { mod.releaseUpdateActivityLease(paths, { ownerId: outcome.ownerId }); } catch { /* ignore */ }',
     '}',
@@ -3418,11 +3521,7 @@ test('update stage owner write (P2): symlink or hardlink at the exact stage owne
     const paths = updateActivityPaths(storageRoot);
     const victim = path.join(workspace, 'victim.txt');
     writeFileSync(victim, victimContent, 'utf8');
-    const samePath = (left, right) => {
-      const a = path.resolve(String(left));
-      const b = path.resolve(String(right));
-      return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-    };
+    const samePath = sameFsPath;
     let injected = false;
     let skipped = false;
     const stageOwnerPath = (stageDir) => {
@@ -3500,11 +3599,7 @@ test('update stage owner write (P2): symlink or hardlink at the exact stage owne
 });
 
 test('update lock parent pinning (P2): junction swap of lockParent during sweep or commit is blocked or aborts without touching an external victim', (t) => {
-  const samePath = (left, right) => {
-    const a = path.resolve(String(left));
-    const b = path.resolve(String(right));
-    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-  };
+  const samePath = sameFsPath;
   for (const injectPoint of ['sweep', 'commit']) {
     const workspace = tempDir(t, `update-parent-pin-${injectPoint}-`);
     const storageRoot = path.join(workspace, 'storage');
@@ -3669,7 +3764,7 @@ test('update lock publish identity (P3): lockDir swapped immediately after renam
     withPatchedFs((wrap) => {
       wrap('renameSync', (orig, from, to) => {
         const res = orig(from, to);
-        if (!swapped && path.resolve(String(to)) === path.resolve(paths.lockDir)) {
+        if (!swapped && sameFsPath(to, paths.lockDir)) {
           swapped = true;
           const entries = readdirSync(String(to));
           orig(String(to), savedLock);
@@ -3988,7 +4083,7 @@ test('update lock abandoned recovery (P1 dual-process): retry after abandoned lo
           if (!injected
             && res.length === 0
             && path.basename(dirStr).startsWith('.activity-lease.json.lock.stage-')
-            && path.resolve(path.dirname(dirStr)) === path.resolve(paths.directory)) {
+            && sameFsPath(path.dirname(dirStr), paths.directory)) {
             injected = true;
             writeFileSync(path.join(dirStr, 'extra.txt'), 'intruder-extra', 'utf8');
           }
@@ -4023,11 +4118,12 @@ test('update lock abandoned recovery (P1 dual-process): retry after abandoned lo
       const [storageRoot, readyFile, releaseBarrier, kind] = process.argv.slice(1);
       const mod = await import(${JSON.stringify(leaseModuleUrl)});
       const p = mod.updateActivityPaths(storageRoot);
-      const targetFile = kind === 'host' ? p.activeFile : p.leaseFile;
+      ${CHILD_CANONICAL_PATH_SRC}
+      const targetFile = canonicalFsPath(kind === 'host' ? p.activeFile : p.leaseFile);
       const origRename = fs.renameSync;
       let intercepted = false;
       fs.renameSync = (from, to) => {
-        if (!intercepted && path.resolve(String(to)) === path.resolve(targetFile)) {
+        if (!intercepted && canonicalFsPath(to) === targetFile) {
           intercepted = true;
           fs.writeFileSync(readyFile, String(process.pid), 'utf8');
           const cell = new Int32Array(new SharedArrayBuffer(4));
@@ -4069,17 +4165,27 @@ test('update lock abandoned recovery (P1 dual-process): retry after abandoned lo
     let childErr = '';
     child.stdout.on('data', (chunk) => { childOut += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk) => { childErr += chunk.toString('utf8'); });
-    const childExit = new Promise((resolve) => child.on('exit', resolve));
+    let childExited = false;
+    let childExitCode = null;
+    const childExit = new Promise((resolve) => child.on('exit', (code) => {
+      childExited = true;
+      childExitCode = code;
+      resolve(code);
+    }));
     t.after(() => {
       try { writeFileSync(releaseBarrier, 'cleanup', 'utf8'); } catch { /* ignore */ }
       try { child.kill(); } catch { /* ignore */ }
     });
 
     const waitDeadline = Date.now() + 10_000;
-    while (!existsSync(readyFile) && Date.now() < waitDeadline) {
+    while (!existsSync(readyFile) && !childExited && Date.now() < waitDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.equal(existsSync(readyFile), true, `${kind}: child Q must enter critical section (stderr=${childErr})`);
+    assert.equal(
+      existsSync(readyFile),
+      true,
+      `${kind}: child Q must enter critical section (exited=${childExited}, code=${childExitCode}, out=${childOut}, stderr=${childErr})`,
+    );
     const qLockBefore = lstatSync(paths.lockDir, { bigint: true });
     const qEntriesBefore = readdirSync(paths.lockDir);
     assert.equal(qEntriesBefore.length, 1, `${kind}: Q must hold its own single owner file`);
@@ -4160,7 +4266,7 @@ test('update lock abandoned recovery strict binding (P1): dev/ino, entries, owne
           if (!injected
             && res.length === 0
             && path.basename(dirStr).startsWith('.activity-lease.json.lock.stage-')
-            && path.resolve(path.dirname(dirStr)) === path.resolve(paths.directory)) {
+            && sameFsPath(path.dirname(dirStr), paths.directory)) {
             injected = true;
             writeFileSync(path.join(dirStr, 'extra.txt'), 'ORIGINAL-EXTRA', 'utf8');
           }
