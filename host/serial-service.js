@@ -3982,7 +3982,7 @@ export class SerialLogService {
     const previous = this.#writeQueues.get(sessionId) ?? Promise.resolve();
     const submit = () => {
       // PR-1b P1：排队出队后、同步提交给 session.write/transport.write 前复核设备接管状态。
-      if (typeof beforeSubmit === 'function') beforeSubmit();
+      if (typeof beforeSubmit === 'function') beforeSubmit({ session });
       return session.write(data, { source, ...generation === undefined ? {} : { generation } });
     };
     const run = previous.then(submit, submit);
