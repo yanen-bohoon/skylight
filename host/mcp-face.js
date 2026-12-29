@@ -407,7 +407,7 @@ const TOOL_DEFINITIONS = [
         requestId: { type: 'string' },
         deviceRef: { type: 'string' },
         probeRef: { type: 'string' },
-        profileRef: { type: 'string' },
+        profileRef: { type: 'string', enum: ['esp32s3'] },
         elfRef: { type: 'string' },
         flash: { type: 'object' },
         devSessionId: devSessionIdSchema,
@@ -790,6 +790,51 @@ const MCP_FORBIDDEN_ARGUMENTS = Object.freeze(new Set([
   'keyPath', 'identityFile', 'password', 'passphrase', 'privateKey', 'privateKeyPath', 'keyContent', 'passphraseFile',
 ]));
 
+export function toolArgumentFailure(tool, args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return failure('tool/invalid-arguments', `${tool.name}: arguments must be an object`);
+  }
+  if (Object.hasOwn(args, 'project') && args.project !== undefined && args.project !== null) {
+    const projectProblem = typeof args.project === 'string'
+      ? mcpProjectKeyProblem(args.project)
+      : 'projectKey must be a non-empty string';
+    if (projectProblem !== null) {
+      return failure('tool/invalid-arguments', `${tool.name}: project: ${projectProblem}`);
+    }
+  }
+  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
+    // 五工具逐 action 参数问题先走单一事实表，保证 /mcp 与 stdio 与 service 直调返回
+    // 相同的 details / next / minimalCall；unsupported（如 profile-unsupported / core=1）
+    // 留给后端返回领域错误。
+    const actionProblem = debugFiveToolActionProblem(tool.name, args);
+    if (actionProblem !== null && actionProblem.code === 'invalid_argument') {
+      return {
+        ok: false,
+        error: {
+          code: 'tool/invalid-arguments',
+          message: `${tool.name}: ${actionProblem.message}`,
+          stage: 'validate',
+          executed: false,
+          retryable: false,
+          ...(actionProblem.next === undefined ? {} : { next: actionProblem.next }),
+          details: {
+            reason: actionProblem.reason,
+            action: tool.name,
+            ...(actionProblem.argument === undefined ? {} : { argument: actionProblem.argument }),
+            ...(actionProblem.details === undefined ? {} : actionProblem.details),
+          },
+        },
+      };
+    }
+    if (actionProblem !== null && actionProblem.code === 'unsupported') {
+      return null;
+    }
+  }
+  const problem = toolArgumentProblem(tool, args);
+  if (problem !== null) return failure('tool/invalid-arguments', `${tool.name}: ${problem}`);
+  return null;
+}
+
 export function toolArgumentProblem(tool, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
   // `project` 的类型错也走项目键判据（消息统一为 project: projectKey ...），
@@ -799,6 +844,10 @@ export function toolArgumentProblem(tool, args) {
       ? mcpProjectKeyProblem(args.project)
       : 'projectKey must be a non-empty string';
     if (problem !== null) return `project: ${problem}`;
+  }
+  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
+    const actionProblem = debugFiveToolActionProblem(tool.name, args);
+    if (actionProblem !== null && actionProblem.code === 'unsupported') return null;
   }
   const problem = argumentProblem(tool?.inputSchema, args);
   if (problem !== null) return problem;

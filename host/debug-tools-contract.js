@@ -482,7 +482,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control' },
@@ -493,7 +498,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control', flashGrantAction: 'flash', flashImpact: 'write' },
@@ -504,7 +514,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {
-        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        profileRef: {
+          enum: ['esp32s3'],
+          unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
+          reason: 'profile-unsupported',
+          message: '不支持的调试配置',
+        },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
       authorization: { grantAction: 'connect', impact: 'control' },
@@ -705,7 +720,7 @@ export function debugFiveToolActionProblem(toolName, params) {
     }
   }
   for (const [key, constraint] of Object.entries(entry.constraints)) {
-    let value = debugControlValue(action, params, key);
+    let value = debugFiveToolValue(toolName, action, params, key);
     if (value === undefined || value === null) continue;
     if (typeof value === 'string' && constraint.normalize !== undefined && Object.hasOwn(constraint.normalize, value)) {
       value = constraint.normalize[value];
@@ -719,12 +734,26 @@ export function debugFiveToolActionProblem(toolName, params) {
       };
     }
     if (Array.isArray(constraint.enum) && !constraint.enum.includes(value)) {
+      const profileExtra = toolName === 'debug_session' && key === 'profileRef'
+        ? {
+          details: {
+            allowed: [...constraint.enum],
+            ...(DEBUG_GATE_REQUIREMENTS.minimalCalls[action] === undefined
+              ? {}
+              : { minimalCall: DEBUG_GATE_REQUIREMENTS.minimalCalls[action] }),
+          },
+          next: 'set profileRef:"esp32s3" (only esp32s3 is supported)',
+        }
+        : {};
       if (constraint.unsupportedOthers !== undefined) {
         return {
           code: 'unsupported',
           reason: constraint.unsupportedOthers.reason,
           argument: key,
-          message: constraint.unsupportedOthers.message,
+          message: toolName === 'debug_session' && key === 'profileRef'
+            ? `不支持的调试配置 ${value}`
+            : constraint.unsupportedOthers.message,
+          ...profileExtra,
         };
       }
       return {
@@ -732,6 +761,7 @@ export function debugFiveToolActionProblem(toolName, params) {
         reason: constraint.reason ?? `${action}-${key}-invalid`,
         argument: key,
         message: constraint.message ?? `${key} must be one of ${constraint.enum.join(', ')}`,
+        ...profileExtra,
       };
     }
     if (typeof constraint.pattern === 'string' && (typeof value !== 'string' || !new RegExp(constraint.pattern).test(value))) {

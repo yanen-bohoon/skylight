@@ -12,9 +12,14 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TOOLS, toolArgumentProblem } from '../host/mcp-face.js';
+import { TOOLS, toolArgumentFailure, toolArgumentProblem } from '../host/mcp-face.js';
+import { createMcpServer } from '../mcp/proxy.mjs';
+import { createHostServer } from '../host/host-server.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { normalizeDebugLaunchAttachRequest } from '../host/debug-launch-attach-contract.js';
 import {
   DEBUG_GATE_REQUIREMENTS,
   DEBUG_PROBE_ENUMERATION_STATES,
@@ -82,6 +87,7 @@ test('contract: DEBUG_GATE_REQUIREMENTS matches tools/list and stays within 18 K
   assert.match(debugSessionTool.description, /profileRef/);
   assert.match(debugSessionTool.description, /elfRef/);
   assert.equal(/grantRef/i.test(JSON.stringify(debugSessionTool)), false, 'TOOLS schema must not mention grantRef');
+  assert.deepEqual(debugSessionTool.inputSchema.properties.profileRef.enum, ['esp32s3']);
 
   assert.equal(DEBUG_GATE_REQUIREMENTS.enabledFlag, 'SKYLIGHT_DEBUG_OPENOCD');
   assert.equal(DEBUG_GATE_REQUIREMENTS.enabledValue, '1');
@@ -290,4 +296,142 @@ test('errors: structured details for profileRef, elfRef, and grantRef', async ()
   assert.deepEqual(badElf.error.details.requiredFor, ['launch', 'attach']);
   assert.deepEqual(badElf.error.details.optionalFor, ['open']);
   assert.match(badElf.error.next ?? '', /elfRef/);
+
+  // P2-1: launch/attach must also reject unsupported profileRef before debug-disabled
+  for (const mode of ['launch', 'attach']) {
+    const args = {
+      action: mode,
+      requestId: `req-bad-profile-${mode}`,
+      deviceRef: 'dev-1',
+      probeRef: 'probe-1',
+      profileRef: 'stm32f4',
+      elfRef: 'app-elf',
+    };
+    const tableProblem = debugFiveToolActionProblem('debug_session', args);
+    assert.equal(tableProblem?.code, 'unsupported', `${mode} table problem code`);
+    assert.equal(tableProblem?.reason, 'profile-unsupported', `${mode} table problem reason`);
+    assert.deepEqual(tableProblem?.details?.allowed, ['esp32s3'], `${mode} allowed`);
+    assert.deepEqual(tableProblem?.details?.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls[mode], `${mode} minimalCall`);
+
+    const normalized = normalizeDebugLaunchAttachRequest({ mode, ...Object.fromEntries(Object.entries(args).filter(([k]) => k !== 'action')) });
+    assert.equal(normalized.ok, false, `${mode} normalize must reject stm32f4`);
+    assert.equal(normalized.code, 'unsupported');
+    assert.equal(normalized.reason, 'profile-unsupported');
+    assert.deepEqual(normalized.details?.allowed, ['esp32s3']);
+
+    const res = await session(mode, Object.fromEntries(Object.entries(args).filter(([k]) => k !== 'action')));
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, 'unsupported');
+    assert.equal(res.error.details.reason, 'profile-unsupported');
+    assert.equal(res.error.details.argument, 'profileRef');
+    assert.deepEqual(res.error.details.allowed, ['esp32s3']);
+    assert.deepEqual(res.error.details.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls[mode]);
+    assert.match(res.error.next ?? '', /esp32s3/);
+
+    assert.equal(toolArgumentFailure(debugSessionTool, { project: PROJECT, ...args }), null, `${mode} unsupported profileRef delegates to backend`);
+  }
+});
+
+test('three-path consistency: /mcp, stdio proxy, and service return structured errors', async () => {
+  const { session } = makeService({ enabled: false, env: {} });
+  const stdioServer = createMcpServer({
+    host: {
+      callTool: async () => {
+        throw new Error('should not hit host for invalid_argument');
+      },
+    },
+  });
+  const clients = new ClientRegistry({ rootToken: randomBytes(32).toString('base64url') });
+  const granted = clients.register({ kind: 'mcp', projectKey: PROJECT });
+  const host = createHostServer({
+    clientRegistry: clients,
+    dispatcher: {
+      dispatch: async () => {
+        throw new Error('should not hit dispatcher for invalid_argument');
+      },
+      handlesDebug: () => true,
+      dispatchDebug: async () => {
+        throw new Error('should not hit dispatcher for invalid_argument');
+      },
+    },
+  });
+  const port = await host.listen();
+  try {
+    const callMcpHttp = async (args) => {
+      const response = await fetch(`http://127.0.0.1:${port}/mcp?token=${encodeURIComponent(granted.token)}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'debug_session', arguments: args },
+        }),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.result.isError, true);
+      return JSON.parse(body.result.content[0].text);
+    };
+    const callStdio = async (args) => {
+      const body = await stdioServer({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'debug_session', arguments: args },
+      });
+      assert.equal(body.result.isError, true);
+      return JSON.parse(body.result.content[0].text);
+    };
+
+    const cases = [
+      {
+        name: 'missing profileRef on open',
+        action: 'open',
+        params: { requestId: 'r1', deviceRef: 'dev-1', probeRef: 'probe-1' },
+        reason: 'profile-ref-required',
+        argument: 'profileRef',
+      },
+      {
+        name: 'missing elfRef on launch',
+        action: 'launch',
+        params: { requestId: 'r2', deviceRef: 'dev-1', probeRef: 'probe-1', profileRef: 'esp32s3' },
+        reason: 'elf-ref-required',
+        argument: 'elfRef',
+      },
+      {
+        name: 'grantRef rejected on open',
+        action: 'open',
+        params: { requestId: 'r3', deviceRef: 'dev-1', probeRef: 'probe-1', profileRef: 'esp32s3', grantRef: 'g1' },
+        reason: 'unknown-argument',
+        argument: 'grantRef',
+      },
+    ];
+
+    for (const entry of cases) {
+      const mcpArgs = { project: PROJECT, action: entry.action, ...entry.params };
+      const httpErr = await callMcpHttp(mcpArgs);
+      const stdioErr = await callStdio(mcpArgs);
+      const svcErr = await session(entry.action, entry.params);
+
+      for (const [label, payload] of [['http', httpErr], ['stdio', stdioErr], ['service', svcErr]]) {
+        assert.equal(payload.ok, false, `${entry.name} (${label}) ok`);
+        assert.equal(payload.error.code, 'invalid_argument', `${entry.name} (${label}) code`);
+        assert.equal(payload.error.stage, 'validate', `${entry.name} (${label}) stage`);
+        assert.equal(payload.error.executed, false, `${entry.name} (${label}) executed`);
+        assert.equal(payload.error.details.reason, entry.reason, `${entry.name} (${label}) reason`);
+        assert.equal(payload.error.details.argument, entry.argument, `${entry.name} (${label}) argument`);
+        assert.deepEqual(payload.error.details.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls[entry.action], `${entry.name} (${label}) minimalCall`);
+        assert.ok(typeof payload.error.next === 'string' && payload.error.next.length > 0, `${entry.name} (${label}) next`);
+      }
+      assert.deepEqual(httpErr.error.details, stdioErr.error.details, `${entry.name} http vs stdio details`);
+      assert.deepEqual(httpErr.error.details, svcErr.error.details, `${entry.name} http vs service details`);
+      assert.equal(httpErr.error.next, stdioErr.error.next, `${entry.name} http vs stdio next`);
+      assert.equal(httpErr.error.next, svcErr.error.next, `${entry.name} http vs service next`);
+    }
+  } finally {
+    await host.close();
+  }
 });

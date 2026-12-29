@@ -32,7 +32,7 @@ import {
   mcpProjectKeyProblem,
   mcpResult,
   rpcRequest,
-  toolArgumentProblem,
+  toolArgumentFailure,
 } from '../host/mcp-face.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
 import { findDiscoveryForPid, readDiscovery, waitForHost } from '../app/launch.mjs';
@@ -1159,10 +1159,10 @@ export function createMcpServer({ host } = {}) {
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return rpcError(id, -32602, `unknown tool ${String(params?.name)}`);
-    const problem = toolArgumentProblem(tool, args);
-    if (problem !== null) {
-      // 参数错在工具层直接拒，不落主机（§4.7 错误表最后一行）。
-      return reply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
+    const argFailure = toolArgumentFailure(tool, args);
+    if (argFailure !== null) {
+      // 参数错在工具层直接拒，不落主机（§4.7 错误表最后一行），并保留 debug 五工具结构化字段。
+      return reply(id, mcpResult(argFailure, tool.name));
     }
     const controller = new AbortController();
     const trackable = id !== undefined && id !== null;
