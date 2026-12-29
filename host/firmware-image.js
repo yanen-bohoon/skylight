@@ -2196,7 +2196,23 @@ const SOURCE_ELF_PARTITION_FIELDS = Object.freeze(['label', 'offset', 'size']);
 const SOURCE_ELF_PARTITION_FIELD_SET = new Set(SOURCE_ELF_PARTITION_FIELDS);
 const GENERATOR_FIELDS = Object.freeze(['tool', 'version', 'command', 'args']);
 const GENERATOR_FIELD_SET = new Set(GENERATOR_FIELDS);
+export const SOURCE_ELF_RELATIONS = Object.freeze(['verified', 'declared']);
+export const SOURCE_ELF_EVIDENCE_KINDS = Object.freeze([
+  'elf2image',
+  'trusted-manifest',
+  'embedded-app-desc-elf-sha256',
+  'user-declared',
+]);
+const SOURCE_ELF_PROVENANCE_FIELDS = Object.freeze([
+  'relation', 'verified', 'evidence', 'manifestName', 'sourceElfName',
+]);
+const SOURCE_ELF_PROVENANCE_FIELD_SET = new Set(SOURCE_ELF_PROVENANCE_FIELDS);
+const DECLARED_SOURCE_ELF_FIELDS = Object.freeze([
+  'name', 'sha256', 'size', 'relation', 'verified', 'evidence',
+]);
+const DECLARED_SOURCE_ELF_FIELD_SET = new Set(DECLARED_SOURCE_ELF_FIELDS);
 const SAFE_LABEL_PATTERN = /^[^\\/\u0000-\u001f\u007f]{1,128}$/;
+const SAFE_NAME_PATTERN = /^[^\\/\u0000-\u001f\u007f]{1,128}$/;
 const SAFE_TOOL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SAFE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.+_-]{0,63}$/i;
 const SAFE_COMMAND_PATTERN = /^[a-z0-9][a-z0-9._ -]{0,63}$/i;
@@ -2204,6 +2220,11 @@ const UNSAFE_ARG_PATTERN = /[\\/:\u0000-\u001f\u007f]/;
 const DEFAULT_EXPLICIT_PARTITION_TABLE_OFFSET = 0x8000;
 const MIN_EXPLICIT_FLASH_SIZE_BYTES = 0x10000;
 const MAX_EXPLICIT_FLASH_SIZE_BYTES = 0x100000000;
+const ESP_APP_DESC_OFFSET = 32;
+const ESP_APP_DESC_SIZE = 256;
+const ESP_APP_DESC_MAGIC = 0xabcd5432;
+const ESP_APP_DESC_ELF_SHA256_OFFSET = 0xb0;
+const ESP_APP_DESC_ELF_SHA256_LEN = 32;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -2375,6 +2396,112 @@ export function sanitizeGeneratorEvidence(raw) {
       ...(args === null ? {} : { args }),
     },
   };
+}
+
+/**
+ * 校验并净化源 ELF 生成关系记录（区分 verified 生成链证据与 user-declared 声明，绝不含宿主路径）。
+ */
+export function sanitizeSourceElfProvenance(raw) {
+  if (!isPlainObject(raw)) return { ok: false, message: 'sourceElfProvenance must be an object' };
+  const unknown = Object.keys(raw).filter((key) => !SOURCE_ELF_PROVENANCE_FIELD_SET.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `sourceElfProvenance contains unknown field(s): ${unknown.join(', ')}` };
+  }
+  if (!SOURCE_ELF_RELATIONS.includes(raw.relation)) {
+    return { ok: false, message: 'sourceElfProvenance.relation must be "verified" or "declared"' };
+  }
+  const expectedVerified = raw.relation === 'verified';
+  if (raw.verified !== expectedVerified) {
+    return { ok: false, message: 'sourceElfProvenance.verified must match relation' };
+  }
+  if (!SOURCE_ELF_EVIDENCE_KINDS.includes(raw.evidence)) {
+    return { ok: false, message: 'sourceElfProvenance.evidence is unsupported' };
+  }
+  if (expectedVerified && raw.evidence === 'user-declared') {
+    return { ok: false, message: 'verified sourceElfProvenance cannot use user-declared evidence' };
+  }
+  if (!expectedVerified && raw.evidence !== 'user-declared') {
+    return { ok: false, message: 'declared sourceElfProvenance must use user-declared evidence' };
+  }
+  let manifestName = null;
+  if (raw.manifestName !== undefined && raw.manifestName !== null) {
+    if (typeof raw.manifestName !== 'string' || !SAFE_NAME_PATTERN.test(raw.manifestName.trim())) {
+      return { ok: false, message: 'sourceElfProvenance.manifestName must be a safe file name' };
+    }
+    manifestName = raw.manifestName.trim();
+  }
+  let sourceElfName = null;
+  if (raw.sourceElfName !== undefined && raw.sourceElfName !== null) {
+    if (typeof raw.sourceElfName !== 'string' || !SAFE_NAME_PATTERN.test(raw.sourceElfName.trim())) {
+      return { ok: false, message: 'sourceElfProvenance.sourceElfName must be a safe file name' };
+    }
+    sourceElfName = raw.sourceElfName.trim();
+  }
+  return {
+    ok: true,
+    value: {
+      relation: raw.relation,
+      verified: raw.verified,
+      evidence: raw.evidence,
+      ...(manifestName === null ? {} : { manifestName }),
+      ...(sourceElfName === null ? {} : { sourceElfName }),
+    },
+  };
+}
+
+/**
+ * 校验并净化用户声明源 ELF 记录（仅记录声明输入，不代表已证实 BIN 由该 ELF 生成）。
+ */
+export function sanitizeDeclaredSourceElf(raw) {
+  if (!isPlainObject(raw)) return { ok: false, message: 'declaredSourceElf must be an object' };
+  const unknown = Object.keys(raw).filter((key) => !DECLARED_SOURCE_ELF_FIELD_SET.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `declaredSourceElf contains unknown field(s): ${unknown.join(', ')}` };
+  }
+  if (typeof raw.name !== 'string' || !SAFE_NAME_PATTERN.test(raw.name.trim())) {
+    return { ok: false, message: 'declaredSourceElf.name must be a safe file name' };
+  }
+  if (typeof raw.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.sha256.trim())) {
+    return { ok: false, message: 'declaredSourceElf.sha256 must be a 64-character hex SHA-256' };
+  }
+  if (!Number.isInteger(raw.size) || raw.size <= 0) {
+    return { ok: false, message: 'declaredSourceElf.size must be a positive integer' };
+  }
+  if (raw.relation !== 'declared' || raw.verified !== false || raw.evidence !== 'user-declared') {
+    return { ok: false, message: 'declaredSourceElf must mark relation:"declared", verified:false, evidence:"user-declared"' };
+  }
+  return {
+    ok: true,
+    value: {
+      name: raw.name.trim(),
+      sha256: raw.sha256.trim().toLowerCase(),
+      size: raw.size,
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+    },
+  };
+}
+
+/**
+ * 从 ESP32 应用镜像内嵌 `esp_app_desc_t`（偏移 0x20、魔数 0xABCD5432、ELF SHA-256 偏移 0xB0）
+ * 提取实际生成链写入的源 ELF SHA-256；未内嵌或全 0/全 0xFF 时返回 null。
+ */
+export function extractEmbeddedAppElfSha256(binBuffer) {
+  if (!Buffer.isBuffer(binBuffer)) return null;
+  if (binBuffer.length < ESP_APP_DESC_OFFSET + ESP_APP_DESC_SIZE) return null;
+  if (binBuffer[0] !== APP_IMAGE_MAGIC || binBuffer[1] < 1) return null;
+  const firstSegmentLen = binBuffer.readUInt32LE(28);
+  if (firstSegmentLen < ESP_APP_DESC_SIZE || ESP_APP_DESC_OFFSET + firstSegmentLen > binBuffer.length) {
+    return null;
+  }
+  if (binBuffer.readUInt32LE(ESP_APP_DESC_OFFSET) !== ESP_APP_DESC_MAGIC) return null;
+  const digest = binBuffer.subarray(
+    ESP_APP_DESC_ELF_SHA256_OFFSET,
+    ESP_APP_DESC_ELF_SHA256_OFFSET + ESP_APP_DESC_ELF_SHA256_LEN,
+  );
+  if (digest.every((byte) => byte === 0x00) || digest.every((byte) => byte === 0xff)) return null;
+  return digest.toString('hex');
 }
 
 /**
@@ -2665,15 +2792,21 @@ export async function resolveExplicitLayout({
  * 解析并校验 BIN 的显式布局与源 ELF 溯源绑定（纯离线、零进程）。
  * - 校验分区表/偏移/大小越界；
  * - 读取真实源 ELF 文件校验魔数/架构/哈希/大小；
+ * - 优先复用实际生成链可验证证据（可信构建清单 `resolveTrustedImageBinding` 或
+ *   镜像内嵌 `esp_app_desc_t.app_elf_sha256`）证实 BIN↔ELF 生成关系；
+ *   若可验证证据指向不同源 ELF 则直接拒绝；无生成链证据时仅记录用户声明来源
+ *   （`relation:'declared', verified:false`，不填充已证 `sourceElfSha256`）。
  * - 返回不含宿主路径的 fingerprint/provenance 字段。
  */
 export async function resolveBinProvenance({
   fileSystem,
+  binPath = null,
   binBuffer,
   binOffset,
   expectedChip = null,
   layout = null,
   sourceElf = null,
+  scope = null,
 }) {
   let layoutResolved = null;
   if (layout !== null && layout !== undefined) {
@@ -2733,6 +2866,8 @@ export async function resolveBinProvenance({
         sourceElfName: null,
         sourceElfSha256: null,
         sourceElfSize: null,
+        declaredSourceElf: null,
+        sourceElfProvenance: null,
         generator: null,
         provenance: null,
       },
@@ -2835,8 +2970,89 @@ export async function resolveBinProvenance({
   }
   const sourceElfName = baseName(sourceSpec.path);
   const generator = { ...sourceSpec.generator };
+
+  // 优先复用实际生成链可验证证据：
+  // 1) 可信构建清单（resolveTrustedImageBinding）；2) BIN 内嵌 esp_app_desc_t.app_elf_sha256。
+  let verifiedEvidence = null;
+  if (typeof binPath === 'string' && binPath.trim() !== '') {
+    const trustedBinding = await resolveTrustedImageBinding({
+      fileSystem,
+      firmwarePath: binPath,
+      imageSha256: sha256Hex(binBuffer),
+      imageSize: binBuffer.length,
+      expectedSourceElfSha256: null,
+      expectedChip: confirmedChipNormalized,
+      expectedOffset: binOffset,
+      scope,
+    });
+    if (trustedBinding.ok === true) {
+      if (trustedBinding.value.sourceElfSha256 !== elfSha256) {
+        return levelOneFailure(
+          'flash/firmware-mismatch',
+          `Trusted build manifest ${trustedBinding.value.manifestName} binds this BIN to source ELF ${trustedBinding.value.sourceElfSha256}, which conflicts with declared source ELF ${elfSha256}`,
+          {
+            expectedSourceElfSha256: trustedBinding.value.sourceElfSha256,
+            declaredSourceElfSha256: elfSha256,
+            manifestName: trustedBinding.value.manifestName,
+          },
+        );
+      }
+      verifiedEvidence = {
+        relation: 'verified',
+        verified: true,
+        evidence: 'trusted-manifest',
+        manifestName: trustedBinding.value.manifestName,
+      };
+    }
+  }
+  const embeddedElfSha256 = extractEmbeddedAppElfSha256(binBuffer);
+  if (embeddedElfSha256 !== null) {
+    if (embeddedElfSha256 !== elfSha256) {
+      return levelOneFailure(
+        'flash/firmware-mismatch',
+        `BIN embedded app_elf_sha256 (${embeddedElfSha256}) does not match declared source ELF (${elfSha256})`,
+        {
+          embeddedSourceElfSha256: embeddedElfSha256,
+          declaredSourceElfSha256: elfSha256,
+        },
+      );
+    }
+    if (verifiedEvidence === null) {
+      verifiedEvidence = {
+        relation: 'verified',
+        verified: true,
+        evidence: 'embedded-app-desc-elf-sha256',
+      };
+    }
+  }
+
+  const isVerified = verifiedEvidence !== null;
+  const sourceElfProvenance = isVerified
+    ? {
+      relation: 'verified',
+      verified: true,
+      evidence: verifiedEvidence.evidence,
+      ...(verifiedEvidence.manifestName === undefined ? {} : { manifestName: verifiedEvidence.manifestName }),
+      sourceElfName,
+    }
+    : {
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+      sourceElfName,
+    };
+  const declaredSourceElf = isVerified
+    ? null
+    : {
+      name: sourceElfName,
+      sha256: elfSha256,
+      size: elfSize,
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+    };
   const provenance = {
-    sourceElfName,
+    ...sourceElfProvenance,
     sourceElfSha256: elfSha256,
     sourceElfSize: elfSize,
     partition: { ...confirmedPartition },
@@ -2853,8 +3069,10 @@ export async function resolveBinProvenance({
       mapping,
       declaredFlashSizeBytes,
       sourceElfName,
-      sourceElfSha256: elfSha256,
-      sourceElfSize: elfSize,
+      sourceElfSha256: isVerified ? elfSha256 : null,
+      sourceElfSize: isVerified ? elfSize : null,
+      declaredSourceElf,
+      sourceElfProvenance,
       generator,
       provenance,
     },
@@ -3230,8 +3448,18 @@ function finalizeElfImage({
       { conversion, reusedExisting },
     );
   }
+  const verifiedByManifest = reusedExisting === true
+    && Array.isArray(conversion?.verifiedByManifests)
+    && conversion.verifiedByManifests.length > 0;
+  const sourceElfProvenance = {
+    relation: 'verified',
+    verified: true,
+    evidence: verifiedByManifest ? 'trusted-manifest' : 'elf2image',
+    ...(verifiedByManifest ? { manifestName: conversion.verifiedByManifests[0] } : {}),
+  };
   const finalFingerprint = {
     ...fingerprint,
+    sourceElfProvenance,
     imageSha256,
     imageSize,
     chip: config.chipNormalized,
@@ -3248,6 +3476,7 @@ function finalizeElfImage({
     fingerprint: finalFingerprint,
     sourceElfSha256: fingerprint.sourceElfSha256,
     sourceElfSize: fingerprint.sourceElfSize,
+    sourceElfProvenance,
     imageSha256,
     imageSize,
     // 只生成一项完整应用镜像写入计划；多加载段 ELF 也始终只有这一项。

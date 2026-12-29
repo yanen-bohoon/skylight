@@ -81,13 +81,21 @@ export function normalizeFirmwareIdentity(value) {
     const text = trimmed(source.format);
     if (text !== null) { format = text.toLowerCase(); break; }
   }
-  const sourceElfSha256 = (() => {
-    for (const source of candidates) {
-      const found = shaOf(source.sourceElfSha256, source.elfSha256, source.firmwareSourceElfSha256, source.sourceElf);
-      if (found !== null) return found;
-    }
-    return null;
-  })();
+  const provenanceDeclared = candidates.some((source) => source.relation === 'declared'
+    || (source.verified === false && source.evidence === 'user-declared')
+    || source.sourceElfProvenance?.verified === false
+    || source.sourceElfProvenance?.relation === 'declared'
+    || source.provenance?.verified === false
+    || source.provenance?.relation === 'declared');
+  const sourceElfSha256 = provenanceDeclared
+    ? null
+    : (() => {
+      for (const source of candidates) {
+        const found = shaOf(source.sourceElfSha256, source.elfSha256, source.firmwareSourceElfSha256, source.sourceElf);
+        if (found !== null) return found;
+      }
+      return null;
+    })();
   const imageSha256 = (() => {
     for (const source of candidates) {
       const found = shaOf(source.imageSha256, source.firmwareImageSha256, source.imageSha);
@@ -95,13 +103,15 @@ export function normalizeFirmwareIdentity(value) {
     }
     return null;
   })();
-  const genericSha256 = (() => {
-    for (const source of candidates) {
-      const found = shaOf(source.sha256, source.firmwareSha256, source.hash);
-      if (found !== null) return found;
-    }
-    return null;
-  })();
+  const genericSha256 = (value?.relation === 'declared' && imageSha256 === null)
+    ? null
+    : (() => {
+      for (const source of candidates) {
+        const found = shaOf(source.sha256, source.firmwareSha256, source.hash);
+        if (found !== null) return found;
+      }
+      return null;
+    })();
   const normalizedSourceElfSha256 = sourceElfSha256
     ?? (format === 'elf' ? genericSha256 : null);
   const normalizedImageSha256 = imageSha256

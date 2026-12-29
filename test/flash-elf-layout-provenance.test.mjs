@@ -24,7 +24,10 @@ import {
   FLASH_BACKEND_REQUEST_FIELDS,
   normalizeFlashBackendRequest,
 } from '../host/flash-backend-contract.js';
-import { normalizeDebugLaunchAttachRequest } from '../host/debug-launch-attach-contract.js';
+import {
+  compareDebugElfWithFirmware,
+  normalizeDebugLaunchAttachRequest,
+} from '../host/debug-launch-attach-contract.js';
 import { TOOLS, toolArgumentProblem, rpcRequest } from '../host/mcp-face.js';
 
 const SCOPE = Object.freeze({ level: 'project', projectKey: 'proj-item265' });
@@ -121,6 +124,20 @@ function buildEsp32S3AppImageFixture() {
   image.writeUInt32LE(0x40378000, 24);
   image.writeUInt32LE(64, 28);
   Buffer.from([0x00, 0x41, 0x36, 0x0d, 0xf0, 0x00, 0x00, 0x00]).copy(image, 32);
+  return image;
+}
+
+/* 含标准 ESP-IDF / espflash `esp_app_desc_t`（偏移 0x20 魔数 0xABCD5432，偏移 0xB0 32 字节 app_elf_sha256）的 320 字节应用镜像。 */
+function buildEsp32S3AppImageWithAppDesc({ elfSha256Hex = null } = {}) {
+  const image = Buffer.alloc(320, 0);
+  Buffer.from('e901023f00803740ee000000090000000063000000000001', 'hex').copy(image, 0);
+  image.writeUInt32LE(0x3c020020, 24); // DROM load_addr
+  image.writeUInt32LE(256, 28);        // esp_app_desc_t size = 256 bytes
+  image.writeUInt32LE(0xabcd5432, 32); // ESP_APP_DESC_MAGIC_WORD
+  Buffer.from('item271-app').copy(image, 32 + 48);
+  if (typeof elfSha256Hex === 'string') {
+    Buffer.from(elfSha256Hex, 'hex').copy(image, 0xb0);
+  }
   return image;
 }
 
@@ -560,8 +577,23 @@ test('item265: BIN 绑定源 ELF（含 layout 与生成工具证据）在 plan/f
   const plan = await tool.execute({ action: 'plan', ...baseRequest }, { scope: SCOPE });
   assert.equal(plan.ok, true, JSON.stringify(plan));
   assert.equal(plan.fingerprint.format, 'bin');
-  assert.equal(plan.fingerprint.sourceElfSha256, sha256(elf));
-  assert.equal(plan.fingerprint.sourceElfSize, elf.length);
+  // 无可信生成链证据时仅记录用户声明来源，不填充已证 sourceElfSha256
+  assert.equal(plan.fingerprint.sourceElfSha256, null);
+  assert.equal(plan.fingerprint.sourceElfSize, null);
+  assert.deepEqual(plan.fingerprint.sourceElfProvenance, {
+    relation: 'declared',
+    verified: false,
+    evidence: 'user-declared',
+    sourceElfName: 'app',
+  });
+  assert.deepEqual(plan.fingerprint.declaredSourceElf, {
+    name: 'app',
+    sha256: sha256(elf),
+    size: elf.length,
+    relation: 'declared',
+    verified: false,
+    evidence: 'user-declared',
+  });
   assert.equal(plan.fingerprint.imageSha256, sha256(bin));
   assert.equal(plan.fingerprint.imageSize, bin.length);
   assert.deepEqual(plan.fingerprint.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
@@ -569,10 +601,15 @@ test('item265: BIN 绑定源 ELF（含 layout 与生成工具证据）在 plan/f
   assert.deepEqual(plan.fingerprint.generator, generator);
   assert.equal(plan.fingerprint.mapping.configName, 'explicit-layout');
   assert.equal(plan.fingerprint.mapping.partitionTableName, 'partitions.csv');
-  assert.equal(plan.sourceElfSha256, sha256(elf));
-  assert.equal(plan.sourceElfSize, elf.length);
+  assert.equal(plan.sourceElfSha256, undefined);
+  assert.equal(plan.sourceElfSize, undefined);
+  assert.deepEqual(plan.declaredSourceElf, plan.fingerprint.declaredSourceElf);
+  assert.deepEqual(plan.sourceElfProvenance, plan.fingerprint.sourceElfProvenance);
   assert.deepEqual(plan.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
   assert.deepEqual(plan.generator, generator);
+  assert.equal(plan.provenance.relation, 'declared');
+  assert.equal(plan.provenance.verified, false);
+  assert.equal(plan.provenance.evidence, 'user-declared');
   assert.equal(plan.provenance.sourceElfName, 'app');
   assert.equal(plan.provenance.sourceElfSha256, sha256(elf));
   assert.equal(plan.provenance.sourceElfSize, elf.length);
@@ -586,12 +623,16 @@ test('item265: BIN 绑定源 ELF（含 layout 与生成工具证据）在 plan/f
   assert.equal(flashed.ok, true, JSON.stringify(flashed));
   assert.equal(flashed.executed, true);
   assert.equal(flashed.outcome, 'succeeded');
-  assert.equal(flashed.fingerprint.sourceElfSha256, sha256(elf));
-  assert.equal(flashed.fingerprint.sourceElfSize, elf.length);
+  assert.equal(flashed.fingerprint.sourceElfSha256, null);
+  assert.equal(flashed.fingerprint.sourceElfSize, null);
+  assert.deepEqual(flashed.fingerprint.sourceElfProvenance, plan.fingerprint.sourceElfProvenance);
+  assert.deepEqual(flashed.fingerprint.declaredSourceElf, plan.fingerprint.declaredSourceElf);
   assert.deepEqual(flashed.fingerprint.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
   assert.deepEqual(flashed.fingerprint.generator, generator);
-  assert.equal(flashed.sourceElfSha256, sha256(elf));
-  assert.equal(flashed.sourceElfSize, elf.length);
+  assert.equal(flashed.sourceElfSha256, undefined);
+  assert.equal(flashed.sourceElfSize, undefined);
+  assert.deepEqual(flashed.declaredSourceElf, plan.declaredSourceElf);
+  assert.deepEqual(flashed.sourceElfProvenance, plan.sourceElfProvenance);
   assert.deepEqual(flashed.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
   assert.deepEqual(flashed.generator, generator);
   assert.deepEqual(flashed.provenance, plan.provenance);
@@ -599,8 +640,10 @@ test('item265: BIN 绑定源 ELF（含 layout 与生成工具证据）在 plan/f
   const history = await tool.execute({ action: 'history', devSessionId: 's1' }, { scope: SCOPE });
   assert.equal(history.ok, true);
   assert.equal(history.records.length, 1);
-  assert.equal(history.records[0].firmware.sourceElfSha256, sha256(elf));
-  assert.equal(history.records[0].firmware.sourceElfSize, elf.length);
+  assert.equal(history.records[0].firmware.sourceElfSha256, null);
+  assert.equal(history.records[0].firmware.sourceElfSize, null);
+  assert.deepEqual(history.records[0].firmware.sourceElfProvenance, plan.fingerprint.sourceElfProvenance);
+  assert.deepEqual(history.records[0].firmware.declaredSourceElf, plan.fingerprint.declaredSourceElf);
   assert.deepEqual(history.records[0].firmware.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
   assert.deepEqual(history.records[0].firmware.generator, generator);
   assert.equal(JSON.stringify(history.records[0]).includes('C:/proj'), false);
@@ -920,7 +963,7 @@ test('item265: BIN 仅凭 sourceElf.partition（无 layout）与 ELF 显式 layo
     }),
   });
 
-  // 1) BIN + sourceElf.partition（无 layout）同样保留完整溯源
+  // 1) BIN + sourceElf.partition（无 layout、无可信生成链证据）仅记录用户声明来源
   const binWithPart = await tool.execute({
     action: 'plan',
     devSessionId: 's1',
@@ -935,8 +978,12 @@ test('item265: BIN 仅凭 sourceElf.partition（无 layout）与 ELF 显式 layo
     },
   }, { scope: SCOPE });
   assert.equal(binWithPart.ok, true, JSON.stringify(binWithPart));
-  assert.equal(binWithPart.fingerprint.sourceElfSha256, sha256(elf));
-  assert.equal(binWithPart.fingerprint.sourceElfSize, elf.length);
+  assert.equal(binWithPart.fingerprint.sourceElfSha256, null);
+  assert.equal(binWithPart.fingerprint.sourceElfSize, null);
+  assert.equal(binWithPart.fingerprint.sourceElfProvenance.relation, 'declared');
+  assert.equal(binWithPart.fingerprint.sourceElfProvenance.verified, false);
+  assert.equal(binWithPart.fingerprint.declaredSourceElf.sha256, sha256(elf));
+  assert.equal(binWithPart.fingerprint.declaredSourceElf.size, elf.length);
   assert.deepEqual(binWithPart.fingerprint.partition, { label: 'factory', offset: '0x10000', size: 0x3e0000 });
   assert.deepEqual(binWithPart.fingerprint.generator, { tool: 'espflash', version: '4.7.0', command: 'save-image' });
 
@@ -1172,4 +1219,391 @@ test('item265 review P2: 显式 layout flashSize 按芯片物理上限校验（e
   assert.equal(overC3.executed, false);
   assert.equal(overC3.processesStarted, 0);
   assert.equal(calls.length, beforeRejectCalls, '超限负例不得启动任何转换进程');
+});
+
+test('item271 ADV-001: 异源 BIN/ELF 仅凭用户声明 sourceElf 不得标为已证生成一致，历史记录区分用户声明与已验证生成链', async () => {
+  const appElf = buildMinimalEspElf({ machine: 94, entry: 0x40378000 });
+  const unrelatedBin = buildEsp32S3AppImageFixture();
+  unrelatedBin[32] = 0xde;
+  unrelatedBin[33] = 0xad;
+  const elfPath = 'C:/proj/rust-hal/target/xtensa-esp32s3-none-elf/release/app';
+  const binPath = 'C:/proj/other-build/foreign-app.bin';
+  const partPath = 'C:/proj/rust-hal/partitions.csv';
+  const fs = createFakeFs({
+    [elfPath]: appElf,
+    [binPath]: unrelatedBin,
+    [partPath]: REAL_ESP32S3_PARTITIONS_CSV,
+  });
+  const calls = [];
+  const records = createFlashRecordStore();
+  const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+  const generator = { tool: 'espflash', version: '4.7.0', command: 'save-image' };
+
+  const request = {
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: binPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: elfPath, sha256: sha256(appElf), size: appElf.length, generator },
+  };
+
+  const plan = await tool.execute({ action: 'plan', ...request }, { scope: SCOPE });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.provenance.relation, 'declared');
+  assert.equal(plan.provenance.verified, false);
+  assert.equal(plan.provenance.evidence, 'user-declared');
+  assert.equal(plan.fingerprint.sourceElfSha256, null);
+  assert.equal(plan.fingerprint.sourceElfSize, null);
+  assert.equal(plan.fingerprint.sourceElfProvenance.relation, 'declared');
+  assert.equal(plan.fingerprint.sourceElfProvenance.verified, false);
+  assert.equal(plan.fingerprint.declaredSourceElf.sha256, sha256(appElf));
+  assert.equal(plan.fingerprint.declaredSourceElf.verified, false);
+
+  const flashed = await tool.execute({ action: 'flash', ...request }, { scope: SCOPE });
+  assert.equal(flashed.ok, true, JSON.stringify(flashed));
+  assert.equal(flashed.fingerprint.sourceElfSha256, null);
+  assert.equal(flashed.fingerprint.declaredSourceElf.sha256, sha256(appElf));
+
+  const history = await tool.execute({ action: 'history', devSessionId: 's1' }, { scope: SCOPE });
+  assert.equal(history.ok, true);
+  assert.equal(history.records.length, 1);
+  assert.equal(history.records[0].firmware.sourceElfSha256, null);
+  assert.equal(history.records[0].firmware.sourceElfProvenance.relation, 'declared');
+  assert.equal(history.records[0].firmware.sourceElfProvenance.verified, false);
+  assert.equal(history.records[0].firmware.declaredSourceElf.sha256, sha256(appElf));
+
+  // 调试符号一致性判断：仅用户声明的异源 BIN/ELF 绝不能判 match
+  const compareHistory = compareDebugElfWithFirmware({
+    elf: { sha256: sha256(appElf) },
+    firmware: history.records[0].firmware,
+  });
+  assert.equal(compareHistory.status, 'unknown');
+  const comparePlanned = compareDebugElfWithFirmware({
+    elf: { sha256: sha256(appElf) },
+    firmware: { imageSha256: sha256(unrelatedBin) },
+    plannedFirmware: plan,
+  });
+  assert.equal(comparePlanned.status, 'unknown');
+  assert.equal(comparePlanned.reason, 'elf-firmware-binding-unproven');
+  const compareRawProvenance = compareDebugElfWithFirmware({
+    elf: { sha256: sha256(appElf) },
+    firmware: plan.provenance,
+  });
+  assert.equal(compareRawProvenance.status, 'unknown');
+  const compareDeclaredObj = compareDebugElfWithFirmware({
+    elf: { sha256: sha256(appElf) },
+    firmware: plan.declaredSourceElf,
+  });
+  assert.equal(compareDeclaredObj.status, 'unknown');
+});
+
+test('item271 ADV-001: 优先复用可信构建清单与内嵌 esp_app_desc_t.app_elf_sha256 验证生成链，冲突异源零进程拒绝', async () => {
+  const appElf = buildMinimalEspElf({ machine: 94, entry: 0x40378000 });
+  const otherElf = buildMinimalEspElf({ machine: 94, entry: 0x40379000 });
+  const appElfSha = sha256(appElf);
+  const otherElfSha = sha256(otherElf);
+  assert.notEqual(appElfSha, otherElfSha);
+
+  // 1) BIN 内嵌 esp_app_desc_t.app_elf_sha256（对齐 esptool --elf-sha256-offset 0xb0 / espflash save-image）
+  const binWithMatchingAppDesc = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: appElfSha });
+  const binWithOtherAppDesc = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: otherElfSha });
+  const binWithZeroAppDesc = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: null });
+
+  // 2) 可信构建清单（复用 resolveTrustedImageBinding）
+  const manifestBin = buildEsp32S3AppImageFixture();
+  const flasherArgsText = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'app.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  const trustedManifest = JSON.stringify({
+    chip: 'esp32s3',
+    flashMode: 'dio',
+    flashSize: '8MB',
+    flashFreq: '80m',
+    output: 'app.bin',
+    imageSha256: sha256(manifestBin),
+    imageSize: manifestBin.length,
+    sourceElfSha256: appElfSha,
+    sourceElfSize: appElf.length,
+  });
+
+  const appElfPath = 'C:/proj/item271/app.elf';
+  const otherElfPath = 'C:/proj/item271/other.elf';
+  const partPath = 'C:/proj/item271/partitions.csv';
+  const appDescMatchPath = 'C:/proj/item271/match-appdesc.bin';
+  const appDescMismatchPath = 'C:/proj/item271/other-appdesc.bin';
+  const appDescZeroPath = 'C:/proj/item271/zero-appdesc.bin';
+  const manifestBinPath = 'C:/proj/item271-manifest/app.bin';
+  const staleManifestBinPath = 'C:/proj/item271-stale/app.bin';
+  const staleBin = Buffer.concat([manifestBin.subarray(0, 140), Buffer.from([0xaa, 0xbb, 0xcc, 0xdd])]);
+
+  const fs = createFakeFs({
+    [appElfPath]: appElf,
+    [otherElfPath]: otherElf,
+    [partPath]: REAL_ESP32S3_PARTITIONS_CSV,
+    [appDescMatchPath]: binWithMatchingAppDesc,
+    [appDescMismatchPath]: binWithOtherAppDesc,
+    [appDescZeroPath]: binWithZeroAppDesc,
+    [manifestBinPath]: manifestBin,
+    'C:/proj/item271-manifest/flasher_args.json': flasherArgsText,
+    'C:/proj/item271-manifest/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+    'C:/proj/item271-manifest/flash-manifest.json': trustedManifest,
+    [staleManifestBinPath]: staleBin,
+    'C:/proj/item271-stale/flasher_args.json': flasherArgsText,
+    'C:/proj/item271-stale/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+    'C:/proj/item271-stale/flash-manifest.json': trustedManifest,
+  });
+  const calls = [];
+  const records = createFlashRecordStore();
+  const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+  const generator = { tool: 'espflash', version: '4.7.0', command: 'save-image' };
+
+  // A) 内嵌 app_elf_sha256 与声明源 ELF 一致 → 已验证生成关系
+  const verifiedByAppDesc = await tool.execute({
+    action: 'flash',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: appDescMatchPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: appElfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(verifiedByAppDesc.ok, true, JSON.stringify(verifiedByAppDesc));
+  assert.equal(verifiedByAppDesc.provenance.relation, 'verified');
+  assert.equal(verifiedByAppDesc.provenance.verified, true);
+  assert.equal(verifiedByAppDesc.provenance.evidence, 'embedded-app-desc-elf-sha256');
+  assert.equal(verifiedByAppDesc.fingerprint.sourceElfSha256, appElfSha);
+  assert.equal(verifiedByAppDesc.fingerprint.sourceElfSize, appElf.length);
+  assert.equal(verifiedByAppDesc.fingerprint.declaredSourceElf, undefined);
+  assert.deepEqual(verifiedByAppDesc.fingerprint.sourceElfProvenance, {
+    relation: 'verified',
+    verified: true,
+    evidence: 'embedded-app-desc-elf-sha256',
+    sourceElfName: 'app.elf',
+  });
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: appElfSha }, firmware: verifiedByAppDesc.fingerprint }).status,
+    'match',
+  );
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: otherElfSha }, firmware: verifiedByAppDesc.fingerprint }).status,
+    'mismatch',
+  );
+
+  // B) 可信构建清单证实 BIN↔ELF 一致 → 优先复用 trusted-manifest 证据
+  const verifiedByManifest = await tool.execute({
+    action: 'flash',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: manifestBinPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: appElfPath, generator: { tool: 'esptool', command: 'elf2image' } },
+  }, { scope: SCOPE });
+  assert.equal(verifiedByManifest.ok, true, JSON.stringify(verifiedByManifest));
+  assert.equal(verifiedByManifest.provenance.relation, 'verified');
+  assert.equal(verifiedByManifest.provenance.verified, true);
+  assert.equal(verifiedByManifest.provenance.evidence, 'trusted-manifest');
+  assert.equal(verifiedByManifest.provenance.manifestName, 'flash-manifest.json');
+  assert.equal(verifiedByManifest.fingerprint.sourceElfSha256, appElfSha);
+  assert.equal(verifiedByManifest.fingerprint.declaredSourceElf, undefined);
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: appElfSha }, firmware: verifiedByManifest.fingerprint }).status,
+    'match',
+  );
+
+  // C) 过期/不匹配清单或全零 app_elf_sha256 → 不得升格为已验证，保持 user-declared
+  const staleRes = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: staleManifestBinPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: appElfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(staleRes.ok, true, JSON.stringify(staleRes));
+  assert.equal(staleRes.provenance.relation, 'declared');
+  assert.equal(staleRes.provenance.verified, false);
+  assert.equal(staleRes.fingerprint.sourceElfSha256, null);
+  assert.equal(staleRes.fingerprint.declaredSourceElf.sha256, appElfSha);
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: appElfSha }, firmware: staleRes.fingerprint }).status,
+    'unknown',
+  );
+
+  const zeroDescRes = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: appDescZeroPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: appElfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(zeroDescRes.ok, true, JSON.stringify(zeroDescRes));
+  assert.equal(zeroDescRes.provenance.relation, 'declared');
+  assert.equal(zeroDescRes.provenance.verified, false);
+  assert.equal(zeroDescRes.fingerprint.sourceElfSha256, null);
+
+  // D) 异源冲突（内嵌 app_elf_sha256 或可信清单指向 otherElf / appElf 与声明矛盾）→ 零进程拒绝
+  const beforeRejectCalls = calls.length;
+  const embeddedConflict = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: appDescMismatchPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: appElfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(embeddedConflict.ok, false);
+  assert.equal(embeddedConflict.error.code, 'flash/firmware-mismatch');
+  assert.equal(embeddedConflict.executed, false);
+  assert.equal(embeddedConflict.processesStarted, 0);
+
+  const manifestConflict = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: manifestBinPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: otherElfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(manifestConflict.ok, false);
+  assert.equal(manifestConflict.error.code, 'flash/firmware-mismatch');
+  assert.equal(manifestConflict.executed, false);
+  assert.equal(manifestConflict.processesStarted, 0);
+  assert.equal(calls.length, beforeRejectCalls);
+
+  // E) ELF 直烧与上述已验证 BIN 在历史记录里均标为 verified，且与用户声明记录明确可分
+  const elfFlashed = await tool.execute({
+    action: 'flash',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: appElfPath,
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+  }, { scope: SCOPE });
+  assert.equal(elfFlashed.ok, true, JSON.stringify(elfFlashed));
+  assert.equal(elfFlashed.fingerprint.sourceElfSha256, appElfSha);
+  assert.deepEqual(elfFlashed.fingerprint.sourceElfProvenance, {
+    relation: 'verified',
+    verified: true,
+    evidence: 'elf2image',
+  });
+
+  const history = await tool.execute({ action: 'history', devSessionId: 's1' }, { scope: SCOPE });
+  assert.equal(history.ok, true);
+  assert.equal(history.records.length, 3);
+  assert.deepEqual(
+    history.records.map((entry) => entry.firmware.sourceElfProvenance),
+    [
+      { relation: 'verified', verified: true, evidence: 'elf2image' },
+      { relation: 'verified', verified: true, evidence: 'trusted-manifest', manifestName: 'flash-manifest.json', sourceElfName: 'app.elf' },
+      { relation: 'verified', verified: true, evidence: 'embedded-app-desc-elf-sha256', sourceElfName: 'app.elf' },
+    ],
+  );
+  assert.equal(JSON.stringify(history.records).includes('C:/proj'), false);
+});
+
+test('item271 ADV-001: flash-capability 保留已验证与用户声明溯源字段，并拒绝 declared 伪装非空 sourceElfSha256', async () => {
+  const elfSha = 'a'.repeat(64);
+  const imgSha = 'b'.repeat(64);
+  const records = createFlashRecordStore();
+  const declaredFp = {
+    format: 'bin',
+    sourceElfSha256: null,
+    sourceElfSize: null,
+    sourceElfProvenance: {
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+      sourceElfName: 'app.elf',
+    },
+    declaredSourceElf: {
+      name: 'app.elf',
+      sha256: elfSha,
+      size: 504,
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+    },
+    imageSha256: imgSha,
+    imageSize: 144,
+    offset: '0x10000',
+    partition: { label: 'factory', offset: '0x10000', size: 0x3e0000 },
+    chip: 'esp32s3',
+    flashParams: { flashMode: 'dio', flashSize: '8MB', flashFreq: '80m' },
+    mapping: null,
+    generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' },
+    chipObserved: 'esp32s3',
+  };
+  let returnedFp = declaredFp;
+  const cap = createFlashCapability({
+    records,
+    backends: [{
+      id: 'esptool',
+      transport: 'serial',
+      capabilities: FLASH_BACKEND_CAPABILITIES.esptool,
+      execute: async () => ({
+        ok: true,
+        action: 'flash',
+        executed: true,
+        submitted: true,
+        executionPhase: 'committed',
+        exitCode: 0,
+        verification: 'passed',
+        device: 'online',
+        outcome: 'succeeded',
+        processesStarted: 1,
+        sessionId: 's1',
+        deviceId: 'dev-1',
+        offset: '0x10000',
+        fingerprint: returnedFp,
+        cleanup: { ok: true, adapterClosed: true, targetStateUnknown: false },
+      }),
+    }],
+  });
+
+  const okDeclared = await cap.execute(
+    { action: 'flash', backend: 'esptool', firmwarePath: 'C:/proj/app.bin', offset: '0x10000', devSessionId: 's1' },
+    { scope: SCOPE, [FLASH_LIVE_AUTH]: async (_req, opts) => ({ ok: true, value: opts?.finalSubmit?.() }) },
+  );
+  assert.equal(okDeclared.ok, true, JSON.stringify(okDeclared));
+  assert.deepEqual(okDeclared.fingerprint, declaredFp);
+  const saved = await records.list({ projectKey: SCOPE.projectKey });
+  assert.equal(saved.records.length, 1);
+  assert.equal(saved.records[0].firmware.sourceElfSha256, null);
+  assert.deepEqual(saved.records[0].firmware.declaredSourceElf, declaredFp.declaredSourceElf);
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: elfSha }, firmware: saved.records[0].firmware }).status,
+    'unknown',
+  );
+
+  // 伪造：declared 关系却填了非空 sourceElfSha256 → sanitizeFingerprint 拒绝落盘到 history
+  returnedFp = { ...declaredFp, sourceElfSha256: elfSha, sourceElfSize: 504 };
+  const forged = await cap.execute(
+    { action: 'flash', backend: 'esptool', firmwarePath: 'C:/proj/app.bin', offset: '0x10000', devSessionId: 's1' },
+    { scope: SCOPE, [FLASH_LIVE_AUTH]: async (_req, opts) => ({ ok: true, value: opts?.finalSubmit?.() }) },
+  );
+  assert.equal(forged.flashId, undefined);
+  const afterForged = await records.list({ projectKey: SCOPE.projectKey });
+  assert.equal(afterForged.records.length, 1);
+  // 即便绕过 sanitizeFingerprint 把伪造对象传入比较器，也不得判 match
+  assert.equal(
+    compareDebugElfWithFirmware({ elf: { sha256: elfSha }, firmware: returnedFp }).status,
+    'unknown',
+  );
 });

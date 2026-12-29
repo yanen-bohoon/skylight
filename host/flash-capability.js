@@ -28,7 +28,11 @@ import {
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
 import { createFlashRecordStore } from './flash-records.js';
-import { sanitizeGeneratorEvidence } from './firmware-image.js';
+import {
+  sanitizeDeclaredSourceElf,
+  sanitizeGeneratorEvidence,
+  sanitizeSourceElfProvenance,
+} from './firmware-image.js';
 
 const errorMessageOf = (error) => (error instanceof Error ? error.message : String(error));
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -166,10 +170,35 @@ function sanitizeFingerprint(value) {
     generator = cleaned.value;
   }
 
+  let sourceElfProvenance = null;
+  if (value.sourceElfProvenance !== null && value.sourceElfProvenance !== undefined) {
+    const cleaned = sanitizeSourceElfProvenance(value.sourceElfProvenance);
+    if (!cleaned.ok) return null;
+    sourceElfProvenance = cleaned.value;
+  }
+
+  let declaredSourceElf = null;
+  if (value.declaredSourceElf !== null && value.declaredSourceElf !== undefined) {
+    const cleaned = sanitizeDeclaredSourceElf(value.declaredSourceElf);
+    if (!cleaned.ok) return null;
+    declaredSourceElf = cleaned.value;
+  }
+
+  if (((sourceElfProvenance !== null && sourceElfProvenance.verified === false)
+    || (declaredSourceElf !== null && sourceElfProvenance === null))
+    && (sourceElfSha256 !== null || sourceElfSize !== null)) {
+    return null;
+  }
+  if (sourceElfProvenance !== null && sourceElfProvenance.verified === true && declaredSourceElf !== null) {
+    return null;
+  }
+
   return {
     format: value.format,
     sourceElfSha256,
     sourceElfSize,
+    ...(sourceElfProvenance === null ? {} : { sourceElfProvenance }),
+    ...(declaredSourceElf === null ? {} : { declaredSourceElf }),
     imageSha256,
     imageSize: value.imageSize,
     offset,
