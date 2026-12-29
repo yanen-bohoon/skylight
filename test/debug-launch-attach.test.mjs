@@ -1560,3 +1560,135 @@ test('app composition root: production debug flash capability is constructed wit
     await services?.dispose?.();
   }
 });
+
+test('item271 review P1+P2: OpenOCD/调试入口拒绝清单与内嵌摘要冲突及多清单冲突，且旧声明/嵌套声明不误判 match', async () => {
+  // 构造完整有效 400 B ESP32-S3 应用镜像（内嵌 OTHER_SHA，模拟 B.bin）
+  const buildCompleteImage = (embeddedElfSha) => {
+    const seg0 = Buffer.alloc(256, 0);
+    seg0.writeUInt32LE(0xabcd5432, 0);
+    Buffer.from(embeddedElfSha, 'hex').copy(seg0, 144);
+    const seg1 = Buffer.alloc(64, 0);
+    Buffer.from([0x00, 0x41, 0x36, 0x0d, 0xf0, 0x00, 0x00, 0x00]).copy(seg1, 0);
+    const header = Buffer.from('e902023f00803740ee000000090000000063000000000001', 'hex');
+    const s0h = Buffer.alloc(8); s0h.writeUInt32LE(0x3c020020, 0); s0h.writeUInt32LE(256, 4);
+    const s1h = Buffer.alloc(8); s1h.writeUInt32LE(0x40378000, 0); s1h.writeUInt32LE(64, 4);
+    let xor = 0xef;
+    for (const b of seg0) xor ^= b;
+    for (const b of seg1) xor ^= b;
+    const pad = Buffer.alloc(8, 0);
+    pad[7] = xor;
+    const body = Buffer.concat([header, s0h, seg0, s1h, seg1, pad]);
+    return Buffer.concat([body, createHash('sha256').update(body).digest()]);
+  };
+
+  const binEmbeddedB = buildCompleteImage(OTHER_SHA);
+  const binEmbeddedBSha = createHash('sha256').update(binEmbeddedB).digest('hex');
+
+  // 1) OpenOCD 后端直接 plan/flash（含未传 sourceElfSha256 场景）与 debug_session launch：
+  //    清单把 B.bin 指向 A.elf（ELF_SHA），但 B.bin 内嵌 OTHER_SHA → 统一校验在适配器前拒绝，零进程、零历史
+  const conflictFiles = boundFirmwareFiles({ elfSha: ELF_SHA, image: binEmbeddedB });
+  const conflictFixture = makeFlashFixture({ binding: false });
+  for (const [k, v] of Object.entries(conflictFiles)) conflictFixture.fileSystem.setFile(k, v);
+
+  const directPlanNoSource = await conflictFixture.backend.execute(
+    { ...DIRECT_FLASH_REQUEST, action: 'plan', sha256: binEmbeddedBSha, expectedSha256: binEmbeddedBSha, sourceElfSha256: null },
+    { scope: { level: 'project', projectKey: PROJECT }, fileSystem: conflictFixture.fileSystem },
+  );
+  assert.equal(directPlanNoSource.ok, false, JSON.stringify(directPlanNoSource));
+  assert.equal(directPlanNoSource.error.code, 'flash/firmware-mismatch');
+  assert.equal(directPlanNoSource.error.details?.bindingReason, 'binding-embedded-elf-mismatch');
+  assert.equal(conflictFixture.flashAdapters.length, 0);
+
+  const directFlashNoSource = await conflictFixture.backend.execute(
+    { ...DIRECT_FLASH_REQUEST, action: 'flash', sha256: binEmbeddedBSha, expectedSha256: binEmbeddedBSha, sourceElfSha256: null },
+    {
+      scope: { level: 'project', projectKey: PROJECT },
+      fileSystem: conflictFixture.fileSystem,
+      beforeHardware: allowBackendHardware(),
+    },
+  );
+  assert.equal(directFlashNoSource.ok, false, JSON.stringify(directFlashNoSource));
+  assert.equal(directFlashNoSource.error.code, 'flash/firmware-mismatch');
+  assert.equal(directFlashNoSource.executed, false);
+  assert.equal(conflictFixture.flashAdapters.length, 0);
+
+  const launchConflictHm = makeHarness({
+    flashCapability: conflictFixture.capability,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+  });
+  try {
+    const launched = await launchConflictHm.call('debug.session', {
+      action: 'launch',
+      ...BASE,
+      requestId: 'item271-openocd-embedded-conflict',
+      flash: { ...FLASH_PARAMS, sha256: binEmbeddedBSha },
+    });
+    assert.equal(launched.ok, false, JSON.stringify(launched));
+    assert.equal(conflictFixture.flashAdapters.length, 0, '清单与内嵌摘要冲突不得打开烧录适配器');
+    assert.equal(launchConflictHm.debugAdapters.length, 0, '冲突不得打开调试会话');
+    assert.equal((await conflictFixture.records.list({ projectKey: PROJECT })).records.length, 0);
+  } finally {
+    await disposeHarness(launchConflictHm);
+  }
+
+  // 2) OpenOCD + debug_session launch 多清单冲突（A+B）：两份有效清单分别指向 ELF_SHA 与 OTHER_SHA → 拒绝
+  const multiFixture = makeFlashFixture({ binding: true });
+  multiFixture.fileSystem.setFile('C:/private/fw/firmware-manifest.json', Buffer.from(JSON.stringify({
+    chip: 'esp32s3', flashMode: 'dio', flashSize: '4MB', flashFreq: '80m',
+    sourceElfSha256: OTHER_SHA, sourceElfSize: ELF_BUFFER.length, imageSha256: FW_SHA, imageSize: FIRMWARE.length,
+  })));
+  const multiPlan = await multiFixture.backend.execute(
+    { ...DIRECT_FLASH_REQUEST, action: 'plan', sourceElfSha256: ELF_SHA },
+    { scope: { level: 'project', projectKey: PROJECT }, fileSystem: multiFixture.fileSystem },
+  );
+  assert.equal(multiPlan.ok, false, JSON.stringify(multiPlan));
+  assert.equal(multiPlan.error.code, 'flash/firmware-mismatch');
+  assert.equal(multiPlan.error.details?.bindingReason, 'binding-manifest-ambiguous');
+  assert.equal(multiFixture.flashAdapters.length, 0);
+
+  // 3) 注入旧 serial BIN 声明历史与嵌套 declaredSourceElf 读取器：launch 拒绝直接打开、attach 带 unknown 告警
+  const legacyRecord = {
+    format: 'bin',
+    sourceElfSha256: ELF_SHA,
+    sourceElfSize: ELF_BUFFER.length,
+    imageSha256: FW_SHA,
+    imageSize: FIRMWARE.length,
+    offset: '0x10000',
+    partition: { label: 'factory', offset: '0x10000', size: 0x3e0000 },
+    generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' },
+  };
+  const nestedDeclared = {
+    firmware: {
+      name: 'app.elf',
+      sha256: ELF_SHA,
+      size: ELF_BUFFER.length,
+      relation: 'declared',
+      verified: false,
+      evidence: 'user-declared',
+    },
+  };
+  for (const [label, readerPayload] of [['legacy-history', legacyRecord], ['nested-declared', nestedDeclared]]) {
+    const hm = makeHarness({
+      readFirmwareIdentity: async () => readerPayload,
+    });
+    try {
+      const launchNoFlash = await hm.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `item271-launch-${label}`,
+      });
+      assert.equal(launchNoFlash.ok, false, `${label}: launch 不得把旧/嵌套声明当 match 直接打开`);
+      assert.equal(launchNoFlash.error.details?.reason, 'flash-config-required', label);
+      assert.equal(launchNoFlash.error.details?.comparison?.status, 'unknown', label);
+      assert.equal(hm.debugAdapters.length, 0, label);
+
+      const attached = await hm.call('debug.session', {
+        action: 'attach', ...BASE, requestId: `item271-attach-${label}`,
+      });
+      assert.equal(attached.ok, true, `${label}: ${JSON.stringify(attached)}`);
+      assert.equal(attached.value.attach.comparison.status, 'unknown', label);
+      assert.equal(attached.value.warnings[0]?.code, 'firmware-identity-unknown', label);
+      await closeIfOpen(hm, attached);
+    } finally {
+      await disposeHarness(hm);
+    }
+  }
+});

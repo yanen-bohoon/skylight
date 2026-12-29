@@ -15,6 +15,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import {
+  extractEmbeddedAppElfSha256,
+  inspectEspAppImage,
+} from '../host/firmware-image.js';
 import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { createFlashRecordStore } from '../host/flash-records.js';
 import { createFlashCapability } from '../host/flash-capability.js';
@@ -127,18 +131,48 @@ function buildEsp32S3AppImageFixture() {
   return image;
 }
 
-/* 含标准 ESP-IDF / espflash `esp_app_desc_t`（偏移 0x20 魔数 0xABCD5432，偏移 0xB0 32 字节 app_elf_sha256）的 320 字节应用镜像。 */
-function buildEsp32S3AppImageWithAppDesc({ elfSha256Hex = null } = {}) {
-  const image = Buffer.alloc(320, 0);
-  Buffer.from('e901023f00803740ee000000090000000063000000000001', 'hex').copy(image, 0);
-  image.writeUInt32LE(0x3c020020, 24); // DROM load_addr
-  image.writeUInt32LE(256, 28);        // esp_app_desc_t size = 256 bytes
-  image.writeUInt32LE(0xabcd5432, 32); // ESP_APP_DESC_MAGIC_WORD
-  Buffer.from('item271-app').copy(image, 32 + 48);
+/* 构造完整有效的 ESP32-S3 应用镜像（与 esptool 5.7.0 / espflash 4.7.0 字节布局一致：
+ * 24 B 头 + 256 B esp_app_desc_t 段 + 可选额外段 + 16 B 零填充 + 0xEF XOR 校验和 + 可选 32 B 尾部 SHA-256）。
+ * 默认双段（256 B app_desc + 64 B .text）+ hashAppended=1 → 精确 400 字节；hashAppended=0 → 368 字节。 */
+function buildEsp32S3AppImageWithAppDesc({
+  elfSha256Hex = null,
+  hashAppended = 1,
+  includeSecondSegment = true,
+} = {}) {
+  const seg0 = Buffer.alloc(256, 0);
+  seg0.writeUInt32LE(0xabcd5432, 0); // ESP_APP_DESC_MAGIC_WORD
+  Buffer.from('item271-app').copy(seg0, 48);
   if (typeof elfSha256Hex === 'string') {
-    Buffer.from(elfSha256Hex, 'hex').copy(image, 0xb0);
+    Buffer.from(elfSha256Hex, 'hex').copy(seg0, 144); // file offset 0x20 + 0x90 = 0xb0
   }
-  return image;
+  const segments = [{ loadAddr: 0x3c020020, data: seg0 }];
+  if (includeSecondSegment) {
+    const seg1 = Buffer.alloc(64, 0);
+    Buffer.from([0x00, 0x41, 0x36, 0x0d, 0xf0, 0x00, 0x00, 0x00]).copy(seg1, 0);
+    segments.push({ loadAddr: 0x40378000, data: seg1 });
+  }
+  const header = Buffer.from('e901023f00803740ee000000090000000063000000000001', 'hex');
+  header[1] = segments.length;
+  header[23] = hashAppended ? 1 : 0;
+  const parts = [header];
+  let cursor = header.length;
+  let checksum = 0xef;
+  for (const seg of segments) {
+    const segHeader = Buffer.alloc(8, 0);
+    segHeader.writeUInt32LE(seg.loadAddr >>> 0, 0);
+    segHeader.writeUInt32LE(seg.data.length >>> 0, 4);
+    parts.push(segHeader, seg.data);
+    for (const byte of seg.data) checksum ^= byte;
+    cursor += 8 + seg.data.length;
+  }
+  const paddedEnd = (Math.floor(cursor / 16) + 1) * 16;
+  const padAndChecksum = Buffer.alloc(paddedEnd - cursor, 0);
+  padAndChecksum[padAndChecksum.length - 1] = checksum;
+  parts.push(padAndChecksum);
+  const body = Buffer.concat(parts);
+  if (!hashAppended) return body;
+  const trailer = createHash('sha256').update(body).digest();
+  return Buffer.concat([body, trailer]);
 }
 
 const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
@@ -1606,4 +1640,312 @@ test('item271 ADV-001: flash-capability 保留已验证与用户声明溯源字�
     compareDebugElfWithFirmware({ elf: { sha256: elfSha }, firmware: returnedFp }).status,
     'unknown',
   );
+});
+
+test('item271 review P1: ELF 复用旧 BIN 前统一校验清单、内嵌摘要与实际 ELF，冲突时零进程零历史', async () => {
+  const elfA = buildMinimalEspElf({ machine: 94, entry: 0x40378000 });
+  const elfB = buildMinimalEspElf({ machine: 94, entry: 0x40379000 });
+  const shaA = sha256(elfA);
+  const shaB = sha256(elfB);
+  const binB = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: shaB });
+  assert.equal(binB.length, 400);
+
+  const flasherArgs = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'app.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  const forgedManifestClaimingA = JSON.stringify({
+    chip: 'esp32s3',
+    flashMode: 'dio',
+    flashSize: '8MB',
+    flashFreq: '80m',
+    output: 'app.bin',
+    imageSha256: sha256(binB),
+    imageSize: binB.length,
+    sourceElfSha256: shaA,
+    sourceElfSize: elfA.length,
+  });
+
+  // 1) ELF A 入口 + 清单把 B.bin 指向 A.elf + 已有 app.bin 内嵌 B 摘要 → 复用前直接拒绝，零进程、零历史
+  {
+    const fs = createFakeFs({
+      'C:/proj/reuse-conflict/app.elf': elfA,
+      'C:/proj/reuse-conflict/app.bin': binB,
+      'C:/proj/reuse-conflict/flasher_args.json': flasherArgs,
+      'C:/proj/reuse-conflict/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+      'C:/proj/reuse-conflict/flash-manifest.json': forgedManifestClaimingA,
+    });
+    const calls = [];
+    const records = createFlashRecordStore();
+    const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+    const res = await tool.execute({
+      action: 'flash',
+      devSessionId: 's1',
+      format: 'elf',
+      firmwarePath: 'C:/proj/reuse-conflict/app.elf',
+      expectedChip: 'esp32s3',
+    }, { scope: SCOPE });
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.error.code, 'flash/firmware-mismatch');
+    assert.equal(res.executed, false);
+    assert.equal(res.processesStarted, 0);
+    assert.equal(calls.length, 0, 'ELF 复用冲突不得启动 elf2image/chip_id/flash_id/write_flash');
+    const history = await records.list({ projectKey: SCOPE.projectKey });
+    assert.equal(history.records.length, 0, '冲突拒绝不得写入历史记录');
+  }
+
+  // 2) ELF A 入口 + 两份清单（一份指 A、一份指 B）均匹配已有 app.bin → 多清单冲突，零进程、零历史
+  {
+    const manifestB = JSON.stringify({
+      chip: 'esp32s3',
+      flashMode: 'dio',
+      flashSize: '8MB',
+      flashFreq: '80m',
+      output: 'app.bin',
+      imageSha256: sha256(binB),
+      imageSize: binB.length,
+      sourceElfSha256: shaB,
+      sourceElfSize: elfB.length,
+    });
+    const binNoDesc = buildEsp32S3AppImageFixture();
+    const manifestANoDesc = JSON.stringify({
+      chip: 'esp32s3', flashMode: 'dio', flashSize: '8MB', flashFreq: '80m',
+      output: 'app.bin', imageSha256: sha256(binNoDesc), imageSize: binNoDesc.length, sourceElfSha256: shaA,
+    });
+    const manifestBNoDesc = JSON.stringify({
+      chip: 'esp32s3', flashMode: 'dio', flashSize: '8MB', flashFreq: '80m',
+      output: 'app.bin', imageSha256: sha256(binNoDesc), imageSize: binNoDesc.length, sourceElfSha256: shaB,
+    });
+    const fs = createFakeFs({
+      'C:/proj/reuse-ambig/app.elf': elfA,
+      'C:/proj/reuse-ambig/app.bin': binNoDesc,
+      'C:/proj/reuse-ambig/flasher_args.json': flasherArgs,
+      'C:/proj/reuse-ambig/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+      'C:/proj/reuse-ambig/flash-manifest.json': manifestANoDesc,
+      'C:/proj/reuse-ambig/firmware-manifest.json': manifestBNoDesc,
+      'C:/proj/reuse-ambig/unused.json': manifestB,
+    });
+    const calls = [];
+    const records = createFlashRecordStore();
+    const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+    const res = await tool.execute({
+      action: 'flash',
+      devSessionId: 's1',
+      format: 'elf',
+      firmwarePath: 'C:/proj/reuse-ambig/app.elf',
+      expectedChip: 'esp32s3',
+    }, { scope: SCOPE });
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.error.code, 'flash/firmware-mismatch');
+    assert.equal(res.executed, false);
+    assert.equal(res.processesStarted, 0);
+    assert.equal(calls.length, 0);
+    assert.equal((await records.list({ projectKey: SCOPE.projectKey })).records.length, 0);
+  }
+});
+
+test('item271 review P1: 多清单冲突（A+B 与 B+C，无论有无内嵌描述符）在 runner 前拒绝，区分冲突与缺证', async () => {
+  const elfA = buildMinimalEspElf({ machine: 94, entry: 0x40378000 });
+  const elfB = buildMinimalEspElf({ machine: 94, entry: 0x40379000 });
+  const elfC = buildMinimalEspElf({ machine: 94, entry: 0x4037a000 });
+  const shaA = sha256(elfA);
+  const shaB = sha256(elfB);
+  const shaC = sha256(elfC);
+  const binNoDesc = buildEsp32S3AppImageFixture();
+  const binWithDescA = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: shaA });
+  const flasherArgs = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'app.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  const mkManifest = (bin, elfSha) => JSON.stringify({
+    chip: 'esp32s3',
+    flashMode: 'dio',
+    flashSize: '8MB',
+    flashFreq: '80m',
+    output: 'app.bin',
+    imageSha256: sha256(bin),
+    imageSize: bin.length,
+    sourceElfSha256: elfSha,
+  });
+  const generator = { tool: 'esptool', command: 'elf2image' };
+
+  const scenarios = [
+    { name: 'A+B without app_desc', dir: 'C:/proj/mm-ab-nodesc', bin: binNoDesc, m1: shaA, m2: shaB },
+    { name: 'A+B with embedded A', dir: 'C:/proj/mm-ab-desc', bin: binWithDescA, m1: shaA, m2: shaB },
+    { name: 'B+C without app_desc', dir: 'C:/proj/mm-bc-nodesc', bin: binNoDesc, m1: shaB, m2: shaC },
+    { name: 'B+C with embedded A', dir: 'C:/proj/mm-bc-desc', bin: binWithDescA, m1: shaB, m2: shaC },
+  ];
+
+  for (const item of scenarios) {
+    const fs = createFakeFs({
+      [`${item.dir}/app.elf`]: elfA,
+      [`${item.dir}/app.bin`]: item.bin,
+      [`${item.dir}/flasher_args.json`]: flasherArgs,
+      [`${item.dir}/partitions.csv`]: REAL_ESP32S3_PARTITIONS_CSV,
+      [`${item.dir}/flash-manifest.json`]: mkManifest(item.bin, item.m1),
+      [`${item.dir}/firmware-manifest.json`]: mkManifest(item.bin, item.m2),
+    });
+    const calls = [];
+    const records = createFlashRecordStore();
+    const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+    const res = await tool.execute({
+      action: 'flash',
+      devSessionId: 's1',
+      format: 'bin',
+      firmwarePath: `${item.dir}/app.bin`,
+      offset: '0x10000',
+      expectedChip: 'esp32s3',
+      layout: { partitionTablePath: `${item.dir}/partitions.csv`, flashSize: '8MB' },
+      sourceElf: { path: `${item.dir}/app.elf`, generator },
+    }, { scope: SCOPE });
+    assert.equal(res.ok, false, `${item.name}: expected rejection, got ${JSON.stringify(res)}`);
+    assert.equal(res.error.code, 'flash/firmware-mismatch', item.name);
+    assert.equal(res.error.details?.reason, 'binding-manifest-ambiguous', item.name);
+    assert.equal(res.executed, false, item.name);
+    assert.equal(res.processesStarted, 0, item.name);
+    assert.equal(calls.length, 0, `${item.name}: 冲突必须在 runner 前拒绝`);
+    assert.equal((await records.list({ projectKey: SCOPE.projectKey })).records.length, 0, item.name);
+  }
+});
+
+test('item271 review P2: 采用内嵌证据前完整校验段数、边界、填充、XOR 校验和与尾部 SHA-256，损坏镜像绝不标 verified', async () => {
+  const elfA = buildMinimalEspElf({ machine: 94, entry: 0x40378000 });
+  const shaA = sha256(elfA);
+  const valid400 = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: shaA, hashAppended: 1 });
+  const valid368NoHash = buildEsp32S3AppImageWithAppDesc({ elfSha256Hex: shaA, hashAppended: 0 });
+  assert.equal(valid400.length, 400);
+  assert.equal(valid368NoHash.length, 368);
+
+  // 正例：完整有效 400 B（含尾部 SHA-256）与 368 B（无尾部 SHA-256）均提取成功
+  assert.equal(inspectEspAppImage(valid400).valid, true);
+  assert.equal(extractEmbeddedAppElfSha256(valid400), shaA);
+  assert.equal(inspectEspAppImage(valid368NoHash).valid, true);
+  assert.equal(extractEmbeddedAppElfSha256(valid368NoHash), shaA);
+
+  // 反例：截断至 288 B、偏移 306 翻转一位、尾部摘要翻转一位、校验和字节翻转一位、段数 255、非零填充、尾部多出未摘要字节
+  const truncated288 = Buffer.from(valid400.subarray(0, 288));
+  const flippedAt306 = Buffer.from(valid400);
+  flippedAt306[306] ^= 0x01;
+  const flippedTrailer = Buffer.from(valid400);
+  flippedTrailer[399] ^= 0x01;
+  const flippedChecksum = Buffer.from(valid400);
+  flippedChecksum[367] ^= 0x01;
+  const badSegCount255 = Buffer.from(valid400);
+  badSegCount255[1] = 255;
+  const badPadding = Buffer.from(valid400);
+  badPadding[360] = 0xff;
+  const extraTrailing = Buffer.concat([valid400, Buffer.from([0x00, 0x00, 0x00, 0x00])]);
+
+  const corruptCases = [
+    { name: 'truncated-288', buf: truncated288, reason: 'truncated-segment-header' },
+    { name: 'flipped-offset-306', buf: flippedAt306, reason: 'checksum-mismatch' },
+    { name: 'flipped-trailer-sha256', buf: flippedTrailer, reason: 'trailing-sha256-mismatch' },
+    { name: 'flipped-checksum-byte', buf: flippedChecksum, reason: 'checksum-mismatch' },
+    { name: 'segment-count-255', buf: badSegCount255, reason: 'invalid-segment-count' },
+    { name: 'non-zero-padding', buf: badPadding, reason: 'invalid-padding' },
+    { name: 'extra-trailing-bytes', buf: extraTrailing, reason: 'trailing-bytes-after-image' },
+  ];
+
+  const generator = { tool: 'espflash', version: '4.7.0', command: 'save-image' };
+  const elfPath = 'C:/proj/corrupt/app.elf';
+  const partPath = 'C:/proj/corrupt/partitions.csv';
+  const files = {
+    [elfPath]: elfA,
+    [partPath]: REAL_ESP32S3_PARTITIONS_CSV,
+    'C:/proj/corrupt/valid-400.bin': valid400,
+    'C:/proj/corrupt/valid-368.bin': valid368NoHash,
+  };
+  for (const item of corruptCases) {
+    const inspected = inspectEspAppImage(item.buf);
+    assert.equal(inspected.valid, false, `${item.name}: must fail inspectEspAppImage`);
+    assert.equal(inspected.reason, item.reason, item.name);
+    assert.equal(extractEmbeddedAppElfSha256(item.buf), null, `${item.name}: must never return embedded sha`);
+    files[`C:/proj/corrupt/${item.name}.bin`] = item.buf;
+  }
+
+  const calls = [];
+  const records = createFlashRecordStore();
+  const fs = createFakeFs(files);
+  const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }), records });
+
+  // 正例：368 B 无尾部摘要的完整有效镜像同样验证通过
+  const okNoHash = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: 'C:/proj/corrupt/valid-368.bin',
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: elfPath, generator },
+  }, { scope: SCOPE });
+  assert.equal(okNoHash.ok, true, JSON.stringify(okNoHash));
+  assert.equal(okNoHash.provenance.relation, 'verified');
+  assert.equal(okNoHash.provenance.verified, true);
+  assert.equal(okNoHash.fingerprint.sourceElfSha256, shaA);
+
+  // 反例：全部损坏镜像均不得标为 verified，且调试比较一律返回 unknown
+  for (const item of corruptCases) {
+    const res = await tool.execute({
+      action: 'plan',
+      devSessionId: 's1',
+      format: 'bin',
+      firmwarePath: `C:/proj/corrupt/${item.name}.bin`,
+      offset: '0x10000',
+      expectedChip: 'esp32s3',
+      layout: { partitionTablePath: partPath, flashSize: '8MB' },
+      sourceElf: { path: elfPath, generator },
+    }, { scope: SCOPE });
+    assert.equal(res.ok, true, `${item.name}: ${JSON.stringify(res)}`);
+    assert.equal(res.provenance.relation, 'declared', item.name);
+    assert.equal(res.provenance.verified, false, item.name);
+    assert.equal(res.fingerprint.sourceElfSha256, null, item.name);
+    assert.equal(
+      compareDebugElfWithFirmware({ elf: { sha256: shaA }, firmware: res.fingerprint }).status,
+      'unknown',
+      item.name,
+    );
+  }
+
+  // 反例：带 esp_app_desc_t 魔数的损坏镜像即便配了匹配其损坏哈希的清单，也拒绝作为可信绑定
+  const flasherArgs = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'app.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  const corruptManifestFs = createFakeFs({
+    'C:/proj/corrupt-manifest/app.elf': elfA,
+    'C:/proj/corrupt-manifest/app.bin': truncated288,
+    'C:/proj/corrupt-manifest/flasher_args.json': flasherArgs,
+    'C:/proj/corrupt-manifest/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+    'C:/proj/corrupt-manifest/flash-manifest.json': JSON.stringify({
+      chip: 'esp32s3', flashMode: 'dio', flashSize: '8MB', flashFreq: '80m',
+      output: 'app.bin', imageSha256: sha256(truncated288), imageSize: truncated288.length, sourceElfSha256: shaA,
+    }),
+  });
+  const corruptCalls = [];
+  const { tool: corruptTool } = createToolFor({
+    fs: corruptManifestFs,
+    runner: createFakeRunner({ fs: corruptManifestFs, calls: corruptCalls }),
+  });
+  const corruptWithManifest = await corruptTool.execute({
+    action: 'flash',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: 'C:/proj/corrupt-manifest/app.bin',
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: 'C:/proj/corrupt-manifest/partitions.csv', flashSize: '8MB' },
+    sourceElf: { path: 'C:/proj/corrupt-manifest/app.elf', generator },
+  }, { scope: SCOPE });
+  assert.equal(corruptWithManifest.ok, false);
+  assert.equal(corruptWithManifest.error.code, 'flash/image-invalid');
+  assert.equal(corruptWithManifest.executed, false);
+  assert.equal(corruptWithManifest.processesStarted, 0);
+  assert.equal(corruptCalls.length, 0);
 });

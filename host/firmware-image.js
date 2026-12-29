@@ -1566,17 +1566,19 @@ function trustedImageMappingOf(config, firmwarePath, expectedOffset = null) {
 }
 
 /**
- * 校验受控 ELF 与独立 BIN 的可信绑定：只认现有可信构建清单口径。
+ * 校验受控 ELF 与独立 BIN 的可信绑定：只认现有可信构建清单口径，并与镜像内嵌摘要交叉校验。
  *
  * 必须存在可解析的构建配置与可信清单，清单同时绑定 sourceElfSha256、imageSha256、
  * imageSize 以及 chip/flashMode/flashSize/flashFreq，并与当前 BIN 摘要/大小一致；
  * 当提供 expectedOffset 时还必须与配置中的可信应用映射按数值一致。
- * 缺配置、缺清单、清单不符、映射缺失/歧义/冲突或偏移漂移一律失败。
+ * 区分“缺证/无匹配清单”（conflict:false）与“明确冲突”（conflict:true，包括多清单分歧、
+ * 与 expectedSourceElfSha256 冲突、与镜像内嵌 app_elf_sha256 冲突、或带 app_desc 魔数的损坏镜像）。
  * 该函数只读文件系统，不启动进程。
  */
 export async function resolveTrustedImageBinding({
   fileSystem = null,
   firmwarePath,
+  imageBuffer = null,
   imageSha256,
   imageSize,
   expectedSourceElfSha256 = null,
@@ -1586,36 +1588,36 @@ export async function resolveTrustedImageBinding({
 } = {}) {
   if (fileSystem === null || typeof fileSystem !== 'object'
     || typeof fileSystem.stat !== 'function' || typeof fileSystem.readFile !== 'function') {
-    return { ok: false, reason: 'binding-fs-unavailable' };
+    return { ok: false, reason: 'binding-fs-unavailable', conflict: false };
   }
   if (typeof firmwarePath !== 'string' || firmwarePath.trim() === '') {
-    return { ok: false, reason: 'firmware-path-invalid' };
+    return { ok: false, reason: 'firmware-path-invalid', conflict: false };
   }
   const imageSha = typeof imageSha256 === 'string' && /^[0-9a-f]{64}$/i.test(imageSha256.trim())
     ? imageSha256.trim().toLowerCase()
     : null;
   if (imageSha === null || !Number.isInteger(imageSize) || imageSize <= 0) {
-    return { ok: false, reason: 'binding-image-invalid' };
+    return { ok: false, reason: 'binding-image-invalid', conflict: false };
   }
   const expectedSource = typeof expectedSourceElfSha256 === 'string' && expectedSourceElfSha256.trim() !== ''
     ? (String(expectedSourceElfSha256).trim().toLowerCase())
     : null;
   if (expectedSource !== null && !/^[0-9a-f]{64}$/.test(expectedSource)) {
-    return { ok: false, reason: 'binding-source-invalid' };
+    return { ok: false, reason: 'binding-source-invalid', conflict: false };
   }
   const configResult = await discoverConfigs({ fileSystem, firmwarePath, scope });
-  if (!configResult.ok) return { ok: false, reason: 'binding-config-unavailable' };
+  if (!configResult.ok) return { ok: false, reason: 'binding-config-unavailable', conflict: false };
   const config = configResult.value.config;
   if (typeof expectedChip === 'string' && expectedChip.trim() !== ''
     && normalizeChipName(expectedChip) !== config.chipNormalized) {
-    return { ok: false, reason: 'binding-chip-mismatch' };
+    return { ok: false, reason: 'binding-chip-mismatch', conflict: false };
   }
   const mappingResult = trustedImageMappingOf(config, firmwarePath, expectedOffset);
-  if (!mappingResult.ok) return mappingResult;
+  if (!mappingResult.ok) return { ...mappingResult, conflict: false };
   const imageMapping = mappingResult.value;
   const directories = searchDirectories({ firmwarePath, scope });
   const manifests = await discoverManifests({ fileSystem, directories });
-  if (manifests.length === 0) return { ok: false, reason: 'binding-manifest-missing' };
+  if (manifests.length === 0) return { ok: false, reason: 'binding-manifest-missing', conflict: false };
   const mapping = { file: baseName(firmwarePath) };
   const matches = [];
   for (const manifest of manifests) {
@@ -1632,7 +1634,6 @@ export async function resolveTrustedImageBinding({
       ? document.sourceElfSha256.trim().toLowerCase()
       : null;
     if (source === null) continue;
-    if (expectedSource !== null && source !== expectedSource) continue;
     const problem = trustedManifestProblem(manifest, {
       config,
       sourceElfSha256: source,
@@ -1654,10 +1655,52 @@ export async function resolveTrustedImageBinding({
       mappingFile: imageMapping.file,
     });
   }
-  if (matches.length === 0) return { ok: false, reason: 'binding-manifest-untrusted' };
-  const hashes = new Set(matches.map((entry) => entry.sourceElfSha256));
-  if (hashes.size !== 1) return { ok: false, reason: 'binding-manifest-ambiguous' };
-  return { ok: true, value: matches[0] };
+  if (matches.length === 0) return { ok: false, reason: 'binding-manifest-untrusted', conflict: false };
+  const hashes = [...new Set(matches.map((entry) => entry.sourceElfSha256))];
+  if (hashes.length > 1) {
+    return {
+      ok: false,
+      reason: 'binding-manifest-ambiguous',
+      conflict: true,
+      sourceElfSha256s: hashes,
+      manifestNames: matches.map((entry) => entry.manifestName),
+    };
+  }
+  const bound = matches[0];
+  if (expectedSource !== null && bound.sourceElfSha256 !== expectedSource) {
+    return {
+      ok: false,
+      reason: 'binding-source-mismatch',
+      conflict: true,
+      expectedSourceElfSha256: expectedSource,
+      actualSourceElfSha256: bound.sourceElfSha256,
+      manifestName: bound.manifestName,
+    };
+  }
+  let resolvedBuffer = Buffer.isBuffer(imageBuffer) ? imageBuffer : null;
+  if (resolvedBuffer === null) {
+    const read = await readTextFile(fileSystem, firmwarePath);
+    if (read.ok && read.buffer.length === imageSize && sha256Hex(read.buffer) === imageSha) {
+      resolvedBuffer = read.buffer;
+    }
+  }
+  if (resolvedBuffer !== null) {
+    const embeddedCheck = checkImageEmbeddedElfConflict(resolvedBuffer, bound.sourceElfSha256);
+    if (!embeddedCheck.ok) {
+      return {
+        ok: false,
+        reason: embeddedCheck.reason,
+        conflict: true,
+        manifestName: bound.manifestName,
+        manifestSourceElfSha256: bound.sourceElfSha256,
+        ...(embeddedCheck.embeddedSourceElfSha256 === undefined
+          ? {}
+          : { embeddedSourceElfSha256: embeddedCheck.embeddedSourceElfSha256 }),
+        ...(embeddedCheck.detail === undefined ? {} : { detail: embeddedCheck.detail }),
+      };
+    }
+  }
+  return { ok: true, value: bound };
 }
 
 const PARTITION_MAGIC = 0x50aa;
@@ -2220,6 +2263,11 @@ const UNSAFE_ARG_PATTERN = /[\\/:\u0000-\u001f\u007f]/;
 const DEFAULT_EXPLICIT_PARTITION_TABLE_OFFSET = 0x8000;
 const MIN_EXPLICIT_FLASH_SIZE_BYTES = 0x10000;
 const MAX_EXPLICIT_FLASH_SIZE_BYTES = 0x100000000;
+const ESP_IMAGE_HEADER_BYTES = 24;
+const ESP_IMAGE_SEGMENT_HEADER_BYTES = 8;
+const ESP_IMAGE_MAX_SEGMENTS = 16;
+const ESP_IMAGE_CHECKSUM_MAGIC = 0xef;
+const ESP_IMAGE_TRAILER_SHA256_LEN = 32;
 const ESP_APP_DESC_OFFSET = 32;
 const ESP_APP_DESC_SIZE = 256;
 const ESP_APP_DESC_MAGIC = 0xabcd5432;
@@ -2484,24 +2532,114 @@ export function sanitizeDeclaredSourceElf(raw) {
 }
 
 /**
- * 从 ESP32 应用镜像内嵌 `esp_app_desc_t`（偏移 0x20、魔数 0xABCD5432、ELF SHA-256 偏移 0xB0）
- * 提取实际生成链写入的源 ELF SHA-256；未内嵌或全 0/全 0xFF 时返回 null。
+ * 完整校验 ESP32 应用镜像二进制结构（魔数 0xE9、段数 1..16、逐段边界、16 字节对齐填充与
+ * 0xEF XOR 校验和、精确长度边界，以及 hash_appended=1 时的尾部 32 字节 SHA-256），
+ * 并仅在镜像完全有效时提取内嵌 `esp_app_desc_t.app_elf_sha256`（偏移 0xB0）。
  */
-export function extractEmbeddedAppElfSha256(binBuffer) {
-  if (!Buffer.isBuffer(binBuffer)) return null;
-  if (binBuffer.length < ESP_APP_DESC_OFFSET + ESP_APP_DESC_SIZE) return null;
-  if (binBuffer[0] !== APP_IMAGE_MAGIC || binBuffer[1] < 1) return null;
-  const firstSegmentLen = binBuffer.readUInt32LE(28);
-  if (firstSegmentLen < ESP_APP_DESC_SIZE || ESP_APP_DESC_OFFSET + firstSegmentLen > binBuffer.length) {
-    return null;
+export function inspectEspAppImage(binBuffer) {
+  if (!Buffer.isBuffer(binBuffer)) {
+    return { valid: false, reason: 'not-buffer', hasAppDescMagic: false, embeddedElfSha256: null };
   }
-  if (binBuffer.readUInt32LE(ESP_APP_DESC_OFFSET) !== ESP_APP_DESC_MAGIC) return null;
+  const hasAppDescMagic = binBuffer.length >= ESP_APP_DESC_OFFSET + 4
+    && binBuffer.readUInt32LE(ESP_APP_DESC_OFFSET) === ESP_APP_DESC_MAGIC;
+  if (binBuffer.length < ESP_IMAGE_HEADER_BYTES || binBuffer[0] !== APP_IMAGE_MAGIC) {
+    return { valid: false, reason: 'bad-magic-or-header', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  const segmentCount = binBuffer[1];
+  if (segmentCount < 1 || segmentCount > ESP_IMAGE_MAX_SEGMENTS) {
+    return { valid: false, reason: 'invalid-segment-count', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  const hashAppended = binBuffer[23];
+  if (hashAppended !== 0 && hashAppended !== 1) {
+    return { valid: false, reason: 'invalid-hash-appended', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  let cursor = ESP_IMAGE_HEADER_BYTES;
+  let checksum = ESP_IMAGE_CHECKSUM_MAGIC;
+  let firstSegmentLen = 0;
+  for (let index = 0; index < segmentCount; index += 1) {
+    if (cursor + ESP_IMAGE_SEGMENT_HEADER_BYTES > binBuffer.length) {
+      return { valid: false, reason: 'truncated-segment-header', hasAppDescMagic, embeddedElfSha256: null };
+    }
+    const dataLen = binBuffer.readUInt32LE(cursor + 4);
+    const dataStart = cursor + ESP_IMAGE_SEGMENT_HEADER_BYTES;
+    if (dataLen > binBuffer.length - dataStart) {
+      return { valid: false, reason: 'truncated-segment-data', hasAppDescMagic, embeddedElfSha256: null };
+    }
+    if (index === 0) firstSegmentLen = dataLen;
+    for (let offset = 0; offset < dataLen; offset += 1) {
+      checksum ^= binBuffer[dataStart + offset];
+    }
+    cursor = dataStart + dataLen;
+  }
+  const paddedEnd = (Math.floor(cursor / 16) + 1) * 16;
+  const checksumOffset = paddedEnd - 1;
+  if (paddedEnd > binBuffer.length) {
+    return { valid: false, reason: 'truncated-checksum-padding', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  for (let offset = cursor; offset < checksumOffset; offset += 1) {
+    if (binBuffer[offset] !== 0x00) {
+      return { valid: false, reason: 'invalid-padding', hasAppDescMagic, embeddedElfSha256: null };
+    }
+  }
+  if (binBuffer[checksumOffset] !== checksum) {
+    return { valid: false, reason: 'checksum-mismatch', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  const expectedTotalLength = paddedEnd + (hashAppended === 1 ? ESP_IMAGE_TRAILER_SHA256_LEN : 0);
+  if (binBuffer.length < expectedTotalLength) {
+    return { valid: false, reason: 'truncated-trailing-digest', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  if (binBuffer.length > expectedTotalLength) {
+    return { valid: false, reason: 'trailing-bytes-after-image', hasAppDescMagic, embeddedElfSha256: null };
+  }
+  if (hashAppended === 1) {
+    const expectedDigest = createHash('sha256').update(binBuffer.subarray(0, paddedEnd)).digest();
+    const actualDigest = binBuffer.subarray(paddedEnd, paddedEnd + ESP_IMAGE_TRAILER_SHA256_LEN);
+    if (!expectedDigest.equals(actualDigest)) {
+      return { valid: false, reason: 'trailing-sha256-mismatch', hasAppDescMagic, embeddedElfSha256: null };
+    }
+  }
+  if (!hasAppDescMagic || firstSegmentLen < ESP_APP_DESC_SIZE) {
+    return { valid: true, reason: null, hasAppDescMagic: false, embeddedElfSha256: null };
+  }
   const digest = binBuffer.subarray(
     ESP_APP_DESC_ELF_SHA256_OFFSET,
     ESP_APP_DESC_ELF_SHA256_OFFSET + ESP_APP_DESC_ELF_SHA256_LEN,
   );
-  if (digest.every((byte) => byte === 0x00) || digest.every((byte) => byte === 0xff)) return null;
-  return digest.toString('hex');
+  if (digest.every((byte) => byte === 0x00) || digest.every((byte) => byte === 0xff)) {
+    return { valid: true, reason: null, hasAppDescMagic: true, embeddedElfSha256: null };
+  }
+  return { valid: true, reason: null, hasAppDescMagic: true, embeddedElfSha256: digest.toString('hex') };
+}
+
+/**
+ * 从完整有效的 ESP32 应用镜像内嵌 `esp_app_desc_t` 提取实际生成链写入的源 ELF SHA-256；
+ * 镜像损坏、未内嵌或全 0/全 0xFF 时一律返回 null，绝不采信残缺/损坏镜像。
+ */
+export function extractEmbeddedAppElfSha256(binBuffer) {
+  const inspected = inspectEspAppImage(binBuffer);
+  return inspected.valid === true ? inspected.embeddedElfSha256 : null;
+}
+
+/**
+ * 统一校验镜像内嵌 `esp_app_desc_t.app_elf_sha256` 与目标源 ELF 是否存在明确冲突：
+ * - 带 `esp_app_desc_t` 魔数的损坏镜像不得被清单或复用路径当作已验证一致；
+ * - 完整有效镜像若内嵌非零 `app_elf_sha256` 且与目标 ELF 不一致，直接判定冲突。
+ */
+function checkImageEmbeddedElfConflict(imageBuffer, expectedSourceElfSha256) {
+  const inspected = inspectEspAppImage(imageBuffer);
+  if (!inspected.valid && inspected.hasAppDescMagic) {
+    return { ok: false, reason: 'binding-image-corrupt', detail: inspected.reason };
+  }
+  if (inspected.valid && inspected.embeddedElfSha256 !== null
+    && typeof expectedSourceElfSha256 === 'string' && expectedSourceElfSha256 !== ''
+    && inspected.embeddedElfSha256 !== expectedSourceElfSha256.toLowerCase()) {
+    return {
+      ok: false,
+      reason: 'binding-embedded-elf-mismatch',
+      embeddedSourceElfSha256: inspected.embeddedElfSha256,
+    };
+  }
+  return { ok: true, embeddedElfSha256: inspected.valid ? inspected.embeddedElfSha256 : null };
 }
 
 /**
@@ -2972,37 +3110,75 @@ export async function resolveBinProvenance({
   const generator = { ...sourceSpec.generator };
 
   // 优先复用实际生成链可验证证据：
-  // 1) 可信构建清单（resolveTrustedImageBinding）；2) BIN 内嵌 esp_app_desc_t.app_elf_sha256。
+  // 1) 可信构建清单（resolveTrustedImageBinding，区分明确冲突与缺证）；
+  // 2) 完整有效 BIN 内嵌 esp_app_desc_t.app_elf_sha256。
   let verifiedEvidence = null;
   if (typeof binPath === 'string' && binPath.trim() !== '') {
     const trustedBinding = await resolveTrustedImageBinding({
       fileSystem,
       firmwarePath: binPath,
+      imageBuffer: binBuffer,
       imageSha256: sha256Hex(binBuffer),
       imageSize: binBuffer.length,
-      expectedSourceElfSha256: null,
+      expectedSourceElfSha256: elfSha256,
       expectedChip: confirmedChipNormalized,
       expectedOffset: binOffset,
       scope,
     });
     if (trustedBinding.ok === true) {
-      if (trustedBinding.value.sourceElfSha256 !== elfSha256) {
-        return levelOneFailure(
-          'flash/firmware-mismatch',
-          `Trusted build manifest ${trustedBinding.value.manifestName} binds this BIN to source ELF ${trustedBinding.value.sourceElfSha256}, which conflicts with declared source ELF ${elfSha256}`,
-          {
-            expectedSourceElfSha256: trustedBinding.value.sourceElfSha256,
-            declaredSourceElfSha256: elfSha256,
-            manifestName: trustedBinding.value.manifestName,
-          },
-        );
-      }
       verifiedEvidence = {
         relation: 'verified',
         verified: true,
         evidence: 'trusted-manifest',
         manifestName: trustedBinding.value.manifestName,
       };
+    } else if (trustedBinding.conflict === true) {
+      if (trustedBinding.reason === 'binding-image-corrupt') {
+        return levelOneFailure(
+          'flash/image-invalid',
+          `BIN image with esp_app_desc_t failed integrity check (${trustedBinding.detail ?? 'corrupt'}) and cannot be verified by manifest ${trustedBinding.manifestName}`,
+          {
+            reason: trustedBinding.reason,
+            detail: trustedBinding.detail ?? null,
+            manifestName: trustedBinding.manifestName,
+          },
+        );
+      }
+      if (trustedBinding.reason === 'binding-manifest-ambiguous') {
+        return levelOneFailure(
+          'flash/firmware-mismatch',
+          `Multiple trusted build manifests disagree on the source ELF for this BIN (${(trustedBinding.manifestNames ?? []).join(', ')})`,
+          {
+            reason: trustedBinding.reason,
+            manifestNames: trustedBinding.manifestNames ?? [],
+            sourceElfSha256s: trustedBinding.sourceElfSha256s ?? [],
+            declaredSourceElfSha256: elfSha256,
+          },
+        );
+      }
+      if (trustedBinding.reason === 'binding-embedded-elf-mismatch') {
+        return levelOneFailure(
+          'flash/firmware-mismatch',
+          `BIN embedded app_elf_sha256 (${trustedBinding.embeddedSourceElfSha256}) conflicts with trusted build manifest ${trustedBinding.manifestName} (${trustedBinding.manifestSourceElfSha256})`,
+          {
+            reason: trustedBinding.reason,
+            manifestName: trustedBinding.manifestName,
+            expectedSourceElfSha256: trustedBinding.manifestSourceElfSha256,
+            embeddedSourceElfSha256: trustedBinding.embeddedSourceElfSha256,
+            declaredSourceElfSha256: elfSha256,
+          },
+        );
+      }
+      return levelOneFailure(
+        'flash/firmware-mismatch',
+        `Trusted build manifest ${trustedBinding.manifestName} binds this BIN to source ELF ${trustedBinding.actualSourceElfSha256}, which conflicts with declared source ELF ${elfSha256}`,
+        {
+          reason: trustedBinding.reason,
+          expectedSourceElfSha256: trustedBinding.actualSourceElfSha256,
+          declaredSourceElfSha256: elfSha256,
+          manifestName: trustedBinding.manifestName,
+        },
+      );
     }
   }
   const embeddedElfSha256 = extractEmbeddedAppElfSha256(binBuffer);
@@ -3241,42 +3417,135 @@ export async function convertElfImage({
   });
 
   // 可信构建清单与已有应用镜像完全一致时直接复用，不再运行 elf2image（也无需依赖
-  // 同参数重新生成）。这只核对清单与 BIN 摘要，绝不比较 ELF 与 BIN 的哈希。
+  // 同参数重新生成）。复用前必须统一校验：所有匹配清单不得分歧/指向异源 ELF，
+  // 镜像魔数有效，且镜像内嵌 esp_app_desc_t.app_elf_sha256 不得与当前 ELF 冲突或损坏。
   const existingBeforeConvert = await readExistingImage();
-  if (existingBeforeConvert?.ok === true && manifests.length > 0) {
-    const manifestIssues = manifests.map((manifest) => {
-      const trust = trustedCheck(manifest);
-      if (trust !== null) return trust;
-      return manifestProblem(manifest, {
-        config, imageSha256: existingBeforeConvert.sha256, imageSize: existingBeforeConvert.size, mapping: appMapping,
-      });
-    });
-    if (manifestIssues.every((issue) => issue === null)) {
-      const conversion = {
-        tool: 'elf2image',
-        processStarted: false,
-        processesStarted: 0,
-        exitCode: null,
-        timedOut: false,
-        aborted: false,
-        stdout: '',
-        stderr: '',
-        outputTruncated: false,
-        outputName: baseName(target.appMappingPath),
-        outputWritten: true,
-        image: { size: existingBeforeConvert.size, sha256: existingBeforeConvert.sha256 },
-        reusedExisting: true,
-        verifiedByManifests: manifests.map((manifest) => manifest.name),
-      };
-      return finalizeElfImage({
-        target,
-        imagePath: target.appMappingPath,
-        imageSize: existingBeforeConvert.size,
+  if (existingBeforeConvert?.ok === true && (allManifests?.length ?? 0) > 0) {
+    const existingManifestMatches = [];
+    for (const manifest of allManifests) {
+      if (typeof manifest.text !== 'string') continue;
+      let document;
+      try {
+        document = JSON.parse(manifest.text);
+      } catch {
+        continue;
+      }
+      if (document === null || typeof document !== 'object' || Array.isArray(document)) continue;
+      const declaredSource = typeof document.sourceElfSha256 === 'string'
+        && /^[0-9a-f]{64}$/i.test(document.sourceElfSha256.trim())
+        ? document.sourceElfSha256.trim().toLowerCase()
+        : null;
+      if (declaredSource === null) continue;
+      const problem = trustedManifestProblem(manifest, {
+        config,
+        sourceElfSha256: declaredSource,
         imageSha256: existingBeforeConvert.sha256,
-        conversion,
-        reusedExisting: true,
-        expectedChip: target.expectedChip,
+        imageSize: existingBeforeConvert.size,
+        mapping: appMapping,
       });
+      if (problem === null) {
+        existingManifestMatches.push({ name: manifest.name, sourceElfSha256: declaredSource });
+      }
+    }
+    const existingMatchedSources = [...new Set(existingManifestMatches.map((entry) => entry.sourceElfSha256))];
+    const zeroProcessConversion = {
+      tool: 'elf2image',
+      processStarted: false,
+      processesStarted: 0,
+      outputWritten: false,
+      image: { size: existingBeforeConvert.size, sha256: existingBeforeConvert.sha256 },
+    };
+    if (existingMatchedSources.length > 1) {
+      return levelTwoFailure(
+        'flash/firmware-mismatch',
+        `multiple trusted build manifests disagree on the source ELF for existing application image (${existingManifestMatches.map((entry) => entry.name).join(', ')})`,
+        {
+          conversion: zeroProcessConversion,
+          details: {
+            reason: 'binding-manifest-ambiguous',
+            manifestNames: existingManifestMatches.map((entry) => entry.name),
+            sourceElfSha256s: existingMatchedSources,
+          },
+        },
+      );
+    }
+    if (existingMatchedSources.length === 1 && existingMatchedSources[0] !== sourceElfSha256) {
+      return levelTwoFailure(
+        'flash/firmware-mismatch',
+        `trusted build manifest ${existingManifestMatches[0].name} binds existing application image to a different source ELF (${existingMatchedSources[0]})`,
+        {
+          conversion: zeroProcessConversion,
+          details: {
+            reason: 'binding-source-mismatch',
+            manifestName: existingManifestMatches[0].name,
+            expectedSourceElfSha256: sourceElfSha256,
+            actualSourceElfSha256: existingMatchedSources[0],
+          },
+        },
+      );
+    }
+    if (manifests.length > 0) {
+      const manifestIssues = manifests.map((manifest) => {
+        const trust = trustedCheck(manifest);
+        if (trust !== null) return trust;
+        return manifestProblem(manifest, {
+          config, imageSha256: existingBeforeConvert.sha256, imageSize: existingBeforeConvert.size, mapping: appMapping,
+        });
+      });
+      if (manifestIssues.every((issue) => issue === null)) {
+        if (existingBeforeConvert.buffer[0] !== APP_IMAGE_MAGIC) {
+          return levelTwoFailure(
+            'flash/image-invalid',
+            'existing application image does not start with the ESP application image magic 0xE9',
+            { conversion: zeroProcessConversion },
+          );
+        }
+        const embeddedCheck = checkImageEmbeddedElfConflict(existingBeforeConvert.buffer, sourceElfSha256);
+        if (!embeddedCheck.ok) {
+          return levelTwoFailure(
+            embeddedCheck.reason === 'binding-image-corrupt' ? 'flash/image-invalid' : 'flash/firmware-mismatch',
+            embeddedCheck.reason === 'binding-image-corrupt'
+              ? `existing application image failed integrity check (${embeddedCheck.detail ?? 'corrupt'}) and cannot be reused via trusted manifest`
+              : `existing application image embedded app_elf_sha256 (${embeddedCheck.embeddedSourceElfSha256}) conflicts with source ELF (${sourceElfSha256})`,
+            {
+              conversion: zeroProcessConversion,
+              details: {
+                reason: embeddedCheck.reason,
+                expectedSourceElfSha256: sourceElfSha256,
+                ...(embeddedCheck.embeddedSourceElfSha256 === undefined
+                  ? {}
+                  : { embeddedSourceElfSha256: embeddedCheck.embeddedSourceElfSha256 }),
+                ...(embeddedCheck.detail === undefined ? {} : { detail: embeddedCheck.detail }),
+              },
+            },
+          );
+        }
+        const conversion = {
+          tool: 'elf2image',
+          processStarted: false,
+          processesStarted: 0,
+          exitCode: null,
+          timedOut: false,
+          aborted: false,
+          stdout: '',
+          stderr: '',
+          outputTruncated: false,
+          outputName: baseName(target.appMappingPath),
+          outputWritten: true,
+          image: { size: existingBeforeConvert.size, sha256: existingBeforeConvert.sha256 },
+          reusedExisting: true,
+          verifiedByManifests: manifests.map((manifest) => manifest.name),
+        };
+        return finalizeElfImage({
+          target,
+          imagePath: target.appMappingPath,
+          imageSize: existingBeforeConvert.size,
+          imageSha256: existingBeforeConvert.sha256,
+          conversion,
+          reusedExisting: true,
+          expectedChip: target.expectedChip,
+        });
+      }
     }
   }
 
@@ -3369,6 +3638,16 @@ export async function convertElfImage({
     return levelTwoFailure(
       'flash/image-invalid',
       'generated application image does not start with the ESP application image magic 0xE9',
+      { conversion },
+    );
+  }
+  const generatedEmbeddedCheck = checkImageEmbeddedElfConflict(outputRead.buffer, sourceElfSha256);
+  if (!generatedEmbeddedCheck.ok) {
+    return levelTwoFailure(
+      generatedEmbeddedCheck.reason === 'binding-image-corrupt' ? 'flash/image-invalid' : 'flash/firmware-mismatch',
+      generatedEmbeddedCheck.reason === 'binding-image-corrupt'
+        ? `generated application image failed integrity check (${generatedEmbeddedCheck.detail ?? 'corrupt'})`
+        : `generated application image embedded app_elf_sha256 (${generatedEmbeddedCheck.embeddedSourceElfSha256}) conflicts with source ELF (${sourceElfSha256})`,
       { conversion },
     );
   }

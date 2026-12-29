@@ -300,3 +300,87 @@ test('launch/attach contract: flash outcome summary omits host paths, output and
   assert.equal(serialized.includes('firmwarePath'), false);
   assert.equal(serialized.includes('C:\\secret\\fw.bin failed'), false, '错误消息不进入对外摘要');
 });
+
+test('item271 review P2: 历史无验证 BIN 声明与嵌套 declaredSourceElf 均降为 unknown，保留可信来源正例', () => {
+  const elf = { sha256: ELF_SHA };
+  const declaredSourceElf = {
+    name: 'app.elf',
+    sha256: ELF_SHA,
+    size: 504,
+    relation: 'declared',
+    verified: false,
+    evidence: 'user-declared',
+  };
+
+  // 1) 基线 PR #66 生成的无 sourceElfProvenance 的 serial BIN 历史记录（带 generator / explicit-layout / partition）
+  const legacySerialHistoryWithLayout = {
+    format: 'bin',
+    sourceElfSha256: ELF_SHA,
+    sourceElfSize: 504,
+    imageSha256: FW_SHA,
+    imageSize: 144,
+    offset: '0x10000',
+    partition: { label: 'factory', offset: '0x10000', size: 0x3e0000 },
+    chip: 'esp32s3',
+    mapping: { configName: 'explicit-layout', configSha256: '1'.repeat(64), partitionTableName: 'partitions.csv', partitionTableSha256: '2'.repeat(64) },
+    generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' },
+    flashId: 'flash-legacy-1',
+    recordedAt: '2026-12-29T00:00:00.000Z',
+  };
+  const legacySerialHistoryPartitionOnly = {
+    format: 'bin',
+    sourceElfSha256: ELF_SHA,
+    sourceElfSize: 504,
+    imageSha256: FW_SHA,
+    imageSize: 144,
+    offset: '0x10000',
+    partition: { label: 'factory', offset: '0x10000', size: 0x3e0000 },
+    chip: 'esp32s3',
+    mapping: null,
+    generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' },
+  };
+  const legacyRawProvenance = {
+    sourceElfName: 'app.elf',
+    sourceElfSha256: ELF_SHA,
+    sourceElfSize: 504,
+    generator: { tool: 'espflash', command: 'save-image' },
+  };
+
+  for (const [label, firmware] of [
+    ['legacy-history-with-layout', legacySerialHistoryWithLayout],
+    ['legacy-history-partition-only', legacySerialHistoryPartitionOnly],
+    ['legacy-raw-provenance', legacyRawProvenance],
+    ['nested-firmware', { firmware: declaredSourceElf }],
+    ['nested-identity', { identity: declaredSourceElf }],
+    ['nested-fingerprint', { fingerprint: declaredSourceElf }],
+    ['nested-plan-firmware', { plan: { firmware: declaredSourceElf } }],
+    ['nested-plan-fingerprint', { plan: { fingerprint: declaredSourceElf } }],
+  ]) {
+    const compared = compareDebugElfWithFirmware({ elf, firmware });
+    assert.equal(compared.status, 'unknown', `${label}: expected unknown, got ${JSON.stringify(compared)}`);
+  }
+
+  // 2) 嵌套在 plannedFirmware 中同样不得判 match
+  const plannedLegacy = compareDebugElfWithFirmware({
+    elf,
+    firmware: { imageSha256: FW_SHA },
+    plannedFirmware: { fingerprint: legacySerialHistoryWithLayout },
+  });
+  assert.equal(plannedLegacy.status, 'unknown');
+  assert.equal(plannedLegacy.reason, 'elf-firmware-binding-unproven');
+
+  // 3) 可信来源正例必须保留 match
+  const verifiedBinRecord = {
+    ...legacySerialHistoryWithLayout,
+    sourceElfProvenance: { relation: 'verified', verified: true, evidence: 'trusted-manifest', manifestName: 'flash-manifest.json' },
+  };
+  assert.equal(compareDebugElfWithFirmware({ elf, firmware: verifiedBinRecord }).status, 'match');
+  const elfDirectRecord = { format: 'elf', sourceElfSha256: ELF_SHA, imageSha256: FW_SHA, offset: '0x10000' };
+  assert.equal(compareDebugElfWithFirmware({ elf, firmware: elfDirectRecord }).status, 'match');
+  const openocdBoundBinRecord = {
+    format: 'bin', sourceElfSha256: ELF_SHA, sourceElfSize: 504, imageSha256: FW_SHA, imageSize: 144,
+    offset: '0x10000', partition: null, mapping: null,
+  };
+  assert.equal(compareDebugElfWithFirmware({ elf, firmware: openocdBoundBinRecord }).status, 'match');
+  assert.equal(compareDebugElfWithFirmware({ elf, firmware: { sourceElfSha256: ELF_SHA } }).status, 'match');
+});
