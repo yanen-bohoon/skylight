@@ -16,6 +16,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -2812,4 +2813,209 @@ test('update recovery self-cleanup: handed-off recovering lease clears cleanly o
   assert.equal(existsSync(paths.leaseFile), true, 'active applying lease must not be self-cleaned');
   assert.equal(readUpdateActivityLease(paths).record.ownerId, activeApply.ownerId);
   assert.equal(releaseUpdateActivityLease(paths, { ownerId: activeApply.ownerId }).released, true);
+});
+
+test('update recovery release failure (P2-1): unlink EPERM during self-clean or postProbe-ENOENT returns deferred, preserves handoff, and retries cleanly', async (t) => {
+  // Case A: self-cleanup release throws EPERM on unlinkSync(leaseFile).
+  const ws1 = tempDir(t, 'update-selfclean-unlink-eperm-');
+  const sr1 = path.join(ws1, 'storage');
+  const ur1 = path.join(sr1, 'update');
+  const target1 = path.join(ws1, 'install', 'app');
+  mkdirSync(target1, { recursive: true });
+  const paths1 = updateActivityPaths(sr1);
+
+  const acq = acquireUpdateActivityLease(paths1, { state: 'applying', target: target1 });
+  assert.equal(acq.ok, true);
+  assert.equal(markUpdateActivityLease(paths1, 'recovering', { handoff: true }, { ownerId: acq.ownerId }), true);
+
+  let injectedEperm1 = false;
+  const first1 = await withPatchedFs((wrap) => {
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (!injectedEperm1 && path.resolve(String(targetPath)) === path.resolve(paths1.leaseFile)) {
+        injectedEperm1 = true;
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+  }, () => recoverPendingUpdate({ updateRoot: ur1, installDir: target1, platform: 'win32' }));
+
+  assert.equal(injectedEperm1, true);
+  assert.notEqual(first1, null, 'release EPERM must not silently return null');
+  assert.equal(first1.ok, true, JSON.stringify(first1));
+  assert.equal(first1.status, 'deferred', JSON.stringify(first1));
+  assert.equal(first1.reason, 'update-lease-release-failed', JSON.stringify(first1));
+  const leaseAfterFail1 = readUpdateActivityLease(paths1);
+  assert.equal(leaseAfterFail1.active, true);
+  assert.equal(leaseAfterFail1.record.state, 'recovering');
+  assert.equal(leaseAfterFail1.record.handoff, true, 'failed self-clean release must restore handoff:true');
+  assert.notEqual(leaseAfterFail1.record.ownerId, acq.ownerId);
+  assert.equal(beginHostHardwareOperation(paths1, 'serial.flash').allowed, false);
+
+  // Retry after EPERM clears must self-clean and unblock Host.
+  const retry1 = await recoverPendingUpdate({ updateRoot: ur1, installDir: target1, platform: 'win32' });
+  assert.equal(retry1, null, 'retry after release EPERM must self-clean and return null');
+  assert.equal(existsSync(paths1.leaseFile), false);
+  const host1 = beginHostHardwareOperation(paths1, 'serial.flash');
+  assert.equal(host1.allowed, true);
+  endHostHardwareOperation(paths1, host1.token);
+
+  // Case B: postProbe observes ENOENT after takeover, then release throws EPERM on unlinkSync(leaseFile).
+  const ws2 = tempDir(t, 'update-postprobe-unlink-eperm-');
+  const sr2 = path.join(ws2, 'storage');
+  const ur2 = path.join(sr2, 'update');
+  const target2 = path.join(ws2, 'install', 'app');
+  mkdirSync(target2, { recursive: true });
+  const paths2 = updateActivityPaths(sr2);
+  const { txPath: txPath2 } = makeFixtureTransaction(ws2, sr2, target2);
+
+  let takeoverDone = false;
+  let injectedEperm2 = false;
+  const first2 = await withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      const res = orig(from, to);
+      if (!takeoverDone && path.resolve(String(to)) === path.resolve(paths2.leaseFile)) {
+        takeoverDone = true;
+        // Simulate previous coordinator finishing and removing tx right before postProbe.
+        unlinkSync(txPath2);
+      }
+      return res;
+    });
+    wrap('unlinkSync', (orig, targetPath) => {
+      if (takeoverDone && !injectedEperm2 && path.resolve(String(targetPath)) === path.resolve(paths2.leaseFile)) {
+        injectedEperm2 = true;
+        const err = new Error('EPERM: operation not permitted, unlink');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return orig(targetPath);
+    });
+  }, () => recoverPendingUpdate({ updateRoot: ur2, installDir: target2, platform: 'win32' }));
+
+  assert.equal(takeoverDone, true);
+  assert.equal(injectedEperm2, true);
+  assert.notEqual(first2, null, 'postProbe-ENOENT release EPERM must not silently return null');
+  assert.equal(first2.status, 'deferred', JSON.stringify(first2));
+  assert.equal(first2.reason, 'update-lease-release-failed', JSON.stringify(first2));
+  const leaseAfterFail2 = readUpdateActivityLease(paths2);
+  assert.equal(leaseAfterFail2.active, true);
+  assert.equal(leaseAfterFail2.record.state, 'recovering');
+  assert.equal(leaseAfterFail2.record.handoff, true, 'postProbe-ENOENT release failure must write handoff:true');
+  assert.equal(beginHostHardwareOperation(paths2, 'serial.flash').allowed, false);
+
+  const retry2 = await recoverPendingUpdate({ updateRoot: ur2, installDir: target2, platform: 'win32' });
+  assert.equal(retry2, null);
+  assert.equal(existsSync(paths2.leaseFile), false);
+  const host2 = beginHostHardwareOperation(paths2, 'serial.flash');
+  assert.equal(host2.allowed, true);
+  endHostHardwareOperation(paths2, host2.token);
+});
+
+test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non-handoff orphan lease self-cleans while unknown/alive probes stay blocked', async (t) => {
+  const workspace = tempDir(t, 'update-crash-after-tx-');
+  const storageRoot = path.join(workspace, 'storage');
+  const updateRoot = path.join(storageRoot, 'update');
+  const target = path.join(workspace, 'install', 'app');
+  const paths = updateActivityPaths(storageRoot);
+  // Target is already at oldInstallId so recoverPendingUpdate takes the alreadyOld path.
+  writeManagedTarget(target, { installId: '1'.repeat(32), version: '0.5.0' });
+  const { txPath } = makeFixtureTransaction(workspace, storageRoot, target, {
+    oldInstallId: '1'.repeat(32),
+    newInstallId: '2'.repeat(32),
+  });
+
+  // Spawn a real child process that runs recoverPendingUpdate and exits(86) right after removeTransaction,
+  // right before unlinkSync(activity-lease.json).
+  const engineUrl = pathToFileURL(path.join(ROOT, 'app', 'update', 'engine.mjs')).href;
+  const crashScript = [
+    'import { createRequire, syncBuiltinESMExports } from "node:module";',
+    'import path from "node:path";',
+    'const [storageRoot, target] = process.argv.slice(1);',
+    'const leaseFile = path.resolve(storageRoot, "update", "activity-lease.json");',
+    'const req = createRequire(import.meta.url);',
+    'const cjsFs = req("node:fs");',
+    'const origUnlink = cjsFs.unlinkSync;',
+    'cjsFs.unlinkSync = (p) => {',
+    '  if (path.resolve(String(p)) === leaseFile) process.exit(86);',
+    '  return origUnlink(p);',
+    '};',
+    'syncBuiltinESMExports();',
+    `const { recoverPendingUpdate } = await import(${JSON.stringify(engineUrl)});`,
+    'await recoverPendingUpdate({ updateRoot: path.join(storageRoot, "update"), installDir: target, platform: "win32" });',
+  ].join('\n');
+
+  const crashProc = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', crashScript, storageRoot, target],
+    { encoding: 'utf8' },
+  );
+  assert.equal(crashProc.status, 86, `expected injected crash exit 86, got ${crashProc.status}: ${crashProc.stderr}`);
+  assert.equal(existsSync(txPath), false, 'tx was removed before crash');
+  assert.equal(existsSync(paths.leaseFile), true, 'orphan non-handoff lease left behind after crash');
+  const orphan = readUpdateActivityLease(paths);
+  assert.equal(orphan.active, true);
+  assert.equal(orphan.record.state, 'recovering');
+  assert.notEqual(orphan.record.handoff, true);
+  assert.equal(beginHostHardwareOperation(paths, 'serial.flash').allowed, false, 'Host blocked while orphan lease exists');
+
+  // Negative guards: non-false / unknown / throwing PID probes must NOT clean the orphan lease.
+  for (const probeValue of [null, undefined, true, 0, '']) {
+    const blocked = await recoverPendingUpdate({
+      updateRoot,
+      installDir: target,
+      platform: 'win32',
+      isProcessAlive: () => probeValue,
+    });
+    assert.equal(blocked, null);
+    assert.equal(existsSync(paths.leaseFile), true, `probe returning ${String(probeValue)} must not clean orphan lease`);
+  }
+  const throwingBlocked = await recoverPendingUpdate({
+    updateRoot,
+    installDir: target,
+    platform: 'win32',
+    isProcessAlive: () => { throw new Error('probe-error'); },
+  });
+  assert.equal(throwingBlocked, null);
+  assert.equal(existsSync(paths.leaseFile), true, 'throwing PID probe must not clean orphan lease');
+
+  // Default real PID probe confirms crashed child exited (ESRCH -> strict false) and atomically self-cleans orphan lease.
+  const cleaned = await recoverPendingUpdate({ updateRoot, installDir: target, platform: 'win32' });
+  assert.equal(cleaned, null);
+  assert.equal(existsSync(paths.leaseFile), false, 'dead-owner orphan lease must be self-cleaned');
+  const hostAfter = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(hostAfter.allowed, true, 'Host must be unblocked after dead-owner orphan lease self-cleans');
+  endHostHardwareOperation(paths, hostAfter.token);
+
+  // Also verify dead-owner applying orphan lease (crash after removeTransaction in applyStagedUpdate) self-cleans.
+  const deadApplyHolder = await spawnLeaseHolder(t, storageRoot);
+  assert.equal(deadApplyHolder.ready.ok, true);
+  // Stamp target onto the dead applying lease (as applyStagedUpdate does) before killing holder.
+  const deadApplyRecord = readUpdateActivityLease(paths).record;
+  writeFileSync(paths.leaseFile, `${JSON.stringify({ ...deadApplyRecord, target }, null, 2)}\n`, 'utf8');
+  await deadApplyHolder.stop();
+  const cleanedApply = await recoverPendingUpdate({ updateRoot, installDir: target, platform: 'win32' });
+  assert.equal(cleanedApply, null);
+  assert.equal(existsSync(paths.leaseFile), false, 'dead applying orphan lease must be self-cleaned');
+
+  // P3: stale abandoned .stage-<deadPid>-* dirs are swept after age > UPDATE_LEASE_STALE_LOCK_MS,
+  // while a live-PID stage dir aged >5s is NEVER swept.
+  const deadStageWithFile = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-99-dead1`);
+  const deadStageEmpty = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-100-dead2`);
+  const liveStageOld = path.join(updateRoot, `.activity-lease.json.lock.stage-${process.pid}-101-live`);
+  mkdirSync(deadStageWithFile, { recursive: true });
+  writeFileSync(path.join(deadStageWithFile, 'owner-dead.json'), JSON.stringify({ pid: deadApplyHolder.pid, lockToken: 'dead' }));
+  mkdirSync(deadStageEmpty, { recursive: true });
+  mkdirSync(liveStageOld, { recursive: true });
+  const oldTime = new Date(Date.now() - 10_000);
+  for (const dir of [deadStageWithFile, deadStageEmpty, liveStageOld]) {
+    utimesSync(dir, oldTime, oldTime);
+  }
+  const trigger = acquireUpdateActivityLease(paths, { state: 'applying', target });
+  assert.equal(trigger.ok, true);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: trigger.ownerId }).released, true);
+  assert.equal(existsSync(deadStageWithFile), false, 'expired dead-PID stage dir with owner file must be swept');
+  assert.equal(existsSync(deadStageEmpty), false, 'expired dead-PID empty stage dir must be swept');
+  assert.equal(existsSync(liveStageOld), true, 'live-PID stage dir must never be swept even when aged >5s');
+  rmSync(liveStageOld, { recursive: true, force: true });
 });

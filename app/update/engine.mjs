@@ -22,6 +22,7 @@ import { resolveStorageRoot } from '../../host/storage-paths.js';
 import {
   acquireUpdateActivityLease,
   handoffUpdateActivityLease,
+  isProcessAlive,
   isUpdateActivityLeaseHandedOff,
   isUpdateActivityLeaseOwnedBy,
   markUpdateActivityLease,
@@ -861,6 +862,88 @@ export function sameTargetPath(left, right, options = {}) {
   return canonicalizeTargetPath(left, options) === canonicalizeTargetPath(right, options);
 }
 
+function isDeadLeaseOwnerPid(pid, aliveCheck) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    return aliveCheck(pid) === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 释放确认无未决事务后的恢复租约：
+ * 仅当 release 明确返回 released:true 或 not-found（ENOENT）时返回 null；
+ * 若遇到异常、锁忙或 released:false，在确认仍持有时显式写回 handoff:true 并返回 deferred，
+ * 避免吞掉释放失败并消耗后续重试所需的交接条件。
+ */
+function releaseRecoveryLeaseOrDefer(leasePaths, ownerId, fallbackState = 'recovering') {
+  let released = null;
+  let releaseError = null;
+  try {
+    released = releaseUpdateActivityLease(leasePaths, { ownerId });
+  } catch (error) {
+    releaseError = error;
+  }
+  if (releaseError === null && (released?.released === true || released?.reason === 'not-found')) {
+    return null;
+  }
+  const currentLease = readUpdateActivityLease(leasePaths);
+  const stillOwned = currentLease.active
+    && currentLease.record !== null
+    && currentLease.record.ownerId === ownerId;
+  if (stillOwned) {
+    try {
+      handoffUpdateActivityLease(leasePaths, currentLease.record.state ?? fallbackState, {}, { ownerId });
+    } catch {
+      // handoffUpdateActivityLease records in-process handoff fallback when still owned on disk
+    }
+    return {
+      ok: true,
+      status: 'deferred',
+      reason: releaseError?.code === 'update-lease-lock-busy' || releaseError?.code === 'update-lease-lock-lost'
+        ? releaseError.code
+        : 'update-lease-release-failed',
+      detail: releaseError?.message ?? released?.reason ?? 'update-lease-release-failed',
+      recovered: false,
+      pendingRecovery: true,
+      executed: false,
+    };
+  }
+  return {
+    ok: true,
+    status: 'deferred',
+    reason: released?.reason === 'owner-mismatch' ? 'update-lease-lost' : 'update-lease-release-failed',
+    detail: releaseError?.message ?? released?.reason ?? 'update-lease-release-failed',
+    recovered: false,
+    pendingRecovery: true,
+    executed: false,
+  };
+}
+
+/**
+ * 事务已移除后的收尾释放：若释放因瞬时错误未确认成功且本 owner 仍持有租约，
+ * 转为 recovering/handoff 供下次入口确认事务 ENOENT 后自清，避免无事务孤儿租约永久阻塞 Host。
+ */
+function releaseCompletedLeaseOrHandoff(leasePaths, ownerId) {
+  let released = null;
+  let releaseError = null;
+  try {
+    released = releaseUpdateActivityLease(leasePaths, { ownerId });
+  } catch (error) {
+    releaseError = error;
+  }
+  if (releaseError === null && (released?.released === true || released?.reason === 'not-found')) {
+    return true;
+  }
+  if (isUpdateActivityLeaseOwnedBy(leasePaths, ownerId)) {
+    try {
+      handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId });
+    } catch { /* best effort */ }
+  }
+  return false;
+}
+
 /**
  * 重启/崩溃后的未决更新事务恢复：安装已完成则补齐精确发布记录；否则用事务 + rollback.ps1
  * 在目标缺失或新清单未产生时恢复旧树。恢复期间持有活动租约阻止新硬件操作，成功后释放。
@@ -871,67 +954,77 @@ export async function recoverPendingUpdate({
   runPowerShell = defaultRunPowerShell,
   platform = process.platform,
   timeoutMs = DEFAULT_INSTALL_TIMEOUT_MS,
+  isProcessAlive: aliveProbe = isProcessAlive,
 } = {}) {
+  const aliveCheck = typeof aliveProbe === 'function' ? aliveProbe : isProcessAlive;
   const txPath = transactionFileOf(updateRoot);
   const leasePaths = leasePathsOf(updateRoot);
   const initialProbe = probeRegularFile(txPath);
   if (!initialProbe.exists) {
-    // 若先前恢复留有针对本目标的交接中 recovering 租约且事务已确认 ENOENT，
-    // 原子接管并二次确认 ENOENT 后安全自清，避免交接租约永久阻塞 Host 与后续重试。
+    // 当事务已确认 ENOENT 时，若磁盘仍留有针对本目标的：
+    // 1) 交接中 recovering 租约（handoff），或
+    // 2) 前任在 removeTransaction 后、release 前崩溃遗留的已死所有者租约（PID 探针严格 false），
+    // 则原子接管并二次确认 ENOENT 后安全自清；存活所有者、非 false 探针、跨目标或损坏租约一律不触碰。
     if (typeof installDir === 'string' && installDir.trim() !== '') {
       const resolvedInstall = path.resolve(installDir);
       const existingLease = readUpdateActivityLease(leasePaths);
       if (existingLease.active
         && existingLease.record !== null
-        && existingLease.record.state === 'recovering'
-        && isUpdateActivityLeaseHandedOff(existingLease.record)
         && sameTargetPath(existingLease.record.target, resolvedInstall, { platform })) {
-        let cleanupTakeover;
-        try {
-          cleanupTakeover = takeoverUpdateActivityLease(leasePaths, {
-            state: 'recovering',
-            target: resolvedInstall,
-          });
-        } catch (error) {
+        const handedOffRecovering = existingLease.record.state === 'recovering'
+          && isUpdateActivityLeaseHandedOff(existingLease.record);
+        const deadOrphanOwner = isDeadLeaseOwnerPid(existingLease.record.pid, aliveCheck);
+        if (handedOffRecovering || deadOrphanOwner) {
+          let cleanupTakeover;
+          try {
+            cleanupTakeover = takeoverUpdateActivityLease(
+              leasePaths,
+              {
+                state: 'recovering',
+                target: resolvedInstall,
+              },
+              { isProcessAlive: aliveCheck },
+            );
+          } catch (error) {
+            return {
+              ok: true,
+              status: 'deferred',
+              reason: error?.code === 'update-lease-lock-busy' || error?.code === 'update-lease-lock-lost'
+                ? error.code
+                : 'host-operation-in-progress',
+              recovered: false,
+              pendingRecovery: true,
+              executed: false,
+            };
+          }
+          if (cleanupTakeover.ok !== true) {
+            return {
+              ok: true,
+              status: 'deferred',
+              reason: cleanupTakeover.reason ?? 'update-in-progress',
+              recovered: false,
+              pendingRecovery: true,
+              executed: false,
+            };
+          }
+          const cleanupOwnerId = cleanupTakeover.ownerId;
+          const confirmProbe = probeRegularFile(txPath);
+          if (!confirmProbe.exists) {
+            return releaseRecoveryLeaseOrDefer(leasePaths, cleanupOwnerId, 'recovering');
+          }
+          try {
+            handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId: cleanupOwnerId });
+          } catch { /* keep lease as-is */ }
           return {
-            ok: true,
-            status: 'deferred',
-            reason: error?.code === 'update-lease-lock-busy' || error?.code === 'update-lease-lock-lost'
-              ? error.code
-              : 'host-operation-in-progress',
-            recovered: false,
-            pendingRecovery: true,
+            ok: false,
+            status: 'rollback-failed',
+            reason: 'update-transaction-invalid',
+            detail: confirmProbe.error?.message ?? '自清复核期间发现事务仍存在或不可读',
+            restored: false,
+            rollbackInvoked: false,
             executed: false,
           };
         }
-        if (cleanupTakeover.ok !== true) {
-          return {
-            ok: true,
-            status: 'deferred',
-            reason: cleanupTakeover.reason ?? 'update-in-progress',
-            recovered: false,
-            pendingRecovery: true,
-            executed: false,
-          };
-        }
-        const cleanupOwnerId = cleanupTakeover.ownerId;
-        const confirmProbe = probeRegularFile(txPath);
-        if (!confirmProbe.exists) {
-          try { releaseUpdateActivityLease(leasePaths, { ownerId: cleanupOwnerId }); } catch { /* best effort */ }
-          return null;
-        }
-        try {
-          handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId: cleanupOwnerId });
-        } catch { /* keep lease as-is */ }
-        return {
-          ok: false,
-          status: 'rollback-failed',
-          reason: 'update-transaction-invalid',
-          detail: confirmProbe.error?.message ?? '自清复核期间发现事务仍存在或不可读',
-          restored: false,
-          rollbackInvoked: false,
-          executed: false,
-        };
       }
     }
     return null;
@@ -966,14 +1059,18 @@ export async function recoverPendingUpdate({
   // 在同一把锁内检查在途硬件操作与存活租约所有者，仅在无存活所有者时原子接管恢复租约。
   let takeover;
   try {
-    takeover = takeoverUpdateActivityLease(leasePaths, {
-      state: 'recovering',
-      target: resolvedInstall,
-      newInstallId: tx.newInstallId,
-      oldInstallId: tx.oldInstallId,
-      version: tx.newVersion ?? null,
-      channel: tx.newChannel ?? null,
-    });
+    takeover = takeoverUpdateActivityLease(
+      leasePaths,
+      {
+        state: 'recovering',
+        target: resolvedInstall,
+        newInstallId: tx.newInstallId,
+        oldInstallId: tx.oldInstallId,
+        version: tx.newVersion ?? null,
+        channel: tx.newChannel ?? null,
+      },
+      { isProcessAlive: aliveCheck },
+    );
   } catch (error) {
     return {
       ok: true,
@@ -1004,12 +1101,11 @@ export async function recoverPendingUpdate({
       // keep lease as-is
     }
   };
-  // 取得恢复租约后复核事务文件：仅明确确认 ENOENT 才视为前任已收尾并释放本次租约；
-  // 其他异常、异常文件类型或二次读取为空时均保留门禁并交接以支持重试。
+  // 取得恢复租约后复核事务文件：仅明确确认 ENOENT 且租约释放确认成功时才返回 null；
+  // 释放失败时保留 handoff:true 并返回 deferred，其他异常、异常文件类型或二次读取为空时均保留门禁并交接以支持重试。
   const postProbe = probeRegularFile(txPath);
   if (!postProbe.exists) {
-    try { releaseUpdateActivityLease(leasePaths, { ownerId: leaseOwnerId }); } catch { /* best effort */ }
-    return null;
+    return releaseRecoveryLeaseOrDefer(leasePaths, leaseOwnerId, 'recovering');
   }
   if (postProbe.reason !== 'file') {
     handoffRecoveryLease('recovering');
@@ -1095,7 +1191,7 @@ export async function recoverPendingUpdate({
       } catch {
         // Stage cleanup is best effort after the install tree and release record are durable.
       }
-      try { releaseUpdateActivityLease(leasePaths, { ownerId: leaseOwnerId }); } catch { /* best effort */ }
+      releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
       return {
         ok: true,
         status: 'applied',
@@ -1127,7 +1223,7 @@ export async function recoverPendingUpdate({
       };
     }
     removeTransaction(updateRoot);
-    try { releaseUpdateActivityLease(leasePaths, { ownerId: leaseOwnerId }); } catch { /* best effort */ }
+    releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
     return {
       ok: false,
       status: 'rolled-back',
@@ -1233,7 +1329,7 @@ export async function recoverPendingUpdate({
       };
     }
     removeTransaction(updateRoot);
-    try { releaseUpdateActivityLease(leasePaths, { ownerId: leaseOwnerId }); } catch { /* best effort */ }
+    releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
     return {
       ok: false,
       status: 'rolled-back',
@@ -1791,7 +1887,8 @@ export async function applyStagedUpdate({
     return rejected('update-apply-failed', { detail: error?.message ?? String(error) });
   } finally {
     if (leaseHeld && !keepLease && leasePaths !== null && leaseOwnerId !== null) {
-      try { releaseUpdateActivityLease(leasePaths, { ownerId: leaseOwnerId }); leaseHeld = false; } catch { /* best effort */ }
+      releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId);
+      leaseHeld = false;
     }
     if (extractDir !== null) {
       try {

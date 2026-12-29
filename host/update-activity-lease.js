@@ -209,14 +209,80 @@ function cleanupStagedLockDir(stagedDir, stagedOwnerFile) {
   try { rmdirSync(stagedDir); } catch { /* ignore */ }
 }
 
+function parseStageDirPid(entry, stagePrefix) {
+  const rest = entry.slice(stagePrefix.length);
+  const dash = rest.indexOf('-');
+  if (dash <= 0) return null;
+  const raw = rest.slice(0, dash);
+  if (!/^\d+$/.test(raw)) return null;
+  return validPid(Number(raw));
+}
+
+/**
+ * 清理发布前异常退出遗留的过期私有 stage 目录：
+ * 仅当目录年龄超过 UPDATE_LEASE_STALE_LOCK_MS 且目录名/内部标记的归属 PID 均确认已退出时才回收，
+ * 绝不触碰存活进程（含持锁或暂停 >5s 的进程）的 stage 目录。
+ */
+function sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, ownStagedDir) {
+  let entries;
+  try {
+    entries = readdirSync(lockParent);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.startsWith(stagePrefix)) continue;
+    const full = path.join(lockParent, entry);
+    if (full === ownStagedDir) continue;
+    let dirStat;
+    try {
+      dirStat = statSync(full);
+    } catch {
+      continue;
+    }
+    if (!dirStat.isDirectory()) continue;
+    if (now - dirStat.mtimeMs <= UPDATE_LEASE_STALE_LOCK_MS) continue;
+    const namePid = parseStageDirPid(entry, stagePrefix);
+    if (namePid === null || !isConfirmedDead(namePid, aliveCheck)) continue;
+    let innerEntries;
+    try {
+      innerEntries = readdirSync(full);
+    } catch {
+      continue;
+    }
+    let hasLiveInnerOwner = false;
+    for (const inner of innerEntries) {
+      if (!inner.startsWith(LOCK_OWNER_PREFIX) || !inner.endsWith(LOCK_OWNER_SUFFIX)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(path.join(full, inner), 'utf8'));
+        const innerPid = parsed !== null && typeof parsed === 'object' ? validPid(parsed.pid) : null;
+        if (innerPid !== null && !isConfirmedDead(innerPid, aliveCheck)) {
+          hasLiveInnerOwner = true;
+          break;
+        }
+      } catch {
+        // corrupt inner file under confirmed-dead stagePid; safe to sweep below
+      }
+    }
+    if (hasLiveInnerOwner) continue;
+    for (const inner of innerEntries) {
+      try { unlinkSync(path.join(full, inner)); } catch { /* ignore */ }
+    }
+    try { rmdirSync(full); } catch { /* ignore */ }
+  }
+}
+
 function acquireLock(lockDir, options = {}) {
   const aliveCheck = typeof options?.lockIsProcessAlive === 'function' ? options.lockIsProcessAlive : isProcessAlive;
   const lockParent = path.dirname(lockDir);
   mkdirSync(lockParent, { recursive: true });
   const lockToken = createLeaseOwnerId();
   const ownerName = `${LOCK_OWNER_PREFIX}${lockToken}${LOCK_OWNER_SUFFIX}`;
-  const stagedDir = path.join(lockParent, `.${path.basename(lockDir)}.stage-${lockToken}`);
+  const stagePrefix = `.${path.basename(lockDir)}.stage-`;
+  const stagedDir = path.join(lockParent, `${stagePrefix}${lockToken}`);
   const stagedOwnerFile = path.join(stagedDir, ownerName);
+  sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, stagedDir);
 
   // 先在私有暂存目录内完整落盘所有者标记，再原子 rename 发布到 lockDir：
   // 锁目录对外可见的瞬间已带存活所有者身份，消除 mkdir -> owner 落盘之间的空目录回收窗口。
