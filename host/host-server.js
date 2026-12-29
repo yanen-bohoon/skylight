@@ -37,7 +37,7 @@ import {
   mcpResult,
   rpcRequest,
   TOOLS,
-  toolArgumentProblem,
+  toolArgumentFailure,
 } from './mcp-face.js';
 import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerChannelStream } from './stream.js';
@@ -578,10 +578,11 @@ export function createHostServer({
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
-    const problem = toolArgumentProblem(tool, args);
-    if (problem !== null) {
-      // 工具层判的参数错不落主机：码固定 `tool/invalid-arguments`，与 stdio 代理同一条路。
-      return mcpReply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
+    const argFailure = toolArgumentFailure(tool, args);
+    if (argFailure !== null) {
+      // 工具层判的参数错不落主机：码固定 `tool/invalid-arguments`，与 stdio 代理同一条路，
+      // 并保留 debug 五工具的 details / next / minimalCall。
+      return mcpReply(id, mcpResult(argFailure, tool.name));
     }
     if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
       // 主机内部缺陷也必须以错误收场，绝不回一个假的 ok。

@@ -44,6 +44,7 @@ import {
   DEBUG_CONTROL_ACTIONS,
   DEBUG_CONTROL_ESTIMATED_DURATION_MS,
   DEBUG_FIVE_TOOL_ACTIONS,
+  DEBUG_GATE_REQUIREMENTS,
   DEBUG_PROBE_ENUMERATION_STATES,
   DEBUG_TOOL_ACTIONS,
   canonicalJson,
@@ -329,10 +330,12 @@ function controlProblemFailure(problem, toolName = 'debug_control') {
   return debugEnvelopeError(problem.code, problem.message, {
     stage: unsupported ? 'preflight' : 'validate',
     ...(unsupported ? { executed: false } : {}),
+    ...(problem.next === undefined ? {} : { next: problem.next }),
     details: {
       reason: problem.reason,
       action: toolName,
       ...(problem.argument === undefined ? {} : { argument: problem.argument }),
+      ...(problem.details === undefined ? {} : problem.details),
     },
   });
 }
@@ -1072,13 +1075,22 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 }
 
 
-  const disabledFailure = () => debugEnvelopeError('unsupported', '真实调试默认关闭', {
-    stage: 'preflight',
-    executed: false,
-    retryable: false,
-    details: { reason: 'debug-disabled', gate: gateProblem ?? 'enabled=false' },
-    next: 'enable the isolated debug gate (SKYLIGHT_DEBUG_OPENOCD=1 + isolated SKYLIGHT_HOME + SKYLIGHT_OPENOCD_PATH)',
-  });
+  const disabledFailure = (action = 'open') => {
+    const minimalCall = DEBUG_GATE_REQUIREMENTS.minimalCalls[action] ?? DEBUG_GATE_REQUIREMENTS.minimalCalls.open;
+    return debugEnvelopeError('unsupported', '真实调试默认关闭', {
+      stage: 'preflight',
+      executed: false,
+      retryable: false,
+      details: {
+        reason: 'debug-disabled',
+        gate: gateProblem ?? 'enabled=false',
+        requiredEnv: [...DEBUG_GATE_REQUIREMENTS.requiredEnv],
+        refs: DEBUG_GATE_REQUIREMENTS.refs,
+        minimalCall,
+      },
+      next: `enable the isolated debug gate (${DEBUG_GATE_REQUIREMENTS.enableHint})`,
+    });
+  };
 
   function scopeOf(ctx, params) {
     const requested = textOf(params?.projectKey);
@@ -2515,6 +2527,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return {
       source: measured ? 'measured' : 'declared',
       capturedAt: now(),
+      gate: DEBUG_GATE_REQUIREMENTS,
       dimensions: {
         hardware: { status: 'declared', detail: 'ESP32-S3 CPU0 via OpenOCD; no dual-core claim' },
         driver: { status: 'implemented', detail: 'OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected' },
@@ -3101,6 +3114,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           state: 'debug-disabled',
           reason: 'debug-disabled',
           message: DEBUG_PROBE_ENUMERATION_STATES['debug-disabled'].meaning,
+          requiredEnv: [...DEBUG_GATE_REQUIREMENTS.requiredEnv],
+          next: `debug gate is disabled (not a no-probe result); enable ${DEBUG_GATE_REQUIREMENTS.enableHint} before enumerating`,
           matched: 0,
           authorized: 0,
           unauthorized: 0,
@@ -3178,6 +3193,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         message: failed && state === 'no-probe'
           ? '只读枚举失败，无法确认探针是否存在（不是已确认无探针）'
           : stateMeaning,
+        ...(state === 'no-probe'
+          ? {
+            next: failed
+              ? 'system enumeration failed while the debug gate is enabled; inspect enumeration.errors and retry'
+              : 'debug gate is enabled and system enumeration found no supported probe; verify USB/probe attachment and note HID/CMSIS-DAP interfaces may not appear in system enumeration',
+          }
+          : {}),
         matched: parts.matched.length,
         authorized: parts.authorized.length,
         unauthorized: parts.unauthorized.length,
@@ -3195,7 +3217,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = fiveToolProblemOf('debug_session', { action: 'open', ...params });
     if (problem !== null) return problem;
     if (textOf(params.profileRef) !== 'esp32s3') {
-      return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
+      return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, {
+        stage: 'preflight',
+        executed: false,
+        next: 'set profileRef:"esp32s3" (only esp32s3 is supported)',
+        details: {
+          reason: 'profile-unsupported',
+          argument: 'profileRef',
+          allowed: [...DEBUG_GATE_REQUIREMENTS.refs.profileRef.enum],
+        },
+      });
     }
     return null;
   }
@@ -3213,7 +3244,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return {
         failure: debugEnvelopeError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
-          stage: 'preflight', executed: false, details: { reason: 'elf-ref-not-found' },
+          stage: 'preflight',
+          executed: false,
+          next: 'register or select a controlled elfRef from the ELF registry (required for launch/attach; optional for open)',
+          details: {
+            reason: 'elf-ref-not-found',
+            argument: 'elfRef',
+            source: DEBUG_GATE_REQUIREMENTS.refs.elfRef.source,
+            requiredFor: [...DEBUG_GATE_REQUIREMENTS.refs.elfRef.requiredFor],
+            optionalFor: [...DEBUG_GATE_REQUIREMENTS.refs.elfRef.optionalFor],
+          },
         }),
       };
     }
@@ -4947,14 +4987,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError(normalized.code ?? 'invalid_argument', normalized.message, {
         stage: normalized.reason === 'flash-request-invalid' ? 'preflight' : 'validate',
         executed: false,
+        ...(normalized.next === undefined ? {} : { next: normalized.next }),
         details: {
           reason: normalized.reason,
           action: 'debug_session',
           ...(normalized.argument === undefined ? {} : { argument: normalized.argument }),
+          ...(normalized.details === undefined ? {} : normalized.details),
         },
       });
     }
-    if (!active) return disabledFailure();
+    if (!active) return disabledFailure(mode);
     const { mode: _mode, flash: _flash, ...normalizedOpen } = normalized.value;
     const { flash: _rawFlash, ...baseParams } = params;
     const openParams = { ...baseParams, ...normalizedOpen, action: mode };
