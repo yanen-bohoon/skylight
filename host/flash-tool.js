@@ -576,6 +576,8 @@ function planDigestOf({ action, plan = null, execPlan = null, args = null, port 
     firmwarePath: source.firmwarePath ?? source.firmware?.path ?? null,
     sourceElfSha256: source.sourceElfSha256 ?? source.fingerprint?.sourceElfSha256 ?? null,
     sourceElfSize: source.sourceElfSize ?? source.fingerprint?.sourceElfSize ?? null,
+    sourceElfProvenance: source.sourceElfProvenance ?? source.fingerprint?.sourceElfProvenance ?? null,
+    declaredSourceElf: source.declaredSourceElf ?? source.fingerprint?.declaredSourceElf ?? null,
     partition: source.partition ?? source.fingerprint?.partition ?? null,
     mapping: source.mapping ?? source.fingerprint?.mapping ?? null,
     generator: source.generator ?? source.fingerprint?.generator ?? null,
@@ -1191,6 +1193,12 @@ function buildBinFingerprint({ args, meta, offset, provenance = null }) {
     format: 'bin',
     sourceElfSha256: provenance?.sourceElfSha256 ?? null,
     sourceElfSize: provenance?.sourceElfSize ?? null,
+    ...(provenance?.sourceElfProvenance === null || provenance?.sourceElfProvenance === undefined
+      ? {}
+      : { sourceElfProvenance: provenance.sourceElfProvenance }),
+    ...(provenance?.declaredSourceElf === null || provenance?.declaredSourceElf === undefined
+      ? {}
+      : { declaredSourceElf: provenance.declaredSourceElf }),
     imageSha256: meta.sha256,
     imageSize: meta.size,
     offset,
@@ -1355,11 +1363,13 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
   if ((args.layout !== null && args.layout !== undefined) || (args.sourceElf !== null && args.sourceElf !== undefined)) {
     const provenanceResult = await resolveBinProvenance({
       fileSystem,
+      binPath: meta.path,
       binBuffer: meta.buffer,
       binOffset: parsedOffset,
       expectedChip: args.expectedChip,
       layout: args.layout ?? null,
       sourceElf: args.sourceElf ?? null,
+      scope,
     });
     if (!provenanceResult.ok) {
       return {
@@ -1391,6 +1401,8 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
       mapping: binProvenance?.mapping ?? null,
       sourceElfSha256: binProvenance?.sourceElfSha256 ?? null,
       sourceElfSize: binProvenance?.sourceElfSize ?? null,
+      declaredSourceElf: binProvenance?.declaredSourceElf ?? null,
+      sourceElfProvenance: binProvenance?.sourceElfProvenance ?? null,
       generator: binProvenance?.generator ?? null,
       provenance: binProvenance?.provenance ?? null,
       layout: args.layout ?? null,
@@ -1561,6 +1573,8 @@ async function buildPlan({ args, fileSystem, identity, port, prepared = null, co
     ...(firmware.flashParams ? { flashParams: firmware.flashParams } : {}),
     ...(firmware.mapping ? { mapping: firmware.mapping } : {}),
     ...(firmware.sourceElfSha256 ? { sourceElfSha256: firmware.sourceElfSha256, sourceElfSize: firmware.sourceElfSize } : {}),
+    ...(firmware.declaredSourceElf ? { declaredSourceElf: firmware.declaredSourceElf } : {}),
+    ...(firmware.sourceElfProvenance ? { sourceElfProvenance: firmware.sourceElfProvenance } : {}),
     ...(firmware.generator ? { generator: firmware.generator } : {}),
     ...(firmware.provenance ? { provenance: firmware.provenance } : {}),
     command: {
@@ -2807,6 +2821,7 @@ async function performFlashAction({
                 firmware: execPlan.fingerprint,
                 sourceElfSha256: plan.sourceElfSha256,
                 sourceElfSize: plan.sourceElfSize,
+                ...(plan.sourceElfProvenance ? { sourceElfProvenance: plan.sourceElfProvenance } : {}),
                 imageSha256: plan.imageSha256,
                 imageSize: plan.imageSize,
                 offset: execPlan.offset,
@@ -2822,6 +2837,8 @@ async function performFlashAction({
                 ...(plan.flashParams ? { flashParams: plan.flashParams } : {}),
                 ...(plan.mapping ? { mapping: plan.mapping } : {}),
                 ...(plan.sourceElfSha256 ? { sourceElfSha256: plan.sourceElfSha256, sourceElfSize: plan.sourceElfSize } : {}),
+                ...(plan.declaredSourceElf ? { declaredSourceElf: plan.declaredSourceElf } : {}),
+                ...(plan.sourceElfProvenance ? { sourceElfProvenance: plan.sourceElfProvenance } : {}),
                 ...(plan.generator ? { generator: plan.generator } : {}),
                 ...(plan.provenance ? { provenance: plan.provenance } : {}),
               },

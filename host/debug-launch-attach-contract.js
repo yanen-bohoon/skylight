@@ -16,6 +16,7 @@ import {
   debugFiveToolValue,
 } from './debug-tools-contract.js';
 import { normalizeFlashBackendRequest } from './flash-backend-contract.js';
+import { sanitizeDeclaredSourceElf, sanitizeSourceElfProvenance } from './firmware-image.js';
 
 export const DEBUG_LAUNCH_ATTACH_MODES = Object.freeze(['launch', 'attach']);
 
@@ -70,9 +71,55 @@ function candidateSources(value) {
   return candidates;
 }
 
+function isExplicitVerifiedCandidate(source) {
+  return (source.relation === 'verified' && source.verified === true)
+    || (isPlainObject(source.sourceElfProvenance)
+      && source.sourceElfProvenance.relation === 'verified'
+      && source.sourceElfProvenance.verified === true)
+    || (isPlainObject(source.provenance)
+      && source.provenance.relation === 'verified'
+      && source.provenance.verified === true);
+}
+
+function isExplicitDeclaredCandidate(source) {
+  return source.relation === 'declared'
+    || (source.verified === false && source.evidence === 'user-declared')
+    || (isPlainObject(source.sourceElfProvenance)
+      && (source.sourceElfProvenance.relation === 'declared' || source.sourceElfProvenance.verified === false))
+    || (isPlainObject(source.provenance)
+      && (source.provenance.relation === 'declared' || source.provenance.verified === false))
+    || isPlainObject(source.declaredSourceElf);
+}
+
+function isLegacyDeclaredCandidate(source, effectiveFormat) {
+  if (isExplicitVerifiedCandidate(source)) return false;
+  if (isPlainObject(source.generator)) return true;
+  if (isPlainObject(source.provenance)) return true;
+  if (typeof source.sourceElfName === 'string' && source.sourceElfName.trim() !== '') return true;
+  const candidateFormat = trimmed(source.format)?.toLowerCase() ?? effectiveFormat;
+  if (candidateFormat === 'bin' && (source.mapping?.configName === 'explicit-layout' || isPlainObject(source.partition))) {
+    return true;
+  }
+  return false;
+}
+
+function isStandaloneDeclarationCandidate(source) {
+  if (source.relation === 'declared' || (source.verified === false && source.evidence === 'user-declared')) {
+    return true;
+  }
+  if (isLegacyDeclaredCandidate(source, null)
+    && shaOf(source.imageSha256, source.firmwareImageSha256, source.imageSha) === null
+    && trimmed(source.format) === null) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 归一化板上/固件侧的身份事实。只保留哈希、build-id 与格式标签；不保留路径或输出。
  * 支持 flash 指纹（`sourceElfSha256`/`imageSha256`）、板载读取结果与 build-id 证据。
+ * 按候选逐项识别未验证声明（包括历史无验证证据的 BIN 声明记录与嵌套的 declaredSourceElf），
+ * 绝不把用户声明当作可信源 ELF 一致性证据。
  */
 export function normalizeFirmwareIdentity(value) {
   const candidates = candidateSources(value);
@@ -81,15 +128,22 @@ export function normalizeFirmwareIdentity(value) {
     const text = trimmed(source.format);
     if (text !== null) { format = text.toLowerCase(); break; }
   }
-  const sourceElfSha256 = (() => {
-    for (const source of candidates) {
-      const found = shaOf(source.sourceElfSha256, source.elfSha256, source.firmwareSourceElfSha256, source.sourceElf);
-      if (found !== null) return found;
-    }
-    return null;
-  })();
+  const hasExplicitVerified = candidates.some((source) => isExplicitVerifiedCandidate(source));
+  const hasUnverifiedDeclaration = candidates.some((source) => isExplicitDeclaredCandidate(source))
+    || (!hasExplicitVerified && candidates.some((source) => isLegacyDeclaredCandidate(source, format)));
+  const sourceElfSha256 = hasUnverifiedDeclaration
+    ? null
+    : (() => {
+      for (const source of candidates) {
+        if (isExplicitDeclaredCandidate(source) || isLegacyDeclaredCandidate(source, format)) continue;
+        const found = shaOf(source.sourceElfSha256, source.elfSha256, source.firmwareSourceElfSha256, source.sourceElf);
+        if (found !== null) return found;
+      }
+      return null;
+    })();
   const imageSha256 = (() => {
     for (const source of candidates) {
+      if (isStandaloneDeclarationCandidate(source)) continue;
       const found = shaOf(source.imageSha256, source.firmwareImageSha256, source.imageSha);
       if (found !== null) return found;
     }
@@ -97,6 +151,7 @@ export function normalizeFirmwareIdentity(value) {
   })();
   const genericSha256 = (() => {
     for (const source of candidates) {
+      if (isStandaloneDeclarationCandidate(source)) continue;
       const found = shaOf(source.sha256, source.firmwareSha256, source.hash);
       if (found !== null) return found;
     }
@@ -357,7 +412,8 @@ export function debugLaunchAttachWarnings({ mode = 'attach', comparison = null, 
 }
 
 const SUMMARY_FINGERPRINT_FIELDS = Object.freeze([
-  'format', 'sourceElfSha256', 'sourceElfSize', 'imageSha256', 'imageSize', 'offset', 'partition', 'chip',
+  'format', 'sourceElfSha256', 'sourceElfSize', 'sourceElfProvenance', 'declaredSourceElf',
+  'imageSha256', 'imageSize', 'offset', 'partition', 'chip',
 ]);
 
 /** 只投影可对外的 flash 结果字段（不含路径、输出或进程细节）。 */
@@ -374,7 +430,18 @@ export function debugFlashOutcomeSummary(result) {
   const fingerprint = isPlainObject(result.fingerprint)
     ? Object.fromEntries(SUMMARY_FINGERPRINT_FIELDS
       .filter((key) => result.fingerprint[key] !== undefined)
-      .map((key) => [key, result.fingerprint[key]]))
+      .flatMap((key) => {
+        const val = result.fingerprint[key];
+        if (key === 'sourceElfProvenance') {
+          const cleaned = sanitizeSourceElfProvenance(val);
+          return cleaned.ok ? [[key, cleaned.value]] : [];
+        }
+        if (key === 'declaredSourceElf') {
+          const cleaned = sanitizeDeclaredSourceElf(val);
+          return cleaned.ok ? [[key, cleaned.value]] : [];
+        }
+        return [[key, val]];
+      }))
     : null;
   const cleanup = isPlainObject(result.cleanup)
     ? {
