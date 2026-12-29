@@ -1962,6 +1962,56 @@ test('item 253 P1 台账未知目标范围留全局缺口，不得显示已静�
   assert.equal(released.ok, true, JSON.stringify(released));
 });
 
+test('item 258: 生产 SerialPortTransport 待确认上限溢出后保持未知，迟到回调不得误报静稳', async (t) => {
+  DelayedWriteSerialPort.instances.length = 0;
+  const h = await createConflictHost(t, {
+    serialTransportFactory: (options) => new SerialPortTransport({
+      path: options.path,
+      baudRate: options.baudRate ?? 115200,
+      SerialPortClass: DelayedWriteSerialPort,
+    }),
+  });
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i258-overflow-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+  const portA = DelayedWriteSerialPort.instances.find((port) => port.options.path === 'COM10');
+  assert.ok(portA, 'production SerialPortTransport must create the fake port');
+
+  // 513 笔均低于上层 acceptedOperations 的 1024 上限，先触发 SerialPortTransport 自身 512 独立上限溢出。
+  for (let i = 0; i < 513; i += 1) {
+    const write = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'x' });
+    assert.equal(write.ok, true, JSON.stringify(write));
+  }
+  assert.equal(portA.callbacks.length, 513);
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i258-overflow-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observedOverflow = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observedOverflow.takeover.settled, true);
+  assert.equal(observedOverflow.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedOverflow.takeover.acceptedOperations.settled, null);
+  assert.equal(observedOverflow.takeover.acceptedOperations.reason, 'session/write-unconfirmed');
+
+  // 全部驱动写回调（含被淘汰的第 1 笔迟到回调）事后成功返回，仍不得抹掉未知风险状态。
+  while (portA.callbacks.length > 0) portA.completeWrite(null);
+  await sleep(0);
+
+  const observedAfterLateCallbacks = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observedAfterLateCallbacks.takeover.settled, true);
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.settled, null);
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.unsettled[0].phase, 'failed');
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.unsettled[0].evidence, 'transport-failed');
+  assert.equal(observedAfterLateCallbacks.takeover.acceptedOperations.reason, 'session/write-unconfirmed');
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i258-overflow-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {
   const { dispatcher } = actionHarness();
   assert.deepEqual(dispatcher.shellActions(), [
