@@ -24,8 +24,11 @@ import {
   convertElfImage,
   isSupportedEsp32Chip,
   normalizeChipName,
+  normalizeExplicitLayout,
+  normalizeSourceElf,
   parseFlashCapacityBytes,
   parseOffsetValue,
+  resolveBinProvenance,
   resolveElfTarget,
 } from './firmware-image.js';
 import { normalizeRequestedIdentity } from './port-catalog.js';
@@ -204,11 +207,29 @@ function parseArgs(args = {}) {
   }
   const format = args.format ?? 'auto';
   const offsetProvided = args.offset !== undefined && args.offset !== null;
+  let layout = null;
+  if (args.layout !== undefined && args.layout !== null) {
+    const parsedLayout = normalizeExplicitLayout(args.layout);
+    if (!parsedLayout.ok) return { ok: false, result: invalidArguments(parsedLayout.message) };
+    layout = parsedLayout.value;
+  }
+  let sourceElf = null;
+  if (args.sourceElf !== undefined && args.sourceElf !== null) {
+    const parsedSourceElf = normalizeSourceElf(args.sourceElf);
+    if (!parsedSourceElf.ok) return { ok: false, result: invalidArguments(parsedSourceElf.message) };
+    sourceElf = parsedSourceElf.value;
+  }
   // ELF 凡传 offset 一律在参数校验阶段拒绝（包括等于应用分区 offset）；格式显式 elf 时无需读文件即可拒。
   if (format === 'elf' && offsetProvided) {
     return {
       ok: false,
       result: failure('flash/invalid-plan', 'offset must not be provided for ELF firmware; ELF writes only to the confirmed app partition'),
+    };
+  }
+  if (format === 'elf' && sourceElf !== null) {
+    return {
+      ok: false,
+      result: failure('flash/invalid-plan', 'sourceElf is only valid for BIN firmware; ELF firmware already provides source ELF provenance'),
     };
   }
 
@@ -235,6 +256,8 @@ function parseArgs(args = {}) {
       bootLogMs: args.bootLogMs ?? 0,
       resetTimeoutMs: args.resetTimeoutMs ?? DEFAULT_RESET_TIMEOUT_MS,
       resumeTimeoutMs: args.resumeTimeoutMs ?? DEFAULT_RESUME_TIMEOUT_MS,
+      layout,
+      sourceElf,
     },
   };
 }
@@ -551,6 +574,11 @@ function planDigestOf({ action, plan = null, execPlan = null, args = null, port 
     firmwareSha256: source.sha256 ?? source.imageSha256 ?? source.firmware?.sha256 ?? source.fingerprint?.imageSha256 ?? null,
     firmwareSize: source.size ?? source.imageSize ?? source.firmware?.size ?? null,
     firmwarePath: source.firmwarePath ?? source.firmware?.path ?? null,
+    sourceElfSha256: source.sourceElfSha256 ?? source.fingerprint?.sourceElfSha256 ?? null,
+    sourceElfSize: source.sourceElfSize ?? source.fingerprint?.sourceElfSize ?? null,
+    partition: source.partition ?? source.fingerprint?.partition ?? null,
+    mapping: source.mapping ?? source.fingerprint?.mapping ?? null,
+    generator: source.generator ?? source.fingerprint?.generator ?? null,
     writeFile: exec.writeFile ?? null,
     imagePath: exec.imagePath ?? null,
   };
@@ -1157,18 +1185,20 @@ function publicFirmwareRecord(meta) {
   return { path: meta.path, size: meta.size, sha256: meta.sha256 };
 }
 
-function buildBinFingerprint({ args, meta, offset }) {
+function buildBinFingerprint({ args, meta, offset, provenance = null }) {
+  const chip = provenance?.chip ?? (args.expectedChip === null ? null : normalizeChipName(args.expectedChip));
   return {
     format: 'bin',
-    sourceElfSha256: null,
-    sourceElfSize: null,
+    sourceElfSha256: provenance?.sourceElfSha256 ?? null,
+    sourceElfSize: provenance?.sourceElfSize ?? null,
     imageSha256: meta.sha256,
     imageSize: meta.size,
     offset,
-    partition: null,
-    chip: args.expectedChip === null ? null : normalizeChipName(args.expectedChip),
-    flashParams: null,
-    mapping: null,
+    partition: provenance?.partition ?? null,
+    chip,
+    flashParams: provenance?.flashParams ?? null,
+    mapping: provenance?.mapping ?? null,
+    ...(provenance?.generator === null || provenance?.generator === undefined ? {} : { generator: provenance.generator }),
     chipObserved: null,
   };
 }
@@ -1223,6 +1253,15 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
         ),
       };
     }
+    if (args.sourceElf !== null && args.sourceElf !== undefined) {
+      return {
+        ok: false,
+        result: notExecutedFailure(
+          'flash/invalid-plan',
+          'sourceElf is only valid for BIN firmware; ELF firmware already provides source ELF provenance',
+        ),
+      };
+    }
     const target = await resolveElfTarget({
       fileSystem,
       firmwarePath: meta.path,
@@ -1230,6 +1269,7 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
       firmwareSha256: meta.sha256,
       scope,
       expectedChip: args.expectedChip,
+      layout: args.layout ?? null,
     });
     if (!target.ok) {
       return {
@@ -1252,6 +1292,7 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
         sha256: meta.sha256,
         buffer: meta.buffer,
         offset: null,
+        layout: args.layout ?? null,
         elfTarget: target.value,
       },
     };
@@ -1310,6 +1351,30 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
       };
     }
   }
+  let binProvenance = null;
+  if ((args.layout !== null && args.layout !== undefined) || (args.sourceElf !== null && args.sourceElf !== undefined)) {
+    const provenanceResult = await resolveBinProvenance({
+      fileSystem,
+      binBuffer: meta.buffer,
+      binOffset: parsedOffset,
+      expectedChip: args.expectedChip,
+      layout: args.layout ?? null,
+      sourceElf: args.sourceElf ?? null,
+    });
+    if (!provenanceResult.ok) {
+      return {
+        ok: false,
+        result: {
+          ...provenanceResult.result,
+          executed: false,
+          processesStarted: 0,
+          outcome: 'not-executed',
+          retry: { auto: false },
+        },
+      };
+    }
+    binProvenance = provenanceResult.value;
+  }
   return {
     ok: true,
     value: {
@@ -1319,7 +1384,18 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
       sha256: meta.sha256,
       buffer: meta.buffer,
       offset,
-      fingerprint: buildBinFingerprint({ args, meta, offset }),
+      chip: binProvenance?.chip ?? (args.expectedChip === null ? null : normalizeChipName(args.expectedChip)),
+      declaredFlashSizeBytes: binProvenance?.declaredFlashSizeBytes ?? null,
+      partition: binProvenance?.partition ?? null,
+      flashParams: binProvenance?.flashParams ?? null,
+      mapping: binProvenance?.mapping ?? null,
+      sourceElfSha256: binProvenance?.sourceElfSha256 ?? null,
+      sourceElfSize: binProvenance?.sourceElfSize ?? null,
+      generator: binProvenance?.generator ?? null,
+      provenance: binProvenance?.provenance ?? null,
+      layout: args.layout ?? null,
+      sourceElf: args.sourceElf ?? null,
+      fingerprint: buildBinFingerprint({ args, meta, offset, provenance: binProvenance }),
     },
   };
 }
@@ -1466,7 +1542,7 @@ async function buildPlan({ args, fileSystem, identity, port, prepared = null, co
   if (offset === null) {
     return { ok: false, result: notExecutedFailure('flash/invalid-plan', 'plan and flash require an explicit offset for BIN firmware') };
   }
-  const chip = args.expectedChip ?? 'esp32';
+  const chip = firmware.chip ?? args.expectedChip ?? 'esp32';
   const plan = {
     firmwarePath: firmwareMeta.path,
     firmware: firmwareMeta,
@@ -1481,6 +1557,12 @@ async function buildPlan({ args, fileSystem, identity, port, prepared = null, co
     offset,
     verify: args.verify,
     fingerprint: firmware.fingerprint,
+    ...(firmware.partition ? { partition: firmware.partition } : {}),
+    ...(firmware.flashParams ? { flashParams: firmware.flashParams } : {}),
+    ...(firmware.mapping ? { mapping: firmware.mapping } : {}),
+    ...(firmware.sourceElfSha256 ? { sourceElfSha256: firmware.sourceElfSha256, sourceElfSize: firmware.sourceElfSize } : {}),
+    ...(firmware.generator ? { generator: firmware.generator } : {}),
+    ...(firmware.provenance ? { provenance: firmware.provenance } : {}),
     command: {
       command: 'python',
       args: [
@@ -1731,10 +1813,10 @@ function physicalCapacityFailure({ prepared, converted, probe }) {
   const writeSize = isElf ? converted?.imageSize : prepared?.size;
   const declaredFlashSize = isElf
     ? (converted?.fingerprint?.flashParams?.flashSize ?? prepared?.elfTarget?.config?.flashSize ?? null)
-    : null;
+    : (prepared?.flashParams?.flashSize ?? prepared?.fingerprint?.flashParams?.flashSize ?? null);
   const declaredFlashSizeBytes = isElf
     ? (prepared?.elfTarget?.config?.flashSizeBytes ?? parseFlashCapacityBytes(declaredFlashSize))
-    : null;
+    : (prepared?.declaredFlashSizeBytes ?? parseFlashCapacityBytes(declaredFlashSize));
   const write = {
     offset: writeOffsetText,
     offsetBytes: writeOffset,
@@ -1784,10 +1866,10 @@ function physicalCapacityFailure({ prepared, converted, probe }) {
       ),
     };
   }
-  if (isElf && declaredFlashSizeBytes !== null && declaredFlashSizeBytes !== detectedBytes) {
+  if (declaredFlashSizeBytes !== null && declaredFlashSizeBytes !== detectedBytes) {
     const details = {
       reason: 'declared-flash-size-conflicts-with-detected',
-      firmwareFormat: 'elf',
+      firmwareFormat: isElf ? 'elf' : 'bin',
       declaredFlashSize,
       declaredFlashSizeBytes,
       detectedFlashSize,
@@ -2499,7 +2581,9 @@ async function performFlashAction({
       if (canWrite && shouldProbe) {
         const expectedChipForCheck = args.expectedChip !== null
           ? args.expectedChip
-          : (action === 'flash' && converted?.fingerprint?.chip ? converted.fingerprint.chip : null);
+          : (action === 'flash'
+            ? (converted?.fingerprint?.chip ?? prepared?.chip ?? null)
+            : null);
         const probe = await withTargetPhysicalLock(service, identity.id, () => runProbe({
           args: { ...operationArgs, activePort: confirmedPort },
           processRunner,
@@ -2722,6 +2806,7 @@ async function performFlashAction({
                 format: 'elf',
                 firmware: execPlan.fingerprint,
                 sourceElfSha256: plan.sourceElfSha256,
+                sourceElfSize: plan.sourceElfSize,
                 imageSha256: plan.imageSha256,
                 imageSize: plan.imageSize,
                 offset: execPlan.offset,
@@ -2732,7 +2817,14 @@ async function performFlashAction({
                 flashParams: plan.flashParams,
                 mapping: plan.mapping,
                 conversion: execPlan.conversion,
-              } : {},
+              } : {
+                ...(plan.partition ? { partition: plan.partition } : {}),
+                ...(plan.flashParams ? { flashParams: plan.flashParams } : {}),
+                ...(plan.mapping ? { mapping: plan.mapping } : {}),
+                ...(plan.sourceElfSha256 ? { sourceElfSha256: plan.sourceElfSha256, sourceElfSize: plan.sourceElfSize } : {}),
+                ...(plan.generator ? { generator: plan.generator } : {}),
+                ...(plan.provenance ? { provenance: plan.provenance } : {}),
+              },
             };
           }
 
@@ -2975,6 +3067,8 @@ function elfPathsOf(firmware, converted) {
     if (normalized !== '/' && normalized !== '' && !/^[A-Za-z]:$/.test(normalized)) paths.add(normalized);
   };
   add(firmware?.path);
+  add(firmware?.layout?.partitionTablePath);
+  add(firmware?.sourceElf?.path);
   add(converted?.imagePath);
   const target = firmware?.elfTarget;
   if (target !== null && typeof target === 'object') {
@@ -3428,7 +3522,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       const sanitizeResult = (result) => {
         if (result === null || typeof result !== 'object') return result;
         const firmwarePath = typeof args?.firmwarePath === 'string' ? args.firmwarePath : null;
-        const paths = elfPathsOf({ path: firmwarePath }, null);
+        const paths = elfPathsOf({
+          path: firmwarePath,
+          layout: args?.layout,
+          sourceElf: args?.sourceElf,
+        }, null);
         if (paths.length === 0) return result;
         const explicitFirmwarePath = firmwarePath === null ? null : firmwarePath.replace(/\\/g, '/').replace(/\/+$/, '');
         const isElfFormat = args?.format === 'elf'
@@ -3436,12 +3534,22 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
           || (result?.format === 'elf' || result?.plan?.format === 'elf' || result?.conversion !== undefined);
         if (isElfFormat) return sanitizeElfPayload(result, paths);
         const otherPaths = paths.filter((entry) => entry !== explicitFirmwarePath);
-        // BIN 流程：只脱敏固件路径之外的宿主目录，保留既有 plan.commandPreview / command。
+        // BIN 流程：只脱敏固件路径之外的宿主目录，保留既有 plan.commandPreview / command / firmwarePath。
         if (otherPaths.length === 0) return result;
         const redacted = sanitizeElfPayload(result, otherPaths);
-        if (redacted?.plan !== undefined) {
+        if (result.firmwarePath !== undefined) redacted.firmwarePath = result.firmwarePath;
+        if (result.firmware !== null && typeof result.firmware === 'object' && result.firmware.path !== undefined) {
+          redacted.firmware = { ...redacted.firmware, path: result.firmware.path };
+        }
+        if (result.command !== undefined) redacted.command = result.command;
+        if (result.commandPreview !== undefined) redacted.commandPreview = result.commandPreview;
+        if (redacted?.plan !== undefined && result.plan !== undefined) {
           redacted.plan = {
             ...redacted.plan,
+            ...(result.plan.firmwarePath === undefined ? {} : { firmwarePath: result.plan.firmwarePath }),
+            ...(result.plan.firmware !== null && typeof result.plan.firmware === 'object' && result.plan.firmware.path !== undefined
+              ? { firmware: { ...redacted.plan.firmware, path: result.plan.firmware.path } }
+              : {}),
             command: result.plan.command,
             commandPreview: result.plan.commandPreview,
           };

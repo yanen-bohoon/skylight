@@ -2149,8 +2149,680 @@ async function pickArtifactPath({ fileSystem, config, firmwarePath, now, nextArt
   return { directory, outputPath: joinPath(directory, `${base}-${stamp}-fallback.bin`), outputName: `${base}-${stamp}-fallback.bin` };
 }
 
+const EXPLICIT_LAYOUT_FIELDS = Object.freeze([
+  'partitionTablePath',
+  'partitionTableOffset',
+  'flashSize',
+  'chip',
+  'flashMode',
+  'flashFreq',
+  'appPartition',
+  'appOffset',
+]);
+const EXPLICIT_LAYOUT_FIELD_SET = new Set(EXPLICIT_LAYOUT_FIELDS);
+const SOURCE_ELF_FIELDS = Object.freeze(['path', 'sha256', 'size', 'partition', 'generator']);
+const SOURCE_ELF_FIELD_SET = new Set(SOURCE_ELF_FIELDS);
+const SOURCE_ELF_PARTITION_FIELDS = Object.freeze(['label', 'offset', 'size']);
+const SOURCE_ELF_PARTITION_FIELD_SET = new Set(SOURCE_ELF_PARTITION_FIELDS);
+const GENERATOR_FIELDS = Object.freeze(['tool', 'version', 'command', 'args']);
+const GENERATOR_FIELD_SET = new Set(GENERATOR_FIELDS);
+const SAFE_LABEL_PATTERN = /^[^\\/\u0000-\u001f\u007f]{1,128}$/;
+const SAFE_TOOL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.+_-]{0,63}$/i;
+const SAFE_COMMAND_PATTERN = /^[a-z0-9][a-z0-9._ -]{0,63}$/i;
+const UNSAFE_ARG_PATTERN = /[\\/:\u0000-\u001f\u007f]/;
+const DEFAULT_EXPLICIT_PARTITION_TABLE_OFFSET = 0x8000;
+const MIN_EXPLICIT_FLASH_SIZE_BYTES = 0x10000;
+const MAX_EXPLICIT_FLASH_SIZE_BYTES = 0x100000000;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeFlashFreqValue(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  const match = /^([0-9]+)(mhz|khz|m|k)$/.exec(text);
+  if (match === null) return null;
+  const unit = match[2] === 'mhz' || match[2] === 'm' ? 'm' : 'k';
+  return `${match[1]}${unit}`;
+}
+
+function parseExplicitFlashSizeBytes(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= MIN_EXPLICIT_FLASH_SIZE_BYTES
+      && value <= MAX_EXPLICIT_FLASH_SIZE_BYTES
+      ? value
+      : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text === '' || /^detect$/i.test(text)) return null;
+  const bytes = parseSizeValue(text);
+  if (bytes === null || bytes < MIN_EXPLICIT_FLASH_SIZE_BYTES || bytes > MAX_EXPLICIT_FLASH_SIZE_BYTES) {
+    return null;
+  }
+  return bytes;
+}
+
 /**
- * 第一级：在进程内解析项目烧录配置与分区表，确认应用分区与构建参数。
+ * 严格校验并归一化显式布局输入（幂等）。
+ * 绝不从文件名猜分区表、绝不接受 flashSize:"detect"、拒绝未知字段。
+ */
+export function normalizeExplicitLayout(raw) {
+  if (!isPlainObject(raw)) return { ok: false, message: 'layout must be an object' };
+  const unknown = Object.keys(raw).filter((key) => !EXPLICIT_LAYOUT_FIELD_SET.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `layout contains unknown field(s): ${unknown.join(', ')}` };
+  }
+  if (typeof raw.partitionTablePath !== 'string' || raw.partitionTablePath.trim() === '') {
+    return { ok: false, message: 'layout.partitionTablePath must be a non-empty string' };
+  }
+  const partitionTablePath = raw.partitionTablePath.trim();
+  const flashSizeBytes = parseExplicitFlashSizeBytes(raw.flashSize);
+  if (flashSizeBytes === null) {
+    return { ok: false, message: 'layout.flashSize must be a positive flash size such as "8MB" (detect is not allowed)' };
+  }
+  const flashSize = formatFlashSizeLabel(flashSizeBytes);
+  let partitionTableOffset = DEFAULT_EXPLICIT_PARTITION_TABLE_OFFSET;
+  if (raw.partitionTableOffset !== undefined && raw.partitionTableOffset !== null) {
+    const parsedOffset = parseOffsetValue(raw.partitionTableOffset);
+    if (parsedOffset === null || parsedOffset % PARTITION_TABLE_SECTOR_BYTES !== 0) {
+      return {
+        ok: false,
+        message: `layout.partitionTableOffset must be a ${formatOffsetHex(PARTITION_TABLE_SECTOR_BYTES)}-aligned offset`,
+      };
+    }
+    partitionTableOffset = parsedOffset;
+  }
+  let chip = null;
+  if (raw.chip !== undefined && raw.chip !== null) {
+    if (typeof raw.chip !== 'string' || raw.chip.trim() === '') {
+      return { ok: false, message: 'layout.chip must be a non-empty string' };
+    }
+    chip = raw.chip.trim();
+  }
+  let flashMode = 'dio';
+  if (raw.flashMode !== undefined && raw.flashMode !== null) {
+    if (typeof raw.flashMode !== 'string'
+      || !/^(?:dio|qio|dout|qout|opi|fast_read|slow_read)$/i.test(raw.flashMode.trim())) {
+      return { ok: false, message: `layout.flashMode is unsupported: ${String(raw.flashMode)}` };
+    }
+    flashMode = raw.flashMode.trim().toLowerCase();
+  }
+  let flashFreq = '80m';
+  if (raw.flashFreq !== undefined && raw.flashFreq !== null) {
+    const normalizedFreq = normalizeFlashFreqValue(raw.flashFreq);
+    if (normalizedFreq === null) {
+      return { ok: false, message: `layout.flashFreq is invalid: ${String(raw.flashFreq)}` };
+    }
+    flashFreq = normalizedFreq;
+  }
+  let appPartition = null;
+  if (raw.appPartition !== undefined && raw.appPartition !== null) {
+    if (typeof raw.appPartition !== 'string' || !SAFE_LABEL_PATTERN.test(raw.appPartition.trim())) {
+      return { ok: false, message: 'layout.appPartition must be a valid partition label' };
+    }
+    appPartition = raw.appPartition.trim();
+  }
+  let appOffset = null;
+  if (raw.appOffset !== undefined && raw.appOffset !== null) {
+    const parsedAppOffset = parseOffsetValue(raw.appOffset);
+    if (parsedAppOffset === null || parsedAppOffset % APP_PARTITION_ALIGNMENT !== 0) {
+      return {
+        ok: false,
+        message: `layout.appOffset must be a ${formatOffsetHex(APP_PARTITION_ALIGNMENT)}-aligned hex offset`,
+      };
+    }
+    appOffset = formatOffsetHex(parsedAppOffset);
+  }
+  return {
+    ok: true,
+    value: {
+      partitionTablePath,
+      partitionTableOffset: formatOffsetHex(partitionTableOffset),
+      flashSize,
+      flashMode,
+      flashFreq,
+      ...(chip === null ? {} : { chip }),
+      ...(appPartition === null ? {} : { appPartition }),
+      ...(appOffset === null ? {} : { appOffset }),
+    },
+  };
+}
+
+/**
+ * 校验并净化生成工具证据（不允许宿主路径或控制字符进入 fingerprint/记录）。
+ */
+export function sanitizeGeneratorEvidence(raw) {
+  if (!isPlainObject(raw)) return { ok: false, message: 'generator must be an object' };
+  const unknown = Object.keys(raw).filter((key) => !GENERATOR_FIELD_SET.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `generator contains unknown field(s): ${unknown.join(', ')}` };
+  }
+  if (typeof raw.tool !== 'string' || !SAFE_TOOL_PATTERN.test(raw.tool.trim())) {
+    return { ok: false, message: 'generator.tool must be a safe tool name without host paths' };
+  }
+  const tool = raw.tool.trim();
+  let version = null;
+  if (raw.version !== undefined && raw.version !== null) {
+    if (typeof raw.version !== 'string' || !SAFE_VERSION_PATTERN.test(raw.version.trim())) {
+      return { ok: false, message: 'generator.version must be a safe version string' };
+    }
+    version = raw.version.trim();
+  }
+  let command = null;
+  if (raw.command !== undefined && raw.command !== null) {
+    if (typeof raw.command !== 'string' || !SAFE_COMMAND_PATTERN.test(raw.command.trim())) {
+      return { ok: false, message: 'generator.command must be a safe subcommand name without host paths' };
+    }
+    command = raw.command.trim();
+  }
+  let args = null;
+  if (raw.args !== undefined && raw.args !== null) {
+    if (!Array.isArray(raw.args) || raw.args.length > 32) {
+      return { ok: false, message: 'generator.args must be an array of at most 32 tokens' };
+    }
+    const cleaned = [];
+    for (const token of raw.args) {
+      if (typeof token !== 'string') {
+        return { ok: false, message: 'generator.args entries must be strings' };
+      }
+      const trimmed = token.trim();
+      if (trimmed === '' || trimmed.length > 64 || UNSAFE_ARG_PATTERN.test(trimmed)) {
+        return { ok: false, message: 'generator.args must not contain host paths or control characters' };
+      }
+      cleaned.push(trimmed);
+    }
+    args = cleaned;
+  }
+  return {
+    ok: true,
+    value: {
+      tool,
+      ...(version === null ? {} : { version }),
+      ...(command === null ? {} : { command }),
+      ...(args === null ? {} : { args }),
+    },
+  };
+}
+
+/**
+ * 严格校验并归一化 BIN 源 ELF 溯源输入（幂等）。
+ * 必须提供可验证的源 ELF 路径与不含宿主路径的生成工具证据。
+ */
+export function normalizeSourceElf(raw) {
+  if (!isPlainObject(raw)) return { ok: false, message: 'sourceElf must be an object' };
+  const unknown = Object.keys(raw).filter((key) => !SOURCE_ELF_FIELD_SET.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `sourceElf contains unknown field(s): ${unknown.join(', ')}` };
+  }
+  if (typeof raw.path !== 'string' || raw.path.trim() === '') {
+    return { ok: false, message: 'sourceElf.path must be a non-empty string' };
+  }
+  const elfPath = raw.path.trim();
+  let sha256 = null;
+  if (raw.sha256 !== undefined && raw.sha256 !== null) {
+    if (typeof raw.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.sha256.trim())) {
+      return { ok: false, message: 'sourceElf.sha256 must be a 64-character hex SHA-256' };
+    }
+    sha256 = raw.sha256.trim().toLowerCase();
+  }
+  let size = null;
+  if (raw.size !== undefined && raw.size !== null) {
+    if (!Number.isInteger(raw.size) || raw.size <= 0) {
+      return { ok: false, message: 'sourceElf.size must be a positive integer' };
+    }
+    size = raw.size;
+  }
+  let partition = null;
+  if (raw.partition !== undefined && raw.partition !== null) {
+    if (!isPlainObject(raw.partition)) {
+      return { ok: false, message: 'sourceElf.partition must be an object' };
+    }
+    const partUnknown = Object.keys(raw.partition).filter((key) => !SOURCE_ELF_PARTITION_FIELD_SET.has(key));
+    if (partUnknown.length > 0) {
+      return { ok: false, message: `sourceElf.partition contains unknown field(s): ${partUnknown.join(', ')}` };
+    }
+    if (typeof raw.partition.label !== 'string' || !SAFE_LABEL_PATTERN.test(raw.partition.label.trim())) {
+      return { ok: false, message: 'sourceElf.partition.label must be a valid partition label' };
+    }
+    const partOffset = parseOffsetValue(raw.partition.offset);
+    if (partOffset === null) {
+      return { ok: false, message: 'sourceElf.partition.offset must be a valid offset' };
+    }
+    const partSize = parseSizeValue(raw.partition.size);
+    if (partSize === null || partSize <= 0) {
+      return { ok: false, message: 'sourceElf.partition.size must be a positive size' };
+    }
+    partition = {
+      label: raw.partition.label.trim(),
+      offset: formatOffsetHex(partOffset),
+      size: partSize,
+    };
+  }
+  const generator = sanitizeGeneratorEvidence(raw.generator);
+  if (!generator.ok) return { ok: false, message: `sourceElf.${generator.message}` };
+  return {
+    ok: true,
+    value: {
+      path: elfPath,
+      ...(sha256 === null ? {} : { sha256 }),
+      ...(size === null ? {} : { size }),
+      ...(partition === null ? {} : { partition }),
+      generator: generator.value,
+    },
+  };
+}
+
+/**
+ * 解析并验证显式布局输入：读取指定的分区表文件，校验芯片、Flash 容量、分区表保留区、
+ * 分区越界/重叠、唯一应用分区及可选显式偏移。绝不按文件名猜布局或放松芯片校验。
+ */
+export async function resolveExplicitLayout({
+  fileSystem,
+  layout,
+  expectedChip = null,
+}) {
+  const normalized = normalizeExplicitLayout(layout);
+  if (!normalized.ok) {
+    return levelOneFailure('flash/invalid-plan', normalized.message);
+  }
+  const spec = normalized.value;
+  const requestedChip = typeof expectedChip === 'string' && expectedChip.trim() !== '' ? expectedChip.trim() : null;
+  if (spec.chip !== undefined && requestedChip !== null
+    && normalizeChipName(spec.chip) !== normalizeChipName(requestedChip)) {
+    return levelOneFailure(
+      'flash/chip-mismatch',
+      `Expected chip ${requestedChip}, explicit layout targets ${spec.chip}`,
+    );
+  }
+  const effectiveChip = spec.chip ?? requestedChip;
+  if (effectiveChip === null) {
+    return levelOneFailure(
+      'flash/config-invalid',
+      'explicit layout requires layout.chip or expectedChip; chip cannot be guessed',
+    );
+  }
+  if (!isSupportedEsp32Chip(effectiveChip)) {
+    return levelOneFailure(
+      'flash/unsupported',
+      `chip ${effectiveChip} is not a supported ESP32 series chip`,
+    );
+  }
+  const chipNormalized = normalizeChipName(effectiveChip);
+  const flashSizeBytes = parseExplicitFlashSizeBytes(spec.flashSize);
+  const tableOffset = parseOffsetValue(spec.partitionTableOffset);
+  const tablePath = spec.partitionTablePath;
+  const tableName = baseName(tablePath);
+  const exists = await fileExists(fileSystem, tablePath);
+  if (exists === null) {
+    return levelOneFailure(
+      'flash/partition-invalid',
+      `partition table ${tableName} referenced by explicit layout was not found`,
+    );
+  }
+  const read = await readTextFile(fileSystem, tablePath);
+  if (!read.ok) {
+    return levelOneFailure('flash/partition-invalid', `partition table ${tableName} cannot be read`);
+  }
+  const csvStartOffset = tableOffset + PARTITION_TABLE_SECTOR_BYTES;
+  let parsed;
+  if (/\.csv$/i.test(tableName)) {
+    parsed = parseCsvPartitionTable(read.text, { startOffset: csvStartOffset });
+  } else {
+    parsed = parseBinaryPartitionTable(read.buffer);
+    if (!parsed.ok && read.text.includes(',') && !read.text.includes('\0')) {
+      parsed = parseCsvPartitionTable(read.text, { startOffset: csvStartOffset });
+    }
+  }
+  if (!parsed.ok) {
+    return levelOneFailure(
+      'flash/partition-invalid',
+      `partition table ${tableName} is invalid: ${parsed.message}`,
+    );
+  }
+  const validationError = validatePartitions(parsed.partitions, flashSizeBytes);
+  if (validationError !== null) {
+    return levelOneFailure('flash/partition-invalid', `${tableName}: ${validationError}`);
+  }
+  const tableSize = Number.isSafeInteger(parsed.tableSize) ? parsed.tableSize : (parsed.partitions.length + 1) * 32;
+  const tableReservedBytes = Math.max(
+    PARTITION_TABLE_SECTOR_BYTES,
+    Math.ceil(tableSize / PARTITION_TABLE_SECTOR_BYTES) * PARTITION_TABLE_SECTOR_BYTES,
+  );
+  const tableReservedEnd = tableOffset + tableReservedBytes;
+  if (tableOffset < 0 || tableReservedEnd > flashSizeBytes) {
+    return levelOneFailure('flash/partition-invalid', 'partition table lies outside the declared flash size');
+  }
+  for (const partition of parsed.partitions) {
+    if (partition.offset < tableReservedEnd) {
+      return levelOneFailure(
+        'flash/partition-invalid',
+        `partition ${partition.name} occupies the reserved partition table region before ${formatOffsetHex(tableReservedEnd)}`,
+      );
+    }
+  }
+  const appPartitions = parsed.partitions.filter((partition) => partition.type === 'app');
+  if (appPartitions.length === 0) {
+    return levelOneFailure('flash/partition-invalid', 'partition table has no application partition');
+  }
+  let partition;
+  if (spec.appPartition !== undefined) {
+    const matches = appPartitions.filter((entry) => entry.name === spec.appPartition);
+    if (matches.length === 0) {
+      return levelOneFailure(
+        'flash/partition-invalid',
+        `app partition "${spec.appPartition}" was not found in partition table ${tableName}`,
+      );
+    }
+    if (matches.length > 1) {
+      return levelOneFailure(
+        'flash/partition-ambiguous',
+        `multiple app partitions match "${spec.appPartition}" in partition table ${tableName}`,
+      );
+    }
+    partition = matches[0];
+  } else {
+    if (appPartitions.length > 1) {
+      return levelOneFailure(
+        'flash/partition-ambiguous',
+        `partition table ${tableName} has multiple application partitions (${appPartitions.map((entry) => entry.name).join(', ')}); specify layout.appPartition`,
+      );
+    }
+    partition = appPartitions[0];
+  }
+  if (spec.appOffset !== undefined) {
+    const expectedAppOffset = parseOffsetValue(spec.appOffset);
+    if (expectedAppOffset !== partition.offset) {
+      return levelOneFailure(
+        'flash/partition-invalid',
+        `explicit layout.appOffset ${spec.appOffset} does not match app partition ${partition.name} offset ${formatOffsetHex(partition.offset)}`,
+      );
+    }
+  }
+  if (partition.encrypted) {
+    return levelOneFailure('flash/unsupported', 'encrypted application partition is not supported');
+  }
+  const tableSha256 = sha256Hex(read.buffer);
+  const configSha256 = sha256Hex(Buffer.from(JSON.stringify({
+    kind: 'explicit-layout',
+    chip: chipNormalized,
+    flashMode: spec.flashMode,
+    flashSizeBytes,
+    flashFreq: spec.flashFreq,
+    partitionTableName: tableName,
+    partitionTableSha256: tableSha256,
+    partitionTableOffset: tableOffset,
+    appPartition: partition.name,
+    appOffset: partition.offset,
+  })));
+  const table = {
+    tableName,
+    tablePath,
+    tableSha256,
+    tableSize,
+    partitions: parsed.partitions,
+    tableFormat: /\.csv$/i.test(tableName) ? 'csv' : 'bin',
+  };
+  const config = {
+    configName: 'explicit-layout',
+    configPath: null,
+    configDir: dirName(tablePath),
+    configSha256,
+    chip: effectiveChip,
+    chipNormalized,
+    flashMode: spec.flashMode,
+    flashSize: spec.flashSize,
+    flashSizeBytes,
+    flashFreq: spec.flashFreq,
+    flashFiles: [],
+    partitionTable: { file: tableName, offset: tableOffset },
+    partitionTableSha256: tableSha256,
+    app: { label: partition.name, offset: partition.offset, size: partition.size },
+    espflash: true,
+    explicitLayout: true,
+    cargoTarget: null,
+    globalOptions: null,
+    elf2imageOptions: dedupeSubcommandOptions([
+      '--flash_mode', spec.flashMode,
+      '--flash_size', spec.flashSize,
+      '--flash_freq', spec.flashFreq,
+    ]),
+  };
+  const configSources = [{ name: 'explicit-layout', sha256: configSha256 }];
+  const mapping = {
+    offset: partition.offset,
+    offsetHex: formatOffsetHex(partition.offset),
+    file: null,
+  };
+  const mappingRecord = {
+    configName: 'explicit-layout',
+    configSha256,
+    partitionTableName: tableName,
+    partitionTableSha256: tableSha256,
+  };
+  return {
+    ok: true,
+    value: {
+      spec,
+      config,
+      configSources,
+      table,
+      tableOffset,
+      partition,
+      mapping,
+      mappingRecord,
+    },
+  };
+}
+
+/**
+ * 解析并校验 BIN 的显式布局与源 ELF 溯源绑定（纯离线、零进程）。
+ * - 校验分区表/偏移/大小越界；
+ * - 读取真实源 ELF 文件校验魔数/架构/哈希/大小；
+ * - 返回不含宿主路径的 fingerprint/provenance 字段。
+ */
+export async function resolveBinProvenance({
+  fileSystem,
+  binBuffer,
+  binOffset,
+  expectedChip = null,
+  layout = null,
+  sourceElf = null,
+}) {
+  let layoutResolved = null;
+  if (layout !== null && layout !== undefined) {
+    const resolved = await resolveExplicitLayout({ fileSystem, layout, expectedChip });
+    if (!resolved.ok) return resolved;
+    layoutResolved = resolved.value;
+    const { partition, config } = layoutResolved;
+    if (binOffset !== partition.offset) {
+      return levelOneFailure(
+        'flash/partition-invalid',
+        `BIN offset ${formatOffsetHex(binOffset)} does not match confirmed app partition ${partition.name} offset ${formatOffsetHex(partition.offset)}`,
+      );
+    }
+    if (binBuffer.length > partition.size) {
+      return levelOneFailure(
+        'flash/image-too-large',
+        `BIN image (${binBuffer.length} bytes) exceeds confirmed app partition ${partition.name} size (${partition.size} bytes)`,
+      );
+    }
+    if (binOffset + binBuffer.length > config.flashSizeBytes) {
+      return levelOneFailure(
+        'flash/image-too-large',
+        `BIN write range ${formatOffsetHex(binOffset)} + ${binBuffer.length} bytes exceeds declared flash size ${config.flashSize}`,
+      );
+    }
+  }
+
+  let confirmedChipNormalized = layoutResolved !== null
+    ? layoutResolved.config.chipNormalized
+    : (typeof expectedChip === 'string' && expectedChip.trim() !== '' ? normalizeChipName(expectedChip) : null);
+  let confirmedPartition = layoutResolved === null
+    ? null
+    : {
+      label: layoutResolved.partition.name,
+      offset: formatOffsetHex(layoutResolved.partition.offset),
+      size: layoutResolved.partition.size,
+    };
+  const flashParams = layoutResolved === null
+    ? null
+    : {
+      flashMode: layoutResolved.config.flashMode,
+      flashSize: layoutResolved.config.flashSize,
+      flashFreq: layoutResolved.config.flashFreq,
+    };
+  const mapping = layoutResolved === null ? null : { ...layoutResolved.mappingRecord };
+  const declaredFlashSizeBytes = layoutResolved === null ? null : layoutResolved.config.flashSizeBytes;
+
+  if (sourceElf === null || sourceElf === undefined) {
+    return {
+      ok: true,
+      value: {
+        chip: confirmedChipNormalized,
+        partition: confirmedPartition,
+        flashParams,
+        mapping,
+        declaredFlashSizeBytes,
+        sourceElfName: null,
+        sourceElfSha256: null,
+        sourceElfSize: null,
+        generator: null,
+        provenance: null,
+      },
+    };
+  }
+
+  const normalizedSource = normalizeSourceElf(sourceElf);
+  if (!normalizedSource.ok) {
+    return levelOneFailure('flash/invalid-plan', normalizedSource.message);
+  }
+  const sourceSpec = normalizedSource.value;
+  if (confirmedPartition === null && sourceSpec.partition === undefined) {
+    return levelOneFailure(
+      'flash/invalid-plan',
+      'BIN sourceElf binding requires layout or sourceElf.partition to confirm the target partition',
+    );
+  }
+  if (sourceSpec.partition !== undefined) {
+    const partOffset = parseOffsetValue(sourceSpec.partition.offset);
+    if (confirmedPartition !== null) {
+      if (sourceSpec.partition.label !== confirmedPartition.label
+        || sourceSpec.partition.offset !== confirmedPartition.offset
+        || sourceSpec.partition.size !== confirmedPartition.size) {
+        return levelOneFailure(
+          'flash/partition-invalid',
+          `sourceElf.partition (${sourceSpec.partition.label} ${sourceSpec.partition.offset} ${sourceSpec.partition.size}) conflicts with explicit layout partition (${confirmedPartition.label} ${confirmedPartition.offset} ${confirmedPartition.size})`,
+        );
+      }
+    } else {
+      if (partOffset !== binOffset) {
+        return levelOneFailure(
+          'flash/partition-invalid',
+          `BIN offset ${formatOffsetHex(binOffset)} does not match sourceElf.partition offset ${sourceSpec.partition.offset}`,
+        );
+      }
+      if (binBuffer.length > sourceSpec.partition.size) {
+        return levelOneFailure(
+          'flash/image-too-large',
+          `BIN image (${binBuffer.length} bytes) exceeds sourceElf.partition ${sourceSpec.partition.label} size (${sourceSpec.partition.size} bytes)`,
+        );
+      }
+      if (confirmedChipNormalized !== null) {
+        const chipLimit = ESP32_FLASH_LIMITS[confirmedChipNormalized];
+        if (chipLimit !== undefined && partOffset + sourceSpec.partition.size > chipLimit) {
+          return levelOneFailure(
+            'flash/image-too-large',
+            `sourceElf.partition ${sourceSpec.partition.label} exceeds the flash size limit of ${confirmedChipNormalized}`,
+          );
+        }
+      }
+      confirmedPartition = { ...sourceSpec.partition };
+    }
+  }
+  if (binBuffer.length === 0 || binBuffer[0] !== APP_IMAGE_MAGIC) {
+    return levelOneFailure(
+      'flash/image-invalid',
+      'BIN bound to source ELF must start with the ESP application image magic 0xE9',
+    );
+  }
+  const elfInfo = await fileExists(fileSystem, sourceSpec.path);
+  if (elfInfo === null) {
+    return levelOneFailure(
+      'flash/firmware-missing',
+      `Source ELF ${baseName(sourceSpec.path)} was not found`,
+    );
+  }
+  const elfRead = await readTextFile(fileSystem, sourceSpec.path);
+  if (!elfRead.ok || elfRead.buffer.length === 0) {
+    return levelOneFailure(
+      'flash/firmware-missing',
+      `Source ELF ${baseName(sourceSpec.path)} cannot be read or is empty`,
+    );
+  }
+  const parsedElf = parseElf(elfRead.buffer);
+  if (!parsedElf.ok) {
+    return levelOneFailure(
+      'flash/format-invalid',
+      `Source ELF ${baseName(sourceSpec.path)} is invalid (${parsedElf.reason})`,
+    );
+  }
+  const elfSha256 = sha256Hex(elfRead.buffer);
+  const elfSize = elfRead.buffer.byteLength;
+  if (sourceSpec.sha256 !== undefined && sourceSpec.sha256 !== elfSha256) {
+    return levelOneFailure(
+      'flash/firmware-mismatch',
+      `Source ELF SHA-256 mismatch: expected ${sourceSpec.sha256}, actual ${elfSha256}`,
+      { expectedSourceElfSha256: sourceSpec.sha256, actualSourceElfSha256: elfSha256 },
+    );
+  }
+  if (sourceSpec.size !== undefined && sourceSpec.size !== elfSize) {
+    return levelOneFailure(
+      'flash/firmware-mismatch',
+      `Source ELF size mismatch: expected ${sourceSpec.size}, actual ${elfSize}`,
+      { expectedSourceElfSize: sourceSpec.size, actualSourceElfSize: elfSize },
+    );
+  }
+  const machineFamily = elfMachineFamily(parsedElf.machine);
+  const targetFamily = confirmedChipNormalized === null ? null : chipFamily(confirmedChipNormalized);
+  if (machineFamily !== null && targetFamily !== null && machineFamily !== targetFamily) {
+    return levelOneFailure(
+      'flash/chip-mismatch',
+      `Source ELF machine family ${machineFamily} does not match target chip ${confirmedChipNormalized} (${targetFamily})`,
+    );
+  }
+  const sourceElfName = baseName(sourceSpec.path);
+  const generator = { ...sourceSpec.generator };
+  const provenance = {
+    sourceElfName,
+    sourceElfSha256: elfSha256,
+    sourceElfSize: elfSize,
+    partition: { ...confirmedPartition },
+    generator,
+    ...(mapping === null ? {} : { mapping: { ...mapping } }),
+    ...(flashParams === null ? {} : { flashParams: { ...flashParams } }),
+  };
+  return {
+    ok: true,
+    value: {
+      chip: confirmedChipNormalized,
+      partition: confirmedPartition,
+      flashParams,
+      mapping,
+      declaredFlashSizeBytes,
+      sourceElfName,
+      sourceElfSha256: elfSha256,
+      sourceElfSize: elfSize,
+      generator,
+      provenance,
+    },
+  };
+}
+
+/**
+ * 第一级：在进程内解析项目烧录配置（或显式 layout）与分区表，确认应用分区与构建参数。
  * 任何失败都返回 executed:false / processesStarted:0 / outcome:not-executed。
  */
 export async function resolveElfTarget({
@@ -2160,44 +2832,72 @@ export async function resolveElfTarget({
   firmwareSha256,
   scope,
   expectedChip = null,
+  layout = null,
 }) {
   const elf = parseElf(firmwareBuffer);
   if (!elf.ok) {
     return levelOneFailure('flash/format-invalid', `ELF file is invalid (${elf.reason})`);
   }
   const directories = searchDirectories({ firmwarePath, scope });
-  const configResult = await discoverConfigs({ fileSystem, firmwarePath, scope });
-  if (!configResult.ok) return configResult;
-  const { config, configSources } = configResult.value;
-  // 阻断 6：芯片冲突在启动任何转换进程之前拒绝（零进程、零设备调用）。
-  if (typeof expectedChip === 'string' && expectedChip.trim() !== ''
-    && normalizeChipName(expectedChip) !== config.chipNormalized) {
+  let config;
+  let configSources;
+  let table;
+  let tableOffset;
+  let partition;
+  let mapping;
+  let mappingRecord;
+  if (layout !== null && layout !== undefined) {
+    const resolvedLayout = await resolveExplicitLayout({ fileSystem, layout, expectedChip });
+    if (!resolvedLayout.ok) return resolvedLayout;
+    ({ config, configSources, table, tableOffset, partition, mapping, mappingRecord } = resolvedLayout.value);
+    config.elfPath = firmwarePath;
+    config.sources = configSources;
+  } else {
+    const configResult = await discoverConfigs({ fileSystem, firmwarePath, scope });
+    if (!configResult.ok) return configResult;
+    ({ config, configSources } = configResult.value);
+    // 阻断 6：芯片冲突在启动任何转换进程之前拒绝（零进程、零设备调用）。
+    if (typeof expectedChip === 'string' && expectedChip.trim() !== ''
+      && normalizeChipName(expectedChip) !== config.chipNormalized) {
+      return levelOneFailure(
+        'flash/chip-mismatch',
+        `Expected chip ${expectedChip}, build config targets ${config.chip}`,
+      );
+    }
+    config.elfPath = firmwarePath;
+    config.sources = configSources;
+    const tableResult = await resolvePartitionTable({
+      fileSystem, config, configSources, directories, firmwarePath,
+    });
+    if (!tableResult.ok) return tableResult;
+    const appResult = resolveAppPartition({ config, table: tableResult.value.table });
+    if (!appResult.ok) return appResult;
+    table = tableResult.value.table;
+    tableOffset = tableResult.value.tableOffset;
+    ({ partition, mapping } = appResult.value);
+    mappingRecord = {
+      configName: config.configName,
+      configSha256: config.configSha256,
+      partitionTableName: table.tableName,
+      partitionTableSha256: table.tableSha256,
+      ...(typeof config.cargoTarget === 'string' && config.cargoTarget !== '' ? { cargoTarget: config.cargoTarget } : {}),
+    };
+    config.partitionTableSha256 = table.tableSha256;
+  }
+  // 第一级即校验 ELF 架构与芯片家族一致性（零进程拒绝 Xtensa vs RISC-V 错配）。
+  const machineFamily = elfMachineFamily(elf.machine);
+  const configFamily = chipFamily(config.chip);
+  if (machineFamily !== null && configFamily !== null && machineFamily !== configFamily) {
     return levelOneFailure(
       'flash/chip-mismatch',
-      `Expected chip ${expectedChip}, build config targets ${config.chip}`,
+      `ELF machine family ${machineFamily} does not match build config chip ${config.chip} (${configFamily})`,
     );
   }
-  config.elfPath = firmwarePath;
-  config.sources = configSources;
-  const tableResult = await resolvePartitionTable({
-    fileSystem, config, configSources, directories, firmwarePath,
-  });
-  if (!tableResult.ok) return tableResult;
-  const appResult = resolveAppPartition({ config, table: tableResult.value.table });
-  if (!appResult.ok) return appResult;
-  const { partition, mapping } = appResult.value;
-  const mappingRecord = {
-    configName: config.configName,
-    configSha256: config.configSha256,
-    partitionTableName: tableResult.value.table.tableName,
-    partitionTableSha256: tableResult.value.table.tableSha256,
-    ...(typeof config.cargoTarget === 'string' && config.cargoTarget !== '' ? { cargoTarget: config.cargoTarget } : {}),
-  };
-  config.partitionTableSha256 = tableResult.value.table.tableSha256;
-  // 阻断 4：清单绑定必须基于当前源 ELF 与当前构建参数，先算绑定再读清单。
-  const { manifests, existingPath, existingStat } = await resolveManifestAndExisting({
-    fileSystem, config, mapping, directories,
-  });
+  // 阻断 4：清单绑定必须基于当前源 ELF 与当前构建参数，先算绑定再读清单；
+  // 显式 layout 不猜目录内邻接清单，始终按确认布局执行离线转换。
+  const { manifests, existingPath, existingStat } = config.explicitLayout === true
+    ? { manifests: [], existingPath: null, existingStat: null }
+    : await resolveManifestAndExisting({ fileSystem, config, mapping, directories });
   const trustedManifests = manifests.filter((manifest) => trustedManifestProblem(manifest, {
     config, sourceElfSha256: firmwareSha256, imageSha256: null, imageSize: 0, mapping,
   }) === null);
@@ -2228,8 +2928,8 @@ export async function resolveElfTarget({
       elf,
       config,
       configSources,
-      partitionTable: tableResult.value.table,
-      tableOffset: tableResult.value.tableOffset,
+      partitionTable: table,
+      tableOffset,
       appPartition: partition,
       appMapping: mapping,
       appMappingPath: existingPath,

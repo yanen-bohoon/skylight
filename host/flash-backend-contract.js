@@ -60,6 +60,8 @@ import {
   formatOffsetHex,
   isSupportedEsp32Chip,
   normalizeChipName,
+  normalizeExplicitLayout,
+  normalizeSourceElf,
   parseOffsetValue,
   parseSizeValue,
 } from './firmware-image.js';
@@ -105,6 +107,8 @@ export const FLASH_BACKEND_REQUEST_FIELDS = Object.freeze([
   'probeSerial',
   'expectedSerial',
   'resetType',
+  'layout',
+  'sourceElf',
 ]);
 
 const REQUEST_FIELD_SET = new Set(FLASH_BACKEND_REQUEST_FIELDS);
@@ -299,6 +303,24 @@ export function normalizeFlashBackendRequest(input) {
     }
     resetType = input.resetType;
   }
+  let layout = null;
+  if (present(input.layout)) {
+    const parsedLayout = normalizeExplicitLayout(input.layout);
+    if (!parsedLayout.ok) return parsedLayout;
+    layout = parsedLayout.value;
+  }
+  let sourceElf = null;
+  if (present(input.sourceElf)) {
+    const parsedSourceElf = normalizeSourceElf(input.sourceElf);
+    if (!parsedSourceElf.ok) return parsedSourceElf;
+    sourceElf = parsedSourceElf.value;
+  }
+  if (format === 'elf' && sourceElf !== null) {
+    return {
+      ok: false,
+      message: 'sourceElf is only valid for BIN firmware; ELF firmware already provides source ELF provenance',
+    };
+  }
 
   const effectiveAction = dryRun && action !== 'history' ? 'plan' : action;
   if (effectiveAction === 'plan' || effectiveAction === 'flash') {
@@ -335,6 +357,8 @@ export function normalizeFlashBackendRequest(input) {
       probeSerial: serial,
       expectedSerial: serial,
       resetType,
+      ...(layout === null ? {} : { layout }),
+      ...(sourceElf === null ? {} : { sourceElf }),
     },
   };
 }
