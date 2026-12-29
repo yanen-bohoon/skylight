@@ -140,8 +140,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.write': [['devSessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['devSessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
     ['offsetBytes', 'integer', false], ['maxLines', 'integer', false], ['waitMs', 'integer', false],
-    ['include', 'string', false], ['roundId', 'string', false], ['eventCursor', 'string', false],
-    ['eventLimit', 'integer', false]],
+    ['include', 'string', false], ['source', 'string', false], ['roundId', 'string', false],
+    ['eventCursor', 'string', false], ['eventLimit', 'integer', false]],
   'serial.snapshot': [['devSessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
@@ -151,7 +151,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
     ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
     ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
-    ['resumeTimeoutMs', 'integer', false], ['layout', 'object', false], ['sourceElf', 'object', false]],
+    ['resumeTimeoutMs', 'integer', false], ['layout', 'object', false], ['sourceElf', 'object', false],
+    ['summary', 'boolean', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['devSessionId', 'string', true], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
@@ -1316,6 +1317,7 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
     ['serial.read', { devSessionId: 's1', waitMs: 'soon' }],
     ['serial.read', { devSessionId: 's1', waitMs: 30_001 }],
     ['serial.read', { devSessionId: 's1', include: 'none' }],
+    ['serial.read', { devSessionId: 's1', source: 'none' }],
     ['serial.read', { devSessionId: 's1', offsetBytes: -1 }],
     ['serial.raw.read', { devSessionId: 's1', mode: 'paths' }],
     ['serial.snapshot', { devSessionId: 's1', maxLines: 0 }],
@@ -1694,7 +1696,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     ['action', 'baudRate', 'bootLogMs', 'devSessionId', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
       'layout', 'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
-      'sha256', 'sourceElf', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+      'sha256', 'sourceElf', 'summary', 'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
   assert.deepEqual(

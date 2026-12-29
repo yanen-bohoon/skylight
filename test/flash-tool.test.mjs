@@ -652,6 +652,114 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
 
 });
 
+test('serial_flash summary: compact result keeps readback refs and raw session log/history intact', async () => {
+  class SummaryTransport {
+    constructor() {
+      this.closeListener = null;
+    }
+
+    async open() {}
+
+    async close() {}
+
+    onData() {
+      return () => {};
+    }
+
+    onError() {
+      return () => {};
+    }
+
+    onClose(listener) {
+      this.closeListener = listener;
+      return () => {
+        this.closeListener = null;
+      };
+    }
+
+    async setSignals() {}
+  }
+
+  const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM7', stableId: 'USB\\TEST\\COM7' }] },
+    transportFactory: () => new SummaryTransport(),
+  });
+  const session = await service.open({ path: 'COM7', baudRate: 115200, projectKey: FLASH_SCOPE.projectKey });
+  const openedId = session.getInfo().id;
+  const logLines = Array.from({ length: 100 }, (_, index) => `progress ${index} ${'payload'.repeat(8)}`);
+  const hugeOutput = `${logLines.join('\n')}\n`;
+  const processRunner = async (_command, args, options) => {
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
+    options.onStdout(hugeOutput);
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  const tool = createSerialFlashTool({
+    service,
+    processRunner,
+    fileSystem: createFileSystem(),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    now: () => 1000,
+  });
+
+  const baseArgs = {
+    action: 'flash',
+    devSessionId: openedId,
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+  };
+  const plain = await tool.execute(baseArgs, { scope: FLASH_SCOPE });
+  assert.equal(plain.ok, true, JSON.stringify(plain.error));
+  assert.equal(Object.hasOwn(plain, 'summary'), false, '默认模式不改既有回包形状');
+  assert.equal(plain.stdout.includes('progress 0 '), true);
+  assert.equal(plain.stdout.includes('progress 99 '), true);
+
+  const summary = await tool.execute({ ...baseArgs, summary: true }, { scope: FLASH_SCOPE });
+  assert.equal(summary.ok, true, JSON.stringify(summary.error));
+  assert.equal(summary.summary, true);
+  assert.ok(summary.stdout.length <= 512, `摘要 stdout 必须有界，实际 ${summary.stdout.length}`);
+  assert.equal(summary.stdout.includes('progress 0 '), false, '摘要只保留尾部进展');
+  assert.equal(summary.stdout.includes('progress 99 '), true);
+  assert.ok(summary.summaryOutput.stdoutChars > 512);
+  assert.equal(summary.summaryOutput.stdoutOmittedChars, summary.summaryOutput.stdoutChars - summary.stdout.length);
+  assert.equal(summary.outputTruncated, true);
+  assert.equal(summary.action, plain.action);
+  assert.equal(summary.verification, plain.verification);
+  assert.equal(summary.outcome, plain.outcome);
+  assert.equal(summary.sessionId, openedId);
+  assert.equal(summary.readback.sessionId, openedId);
+  assert.equal(summary.readback.flashId, summary.flashId);
+  assert.deepEqual(summary.readback.flashOutput, {
+    tool: 'serial_read', devSessionId: openedId, source: 'flash',
+  });
+  assert.deepEqual(summary.readback.deviceLog, {
+    tool: 'serial_read', devSessionId: openedId, source: 'device',
+  });
+  assert.deepEqual(summary.readback.history, {
+    tool: 'serial_flash', action: 'history', devSessionId: openedId,
+  });
+  assert.equal(Array.isArray(summary.readback.evidenceRefs), true);
+  assert.deepEqual(summary.evidenceRefs, plain.evidenceRefs, '摘要不得删改证据引用');
+
+  // 原始证据仍在共享串口缓冲与历史记录中，未被摘要模式删除。
+  const snapshot = session.getSnapshot();
+  const rawFlashLines = snapshot.lines.filter((line) => line.source === 'flash' && line.text.startsWith('progress '));
+  assert.equal(rawFlashLines.length, 200, '两次烧录的完整 esptool 输出都保留在会话日志中');
+  assert.equal(rawFlashLines[0].text, logLines[0]);
+  assert.equal(rawFlashLines[99].text, logLines[99]);
+  assert.equal(rawFlashLines[199].text, logLines[99]);
+  const history = await tool.execute({ action: 'history', devSessionId: openedId }, { scope: FLASH_SCOPE });
+  assert.equal(history.ok, true, JSON.stringify(history.error));
+  assert.equal(history.records.length, 2);
+  assert.equal(history.records.some((record) => record.flashId === plain.flashId), true);
+  assert.equal(history.records.some((record) => record.flashId === summary.flashId), true);
+
+  const invalid = await tool.execute({ ...baseArgs, summary: 'yes' }, { scope: FLASH_SCOPE });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error.message, /summary must be a boolean/);
+});
+
 test('serial_flash probe: output and workflow events are visible in the shared serial buffer', async () => {
   class ProbeTransport {
     constructor() {
