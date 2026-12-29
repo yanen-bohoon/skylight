@@ -17,6 +17,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -54,6 +55,7 @@ import {
   acquireUpdateActivityLease,
   beginHostHardwareOperation,
   endHostHardwareOperation,
+  forceUpdateActivityLease,
   markUpdateActivityLease,
   readUpdateActivityLease,
   releaseUpdateActivityLease,
@@ -1771,6 +1773,47 @@ test('update activity lease ownership: live owner cannot be taken over, dead own
   const corruptTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering' });
   assert.equal(corruptTakeover.ok, false);
   assert.equal(corruptTakeover.reason, 'update-lease-invalid');
+  rmSync(paths.leaseFile, { force: true });
+
+  // API boundary 1: injected isProcessAlive probe must ONLY treat strict `false` as dead.
+  const seeded = acquireUpdateActivityLease(paths, { state: 'applying', pid: 424242 });
+  assert.equal(seeded.ok, true);
+  for (const probeValue of [null, undefined, 0, '', true, {}]) {
+    const res = takeoverUpdateActivityLease(paths, { state: 'recovering' }, { isProcessAlive: () => probeValue });
+    assert.equal(res.ok, false, `probe returning ${String(probeValue)} must fail closed`);
+    assert.equal(res.reason, 'update-in-progress');
+  }
+  const throwingProbe = takeoverUpdateActivityLease(
+    paths,
+    { state: 'recovering' },
+    { isProcessAlive: () => { throw new Error('probe-boom'); } },
+  );
+  assert.equal(throwingProbe.ok, false);
+  assert.equal(throwingProbe.reason, 'update-in-progress');
+  const strictDead = takeoverUpdateActivityLease(paths, { state: 'recovering' }, { isProcessAlive: () => false });
+  assert.equal(strictDead.ok, true, JSON.stringify(strictDead));
+  assert.notEqual(strictDead.ownerId, seeded.ownerId);
+
+  // API boundary 2: passing back old record (with old ownerId) on same-PID handoff must mint a brand-new ownerId.
+  const beforeHandoff = readUpdateActivityLease(paths).record;
+  assert.equal(markUpdateActivityLease(paths, 'rolling-back', { handoff: true }, { ownerId: beforeHandoff.ownerId }), true);
+  const handoffReuseAttempt = takeoverUpdateActivityLease(paths, { ...beforeHandoff });
+  assert.equal(handoffReuseAttempt.ok, true, JSON.stringify(handoffReuseAttempt));
+  assert.notEqual(handoffReuseAttempt.ownerId, beforeHandoff.ownerId, 'takeover must never reuse caller-supplied ownerId');
+  assert.equal(readUpdateActivityLease(paths).record.ownerId, handoffReuseAttempt.ownerId);
+  assert.equal(
+    releaseUpdateActivityLease(paths, { ownerId: beforeHandoff.ownerId }).released,
+    false,
+    'old ownerId must not release newly minted lease after handoff',
+  );
+  assert.equal(existsSync(paths.leaseFile), true);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: handoffReuseAttempt.ownerId }).released, true);
+
+  // Acquire also ignores caller-supplied ownerId and always issues a fresh identity.
+  const freshAcquire = acquireUpdateActivityLease(paths, { ...beforeHandoff, state: 'applying' });
+  assert.equal(freshAcquire.ok, true);
+  assert.notEqual(freshAcquire.ownerId, beforeHandoff.ownerId);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: freshAcquire.ownerId }).released, true);
 });
 
 test('update rehearsal (Windows): dual-coordinator concurrency protects alive apply and recovery leases from takeover and stale release', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
@@ -1924,4 +1967,552 @@ test('update rehearsal (Windows): dual-coordinator concurrency protects alive ap
   assert.deepEqual(snapshotTree(env2.target), env2.installedBefore, 'dead-owner recovery must restore old tree byte-for-byte');
   assert.equal(existsSync(txPath2), false);
   assert.equal(existsSync(paths2.leaseFile), false, 'recovery owner must release its own lease when done');
+});
+
+function withPatchedFs(patcher, fn) {
+  const req = createRequire(import.meta.url);
+  const cjsFs = req('node:fs');
+  const originals = {};
+  const restore = () => {
+    for (const [key, value] of Object.entries(originals)) cjsFs[key] = value;
+    syncBuiltinESMExports();
+  };
+  const wrap = (name, impl) => {
+    if (!(name in originals)) originals[name] = cjsFs[name];
+    cjsFs[name] = (...args) => impl(originals[name], ...args);
+  };
+  try {
+    patcher(wrap);
+    syncBuiltinESMExports();
+    const out = fn({ restore });
+    if (out && typeof out.then === 'function') {
+      return out.finally(restore);
+    }
+    restore();
+    return out;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
+
+function makeFixtureTransaction(workspace, storageRoot, target, { state = 'copying', oldInstallId = '1'.repeat(32), newInstallId = '2'.repeat(32) } = {}) {
+  const sourcePkg = path.join(workspace, 'mock-pkg');
+  mkdirSync(sourcePkg, { recursive: true });
+  writeFileSync(path.join(sourcePkg, 'rollback.ps1'), '# mock rollback\n', 'utf8');
+  const backupDir = path.join(workspace, 'mock-backup');
+  mkdirSync(backupDir, { recursive: true });
+  const txPath = path.join(storageRoot, 'update', 'update-transaction.json');
+  mkdirSync(path.dirname(txPath), { recursive: true });
+  const tx = {
+    schemaVersion: 1,
+    product: 'Skylight',
+    target,
+    oldVersion: '0.5.0',
+    newVersion: '0.6.0',
+    newChannel: 'stable',
+    sourceSha: SOURCE_SHA_V2,
+    oldInstallId,
+    newInstallId,
+    backup: backupDir,
+    sourcePackage: sourcePkg,
+    treeIdentity: 'mock-tree',
+    backupContainerIdentity: 'mock-backup',
+    state,
+  };
+  writeFileSync(txPath, `${JSON.stringify(tx, null, 2)}\n`, 'utf8');
+  return { txPath, tx };
+}
+
+function writeManagedTarget(target, { installId = '1'.repeat(32), version = '0.5.0' } = {}) {
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, EXE_NAME), `MZ-${version}`, 'utf8');
+  writeFileSync(path.join(target, 'VERSION'), `version=${version}\n`, 'utf8');
+  writeFileSync(path.join(target, 'install-manifest.json'), JSON.stringify({
+    schemaVersion: 2,
+    product: 'Skylight',
+    installId,
+    version,
+    backup: null,
+  }, null, 2), 'utf8');
+}
+
+test('update recovery fault injection: post-takeover non-ENOENT stat/read error keeps Host blocked and supports retry', async (t) => {
+  const workspace = tempDir(t, 'update-tx-stat-eacces-');
+  const storageRoot = path.join(workspace, 'storage');
+  const updateRoot = path.join(storageRoot, 'update');
+  const target = path.join(workspace, 'install', 'app');
+  const paths = updateActivityPaths(storageRoot);
+  const { txPath } = makeFixtureTransaction(workspace, storageRoot, target);
+  // Target is partial (missing manifest) so recovery must run rollback.
+  mkdirSync(target, { recursive: true });
+
+  const deadHolder = await spawnLeaseHolder(t, storageRoot);
+  assert.equal(deadHolder.ready.ok, true);
+  await deadHolder.stop();
+
+  // 1) Inject EACCES on statSync(txPath) right after takeover writes activity-lease.json.
+  let injectedStatErr = false;
+  let takeoverSeen = false;
+  const blockedResult = await withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      const res = orig(from, to);
+      if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) takeoverSeen = true;
+      return res;
+    });
+    wrap('statSync', (orig, targetPath, ...rest) => {
+      if (takeoverSeen && !injectedStatErr && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+        injectedStatErr = true;
+        const err = new Error('EACCES: permission denied, stat');
+        err.code = 'EACCES';
+        throw err;
+      }
+      return orig(targetPath, ...rest);
+    });
+  }, () => recoverPendingUpdate({
+    updateRoot,
+    installDir: target,
+    platform: 'win32',
+    runPowerShell: () => { throw new Error('rollback should not run when tx stat failed'); },
+  }));
+
+  assert.equal(injectedStatErr, true, 'must inject EACCES on post-takeover tx stat');
+  assert.notEqual(blockedResult, null, 'non-ENOENT stat error must not return null');
+  assert.equal(blockedResult.ok, false);
+  assert.equal(blockedResult.status, 'rollback-failed');
+  assert.equal(blockedResult.reason, 'update-transaction-invalid');
+  assert.equal(existsSync(txPath), true, 'transaction must remain on disk');
+  assert.equal(existsSync(paths.leaseFile), true, 'activity lease must remain active to block Host');
+  const hostGate = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(hostGate.allowed, false, 'Host hardware operation must stay blocked after non-ENOENT tx stat error');
+  assert.equal(hostGate.reason, 'update-in-progress');
+
+  // 2) Inject second-read ENOENT after statSync succeeds: must still retain gate and hand off for retry.
+  let postStatCount = 0;
+  let injectedSecondReadNull = false;
+  let secondTakeoverSeen = false;
+  const emptyReadResult = await withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      const res = orig(from, to);
+      if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) secondTakeoverSeen = true;
+      return res;
+    });
+    wrap('statSync', (orig, targetPath, ...rest) => {
+      if (secondTakeoverSeen && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+        postStatCount += 1;
+      }
+      return orig(targetPath, ...rest);
+    });
+    wrap('readFileSync', (orig, targetPath, ...rest) => {
+      if (secondTakeoverSeen && postStatCount >= 1 && !injectedSecondReadNull && path.resolve(String(targetPath)) === path.resolve(txPath)) {
+        injectedSecondReadNull = true;
+        const err = new Error('ENOENT: transient read race');
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return orig(targetPath, ...rest);
+    });
+  }, () => recoverPendingUpdate({
+    updateRoot,
+    installDir: target,
+    platform: 'win32',
+    runPowerShell: () => { throw new Error('rollback should not run when second tx read returned null'); },
+  }));
+
+  assert.equal(injectedSecondReadNull, true);
+  assert.notEqual(emptyReadResult, null, 'second read returning null must not release gate or return null');
+  assert.equal(emptyReadResult.status, 'rollback-failed');
+  assert.equal(existsSync(paths.leaseFile), true, 'lease must remain active after empty second read');
+  assert.equal(beginHostHardwareOperation(paths, 'serial.flash').allowed, false);
+
+  // 3) Retry in same process after faults clear must take over handed-off lease and recover cleanly.
+  let rollbackCalls = 0;
+  const retried = await recoverPendingUpdate({
+    updateRoot,
+    installDir: target,
+    platform: 'win32',
+    runPowerShell: () => {
+      rollbackCalls += 1;
+      writeManagedTarget(target, { installId: '1'.repeat(32), version: '0.5.0' });
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    },
+  });
+  assert.equal(rollbackCalls, 1);
+  assert.equal(retried.status, 'rolled-back', JSON.stringify(retried));
+  assert.equal(retried.restored, true);
+  assert.equal(existsSync(txPath), false);
+  assert.equal(existsSync(paths.leaseFile), false);
+
+  // 4) Abnormal file type (directory at txPath after takeover) must keep Host blocked and not return null.
+  const wsDir = tempDir(t, 'update-tx-dir-');
+  const sDir = path.join(wsDir, 'storage');
+  const uDir = path.join(sDir, 'update');
+  const tDir = path.join(wsDir, 'install', 'app');
+  const pDir = updateActivityPaths(sDir);
+  const { txPath: txDirPath } = makeFixtureTransaction(wsDir, sDir, tDir);
+  let replacedWithDir = false;
+  const dirResult = await withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      const res = orig(from, to);
+      if (!replacedWithDir && path.resolve(String(to)) === path.resolve(pDir.leaseFile)) {
+        replacedWithDir = true;
+        rmSync(txDirPath, { force: true });
+        mkdirSync(txDirPath);
+      }
+      return res;
+    });
+  }, () => recoverPendingUpdate({
+    updateRoot: uDir,
+    installDir: tDir,
+    platform: 'win32',
+  }));
+  assert.equal(replacedWithDir, true);
+  assert.notEqual(dirResult, null);
+  assert.equal(dirResult.status, 'rollback-failed');
+  assert.equal(existsSync(pDir.leaseFile), true);
+  assert.equal(beginHostHardwareOperation(pDir, 'serial.flash').allowed, false);
+});
+
+test('update recovery fault injection: transient EPERM on rolling-back lease rename distinguishes write failure and allows same-process retry', async (t) => {
+  for (const persistentDuringFirstCall of [false, true]) {
+    const workspace = tempDir(t, `update-lease-eperm-${persistentDuringFirstCall ? 'persist' : 'once'}-`);
+    const storageRoot = path.join(workspace, 'storage');
+    const updateRoot = path.join(storageRoot, 'update');
+    const target = path.join(workspace, 'install', 'app');
+    const paths = updateActivityPaths(storageRoot);
+    const { txPath } = makeFixtureTransaction(workspace, storageRoot, target);
+    mkdirSync(target, { recursive: true });
+
+    const deadHolder = await spawnLeaseHolder(t, storageRoot);
+    assert.equal(deadHolder.ready.ok, true);
+    await deadHolder.stop();
+
+    let leaseRenames = 0;
+    let injectedEperm = 0;
+    let rollbackCalls = 0;
+    const first = await withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        if (path.resolve(String(to)) === path.resolve(paths.leaseFile)) {
+          leaseRenames += 1;
+          if (leaseRenames === 2 || (persistentDuringFirstCall && leaseRenames >= 2)) {
+            injectedEperm += 1;
+            const err = new Error('EPERM: operation not permitted, rename');
+            err.code = 'EPERM';
+            throw err;
+          }
+        }
+        return orig(from, to);
+      });
+    }, () => recoverPendingUpdate({
+      updateRoot,
+      installDir: target,
+      platform: 'win32',
+      runPowerShell: () => {
+        rollbackCalls += 1;
+        return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    }));
+
+    assert.ok(injectedEperm >= 1, 'must inject EPERM on second lease rename');
+    assert.equal(rollbackCalls, 0, 'rollback must not run when marking rolling-back failed');
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.status, 'deferred', JSON.stringify(first));
+    assert.equal(first.reason, 'update-lease-write-failed', JSON.stringify(first));
+    assert.equal(existsSync(paths.leaseFile), true, 'lease must remain on disk to block Host');
+    assert.equal(beginHostHardwareOperation(paths, 'serial.flash').allowed, false);
+
+    // After fault clears, same process retries and executes rollback once.
+    const second = await recoverPendingUpdate({
+      updateRoot,
+      installDir: target,
+      platform: 'win32',
+      runPowerShell: () => {
+        rollbackCalls += 1;
+        writeManagedTarget(target, { installId: '1'.repeat(32), version: '0.5.0' });
+        return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    });
+    assert.equal(rollbackCalls, 1, `same-process retry must run rollback once (persistent=${persistentDuringFirstCall})`);
+    assert.equal(second.status, 'rolled-back', JSON.stringify(second));
+    assert.equal(second.restored, true);
+    assert.equal(existsSync(txPath), false);
+    assert.equal(existsSync(paths.leaseFile), false);
+  }
+});
+
+test('update recovery dual-process lock pause (>5s stale timeout): real lock and default PID probe prevent overlapping rollbacks', async (t) => {
+  const workspace = tempDir(t, 'update-lock-pause-');
+  const storageRoot = path.join(workspace, 'storage');
+  const updateRoot = path.join(storageRoot, 'update');
+  const target = path.join(workspace, 'install', 'app');
+  const paths = updateActivityPaths(storageRoot);
+  const { txPath } = makeFixtureTransaction(workspace, storageRoot, target);
+  mkdirSync(target, { recursive: true });
+  const rollbackLog = path.join(workspace, 'rollback-events.ndjson');
+
+  // Dead owner leaves an abandoned lease (real exited child process).
+  const deadHolder = await spawnLeaseHolder(t, storageRoot);
+  assert.equal(deadHolder.ready.ok, true);
+  await deadHolder.stop();
+
+  const engineUrl = pathToFileURL(path.join(ROOT, 'app', 'update', 'engine.mjs')).href;
+  const workerScript = [
+    'import { createRequire, syncBuiltinESMExports } from "node:module";',
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const [name, storageRoot, target, rollbackLog, pauseMsRaw] = process.argv.slice(1);',
+    'const pauseMs = Number(pauseMsRaw);',
+    'const leaseFile = path.resolve(storageRoot, "update", "activity-lease.json");',
+    'const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);',
+    'if (pauseMs > 0) {',
+    '  const req = createRequire(import.meta.url);',
+    '  const cjsFs = req("node:fs");',
+    '  const origRename = cjsFs.renameSync;',
+    '  let paused = false;',
+    '  cjsFs.renameSync = (from, to) => {',
+    '    if (!paused && path.resolve(String(to)) === leaseFile) {',
+    '      paused = true;',
+    '      process.stdout.write(`${JSON.stringify({ event: "paused", name, pid: process.pid, at: Date.now() })}\\n`);',
+    '      sleep(pauseMs);',
+    '    }',
+    '    return origRename(from, to);',
+    '  };',
+    '  syncBuiltinESMExports();',
+    '}',
+    `const { recoverPendingUpdate } = await import(${JSON.stringify(engineUrl)});`,
+    'const result = await recoverPendingUpdate({',
+    '  updateRoot: path.join(storageRoot, "update"),',
+    '  installDir: target,',
+    '  platform: "win32",',
+    '  runPowerShell: () => {',
+    '    const startedAt = Date.now();',
+    '    sleep(300);',
+    '    fs.mkdirSync(target, { recursive: true });',
+    '    fs.writeFileSync(path.join(target, "\\u660e\\u7a97.exe"), "MZ-0.5.0", "utf8");',
+    '    fs.writeFileSync(path.join(target, "VERSION"), "version=0.5.0\\n", "utf8");',
+    '    fs.writeFileSync(path.join(target, "install-manifest.json"), JSON.stringify({ schemaVersion: 2, product: "Skylight", installId: "1".repeat(32), version: "0.5.0", backup: null }), "utf8");',
+    '    const finishedAt = Date.now();',
+    '    fs.appendFileSync(rollbackLog, `${JSON.stringify({ name, pid: process.pid, startedAt, finishedAt })}\\n`);',
+    '    return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };',
+    '  },',
+    '});',
+    'process.stdout.write(`${JSON.stringify({ event: "done", name, pid: process.pid, result })}\\n`);',
+  ].join('\n');
+
+  const spawnWorker = (name, pauseMs) => {
+    const child = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', workerScript, name, storageRoot, target, rollbackLog, String(pauseMs)],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const lines = [];
+    let stderr = '';
+    let pauseResolve;
+    const pausedPromise = new Promise((resolve) => { pauseResolve = resolve; });
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (;;) {
+        const idx = buf.indexOf('\n');
+        if (idx < 0) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line);
+        lines.push(parsed);
+        if (parsed.event === 'paused') pauseResolve(parsed);
+      }
+    });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    const donePromise = new Promise((resolve, reject) => {
+      child.once('exit', (code) => {
+        if (code !== 0) {
+          reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
+          return;
+        }
+        const done = lines.find((entry) => entry.event === 'done');
+        resolve({ code, stderr, done, lines });
+      });
+    });
+    t.after(async () => {
+      if (child.exitCode === null) {
+        try { child.kill(); } catch { /* ignore */ }
+      }
+      await donePromise.catch(() => {});
+    });
+    return { child, pausedPromise, donePromise };
+  };
+
+  // Process A pauses 6.4s (> UPDATE_LEASE_STALE_LOCK_MS = 5s) before its first lease rename.
+  const workerA = spawnWorker('A', 6400);
+  await workerA.pausedPromise;
+  // Wait 5.2s so the lock directory age strictly exceeds UPDATE_LEASE_STALE_LOCK_MS, then launch Process B.
+  await new Promise((resolve) => setTimeout(resolve, 5200));
+  const workerB = spawnWorker('B', 0);
+
+  const [resA, resB] = await Promise.all([workerA.donePromise, workerB.donePromise]);
+  const events = existsSync(rollbackLog)
+    ? readFileSync(rollbackLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+    : [];
+  assert.equal(events.length, 1, `exactly one process may execute rollback, got: ${JSON.stringify({ events, A: resA.done?.result, B: resB.done?.result })}`);
+  assert.equal(events[0].name, 'A', 'live paused lock holder A must remain the sole winner');
+  assert.equal(resA.done.result.status, 'rolled-back', JSON.stringify(resA.done.result));
+  assert.equal(resA.done.result.restored, true);
+  assert.equal(resB.done.result.status, 'deferred', JSON.stringify(resB.done.result));
+  assert.equal(resB.done.result.executed, false);
+  assert.equal(existsSync(txPath), false);
+  assert.equal(existsSync(paths.leaseFile), false);
+  assert.equal(existsSync(paths.lockDir), false);
+
+  // Fencing check: if an old holder's lock is replaced by a successor before commit,
+  // the displaced holder must fail with update-lease-lock-lost, must not overwrite the lease,
+  // and its finally cleanup must not delete the successor's lock.
+  const fencePaths = updateActivityPaths(path.join(tempDir(t, 'update-lock-fence-'), 'storage'));
+  const successorOwnerFile = path.join(fencePaths.lockDir, 'owner-successor-token.json');
+  let swappedLock = false;
+  assert.throws(
+    () => withPatchedFs((wrap) => {
+      wrap('closeSync', (orig, fd) => {
+        const res = orig(fd);
+        if (!swappedLock && existsSync(fencePaths.lockDir)) {
+          const entries = readdirSync(fencePaths.lockDir);
+          const ownerEntry = entries.find((entry) => entry.startsWith('owner-') && entry.endsWith('.json'));
+          const tempLease = readdirSync(fencePaths.directory).find((entry) => entry.startsWith('activity-lease.json.tmp-'));
+          if (ownerEntry && tempLease) {
+            swappedLock = true;
+            rmSync(path.join(fencePaths.lockDir, ownerEntry), { force: true });
+            writeFileSync(successorOwnerFile, JSON.stringify({ pid: process.pid, lockToken: 'successor-token' }));
+          }
+        }
+        return res;
+      });
+    }, () => takeoverUpdateActivityLease(fencePaths, { state: 'recovering', source: 'displaced-holder' })),
+    (error) => error?.code === 'update-lease-lock-lost',
+  );
+  assert.equal(swappedLock, true);
+  assert.equal(existsSync(fencePaths.leaseFile), false, 'displaced holder must not commit activity-lease.json');
+  assert.equal(existsSync(successorOwnerFile), true, 'displaced holder cleanup must not delete successor lock file');
+  rmSync(fencePaths.lockDir, { recursive: true, force: true });
+});
+
+test('update apply ownership loss and mark failure: stops rollback and preserves transaction/stage/successor lease', async (t) => {
+  const keys = testKeys();
+  // Case A: B takes over via forceUpdateActivityLease before A's install fails -> A must NOT rollback or delete tx/stage/lease.
+  const workspace = tempDir(t, 'update-apply-lost-owner-');
+  const storageRoot = path.join(workspace, 'storage');
+  const updateRoot = path.join(storageRoot, 'update');
+  const target = path.join(workspace, 'install', 'app');
+  writeManagedTarget(target, { installId: '1'.repeat(32), version: '0.5.0' });
+  const v2Pkg = createPackage(workspace, 'pkg-v2', {
+    version: '0.6.0',
+    sourceHead: SOURCE_SHA_V2,
+    exeBytes: Buffer.from('MZ-SKYLIGHT-V2-NEW'),
+  });
+  const fixture = createReleaseFixture({ keys, packageDir: v2Pkg, version: '0.6.0', sourceSha: SOURCE_SHA_V2, channel: 'stable' });
+  const base = await startFeedServer(t, feedRoutes(fixture));
+  const config = directConfig(storageRoot, { feedUrl: `${base}/feed`, publicKey: publicKeyPem(keys), channel: 'stable', testMode: true });
+  const staged = await checkForUpdate({ config, installDir: target });
+  assert.equal(staged.status, 'ready', JSON.stringify(staged));
+
+  const paths = updateActivityPaths(storageRoot);
+  const txPath = path.join(updateRoot, 'update-transaction.json');
+  let rollbackCalls = 0;
+  let successorOwnerId = null;
+  const lostResult = await applyStagedUpdate({
+    config,
+    installDir: target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: ({ script }) => {
+      if (path.basename(script).toLowerCase() === 'install.ps1') {
+        // Simulate partial install + transaction written, then Coordinator B forces takeover before install fails.
+        makeFixtureTransaction(workspace, storageRoot, target, { state: 'copying' });
+        rmSync(path.join(target, 'install-manifest.json'), { force: true });
+        forceUpdateActivityLease(paths, { state: 'recovering', source: 'coordinator-b' });
+        successorOwnerId = readUpdateActivityLease(paths).record.ownerId;
+        return { status: 1, stdout: '', stderr: 'simulated install abort' };
+      }
+      rollbackCalls += 1;
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    },
+  });
+
+  assert.equal(rollbackCalls, 0, 'displaced coordinator must never run rollback.ps1');
+  assert.equal(lostResult.ok, false, JSON.stringify(lostResult));
+  assert.equal(lostResult.status, 'rollback-failed', JSON.stringify(lostResult));
+  assert.equal(lostResult.reason, 'update-lease-lost', JSON.stringify(lostResult));
+  assert.equal(lostResult.rollbackInvoked, false);
+  assert.equal(lostResult.restored, false);
+  assert.equal(existsSync(txPath), true, 'displaced coordinator must not delete transaction');
+  assert.equal(existsSync(path.join(updateRoot, 'staged.json')), true, 'displaced coordinator must not delete staged.json');
+  assert.equal(existsSync(paths.leaseFile), true, 'displaced coordinator must not release successor lease');
+  assert.equal(readUpdateActivityLease(paths).record.ownerId, successorOwnerId);
+
+  // Case B: markUpdateActivityLease throws EPERM during apply failure while A still owns lease -> stops rollback, keeps gate, allows same-process recovery retry.
+  const ws2 = tempDir(t, 'update-apply-mark-eperm-');
+  const sr2 = path.join(ws2, 'storage');
+  const ur2 = path.join(sr2, 'update');
+  const target2 = path.join(ws2, 'install', 'app');
+  writeManagedTarget(target2, { installId: '1'.repeat(32), version: '0.5.0' });
+  const config2 = directConfig(sr2, { feedUrl: `${base}/feed`, publicKey: publicKeyPem(keys), channel: 'stable', testMode: true });
+  const staged2 = await checkForUpdate({ config: config2, installDir: target2 });
+  assert.equal(staged2.status, 'ready', JSON.stringify(staged2));
+
+  const paths2 = updateActivityPaths(sr2);
+  const txPath2 = path.join(ur2, 'update-transaction.json');
+  let rollbackCalls2 = 0;
+  let leaseRenames2 = 0;
+  const markFailResult = await withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      if (path.resolve(String(to)) === path.resolve(paths2.leaseFile)) {
+        leaseRenames2 += 1;
+        if (leaseRenames2 >= 2) {
+          const err = new Error('EPERM: operation not permitted, rename');
+          err.code = 'EPERM';
+          throw err;
+        }
+      }
+      return orig(from, to);
+    });
+  }, () => applyStagedUpdate({
+    config: config2,
+    installDir: target2,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: ({ script }) => {
+      if (path.basename(script).toLowerCase() === 'install.ps1') {
+        makeFixtureTransaction(ws2, sr2, target2, { state: 'copying' });
+        rmSync(path.join(target2, 'install-manifest.json'), { force: true });
+        return { status: 1, stdout: '', stderr: 'simulated install abort' };
+      }
+      rollbackCalls2 += 1;
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    },
+  }));
+
+  assert.equal(rollbackCalls2, 0, 'apply must stop rollback when markUpdateActivityLease throws');
+  assert.equal(markFailResult.ok, false, JSON.stringify(markFailResult));
+  assert.equal(markFailResult.status, 'rollback-failed', JSON.stringify(markFailResult));
+  assert.equal(markFailResult.reason, 'update-lease-write-failed', JSON.stringify(markFailResult));
+  assert.equal(markFailResult.rollbackInvoked, false);
+  assert.equal(existsSync(txPath2), true, 'apply must not delete transaction when mark failed');
+  assert.equal(existsSync(paths2.leaseFile), true, 'apply must retain lease when mark failed');
+  assert.equal(beginHostHardwareOperation(paths2, 'serial.flash').allowed, false);
+
+  // After EPERM clears, same-process recoverPendingUpdate can take over the handed-off lease and recover.
+  const recovered2 = await recoverPendingUpdate({
+    updateRoot: ur2,
+    installDir: target2,
+    platform: 'win32',
+    runPowerShell: () => {
+      rollbackCalls2 += 1;
+      writeManagedTarget(target2, { installId: '1'.repeat(32), version: '0.5.0' });
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    },
+  });
+  assert.equal(rollbackCalls2, 1);
+  assert.equal(recovered2.status, 'rolled-back', JSON.stringify(recovered2));
+  assert.equal(recovered2.restored, true);
+  assert.equal(existsSync(txPath2), false);
+  assert.equal(existsSync(paths2.leaseFile), false);
 });
