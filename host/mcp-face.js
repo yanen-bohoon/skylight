@@ -106,8 +106,8 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash probe/plan/flash/erase/reset/history; explicit devSessionId; sha256; '
-  + 'ELF uses config+partition (no offset); executed/exitCode/verification/outcome/sessionRecovery; no auto-retry.';
+const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash; devSessionId; ELF layout/config (no offset); BIN sourceElf; '
+  + 'executed/exitCode/sessionRecovery; no auto-retry.';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait existing session presence; never creates one; afterCursor=event.cursor; '
   + 'event:"line"+match.contains; no serial_read cursor. Example: serial_wait({project:"d"}).';

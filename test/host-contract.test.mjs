@@ -151,7 +151,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
     ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
     ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
-    ['resumeTimeoutMs', 'integer', false]],
+    ['resumeTimeoutMs', 'integer', false], ['layout', 'object', false], ['sourceElf', 'object', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['devSessionId', 'string', true], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
@@ -1693,8 +1693,8 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     ['action', 'baudRate', 'bootLogMs', 'devSessionId', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
-      'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
-      'sha256', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+      'layout', 'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
+      'sha256', 'sourceElf', 'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
   assert.deepEqual(

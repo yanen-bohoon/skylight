@@ -10,6 +10,7 @@ import {
   FLASH_BACKEND_REQUEST_FIELDS,
   FLASH_BACKEND_RESET_TYPES,
   FLASH_CAPABILITY_ACTIONS,
+  FLASH_EXECUTION_PHASES,
   FLASH_MUTATING_ACTIONS,
   FLASH_TRANSPORT_IDS,
   assertFlashBackend,
@@ -18,6 +19,7 @@ import {
   flashBackendNotExecuted,
   flashBackendOutcomeOf,
   flashBackendProblem,
+  flashExecutionPhaseOf,
   normalizeFlashBackendRequest,
   normalizeFlashBackendResult,
 } from '../host/flash-backend-contract.js';
@@ -345,4 +347,67 @@ test('多后端契约：四轴结论、结果归一化与有界输出边界', ()
   assert.equal(prior.outputOmittedChars, 40);
   const untouched = boundFlashBackendOutput({ ok: true, action: 'plan' }, 10);
   assert.deepEqual(untouched, { ok: true, action: 'plan' });
+});
+
+test('多后端契约：执行阶段分类区分提交前/仅打开/变更已提交/阶段不明，归一化保守保留未知结局与清理证据', () => {
+  assert.deepEqual([...FLASH_EXECUTION_PHASES], ['pre-submit', 'open-only', 'committed', 'phase-unknown']);
+  const denied = flashBackendNotExecuted('flash/invalid-plan', 'bad plan');
+  assert.equal(denied.executionPhase, 'pre-submit');
+  assert.equal(denied.submitted, false);
+  assert.equal(flashExecutionPhaseOf({ executed: false, processesStarted: 0 }), 'pre-submit');
+  assert.equal(flashExecutionPhaseOf({ executed: false, processesStarted: 1 }), 'open-only');
+  assert.equal(flashExecutionPhaseOf({ executed: true }), 'committed');
+  assert.equal(flashExecutionPhaseOf({ submitted: true }), 'committed');
+  assert.equal(flashExecutionPhaseOf({ executionPhase: 'phase-unknown', executed: false }), 'phase-unknown');
+
+  const phaseUnknown = normalizeFlashBackendResult({
+    ok: false,
+    error: { code: 'device/outcome-unknown', message: 'phase unknown', details: { reason: 'execution-phase-unknown' } },
+    executed: false,
+    exitCode: null,
+    verification: 'unknown',
+    outcome: 'not-executed',
+    submitted: null,
+    processesStarted: 1,
+    cleanup: { ok: true, adapterClosed: true, targetStateUnknown: false },
+    executionPhase: 'phase-unknown',
+    retry: { auto: true },
+  }, { backend: 'openocd', transport: 'swd', action: 'flash' });
+  assert.equal(phaseUnknown.executionPhase, 'phase-unknown');
+  assert.equal(phaseUnknown.executed, true, '阶段不明不得被归一化成未执行');
+  assert.equal(phaseUnknown.submitted, null);
+  assert.equal(phaseUnknown.outcome, 'unknown');
+  assert.deepEqual(phaseUnknown.retry, { auto: false });
+  assert.deepEqual(phaseUnknown.cleanup, { ok: true, adapterClosed: true, targetStateUnknown: false });
+
+  const committed = normalizeFlashBackendResult({
+    ok: false,
+    executed: false,
+    outcome: 'not-executed',
+    verification: 'skipped',
+    cleanup: { ok: false, reason: 'close-failed', adapterClosed: false, targetStateUnknown: true },
+    executionPhase: 'committed',
+  }, { backend: 'openocd', transport: 'swd', action: 'flash' });
+  assert.equal(committed.executionPhase, 'committed');
+  assert.equal(committed.executed, true, '已提交变更必须保留 executed:true');
+  assert.equal(committed.submitted, true);
+  assert.notEqual(committed.outcome, 'not-executed');
+  assert.equal(committed.outcome, 'unknown');
+  assert.equal(committed.device, 'unverified');
+  assert.deepEqual(committed.cleanup, { ok: false, reason: 'close-failed', adapterClosed: false, targetStateUnknown: true });
+
+  const openOnly = normalizeFlashBackendResult({
+    ok: false,
+    error: { code: 'device/probe-identity-mismatch', message: 'binding failed' },
+    executed: false,
+    outcome: 'not-executed',
+    processesStarted: 1,
+    cleanup: { ok: true, adapterClosed: true, targetStateUnknown: false },
+    executionPhase: 'open-only',
+  }, { backend: 'openocd', transport: 'swd', action: 'flash' });
+  assert.equal(openOnly.executionPhase, 'open-only');
+  assert.equal(openOnly.executed, false);
+  assert.equal(openOnly.submitted, false);
+  assert.equal(openOnly.outcome, 'not-executed');
+  assert.deepEqual(openOnly.cleanup, { ok: true, adapterClosed: true, targetStateUnknown: false });
 });

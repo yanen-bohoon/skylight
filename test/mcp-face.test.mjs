@@ -63,7 +63,7 @@ const TOOL_PARAMETERS = {
   serial_flash: [
     'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
-    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'layout', 'sourceElf',
   ],
   serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],

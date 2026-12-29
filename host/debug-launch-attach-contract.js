@@ -292,6 +292,9 @@ export function normalizeDebugLaunchAttachRequest(input) {
     if (normalizedFlash.value.sourceElfSha256 !== null) {
       return failure('invalid_argument', 'flash-request-invalid', 'sourceElfSha256 只由受控 ELF 绑定提供，不接受 flash 请求自带', 'flash');
     }
+    if (normalizedFlash.value.sourceElf !== undefined && normalizedFlash.value.sourceElf !== null) {
+      return failure('invalid_argument', 'flash-request-invalid', 'sourceElf 只由受控 ELF 绑定提供，不接受 launch flash 请求自带', 'flash');
+    }
     flash = {
       planRequest: Object.freeze({ ...normalizedFlash.value, action: 'plan', dryRun: false }),
       executeRequest: Object.freeze({ ...normalizedFlash.value, action: 'flash', dryRun: false }),
