@@ -25,6 +25,7 @@ import {
   ACTION_LIST,
   ACTION_NAMES,
   CLIENT_KINDS,
+  SHELL_CAPABILITY_NAMES,
   DEV_SESSION_MODEL_VERSION,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
@@ -93,6 +94,11 @@ import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
 import { observeSessionsWithDebug } from './session-observation.js';
+import { DEBUG_TAKEOVER_ACTION } from './drivers/debug-takeover.js';
+import {
+  beginHostHardwareOperation,
+  endHostHardwareOperation,
+} from './update-activity-lease.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -635,6 +641,8 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
+  layout: () => null,
+  sourceElf: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -946,6 +954,20 @@ if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
 
 /** 五工具动作的冻结参数表（仅供阅读/测试；不在 30 个公开动作表里）。 */
 export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
+
+/**
+ * 自动更新租约期间必须拒绝/延后的新硬件操作：串口打开/写/配置、烧录、重试、
+ * 人工调试接管以及五工具调试验证/控制/采集。只读状态查询与关闭旧会话保持可用。
+ */
+const UPDATE_BLOCKED_ACTIONS = new Set([
+  // 写控制、烧录、读取/等待采集、SSH 输入/会话与调试接管/五工具在安装与回滚期间统一延后。
+  ...ACTION_NAMES.SERIAL,
+  ...ACTION_NAMES.SSH,
+  ACTION_NAMES.SESSIONS[5],
+  SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
+  DEBUG_TAKEOVER_ACTION,
+  ...DEBUG_ROWS.map((row) => row.action),
+]);
 
 /**
  * 处理器名册：登记表的 `run:` 与实现之间只这一层。
@@ -3140,6 +3162,7 @@ export function createActionDispatcher({
   now = Date.now,
   operations = null,
   controlAuthorizer = null,
+  updateActivity = null,
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
@@ -3492,6 +3515,29 @@ export function createActionDispatcher({
     // 一个**抛出去**的异常说明连结果都没拼出来，按 `host/internal` 报（500），不冒充领域失败。
     if (row.run === null) return unwired(row.action);
 
+    // ⑥-更新门：安装/回滚租约期间拒绝新的写控制/烧录/调试/采集动作；在途旧操作结算后才允许更新开始。
+    let updateGateToken = null;
+    const releaseUpdateGate = () => {
+      if (updateGateToken === null) return;
+      const token = updateGateToken;
+      updateGateToken = null;
+      if (updateActivity !== null) endHostHardwareOperation(updateActivity, token);
+    };
+    if (updateActivity !== null && UPDATE_BLOCKED_ACTIONS.has(row.action)) {
+      let gate;
+      try {
+        gate = beginHostHardwareOperation(updateActivity, row.action);
+      } catch {
+        gate = { allowed: false, reason: 'update-lease-unavailable' };
+      }
+      if (gate.allowed !== true) {
+        return failure('device/busy', '更新进行中，硬件操作已延后', {
+          details: { reason: gate.reason ?? 'update-in-progress', action: row.action },
+        });
+      }
+      updateGateToken = gate.token;
+    }
+
     // ⑥a F2：操作登记 + 统一期限/取消信号。
     //
     // 登记排在鉴权、参数、作用域之后：同请求号的重试也必须重新过令牌/参数/作用域，
@@ -3522,6 +3568,7 @@ export function createActionDispatcher({
       meta: operationMeta.meta,
     });
     if (began.kind === OPERATION_BEGIN.MISMATCH) {
+      releaseUpdateGate();
       return failure(
         OPERATION_MISMATCH_CODE,
         `operation ${operationId ?? ''} was already used with different parameters or by another caller`,
@@ -3529,6 +3576,7 @@ export function createActionDispatcher({
       );
     }
     if (began.kind === OPERATION_BEGIN.IN_PROGRESS) {
+      releaseUpdateGate();
       return failure(
         OPERATION_IN_PROGRESS_CODE,
         `operation ${operationId ?? ''} is still in progress`,
@@ -3536,6 +3584,7 @@ export function createActionDispatcher({
       );
     }
     if (began.kind === OPERATION_BEGIN.REPLAY) {
+      releaseUpdateGate();
       if (began.oversize === true) {
         return failure(
           OPERATION_RESULT_UNAVAILABLE_CODE,
@@ -3557,6 +3606,8 @@ export function createActionDispatcher({
       }
     } catch (error) {
       result = failure(INTERNAL, operationErrorMessage(error));
+    } finally {
+      releaseUpdateGate();
     }
     const finalResult = finalResultOf(operation, result);
     // G4：烧录/调试 Operation 的对外结果带唯一 Host operationId（已自带则不覆盖）。

@@ -134,6 +134,10 @@ public static class SkylightFs {
   static extern bool CreateDirectoryW(string name, IntPtr sa);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandle(SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
+  const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+  const uint MOVEFILE_WRITE_THROUGH = 0x8;
 
   [StructLayout(LayoutKind.Sequential)]
   struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }
@@ -262,6 +266,12 @@ public static class SkylightFs {
         Marshal.FreeHGlobal(buffer);
       }
       return identity;
+    }
+  }
+
+  public static void ReplaceFileAtomic(string sourceTemp, string destination) {
+    if (!MoveFileExW(sourceTemp, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "atomic file replace failed: " + sourceTemp + " -> " + destination);
     }
   }
 
