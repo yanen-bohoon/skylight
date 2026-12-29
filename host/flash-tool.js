@@ -48,6 +48,9 @@ const BOOT_LOG_MAX_LINES = 200;
 const BOOT_LOG_MAX_CHARS = 16 * 1024;
 const RESET_HOLD_MS = 100;
 const MAX_OUTPUT_BYTES = 8 * 1024;
+const SUMMARY_OUTPUT_TAIL_CHARS = 512;
+const SUMMARY_BOOT_LOG_LINES = 24;
+const SUMMARY_BOOT_LOG_HEAD_LINES = 16;
 /**
  * F3：外围流式累计与内层 `defaultProcessRunner` 同口径的 64 KiB 尾巴。
  *
@@ -178,6 +181,9 @@ function parseArgs(args = {}) {
   if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') {
     return { ok: false, result: invalidArguments('dryRun must be a boolean') };
   }
+  if (args.summary !== undefined && typeof args.summary !== 'boolean') {
+    return { ok: false, result: invalidArguments('summary must be a boolean') };
+  }
   if (args.resetAfter !== undefined && args.resetAfter !== false && args.resetAfter !== 'hard') {
     return { ok: false, result: invalidArguments('resetAfter must be false or "hard"') };
   }
@@ -258,6 +264,7 @@ function parseArgs(args = {}) {
       resumeTimeoutMs: args.resumeTimeoutMs ?? DEFAULT_RESUME_TIMEOUT_MS,
       layout,
       sourceElf,
+      summary: args.summary === true,
     },
   };
 }
@@ -3511,6 +3518,84 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
   return { ...attached, reset, bootLog, retry: { auto: false } };
 }
 
+function summaryTail(text) {
+  const value = typeof text === 'string' ? text : '';
+  if (value.length <= SUMMARY_OUTPUT_TAIL_CHARS) return { text: value, omitted: 0 };
+  return { text: value.slice(-SUMMARY_OUTPUT_TAIL_CHARS), omitted: value.length - SUMMARY_OUTPUT_TAIL_CHARS };
+}
+
+function summarizeBootLogForResult(bootLog) {
+  if (bootLog === null || typeof bootLog !== 'object' || Array.isArray(bootLog)) return bootLog;
+  const lines = Array.isArray(bootLog.lines) ? bootLog.lines : [];
+  let selected = lines;
+  if (lines.length > SUMMARY_BOOT_LOG_LINES) {
+    const tailCount = SUMMARY_BOOT_LOG_LINES - SUMMARY_BOOT_LOG_HEAD_LINES;
+    selected = [
+      ...lines.slice(0, SUMMARY_BOOT_LOG_HEAD_LINES),
+      ...lines.slice(lines.length - tailCount),
+    ];
+  }
+  return {
+    ...bootLog,
+    lines: selected,
+    summaryLinesReturned: selected.length,
+    summaryLinesOmitted: lines.length - selected.length,
+    ...(lines.length > selected.length ? { summaryLinesTruncated: true } : {}),
+  };
+}
+
+function summarizeFlashResult(result) {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
+  const sessionId = typeof result.sessionId === 'string' && result.sessionId !== ''
+    ? result.sessionId
+    : null;
+  const summary = { ...result, summary: true };
+  if (typeof result.stdout === 'string' || typeof result.stderr === 'string') {
+    const stdout = typeof result.stdout === 'string' ? result.stdout : '';
+    const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+    const stdoutTail = summaryTail(stdout);
+    const stderrTail = summaryTail(stderr);
+    const extraOmitted = stdoutTail.omitted + stderrTail.omitted;
+    summary.stdout = stdoutTail.text;
+    summary.stderr = stderrTail.text;
+    summary.summaryOutput = {
+      stdoutChars: stdout.length,
+      stderrChars: stderr.length,
+      stdoutOmittedChars: stdoutTail.omitted,
+      stderrOmittedChars: stderrTail.omitted,
+    };
+    if (extraOmitted > 0) {
+      summary.outputTruncated = true;
+      summary.outputOmittedChars = (Number.isInteger(result.outputOmittedChars) ? result.outputOmittedChars : 0) + extraOmitted;
+    }
+  }
+  if (result.bootLog !== undefined) {
+    summary.bootLog = summarizeBootLogForResult(result.bootLog);
+  }
+  const bootLog = summary.bootLog;
+  const firstBootCursor = Array.isArray(bootLog?.lines) && Number.isInteger(bootLog.lines[0]?.cursor)
+    ? bootLog.lines[0].cursor
+    : null;
+  summary.readback = {
+    sessionId,
+    flashId: result.flashId ?? null,
+    evidenceRefs: Array.isArray(result.evidenceRefs) ? result.evidenceRefs : [],
+    flashOutput: sessionId === null ? null : { tool: 'serial_read', devSessionId: sessionId, source: 'flash' },
+    deviceLog: sessionId === null ? null : { tool: 'serial_read', devSessionId: sessionId, source: 'device' },
+    bootLog: sessionId === null || bootLog === null || typeof bootLog !== 'object'
+      ? null
+      : {
+        tool: 'serial_read',
+        devSessionId: sessionId,
+        source: 'device',
+        cursor: firstBootCursor,
+        lastEventCursor: Number.isInteger(bootLog.lastEventCursor) ? bootLog.lastEventCursor : null,
+      },
+    history: sessionId === null ? null : { tool: 'serial_flash', action: 'history', devSessionId: sessionId },
+  };
+  return summary;
+}
+
 function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope, records, timeline = null }) {
   // 单飞位：一个工具实例就是一台主机上的烧录面，同时只许一次烧录在飞。
   // 它在 `finally` 里放行——烧录失败、抛异常、被取消都算"这次结束了"，
@@ -3583,8 +3668,12 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
           retry: { auto: false },
         };
       }
+      const finishResult = (result) => {
+        const sanitized = sanitizeResult(result);
+        return parsed.value.summary === true ? summarizeFlashResult(sanitized) : sanitized;
+      };
       if (inFlight !== null) {
-        return sanitizeResult({
+        return finishResult({
           ...failure(
             FLASH_BUSY_CODE,
             `another flash is already in flight (${inFlight}); wait for it to finish before flashing again`,
@@ -3604,7 +3693,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       const label = `${values.action}${values.portPath === null || values.portPath === undefined ? '' : ` ${values.portPath}`}`;
       inFlight = label;
       try {
-        return sanitizeResult(await runParsed({ values, exec }));
+        return finishResult(await runParsed({ values, exec }));
       } finally {
         inFlight = null;
       }
@@ -4132,11 +4221,12 @@ function sleepMs(ms, signal) {
   });
 }
 
-function tryParseBootLine(line) {
+function tryParseBootLine(line, cursor) {
   const parsed = parseEspLogLine(line.text);
   return {
     text: line.text,
     hostTime: line.hostTime ?? null,
+    cursor,
     ...line.truncated === true ? { truncated: true } : {},
     ...typeof line.source === 'string' ? { source: line.source } : {},
     ...parsed,
@@ -4165,7 +4255,22 @@ async function resetAndCaptureBootLog({
     gapReasons: [],
     aborted: false,
     complete: false,
+    lastEventCursor: 0,
   };
+  // 复位前先把旧半行独立落行（且不进本次启动日志），避免旧半行与新启动行粘连；
+  // 再用会话账本的 totalLines 作为本次捕获的游标基点，保证每行 cursor 是稳定绝对行号。
+  if (typeof session?.flushPendingLine === 'function') {
+    try {
+      session.flushPendingLine();
+    } catch {
+      // 半行隔离失败不阻断复位；hardReset 自身也会再冲一次。
+    }
+  }
+  const initialStats = typeof session?.getStats === 'function' ? session.getStats() : null;
+  let nextLineCursor = Number.isInteger(initialStats?.totalLines) && initialStats.totalLines >= 0
+    ? initialStats.totalLines + 1
+    : 1;
+  boot.lastEventCursor = nextLineCursor - 1;
   let resetSentAt = null;
   let off = null;
   let chars = 0;
@@ -4212,6 +4317,9 @@ async function resetAndCaptureBootLog({
       }
       if (frame.type !== 'data' || !Array.isArray(frame.lines)) return;
       for (const line of frame.lines) {
+        const cursor = nextLineCursor;
+        nextLineCursor += 1;
+        boot.lastEventCursor = cursor;
         if (line === null || typeof line !== 'object' || typeof line.text !== 'string') continue;
         if (line.kind === 'tx' || line.source === 'flash' || line.source === 'agent') continue;
         boot.totalLines += 1;
@@ -4222,7 +4330,7 @@ async function resetAndCaptureBootLog({
           continue;
         }
         chars += line.text.length;
-        boot.lines.push(tryParseBootLine(line));
+        boot.lines.push(tryParseBootLine(line, cursor));
       }
     });
   }

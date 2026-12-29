@@ -96,31 +96,38 @@ export class LineAssembler {
     const tail = this.#decoder.decode();
     this.#pendingUtf8Bytes = 0;
     const lines = [];
-    if (this.#pendingCrOverwrite) {
-      this.#pendingCrOverwrite = false;
-      this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
-      this.#buffer = '';
+    const pendingCrOverwrite = this.#pendingCrOverwrite;
+    const skipLeadingLf = this.#skipLeadingLf;
+    this.#pendingCrOverwrite = false;
+    this.#skipLeadingLf = false;
+    if (pendingCrOverwrite) {
+      this.#emitPendingBuffer(lines, hostTime);
       this.#scanIndex = 0;
-      this.#skipLeadingLf = false;
       return lines;
     }
-    if (this.#skipLeadingLf) {
-      this.#skipLeadingLf = false;
-      if (tail.startsWith('\n')) tail = tail.slice(1);
-      else if (this.#buffer.length > 0) {
-        this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
-        this.#buffer = '';
-      }
+    let remaining = tail;
+    if (skipLeadingLf) {
+      if (remaining.startsWith('\n')) remaining = remaining.slice(1);
+      // 上一块以裸 CR 结束时旧行已经交付；缓冲里若还有半行也必须在本块数据之前隔离落行。
+      this.#emitPendingBuffer(lines, hostTime);
     }
-    if (tail.length > 0) {
-      this.#drainText(lines, tail, hostTime);
-    } else if (this.#buffer.length > 0) {
-      this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
-      this.#buffer = '';
+    if (remaining.length > 0) {
+      this.#drainText(lines, remaining, hostTime);
     }
+    // 未解码完的 UTF-8 尾字节经 decode() 变成替换字符后，留在 #buffer 的半行也必须
+    // 独立成行并清空状态；否则它会和挂起/复位后的新数据粘成一行。
+    this.#emitPendingBuffer(lines, hostTime);
     this.#scanIndex = 0;
-    this.#skipLeadingLf = false;
     return lines;
+  }
+
+  #emitPendingBuffer(lines, hostTime) {
+    if (this.#buffer.length === 0) return;
+    const text = this.#buffer;
+    const startByte = this.#bufferStartByte;
+    this.#buffer = '';
+    this.#bufferStartByte += utf8Length(text);
+    this.#appendSegments(lines, text, startByte, hostTime);
   }
 
   #run(chunk, hostTime) {

@@ -981,6 +981,9 @@ export class SerialSession {
     const effectiveHold = Number.isFinite(holdMs) && holdMs >= 0 ? Math.floor(holdMs) : 100;
     let applied = false;
     try {
+      // 复位是设备输出流的分界：先把复位前尚未换行的半行独立落账，避免复位后的
+      // 第一条启动行与旧半行粘在一起；发送复位脉冲后再开始捕获新启动日志。
+      this.flushPendingLine();
       await transport.setSignals({ dtr: false, rts: true });
       applied = true;
       if (effectiveHold > 0) {
@@ -1061,6 +1064,15 @@ export class SerialSession {
    * lines.
    */
   flushPendingData() {
+    this.#flushDataFrame();
+  }
+
+  /**
+   * Flush any unterminated RX half-line as its own line before a stream boundary
+   * (reset/suspend) so later bytes can never glue onto the old partial text.
+   */
+  flushPendingLine() {
+    this.#flush();
     this.#flushDataFrame();
   }
 

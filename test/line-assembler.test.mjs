@@ -52,6 +52,24 @@ test('LineAssembler: hostTime follows the chunk that completes each line', () =>
   ]);
 });
 
+test('LineAssembler: flush isolates an incomplete UTF-8 tail and clears pending state', () => {
+  const assembler = new LineAssembler();
+  const bytes = Buffer.from('你', 'utf8');
+  assert.deepEqual(assembler.push(bytes.subarray(0, 2), 10), []);
+  const flushed = assembler.flush(20);
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].hostTime, 20);
+  assert.equal(assembler.pendingChars, 0, 'flush 后不得残留半行');
+  assert.deepEqual(assembler.push('next\n', 30), [{ text: 'next', hostTime: 30 }]);
+});
+
+test('LineAssembler: flush emits a pending partial line as its own line without gluing', () => {
+  const assembler = new LineAssembler();
+  assert.deepEqual(assembler.push('old half', 10), []);
+  assert.deepEqual(assembler.flush(20), [{ text: 'old half', hostTime: 20 }]);
+  assert.deepEqual(assembler.push('new line\n', 30), [{ text: 'new line', hostTime: 30 }]);
+});
+
 test('LineAssembler: flush without a partial line returns an empty list', () => {
   const assembler = new LineAssembler();
   assert.deepEqual(assembler.push('complete\n', 1), [{ text: 'complete', hostTime: 1 }]);

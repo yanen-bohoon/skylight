@@ -116,6 +116,57 @@ test('SerialSession: suspendForFlash keeps the session and subscribers while rel
   assert.equal(frames.at(-1).state, 'connected');
 });
 
+test('SerialSession: suspendForFlash isolates a pre-suspend partial line from post-resume output', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({ id: 'flash-partial', path: 'COM22', baudRate: 115200, transport });
+  await session.open();
+  transport.emitData('old half');
+
+  await session.suspendForFlash();
+  session.appendFlashOutput('flash progress\n');
+  await session.resumeAfterFlash();
+  transport.emitData('new line\n');
+  session.flushPendingData();
+
+  assert.deepEqual(session.getSnapshot().lines.map((line) => line.text), [
+    'old half', 'flash progress', 'new line',
+  ]);
+});
+
+test('SerialSession: suspendForFlash isolates an incomplete UTF-8 half-line before resume', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({ id: 'flash-utf8-partial', path: 'COM23', baudRate: 115200, transport });
+  await session.open();
+  const bytes = Buffer.from('你', 'utf8');
+  transport.emitData(bytes.subarray(0, 2));
+
+  await session.suspendForFlash();
+  await session.resumeAfterFlash();
+  transport.emitData(Buffer.from('后\n', 'utf8'));
+  session.flushPendingData();
+
+  const texts = session.getSnapshot().lines.map((line) => line.text);
+  assert.equal(texts.length, 2, `旧半行与新行必须分开：${JSON.stringify(texts)}`);
+  assert.equal(texts[0], '\uFFFD');
+  assert.equal(texts[1], '后');
+});
+
+test('SerialSession: hardReset isolates a pre-reset partial line from post-reset output', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({ id: 'reset-partial', path: 'COM24', baudRate: 115200, transport });
+  await session.open();
+  transport.emitData('I (101) esp_image: size');
+
+  await session.hardReset({ holdMs: 0 });
+  transport.emitData('INFO - visible: XCLK enabled\n');
+  session.flushPendingData();
+
+  assert.deepEqual(session.getSnapshot().lines.map((line) => line.text), [
+    'I (101) esp_image: size',
+    'INFO - visible: XCLK enabled',
+  ]);
+});
+
 test('SerialSession: resumeAfterFlash reports an error if the port cannot reopen', async () => {
   const transport = new FakeTransport();
   const session = new SerialSession({ id: 'flash-fail', path: 'COM21', baudRate: 115200, transport });

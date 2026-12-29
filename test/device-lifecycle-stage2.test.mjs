@@ -1434,7 +1434,7 @@ test('S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device mi
 test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 esptool；复位重连超时保留执行结果', async (t) => {
   // ① 独立 reset 成功：有独立超时字段，先监听再复位，零 esptool 进程。
   {
-    const { service } = await createFastService(t, {
+    const { service, transports } = await createFastService(t, {
       initialPorts: [pnp('A', 'COM7')],
       onSetSignals: (transport, signal) => {
         if (signal.rts === true) transport.emitData('I (10) boot: reset ok\r\n');
@@ -1442,6 +1442,7 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     });
     const session = await openSession(service);
     const id = session.getInfo().id;
+    transports[0].emitData('I (9) old: pre-reset half');
     const calls = [];
     const runner = async (...args) => { calls.push(args); return { exitCode: 0, stdout: '', stderr: '' }; };
     const { tool } = createToolFor(service, { processRunner: runner });
@@ -1466,6 +1467,18 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     assert.equal(result.bootLog?.truncated, false);
     assert.equal(result.bootLog?.lost, false);
     assert.equal(result.bootLog?.complete, true);
+    const bootLines = result.bootLog?.lines ?? [];
+    assert.ok(bootLines.length > 0);
+    assert.equal(bootLines.some((line) => /pre-reset half/.test(line.text)), false, '旧半行不得混入本次启动日志');
+    assert.deepEqual(
+      session.getSnapshot().lines.map((line) => line.text),
+      ['I (9) old: pre-reset half', 'I (10) boot: reset ok'],
+      '旧半行独立成行，不与复位后的启动行粘连',
+    );
+    assert.equal(bootLines.every((line) => Number.isInteger(line.cursor)), true, '每行必须有整数 cursor');
+    assert.equal(bootLines.every((line, index) => index === 0 || line.cursor > bootLines[index - 1].cursor), true, 'cursor 稳定递增');
+    assert.equal(Number.isInteger(result.bootLog?.lastEventCursor), true);
+    assert.ok(result.bootLog.lastEventCursor >= bootLines[bootLines.length - 1].cursor);
     assert.equal(result.sessionId, id);
     assert.equal(calls.length, 0, '独立复位不调用 esptool');
     assert.equal(session.getInfo().id, id);
@@ -1591,6 +1604,31 @@ test('S2-05 启动日志捕获有界：超过 200 行截断并如实记 truncate
   assert.equal(result.bootLog?.complete, false, '截断/丢行不得当成完整启动日志验证');
   const chars = (result.bootLog?.lines ?? []).reduce((sum, line) => sum + line.text.length, 0);
   assert.ok(chars <= 16 * 1024, `字符数必须有界：${chars}`);
+  const cursors = (result.bootLog?.lines ?? []).map((line) => line.cursor);
+  assert.equal(cursors.every((cursor) => Number.isInteger(cursor)), true, '截断视图每行仍有整数 cursor');
+  assert.equal(cursors.every((cursor, index) => index === 0 || cursor > cursors[index - 1]), true);
+  assert.equal(Number.isInteger(result.bootLog?.lastEventCursor), true);
+  assert.ok(result.bootLog.lastEventCursor >= cursors[cursors.length - 1], 'lastEventCursor 覆盖被省略的后续行');
+  assert.ok(result.bootLog.lastEventCursor >= lineCount);
+
+  // 摘要模式：只回有界关键启动行，但保留 cursor 与可回读引用；原始会话日志仍在。
+  const summarized = await tool.execute({
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 150, summary: true,
+  }, { scope: SCOPE });
+  assert.equal(summarized.ok, true, JSON.stringify(summarized));
+  assert.equal(summarized.summary, true);
+  assert.ok(summarized.bootLog?.lines?.length <= 24);
+  assert.equal(summarized.bootLog?.summaryLinesTruncated, true);
+  assert.ok(summarized.bootLog?.lineCount > 24);
+  assert.equal(
+    summarized.bootLog?.summaryLinesOmitted,
+    summarized.bootLog.lineCount - summarized.bootLog.lines.length,
+  );
+  assert.equal(summarized.bootLog?.lines?.every((line) => Number.isInteger(line.cursor)), true);
+  assert.equal(Number.isInteger(summarized.bootLog?.lastEventCursor), true);
+  assert.equal(summarized.readback?.sessionId, id);
+  assert.equal(summarized.readback?.bootLog?.lastEventCursor, summarized.bootLog?.lastEventCursor);
+  assert.equal(summarized.readback?.history?.action, 'history');
 });
 
 /* S2-06：独占端口与离线写入语义。 */
@@ -1809,6 +1847,9 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   assert.equal(flashed.payload.reset?.applied, true);
   assert.equal(flashed.payload.bootLog?.armOrder, 'before-reset');
   assert.ok(flashed.payload.bootLog?.lines?.some((line) => /RX ready/.test(line.text)));
+  assert.equal(flashed.payload.bootLog?.lines?.every((line) => Number.isInteger(line.cursor)), true);
+  assert.equal(Number.isInteger(flashed.payload.bootLog?.lastEventCursor), true);
+  assert.ok(flashed.payload.bootLog.lastEventCursor >= flashed.payload.bootLog.lines.at(-1).cursor);
   assert.equal(JSON.stringify(flashed.payload).includes(h.firmwarePath), false, 'MCP 载荷不含固件宿主路径');
 
   const history = await h.callMcp('serial_flash', { action: 'history', devSessionId: id });
