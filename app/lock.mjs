@@ -184,9 +184,24 @@ async function readDiscoveryFile(discoveryFile) {
   }
 }
 
-/** 判断 hello 回应的协议/模型版本是否与当前启动器一致；不符时返回结构化拒绝对象。 */
+/** 判断 hello 回应的协议/模型版本是否与当前启动器一致；缺失或不符时返回结构化拒绝对象。 */
 function protocolMismatchOf(answer, pipe) {
-  if (answer?.protocol !== undefined && answer.protocol !== PROTOCOL_VERSION) {
+  const pid = Number.isInteger(answer?.pid) ? answer.pid : null;
+  if (answer?.protocol === undefined) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `hello 缺少 protocol（pipe=${pipe}）`,
+      details: {
+        reason: 'protocol-mismatch',
+        protocol: null,
+        expected: PROTOCOL_VERSION,
+        pid,
+        pipe,
+      },
+    };
+  }
+  if (answer.protocol !== PROTOCOL_VERSION) {
     return {
       outcome: 'rejected',
       code: 'host/protocol-mismatch',
@@ -195,12 +210,26 @@ function protocolMismatchOf(answer, pipe) {
         reason: 'protocol-mismatch',
         protocol: answer.protocol,
         expected: PROTOCOL_VERSION,
-        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pid,
         pipe,
       },
     };
   }
-  if (answer?.devSessionModelVersion !== undefined && answer.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
+  if (answer?.devSessionModelVersion === undefined) {
+    return {
+      outcome: 'rejected',
+      code: 'host/protocol-mismatch',
+      message: `hello 缺少 devSessionModelVersion（pipe=${pipe}）`,
+      details: {
+        reason: 'dev-session-model-mismatch',
+        devSessionModelVersion: null,
+        expected: DEV_SESSION_MODEL_VERSION,
+        pid,
+        pipe,
+      },
+    };
+  }
+  if (answer.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
     return {
       outcome: 'rejected',
       code: 'host/protocol-mismatch',
@@ -209,7 +238,7 @@ function protocolMismatchOf(answer, pipe) {
         reason: 'dev-session-model-mismatch',
         devSessionModelVersion: answer.devSessionModelVersion,
         expected: DEV_SESSION_MODEL_VERSION,
-        pid: Number.isInteger(answer.pid) ? answer.pid : null,
+        pid,
         pipe,
       },
     };
@@ -255,6 +284,38 @@ function permissionDeniedOutcome(targetPipe, probeResult) {
   };
 }
 
+/** 校验已拿到的 hello 应答：协议/模型版本（含缺失）、starting 短暂轮询、/health pid 矛盾检查。 */
+async function evaluateHelloAnswer({ initialAnswer, targetPipe, hello, probeHealth, sleep, extra = {} }) {
+  let answer = initialAnswer;
+  const initialMismatch = protocolMismatchOf(answer, targetPipe);
+  if (initialMismatch !== null) return initialMismatch;
+  // 主机刚绑上管道、尚在写发现文件/切 running 时：短暂轮询等它切到 running，不误判异常。
+  if (answer?.state === 'starting') {
+    for (let poll = 0; poll < STARTING_POLL_LIMIT; poll += 1) {
+      await sleep(TIMEOUTS.HOST_READY_POLL_MS);
+      const next = await invokeHello(hello, targetPipe);
+      if (next.ok !== true) {
+        if (next.kind === 'permission-denied') return permissionDeniedOutcome(targetPipe, next);
+        break;
+      }
+      answer = next.reply;
+      const mismatch = protocolMismatchOf(answer, targetPipe);
+      if (mismatch !== null) return mismatch;
+      if (answer?.state !== 'starting') break;
+    }
+  }
+  // 门有人应，但答的 pid 与 /health 矛盾（条件 2）：两条证据只可能一来一假，
+  // /health 是端点自己报的、必须真在服务，所以取 /health。
+  if (await contradicts(answer, probeHealth)) {
+    return {
+      outcome: 'alive',
+      reason: 'health-pid-mismatch',
+      details: { reason: 'health-pid-mismatch', pid: answer?.pid ?? null, pipe: targetPipe },
+    };
+  }
+  return { outcome: 'attach', hello: answer, ...extra };
+}
+
 /**
  * L1 → L2：门有没有人应；没人应的话先核对锁文件记录的同域管道（解决同用户不同 USERPROFILE
  * 写法或自定义 USERPROFILE 共享 LOCALAPPDATA 时的管道分裂），再判主人死没死。
@@ -276,36 +337,8 @@ export async function probeInstance({
   sleep = sleepOf,
   isProcessAlive = defaultIsProcessAlive,
 }) {
-  const evaluateAnswer = async (initialAnswer, targetPipe, extra = {}) => {
-    let answer = initialAnswer;
-    const initialMismatch = protocolMismatchOf(answer, targetPipe);
-    if (initialMismatch !== null) return initialMismatch;
-    // 主机刚绑上管道、尚在写发现文件/切 running 时：短暂轮询等它切到 running，不误判异常。
-    if (answer?.state === 'starting') {
-      for (let poll = 0; poll < STARTING_POLL_LIMIT; poll += 1) {
-        await sleep(TIMEOUTS.HOST_READY_POLL_MS);
-        const next = await invokeHello(hello, targetPipe);
-        if (next.ok !== true) {
-          if (next.kind === 'permission-denied') return permissionDeniedOutcome(targetPipe, next);
-          break;
-        }
-        answer = next.reply;
-        const mismatch = protocolMismatchOf(answer, targetPipe);
-        if (mismatch !== null) return mismatch;
-        if (answer?.state !== 'starting') break;
-      }
-    }
-    // 门有人应，但答的 pid 与 /health 矛盾（条件 2）：两条证据只可能一来一假，
-    // /health 是端点自己报的、必须真在服务，所以取 /health。
-    if (await contradicts(answer, probeHealth)) {
-      return {
-        outcome: 'alive',
-        reason: 'health-pid-mismatch',
-        details: { reason: 'health-pid-mismatch', pid: answer?.pid ?? null, pipe: targetPipe },
-      };
-    }
-    return { outcome: 'attach', hello: answer, ...extra };
-  };
+  const evaluateAnswer = (initialAnswer, targetPipe, extra = {}) =>
+    evaluateHelloAnswer({ initialAnswer, targetPipe, hello, probeHealth, sleep, extra });
 
   for (let attempt = 0; attempt <= retry; attempt += 1) {
     if (attempt > 0) await sleep(HELLO_RETRY_GAP_MS);
@@ -681,12 +714,41 @@ async function finishSpawn({ pipe, probe, child, watched, settled, deadline, now
 
   // L2 之后管道上仍可能是同一台主机（比如别人刚把服务起来）：exit 2 之前和之后都要看。
   if (exitCode === 2) {
-    // 另一实例抢到了锁：它随后会把管道监听起来，我们回 L1 附着，绝不 spawn 第二个。
-    const answer = await hello(pipe);
-    if (answer !== null && answer !== undefined) {
-      return attach(answer, { attachedAfterExit2: true, takeover: probe.outcome === 'takeover' });
+    // 另一实例抢到了锁：它随后会把管道监听起来，我们回 L1 核验版本/状态//health 后再附着，绝不 spawn 第二个。
+    const probed = await invokeHello(hello, pipe);
+    if (probed.ok !== true) {
+      if (probed.kind === 'permission-denied') {
+        const denied = permissionDeniedOutcome(pipe, probed);
+        return failure(denied.code, denied.message, { details: denied.details });
+      }
+      return failure('host/not-running', '另一个实例拿到了锁，但它的管道没有应答');
     }
-    return failure('host/not-running', '另一个实例拿到了锁，但它的管道没有应答');
+    const evaluated = await evaluateHelloAnswer({
+      initialAnswer: probed.reply,
+      targetPipe: pipe,
+      hello,
+      probeHealth,
+      sleep,
+    });
+    if (evaluated.outcome === 'rejected') {
+      return failure(evaluated.code, evaluated.message, { details: evaluated.details });
+    }
+    if (evaluated.outcome !== 'attach') {
+      return failure('host/already-running', alreadyRunningCopy(evaluated.reason), {
+        details: evaluated.details ?? { reason: evaluated.reason },
+      });
+    }
+    if (evaluated.hello?.state !== 'running') {
+      return failure('host/already-running', alreadyRunningCopy('not-running'), {
+        details: {
+          reason: 'not-running',
+          state: evaluated.hello?.state ?? null,
+          pid: Number.isInteger(evaluated.hello?.pid) ? evaluated.hello.pid : null,
+          pipe,
+        },
+      });
+    }
+    return attach(evaluated.hello, { attachedAfterExit2: true, takeover: probe.outcome === 'takeover' });
   }
   if (exitCode === 1) {
     return failure('host/start-failed', stubCopy(watched.tail, '主机进程初始化失败（exit 1）'), {
@@ -791,6 +853,7 @@ function alreadyRunningCopy(reason) {
     'lock-file-unreadable': '另一个实例正在启动：host.lock.json 读不出来，接管前提不满足',
     'health-pid-mismatch': '管道与 /health 报的主机不是同一个（pid 不匹配），不启动第二个',
     'owner-alive': '另一个实例正在运行',
+    'not-running': '另一个实例尚未进入运行状态',
   }[reason] ?? '另一个实例正在运行';
 }
 

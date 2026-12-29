@@ -1279,6 +1279,8 @@ const dir = process.env.STUB_DIR;
 const startingMs = Number(process.env.STUB_STARTING_MS ?? '0');
 const protocol = Number(process.env.STUB_PROTOCOL ?? '3');
 const modelVersion = Number(process.env.STUB_MODEL ?? '1');
+const omitHelloProtocol = process.env.STUB_OMIT_HELLO_PROTOCOL === '1';
+const omitHelloModel = process.env.STUB_OMIT_HELLO_MODEL === '1';
 const token = randomBytes(32).toString('base64url');
 const suffix = token.replace(/[^0-9a-z]/gi, '').slice(0, 8).toLowerCase() || 'anon';
 const discoveryFile = path.join(dir, `host-${process.pid}-${suffix}.json`);
@@ -1322,10 +1324,12 @@ httpServer.listen(0, '127.0.0.1', () => {
       try {
         const msg = JSON.parse(line);
         if (msg?.v === 1 && msg?.op === 'hello') {
-          socket.write(`${JSON.stringify({
-            v: 1, op: 'hello', ok: true, pid: process.pid, state, protocol,
-            devSessionModelVersion: modelVersion, startedAt, discoveryFile,
-          })}\n`);
+          const hello = {
+            v: 1, op: 'hello', ok: true, pid: process.pid, state, startedAt, discoveryFile,
+          };
+          if (!omitHelloProtocol) hello.protocol = protocol;
+          if (!omitHelloModel) hello.devSessionModelVersion = modelVersion;
+          socket.write(`${JSON.stringify(hello)}\n`);
         }
       } catch {}
     });
@@ -1502,6 +1506,93 @@ httpServer.listen(0, '127.0.0.1', () => {
 
         // 清理测试子进程与临时目录。
         if let Some(mut child) = spawned._child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn item277_hello_missing_or_mismatched_versions_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "rune-item277-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("temp root");
+        let script = write_stub_host_script(&root);
+        let stub_runtime = stub_host_runtime(&script);
+
+        let cases = [
+            (
+                "missing-proto",
+                vec![("STUB_OMIT_HELLO_PROTOCOL", "1")],
+                "hello 缺少 protocol",
+            ),
+            (
+                "missing-model",
+                vec![("STUB_OMIT_HELLO_MODEL", "1")],
+                "hello 缺少 devSessionModelVersion",
+            ),
+            (
+                "bad-proto",
+                vec![("STUB_PROTOCOL", "2")],
+                "主机 protocol=2，启动器要 3",
+            ),
+            (
+                "bad-model",
+                vec![("STUB_MODEL", "2")],
+                "主机 devSessionModelVersion=2，启动器要 1",
+            ),
+        ];
+
+        for (instance, envs, expected_fragment) in cases {
+            let dir = root.join(instance).join("skylight");
+            fs::create_dir_all(&dir).expect("case dir");
+            let paths = HostPaths {
+                directory: dir.clone(),
+                pipe: pipe_path_for(&dir.to_string_lossy(), instance),
+                lock_file: dir.join("host.lock.json"),
+                instance: instance.to_string(),
+            };
+            let mut cmd = Command::new(&stub_runtime.program);
+            cmd.args(&stub_runtime.args)
+                .current_dir(&stub_runtime.cwd)
+                .env("STUB_PIPE", &paths.pipe)
+                .env("STUB_DIR", dir.to_string_lossy().as_ref())
+                .env("STUB_STARTING_MS", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().expect("spawn stub");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (!pipe_exists(&paths.pipe) || !paths.lock_file.exists())
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(pipe_exists(&paths.pipe), "{instance}: stub pipe ready");
+            let err = ensure_host_with_runtime(&paths, None, &[])
+                .err()
+                .unwrap_or_else(|| panic!("{instance}: expected host/protocol-mismatch"));
+            assert!(
+                err.starts_with("host/protocol-mismatch:"),
+                "{instance}: unexpected classification: {err}"
+            );
+            assert!(
+                err.contains(expected_fragment),
+                "{instance}: expected '{expected_fragment}' in '{err}'"
+            );
+            assert!(
+                paths.lock_file.exists(),
+                "{instance}: rejection must preserve host.lock.json"
+            );
             let _ = child.kill();
             let _ = child.wait();
         }

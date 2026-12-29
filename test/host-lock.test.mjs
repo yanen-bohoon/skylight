@@ -636,6 +636,129 @@ test('lock: a real child that exits 2 sends the launcher back to L1 to attach', 
   assert.ok(env.now() < 1_000_000 + 60_000, '时钟没有跑到 60s');
 });
 
+test('lock: spawn exit 2 rejects missing/mismatched hello versions, non-running state, and health pid mismatch', async (t) => {
+  if (!(await requiresNamedPipe())) return skipPipe(t);
+  const paths = await lockDir(t);
+  const discoveryFile = join(paths.directory, 'host-6666-bbbb2222.json');
+  const fullWinner = helloResponse({ pid: 6666, state: 'running', discoveryFile });
+  const { protocol: _omitProtocol, ...withoutProtocol } = fullWinner;
+  const { devSessionModelVersion: _omitModel, ...withoutModel } = fullWinner;
+
+  const rejectionCases = [
+    {
+      name: 'exit 2 missing protocol',
+      reply: withoutProtocol,
+      code: 'host/protocol-mismatch',
+      reason: 'protocol-mismatch',
+      field: 'protocol',
+      value: null,
+      expected: PROTOCOL_VERSION,
+      messagePattern: /缺少 protocol/,
+    },
+    {
+      name: 'exit 2 missing devSessionModelVersion',
+      reply: withoutModel,
+      code: 'host/protocol-mismatch',
+      reason: 'dev-session-model-mismatch',
+      field: 'devSessionModelVersion',
+      value: null,
+      expected: DEV_SESSION_MODEL_VERSION,
+      messagePattern: /缺少 devSessionModelVersion/,
+    },
+    {
+      name: 'exit 2 explicit devSessionModelVersion mismatch',
+      reply: { ...fullWinner, devSessionModelVersion: 9 },
+      code: 'host/protocol-mismatch',
+      reason: 'dev-session-model-mismatch',
+      field: 'devSessionModelVersion',
+      value: 9,
+      expected: DEV_SESSION_MODEL_VERSION,
+      messagePattern: new RegExp(`9.*${DEV_SESSION_MODEL_VERSION}`),
+    },
+    {
+      name: 'exit 2 explicit protocol mismatch',
+      reply: { ...fullWinner, protocol: PROTOCOL_VERSION + 1 },
+      code: 'host/protocol-mismatch',
+      reason: 'protocol-mismatch',
+      field: 'protocol',
+      value: PROTOCOL_VERSION + 1,
+      expected: PROTOCOL_VERSION,
+      messagePattern: new RegExp(`${PROTOCOL_VERSION + 1}.*${PROTOCOL_VERSION}`),
+    },
+    {
+      name: 'exit 2 non-running hello state after starting poll',
+      reply: { ...fullWinner, state: 'starting' },
+      code: 'host/already-running',
+      reason: 'not-running',
+    },
+  ];
+
+  for (const item of rejectionCases) {
+    let spawned = 0;
+    let probed = 0;
+    let childExited = false;
+    const server = await listenPipe({ pipePath: paths.pipe, answer: () => item.reply });
+    try {
+      const result = await acquireInstance({
+        ...paths,
+        hello: async (pipe) => (childExited ? helloOnPipe(pipe) : null),
+        isProcessAlive: () => false,
+        probeHealth: async () => { probed += 1; return { state: 'alive', pid: 6666 }; },
+        readLock: async () => ({ value: undefined }),
+        sleep: async () => {},
+        spawn: () => {
+          spawned += 1;
+          const child = fakeChild({ exitCode: 2, exitDelayMs: 5 });
+          child.once('exit', () => { childExited = true; });
+          return child;
+        },
+        shellMode: 'never',
+      });
+      assert.equal(result.ok, false, `${item.name}: must reject instead of attach`);
+      assert.equal(result.mode, undefined, item.name);
+      assert.equal(result.error.code, item.code, item.name);
+      assert.equal(result.error.details.reason, item.reason, item.name);
+      if (item.field !== undefined) {
+        assert.equal(result.error.details[item.field], item.value, item.name);
+        assert.equal(result.error.details.expected, item.expected, item.name);
+        assert.match(result.error.message, item.messagePattern, item.name);
+      }
+      assert.equal(probed, 0, `${item.name}: must not probe /health`);
+      assert.equal(spawned, 1, `${item.name}: must not respawn`);
+    } finally {
+      await server.close();
+    }
+  }
+
+  // exit 2 + /health pid 与 hello 矛盾 → 拒绝（host/already-running / health-pid-mismatch）。
+  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 6666, url: 'http://127.0.0.1:1', token: token43(12), protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }));
+  const healthServer = await listenPipe({ pipePath: paths.pipe, answer: () => fullWinner });
+  try {
+    let childExited = false;
+    let probed = 0;
+    const result = await acquireInstance({
+      ...paths,
+      hello: async (pipe) => (childExited ? helloOnPipe(pipe) : null),
+      isProcessAlive: () => false,
+      probeHealth: async () => { probed += 1; return { state: 'alive', pid: 9999 }; },
+      readLock: async () => ({ value: undefined }),
+      sleep: async () => {},
+      spawn: () => {
+        const child = fakeChild({ exitCode: 2, exitDelayMs: 5 });
+        child.once('exit', () => { childExited = true; });
+        return child;
+      },
+      shellMode: 'never',
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'host/already-running');
+    assert.equal(result.error.details.reason, 'health-pid-mismatch');
+    assert.ok(probed >= 1, 'exit 2 必须经 /health 校验后才能 attach');
+  } finally {
+    await healthServer.close();
+  }
+});
+
 test('lock: spawn exit 2 goes back to L1 and attaches to the winner that is listening', async (t) => {
   // 最小口径（假子进程，不需要 spawn 权限）：`watched.exited` 真结算成 code 2 之后，启动器必须
   // 回 L1 发 hello，而那条 hello 必须打到**已经在 listening** 的真管道上并拿到应答。
@@ -1091,12 +1214,124 @@ test('ready: waiting means hello running plus /health same pid and protocol', as
   const mismatched = await waitForHost({ ...base, hello: { ...hello, protocol: PROTOCOL_VERSION + 1 } });
   assert.equal(mismatched.ok, false);
   assert.equal(mismatched.error.code, 'host/protocol-mismatch');
+  assert.equal(mismatched.error.details.reason, 'protocol-mismatch');
+
+  // 缺证 2b：hello 缺少 protocol 或 devSessionModelVersion 与显式不匹配保持同一拒绝分类。
+  const { protocol: _droppedProtocol, ...helloWithoutProtocol } = hello;
+  const missingProtocol = await waitForHost({ ...base, hello: helloWithoutProtocol });
+  assert.equal(missingProtocol.ok, false);
+  assert.equal(missingProtocol.error.code, 'host/protocol-mismatch');
+  assert.equal(missingProtocol.error.details.reason, 'protocol-mismatch');
+  assert.equal(missingProtocol.error.details.protocol, null);
+  assert.equal(missingProtocol.error.details.expected, PROTOCOL_VERSION);
+  assert.match(missingProtocol.error.message, /缺少 protocol/);
+
+  const { devSessionModelVersion: _droppedModel, ...helloWithoutModel } = hello;
+  const missingModel = await waitForHost({ ...base, hello: helloWithoutModel });
+  assert.equal(missingModel.ok, false);
+  assert.equal(missingModel.error.code, 'host/protocol-mismatch');
+  assert.equal(missingModel.error.details.reason, 'dev-session-model-mismatch');
+  assert.equal(missingModel.error.details.devSessionModelVersion, null);
+  assert.equal(missingModel.error.details.expected, DEV_SESSION_MODEL_VERSION);
+  assert.match(missingModel.error.message, /缺少 devSessionModelVersion/);
 
   // 缺证 3：/health 报的是另一个 pid（两个主机，不是一个）。
   const healthOther = await fakeHealth(t, { pid: 9753 });
   const otherPid = await waitForHost({ ...base, url: healthOther.url, hello });
   assert.equal(otherPid.ok, false);
   assert.equal(otherPid.error.details.reason, 'pid-mismatch');
+});
+
+test('hello: missing or mismatched protocol/devSessionModelVersion are rejected with host/protocol-mismatch', async (t) => {
+  const paths = await lockDir(t);
+  const fullHello = helloResponse({ pid: 4321, state: 'running', discoveryFile: join(paths.directory, 'host-4321-aaaa1111.json') });
+  const { protocol: _omitProtocol, ...withoutProtocol } = fullHello;
+  const { devSessionModelVersion: _omitModel, ...withoutModel } = fullHello;
+  const cases = [
+    {
+      name: 'missing protocol',
+      reply: withoutProtocol,
+      reason: 'protocol-mismatch',
+      field: 'protocol',
+      value: null,
+      expected: PROTOCOL_VERSION,
+      messagePattern: /缺少 protocol/,
+    },
+    {
+      name: 'missing devSessionModelVersion',
+      reply: withoutModel,
+      reason: 'dev-session-model-mismatch',
+      field: 'devSessionModelVersion',
+      value: null,
+      expected: DEV_SESSION_MODEL_VERSION,
+      messagePattern: /缺少 devSessionModelVersion/,
+    },
+    {
+      name: 'explicit protocol mismatch',
+      reply: { ...fullHello, protocol: PROTOCOL_VERSION + 1 },
+      reason: 'protocol-mismatch',
+      field: 'protocol',
+      value: PROTOCOL_VERSION + 1,
+      expected: PROTOCOL_VERSION,
+      messagePattern: new RegExp(`${PROTOCOL_VERSION + 1}.*${PROTOCOL_VERSION}`),
+    },
+    {
+      name: 'explicit devSessionModelVersion mismatch',
+      reply: { ...fullHello, devSessionModelVersion: DEV_SESSION_MODEL_VERSION + 1 },
+      reason: 'dev-session-model-mismatch',
+      field: 'devSessionModelVersion',
+      value: DEV_SESSION_MODEL_VERSION + 1,
+      expected: DEV_SESSION_MODEL_VERSION,
+      messagePattern: new RegExp(`${DEV_SESSION_MODEL_VERSION + 1}.*${DEV_SESSION_MODEL_VERSION}`),
+    },
+  ];
+
+  for (const item of cases) {
+    let probed = 0;
+    let spawned = 0;
+    const result = await acquireInstance({
+      ...paths,
+      hello: async () => item.reply,
+      probeHealth: async () => { probed += 1; return { state: 'alive', pid: 4321 }; },
+      readLock: async () => ({ value: undefined }),
+      sleep: async () => {},
+      spawn: () => { spawned += 1; assert.fail(`${item.name}: must not spawn`); },
+    });
+    assert.equal(result.ok, false, `${item.name}: must reject`);
+    assert.equal(result.error.code, 'host/protocol-mismatch', item.name);
+    assert.equal(result.error.details.reason, item.reason, item.name);
+    assert.equal(result.error.details[item.field], item.value, item.name);
+    assert.equal(result.error.details.expected, item.expected, item.name);
+    assert.equal(result.error.details.pid, 4321, item.name);
+    assert.equal(result.error.details.pipe, paths.pipe, item.name);
+    assert.match(result.error.message, item.messagePattern, item.name);
+    assert.equal(probed, 0, `${item.name}: must reject before /health`);
+    assert.equal(spawned, 0, `${item.name}: must not spawn`);
+  }
+
+  // starting 轮询转 running 时缺失字段同样拒绝（覆盖 evaluateAnswer 轮询路径）。
+  let calls = 0;
+  let probed = 0;
+  let spawned = 0;
+  const startingThenMissing = await acquireInstance({
+    ...paths,
+    hello: async () => {
+      calls += 1;
+      return calls === 1 ? { ...fullHello, state: 'starting' } : withoutModel;
+    },
+    probeHealth: async () => { probed += 1; return { state: 'alive', pid: 4321 }; },
+    readLock: async () => ({ value: undefined }),
+    sleep: async () => {},
+    spawn: () => { spawned += 1; assert.fail('starting->missing must not spawn'); },
+  });
+  assert.equal(startingThenMissing.ok, false);
+  assert.equal(startingThenMissing.error.code, 'host/protocol-mismatch');
+  assert.equal(startingThenMissing.error.details.reason, 'dev-session-model-mismatch');
+  assert.equal(startingThenMissing.error.details.devSessionModelVersion, null);
+  assert.equal(startingThenMissing.error.details.expected, DEV_SESSION_MODEL_VERSION);
+  assert.match(startingThenMissing.error.message, /缺少 devSessionModelVersion/);
+  assert.equal(probed, 0);
+  assert.equal(spawned, 0);
 });
 
 test('launch: discovery file carries the root token and a live /health', async (t) => {
