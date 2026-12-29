@@ -31,6 +31,7 @@ const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
 const ignoreDetachedPortError = () => {};
 const detachedPorts = new WeakSet();
 const detachedErrorPorts = new WeakSet();
+const HANDLE_READ_FAILURE_DISCONNECT = Symbol('skylight.serial.handleReadFailureDisconnect');
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -55,6 +56,10 @@ function createPortConnectionState(port, owner) {
     writeFailurePrimitiveErrors: new Set(),
     reportedWriteErrors: new WeakSet(),
     reportedPrimitiveWriteErrors: new Set(),
+    streamWriteRecords: [],
+    disconnectNotified: false,
+    readDisconnectScheduled: false,
+    detached: false,
     closing: false,
     restoreBinding: null,
   };
@@ -68,11 +73,31 @@ function noteWriteFailure(state, error) {
   else state.writeFailurePrimitiveErrors.add(`${typeof error}:${String(error)}`);
 }
 
+function scheduleIndependentReadDisconnect(state) {
+  if (state === null || state.closing || state.detached
+    || state.disconnectNotified || state.readDisconnectScheduled) {
+    return;
+  }
+  state.readDisconnectScheduled = true;
+  setImmediate(() => {
+    state.readDisconnectScheduled = false;
+    if (state.closing || state.detached || state.disconnectNotified) return;
+    const owner = state.owner.deref();
+    if (owner === null) return;
+    const handler = owner[HANDLE_READ_FAILURE_DISCONNECT];
+    if (typeof handler === 'function') handler.call(owner, state);
+  });
+}
+
 function noteReadFailure(state, error) {
   if (state === null || error === null || error === undefined) return;
   if (isObjectLike(error) && error.canceled === true) return;
   state.readFailed = true;
   state.readFailureMessages.add(errorMessageOf(error));
+  // SerialPortStream may already be closing (for example a non-canceled write
+  // failure closed the binding first), so its read failure would never emit a
+  // second disconnected close. Surface the read loss on our own, once.
+  scheduleIndependentReadDisconnect(state);
 }
 
 function isWriteFailureArtifact(state, error) {
@@ -116,32 +141,94 @@ function shouldForwardClose(state, disconnectError) {
   return true;
 }
 
-// Observe binding read/write rejections before @serialport/stream turns them
-// into stream close events, so close classification can tell which failure
-// caused the disconnect.
+function takeUnassignedStreamRecords(state, count) {
+  const records = [];
+  if (state !== null) {
+    for (const record of state.streamWriteRecords) {
+      if (record.assigned === true) continue;
+      record.assigned = true;
+      records.push(record);
+      if (records.length >= count) break;
+    }
+  }
+  while (records.length < count) {
+    records.push({ callback: null, error: null, assigned: true });
+  }
+  return records;
+}
+
+function noteStreamWriteFailure(state, error, records) {
+  if (state !== null) {
+    noteWriteFailure(state, error);
+    for (const record of state.streamWriteRecords) {
+      if (record.error === null || record.error === undefined) record.error = error;
+    }
+  }
+  for (const record of records) {
+    if (record.error === null || record.error === undefined) record.error = error;
+  }
+}
+
+function performSerialStreamWrite(state, port, data, encoding, callback, records) {
+  if (!port.isOpen || !port.port) {
+    port.once('open', () => performSerialStreamWrite(state, port, data, encoding, callback, records));
+    return;
+  }
+  const failed = records.find((record) => record.error !== null && record.error !== undefined);
+  if (failed !== undefined) {
+    for (const record of records) {
+      if (record.error === null || record.error === undefined) record.error = failed.error;
+    }
+    queueMicrotask(() => callback(null));
+    return;
+  }
+  let result;
+  try {
+    result = port.port.write(data);
+  } catch (error) {
+    noteStreamWriteFailure(state, error, records);
+    queueMicrotask(() => callback(null));
+    return;
+  }
+  if (result !== null && result !== undefined && typeof result.then === 'function') {
+    result.then(
+      () => callback(null),
+      (error) => {
+        noteStreamWriteFailure(state, error, records);
+        // Keep Node's Writable alive: the failure is reported once through the
+        // write completion/onError path, not as a destroyed stream/close.
+        callback(null);
+      },
+    );
+  } else {
+    queueMicrotask(() => callback(null));
+  }
+}
+
+// Observe binding read rejections and take over stream writes before
+// @serialport/stream turns a write rejection into Writable error/destroy/close.
 function installBindingFailureTracking(port, state) {
-  const binding = port !== null && typeof port === 'object' ? port.port : null;
-  if (binding === null || typeof binding !== 'object') return null;
-  const originalWrite = typeof binding.write === 'function' ? binding.write : null;
+  if (port === null || typeof port !== 'object') return null;
+  const binding = port.port !== null && typeof port.port === 'object' ? port.port : null;
+  if (binding === null) return null;
   const originalRead = typeof binding.read === 'function' ? binding.read : null;
-  if (originalWrite === null && originalRead === null) return null;
-  let trackedWrite = null;
+  const originalPortWrite = typeof port.write === 'function' ? port.write : null;
+  const originalWrite = typeof port._write === 'function' ? port._write : null;
+  const originalWritev = typeof port._writev === 'function' ? port._writev : null;
+  const canHandleStreamWrites = typeof binding.write === 'function'
+    && originalPortWrite !== null
+    && originalWrite !== null;
   let trackedRead = null;
+  let trackedPortWrite = null;
+  let trackedWrite = null;
+  let trackedWritev = null;
   const restore = () => {
-    if (trackedWrite !== null && binding.write === trackedWrite) binding.write = originalWrite;
     if (trackedRead !== null && binding.read === trackedRead) binding.read = originalRead;
+    if (trackedPortWrite !== null && port.write === trackedPortWrite) port.write = originalPortWrite;
+    if (trackedWrite !== null && port._write === trackedWrite) port._write = originalWrite;
+    if (trackedWritev !== null && port._writev === trackedWritev) port._writev = originalWritev;
   };
   try {
-    if (originalWrite !== null) {
-      trackedWrite = function trackedBindingWrite(...args) {
-        const result = originalWrite.apply(this, args);
-        if (result !== null && result !== undefined && typeof result.then === 'function') {
-          result.then(undefined, (error) => noteWriteFailure(state, error));
-        }
-        return result;
-      };
-      binding.write = trackedWrite;
-    }
     if (originalRead !== null) {
       trackedRead = function trackedBindingRead(...args) {
         const result = originalRead.apply(this, args);
@@ -151,6 +238,51 @@ function installBindingFailureTracking(port, state) {
         return result;
       };
       binding.read = trackedRead;
+    }
+    if (canHandleStreamWrites) {
+      trackedPortWrite = function trackedPortWrite(data, encoding, callback) {
+        if (typeof encoding === 'function') {
+          const record = { callback: encoding, error: null, assigned: false };
+          state.streamWriteRecords.push(record);
+          const wrapped = (error) => {
+            const index = state.streamWriteRecords.indexOf(record);
+            if (index >= 0) state.streamWriteRecords.splice(index, 1);
+            if (typeof record.callback !== 'function') return;
+            if (record.error !== null && record.error !== undefined) record.callback(record.error);
+            else record.callback(error);
+          };
+          return originalPortWrite.call(this, data, wrapped);
+        }
+        if (typeof callback === 'function') {
+          const record = { callback, error: null, assigned: false };
+          state.streamWriteRecords.push(record);
+          const wrapped = (error) => {
+            const index = state.streamWriteRecords.indexOf(record);
+            if (index >= 0) state.streamWriteRecords.splice(index, 1);
+            if (typeof record.callback !== 'function') return;
+            if (record.error !== null && record.error !== undefined) record.callback(record.error);
+            else record.callback(error);
+          };
+          return originalPortWrite.call(this, data, encoding, wrapped);
+        }
+        return originalPortWrite.call(this, data, encoding, callback);
+      };
+      port.write = trackedPortWrite;
+      trackedWrite = function trackedStreamWrite(data, encoding, callback) {
+        const records = takeUnassignedStreamRecords(state, 1);
+        performSerialStreamWrite(state, port, data, encoding, callback, records);
+      };
+      port._write = trackedWrite;
+      if (originalWritev !== null) {
+        trackedWritev = function trackedStreamWritev(chunks, callback) {
+          const records = takeUnassignedStreamRecords(state, chunks.length);
+          const data = Buffer.concat(chunks.map((entry) => (
+            Buffer.isBuffer(entry.chunk) ? entry.chunk : Buffer.from(entry.chunk)
+          )));
+          performSerialStreamWrite(state, port, data, 'binary', callback, records);
+        };
+        port._writev = trackedWritev;
+      }
     }
   } catch {
     restore();
@@ -458,15 +590,17 @@ export class SerialPortTransport extends SerialTransport {
     const onClose = (disconnectError) => {
       if (this.#port !== port) return;
       if (!shouldForwardClose(state, disconnectError)) return;
+      if (state.disconnectNotified) return;
+      state.disconnectNotified = true;
       for (const listener of this.#closeListeners) listener();
     };
-
-    if (typeof port.on === 'function') {
-      port.on('data', onData);
+    const canAttachPortListeners = typeof port.on === 'function';
+    if (canAttachPortListeners) {
+      // Attach data only after binding interception is installed; pulling on
+      // 'data' starts the first read and it must go through the observer.
       port.on('error', onError);
       port.on('close', onClose);
       this.#portListeners = [
-        ['data', onData],
         ['error', onError],
         ['close', onClose],
       ];
@@ -480,6 +614,10 @@ export class SerialPortTransport extends SerialTransport {
       // The driver accepted the open and handed us the handle before configure.
       this.#handleHeld = true;
       state.restoreBinding = installBindingFailureTracking(port, state);
+      if (canAttachPortListeners) {
+        port.on('data', onData);
+        this.#portListeners.push(['data', onData]);
+      }
       await invokeCallbackMethod(port, 'set', [{ dtr: this.dtr, rts: this.rts }]);
     } catch (error) {
       openFailure = error;
@@ -568,12 +706,12 @@ export class SerialPortTransport extends SerialTransport {
       }
       if (this.#port === port) {
         this.#port = null;
-        if (this.#connection === state) this.#connection = null;
         this.#handleHeld = false;
         this.#closeRun = null;
         this.#closeError = null;
         this.#driverWriteState = { inFlight: 0 };
       }
+      if (this.#connection !== null && this.#connection.port === port) this.#connection = null;
     } finally {
       if (state !== null) state.closing = false;
     }
@@ -600,6 +738,7 @@ export class SerialPortTransport extends SerialTransport {
       const onHandleReleased = () => {
         if (this.#port !== port) return;
         this.#port = null;
+        if (this.#connection !== null && this.#connection.port === port) this.#connection = null;
         this.#handleHeld = false;
         this.#closeRun = null;
         this.#closeError = null;
@@ -973,12 +1112,25 @@ export class SerialPortTransport extends SerialTransport {
     }
   }
 
+  [HANDLE_READ_FAILURE_DISCONNECT](state) {
+    if (state.detached || state.closing || state.disconnectNotified) return;
+    if (this.#connection !== state || this.#port !== state.port) return;
+    state.disconnectNotified = true;
+    for (const listener of this.#closeListeners) listener();
+  }
+
   #detachPortListeners(port) {
     if (port === null) return;
-    if (this.#connection !== null && this.#connection.port === port) {
-      const restore = this.#connection.restoreBinding;
-      this.#connection.restoreBinding = null;
+    const connection = this.#connection !== null && this.#connection.port === port
+      ? this.#connection
+      : null;
+    if (connection !== null) {
+      connection.detached = true;
+      const restore = connection.restoreBinding;
+      connection.restoreBinding = null;
       if (typeof restore === 'function') restore();
+      connection.streamWriteRecords.length = 0;
+      if (this.#connection === connection) this.#connection = null;
     }
     const hadListeners = this.#portListeners.length > 0;
     const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
