@@ -248,12 +248,36 @@ const linkOf = ({ url, token, pid, protocol, devSessionModelVersion }) => (
  *   pid?: number,             注册记录里的 pid（默认 process.pid）
  * }} [options]
  */
-/** 测试并行隔离：`SKYLIGHT_INSTANCE`（与 Host `--instance` / Rune 同口径）；生产为空。 */
-function instanceFromEnv(env) {
-  const raw = typeof env?.SKYLIGHT_INSTANCE === 'string' ? env.SKYLIGHT_INSTANCE.trim() : '';
-  if (raw === '') return '';
-  if (!/^[A-Za-z0-9._-]{1,64}$/.test(raw) || raw === '.' || raw === '..') return '';
-  return raw;
+/**
+ * 测试并行隔离：`SKYLIGHT_INSTANCE`（与 Host `--instance` / Rune 同口径）；生产未设置或空白为空串。
+ * 显式传入非法实例名（如 `..`、`bad/name`、超长）时返回结构化错误，绝不静默回退默认实例。
+ */
+function parseInstanceFromEnv(env) {
+  const value = env?.SKYLIGHT_INSTANCE;
+  if (value === undefined || value === null) return { ok: true, instance: '' };
+  if (typeof value !== 'string') {
+    return {
+      ok: false,
+      error: {
+        code: 'host/start-failed',
+        message: 'SKYLIGHT_INSTANCE 必须是合法实例名字符串（1..64 的 [A-Za-z0-9._-]，且不能是 . / ..）',
+        details: { reason: 'invalid-instance', instance: String(value) },
+      },
+    };
+  }
+  const raw = value.trim();
+  if (raw === '') return { ok: true, instance: '' };
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(raw) || raw === '.' || raw === '..') {
+    return {
+      ok: false,
+      error: {
+        code: 'host/start-failed',
+        message: `SKYLIGHT_INSTANCE "${raw}" 不是合法实例名（1..64 的 [A-Za-z0-9._-]，且不能是 . / ..）`,
+        details: { reason: 'invalid-instance', instance: raw },
+      },
+    };
+  }
+  return { ok: true, instance: raw };
 }
 
 export function createHostLink({
@@ -283,10 +307,14 @@ export function createHostLink({
 } = {}) {
   const resolvedHome = resolveUserHome({ env });
   const resolvedDirectory = directory ?? resolveHostDirectory({ env, home: resolvedHome });
-  const resolvedInstance = instanceFromEnv(env);
-  const paths = resolveLockPaths({ directory: resolvedDirectory, env, home: resolvedHome, instance: resolvedInstance });
-  const pipePath = pipe ?? paths.pipe;
-  const lockPath = lockFile ?? paths.lockFile;
+  const parsedInstance = parseInstanceFromEnv(env);
+  const instanceError = parsedInstance.ok ? null : parsedInstance.error;
+  const resolvedInstance = parsedInstance.ok ? parsedInstance.instance : '';
+  const paths = instanceError === null
+    ? resolveLockPaths({ directory: resolvedDirectory, env, home: resolvedHome, instance: resolvedInstance })
+    : { directory: resolvedDirectory, pipe: null, lockFile: null };
+  const pipePath = instanceError === null ? (pipe ?? paths.pipe) : null;
+  const lockPath = instanceError === null ? (lockFile ?? paths.lockFile) : null;
 
   /** 旧 `--project`（或旧调用传的 project 选项）只告警忽略：项目只来自工具参数 `project`。 */
   if (hasFlag(argv, '--project') || (legacyProject !== undefined && legacyProject !== null)) {
@@ -731,6 +759,10 @@ export function createHostLink({
    * 避免把协议不符或权限拒绝静默吞成"没找到"进而触发重复拉起或误报缺发现文件。
    */
   async function discoverDetailed() {
+    if (instanceError !== null) {
+      warn(`[mcp] 拒绝非法实例配置：${instanceError.message}`);
+      return { kind: 'rejected', error: instanceError };
+    }
     let probed;
     try {
       probed = await probeInstance(optionsFor({
@@ -814,6 +846,10 @@ export function createHostLink({
 
   /** 一次启动尝试：`--shell=auto`；失败码按 §4.7 的错误映射表换面。 */
   async function launchHost() {
+    if (instanceError !== null) {
+      warn(`[mcp] 拒绝非法实例配置：${instanceError.message}`);
+      return launchFailure(instanceError);
+    }
     launched = true;
     warn('[mcp] 主机没有在运行，按 --shell=auto 尝试启动一次');
     let acquired;
@@ -935,6 +971,10 @@ export function createHostLink({
 
   /** 拿到一个可用连接：已有缓存 → 发现 → （只允许时）拉起一次。 */
   async function ensureLink() {
+    if (instanceError !== null) {
+      warn(`[mcp] 拒绝非法实例配置：${instanceError.message}`);
+      return launchFailure(instanceError);
+    }
     if (link !== null) return { ok: true, ...link };
     if (launchInFlight !== null) return launchInFlight;
     const found = await discoverDetailed();

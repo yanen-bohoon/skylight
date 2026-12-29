@@ -456,4 +456,76 @@ test('production entry regression 2: protocol mismatch, permission denied, and c
   assert.equal(corruptResult.error.details.reason, 'lock-file-unreadable');
   assert.equal(spawnedOnCorrupt, 0);
   assert.equal(existsSync(corruptPaths.lockFile), true, '损坏锁绝不可被盲删');
+
+  // D. MCP 代理遇到显式非法 SKYLIGHT_INSTANCE（.. / bad/name）：在探测或启动前直接拒绝，
+  //    不得触发 hello 或 spawn，绝不静默回退默认管道；未设置时走默认管道，合法值走命名实例管道。
+  const instBase = path.join(root, 'inst-check');
+  const instLocal = path.join(instBase, 'AppData', 'Local');
+  const instTmp = path.join(instBase, 'Temp');
+  await mkdir(instLocal, { recursive: true });
+  await mkdir(instTmp, { recursive: true });
+
+  for (const badInstance of ['..', 'bad/name']) {
+    const probedPipes = [];
+    let spawnCount = 0;
+    const badEnv = makeIsolatedEnv({
+      userProfile: instBase,
+      localAppData: instLocal,
+      tempDir: instTmp,
+      skylightHome: instBase,
+      instance: badInstance,
+    });
+    const badLink = createHostLink({
+      env: badEnv,
+      hello: async (pipe) => { probedPipes.push(pipe); return null; },
+      spawn: () => { spawnCount += 1; throw new Error('must not spawn for invalid SKYLIGHT_INSTANCE'); },
+      warn: () => {},
+    });
+    t.after(() => badLink.dispose());
+    const rejected = await badLink.callTool('serial_status', { project: 'item263/bad-instance' });
+    assert.equal(rejected.ok, false, `非法 SKYLIGHT_INSTANCE=${badInstance} 必须被拒绝`);
+    assert.equal(rejected.error.code, 'host-launch-failed');
+    assert.equal(rejected.error.details?.reason, 'invalid-instance');
+    assert.equal(rejected.error.details?.instance, badInstance);
+    assert.match(rejected.error.message, /SKYLIGHT_INSTANCE/);
+    assert.deepEqual(probedPipes, [], `非法 SKYLIGHT_INSTANCE=${badInstance} 不得触发 hello 探测`);
+    assert.equal(spawnCount, 0, `非法 SKYLIGHT_INSTANCE=${badInstance} 不得触发启动`);
+  }
+
+  // 未设置 SKYLIGHT_INSTANCE：保持默认生产管道路由；合法值：路由到对应命名实例管道。
+  const defaultProbed = [];
+  const defaultLink = createHostLink({
+    env: makeIsolatedEnv({ userProfile: instBase, localAppData: instLocal, tempDir: instTmp }),
+    hello: async (pipe) => { defaultProbed.push(pipe); return null; },
+    readLock: async () => ({ value: undefined }),
+    spawn: () => { throw new Error('stop-after-probe'); },
+    sleep: async () => {},
+    warn: () => {},
+  });
+  t.after(() => defaultLink.dispose());
+  await defaultLink.callTool('serial_status', { project: 'item263/default-instance' });
+  const expectedDefaultPipe = pipePathFor({ platform: process.platform, home: instBase, instance: '' });
+  assert.ok(defaultProbed.length >= 1 && defaultProbed.every((p) => p === expectedDefaultPipe),
+    `未设置 SKYLIGHT_INSTANCE 应探测默认管道 ${expectedDefaultPipe}，实际 ${JSON.stringify(defaultProbed)}`);
+
+  const namedProbed = [];
+  const namedLink = createHostLink({
+    env: makeIsolatedEnv({
+      userProfile: instBase,
+      localAppData: instLocal,
+      tempDir: instTmp,
+      skylightHome: instBase,
+      instance: 'iso-1',
+    }),
+    hello: async (pipe) => { namedProbed.push(pipe); return null; },
+    readLock: async () => ({ value: undefined }),
+    spawn: () => { throw new Error('stop-after-probe'); },
+    sleep: async () => {},
+    warn: () => {},
+  });
+  t.after(() => namedLink.dispose());
+  await namedLink.callTool('serial_status', { project: 'item263/named-instance' });
+  const expectedNamedPipe = pipePathFor({ platform: process.platform, home: instBase, instance: 'iso-1' });
+  assert.ok(namedProbed.length >= 1 && namedProbed.every((p) => p === expectedNamedPipe),
+    `合法 SKYLIGHT_INSTANCE=iso-1 应探测命名实例管道 ${expectedNamedPipe}，实际 ${JSON.stringify(namedProbed)}`);
 });
