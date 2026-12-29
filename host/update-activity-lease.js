@@ -58,6 +58,9 @@ const WIN_FILE_DISPOSITION_POSIX_DELETE = 0x00000003;
 const WIN_ERROR_INVALID_FUNCTION = 1;
 const WIN_ERROR_FILE_NOT_FOUND = 2;
 const WIN_ERROR_PATH_NOT_FOUND = 3;
+const WIN_ERROR_ACCESS_DENIED = 5;
+const WIN_ERROR_SHARING_VIOLATION = 32;
+const WIN_ERROR_LOCK_VIOLATION = 33;
 const WIN_ERROR_NOT_SUPPORTED = 50;
 const WIN_ERROR_INVALID_PARAMETER = 87;
 const WIN_ERROR_DIR_NOT_EMPTY = 145;
@@ -67,27 +70,224 @@ const RELEASE_LOCK_RETRY_MS = 500;
 
 let tokenSequence = 0;
 const inProcessHandedOffOwners = new Set();
-// 本进程已提交但释放未删净的锁目录：保留身份/owner 供后续取锁前显式重试清理或隔离，避免永久 busy。
+// 本进程已提交但释放未删净或发布残留的锁目录：严格绑定父目录与锁目录 dev/ino、目录项与 owner 身份，
+// 仅在后续取锁前全部精确匹配时才恢复清理或隔离，绝不触碰另一进程的新活动锁。
 const inProcessAbandonedLocks = new Map();
 
 function abandonedLockKey(lockDirPath) {
   return normalizeRealPath(path.resolve(String(lockDirPath)));
 }
 
-function registerAbandonedLock(lock, reason) {
-  if (!lock || !lock.pinnedParent || !lock.lockDirName) return;
-  const lockDir = path.join(lock.pinnedParent.finalPath, lock.lockDirName);
-  inProcessAbandonedLocks.set(abandonedLockKey(lockDir), {
-    lockDir,
-    lockDirName: lock.lockDirName,
-    ownerName: lock.ownerName ?? null,
-    lockToken: lock.lockToken ?? null,
-    identity: lock.identity ?? null,
-    parentIdentity: lock.pinnedParent.identity ?? null,
-    parentFinalPath: lock.pinnedParent.finalPath ?? null,
-    reason: typeof reason === 'string' ? reason : (reason?.code ?? reason?.reason ?? null),
-    recordedAt: Date.now(),
+function isLockOwnerFileName(entry) {
+  return typeof entry === 'string'
+    && entry.startsWith(LOCK_OWNER_PREFIX)
+    && entry.endsWith(LOCK_OWNER_SUFFIX);
+}
+
+function isValidOwnerJsonForLock(text, lockToken, expectedPid = process.pid) {
+  if (typeof text !== 'string' || typeof lockToken !== 'string' || lockToken === '') return false;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed !== null
+      && typeof parsed === 'object'
+      && !Array.isArray(parsed)
+      && parsed.lockToken === lockToken
+      && parsed.pid === expectedPid;
+  } catch {
+    return false;
+  }
+}
+
+function hasLiveForeignOwnerJson(text, aliveCheck = isProcessAlive) {
+  if (typeof text !== 'string') return false;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const holderPid = validPid(parsed.pid);
+    if (holderPid === null || holderPid === process.pid) return false;
+    return !isConfirmedDead(holderPid, aliveCheck);
+  } catch {
+    return false;
+  }
+}
+
+function sameSortedEntries(expected, actual) {
+  if (!Array.isArray(expected) || !Array.isArray(actual)) return false;
+  if (expected.length !== actual.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (expected[i] !== actual[i]) return false;
+  }
+  return true;
+}
+
+function snapshotResidualEntry(handleFs, opened, entryName, aliveCheck) {
+  const fileRes = handleFs.inspectChildFileNoFollow(opened, entryName, { maxBytes: MAX_LOCK_ENTRY_BYTES });
+  if (fileRes.ok) {
+    if (!sameStrictHandleIdentity(fileRes.identity, fileRes.identity)) {
+      return { ok: false, reason: 'entry-identity-degenerate' };
+    }
+    if (isLockOwnerFileName(entryName) && hasLiveForeignOwnerJson(fileRes.text, aliveCheck)) {
+      return { ok: false, reason: 'live-foreign-owner' };
+    }
+    return {
+      ok: true,
+      snapshot: {
+        name: entryName,
+        kind: 'file',
+        identity: fileRes.identity,
+        text: fileRes.text,
+      },
+    };
+  }
+  if (!fileRes.notRegularFile) {
+    return { ok: false, reason: fileRes.reason ?? 'entry-inspect-failed' };
+  }
+  try {
+    const st = lstatSync(path.join(opened.expectedDirPath, entryName), { bigint: true });
+    if (!handleFs.verifyPinnedDirAtPath(opened)) return { ok: false, reason: 'dir-moved' };
+    if (st.ino === 0n) return { ok: false, reason: 'entry-identity-degenerate' };
+    if (st.isSymbolicLink()) {
+      return { ok: true, snapshot: { name: entryName, kind: 'symlink', dev: st.dev, ino: st.ino } };
+    }
+    if (st.isDirectory()) {
+      return { ok: true, snapshot: { name: entryName, kind: 'dir', dev: st.dev, ino: st.ino } };
+    }
+    return { ok: false, reason: 'unsupported-entry' };
+  } catch {
+    return { ok: false, reason: 'entry-stat-failed' };
+  }
+}
+
+function verifyResidualEntrySnapshot(handleFs, opened, snapshot, aliveCheck) {
+  if (snapshot.kind === 'file') {
+    const fileRes = handleFs.inspectChildFileNoFollow(opened, snapshot.name, { maxBytes: MAX_LOCK_ENTRY_BYTES });
+    if (!fileRes.ok) return { ok: false, transientBusy: fileRes.transientBusy === true };
+    if (!sameStrictHandleIdentity(snapshot.identity, fileRes.identity)) return { ok: false, transientBusy: false };
+    if (fileRes.text !== snapshot.text) return { ok: false, transientBusy: false };
+    if (isLockOwnerFileName(snapshot.name) && hasLiveForeignOwnerJson(fileRes.text, aliveCheck)) {
+      return { ok: false, transientBusy: false };
+    }
+    return { ok: true, transientBusy: false };
+  }
+  if (snapshot.kind === 'dir' || snapshot.kind === 'symlink') {
+    try {
+      const st = lstatSync(path.join(opened.expectedDirPath, snapshot.name), { bigint: true });
+      if (!handleFs.verifyPinnedDirAtPath(opened)) return { ok: false, transientBusy: false };
+      if (st.dev !== snapshot.dev || st.ino !== snapshot.ino || snapshot.ino === 0n) {
+        return { ok: false, transientBusy: false };
+      }
+      if (snapshot.kind === 'dir' && (st.isSymbolicLink() || !st.isDirectory())) {
+        return { ok: false, transientBusy: false };
+      }
+      if (snapshot.kind === 'symlink' && !st.isSymbolicLink()) {
+        return { ok: false, transientBusy: false };
+      }
+      return { ok: true, transientBusy: false };
+    } catch {
+      return { ok: false, transientBusy: false };
+    }
+  }
+  return { ok: false, transientBusy: false };
+}
+
+function registerAbandonedLock(
+  handleFs,
+  pinnedParent,
+  lock,
+  reason,
+  { source = 'release-failed', ownerDeletedBySelf = false, aliveCheck = isProcessAlive } = {},
+) {
+  if (!handleFs || !pinnedParent || !lock || !lock.lockDirName || !lock.ownerName || !lock.lockToken) return false;
+  if (!handleFs.verifyPinnedParent(pinnedParent)) return false;
+  if (!sameStrictHandleIdentity(pinnedParent.identity, pinnedParent.identity)) return false;
+  if (!sameStrictHandleIdentity(lock.identity, lock.identity)) return false;
+
+  const lockDir = path.join(pinnedParent.finalPath, lock.lockDirName);
+  const opened = handleFs.openPinnedDir(pinnedParent, lockDir, lock.lockDirName, {
+    shareDelete: true,
+    expectedIdentity: lock.identity,
+    strictIdentity: true,
   });
+  if (!opened.ok) return false;
+  try {
+    if (!handleFs.verifyPinnedParent(pinnedParent) || !handleFs.verifyPinnedDirAtPath(opened)) return false;
+    if (!sameStrictHandleIdentity(lock.identity, opened.identity)) return false;
+    let entries;
+    try {
+      entries = readdirSync(opened.expectedDirPath).sort();
+    } catch {
+      return false;
+    }
+
+    const ownerPresent = entries.includes(lock.ownerName);
+    let mode = null;
+    let ownerFileIdentity = null;
+    let ownerSnapshot = null;
+    const extraSnapshots = [];
+
+    if (ownerPresent) {
+      const ownerRes = handleFs.inspectChildFileNoFollow(opened, lock.ownerName, { maxBytes: MAX_STAGE_OWNER_BYTES });
+      if (source === 'release-failed') {
+        if (ownerRes.ok) {
+          if (!sameStrictHandleIdentity(ownerRes.identity, ownerRes.identity)) return false;
+          if (!isValidOwnerJsonForLock(ownerRes.text, lock.lockToken, process.pid)) return false;
+          ownerFileIdentity = ownerRes.identity;
+        } else if (!ownerRes.transientBusy) {
+          return false;
+        }
+        mode = 'owned';
+      } else if (source === 'publish-lost') {
+        if (!ownerRes.ok || !sameStrictHandleIdentity(ownerRes.identity, ownerRes.identity)) return false;
+        if (hasLiveForeignOwnerJson(ownerRes.text, aliveCheck)) return false;
+        if (isValidOwnerJsonForLock(ownerRes.text, lock.lockToken, process.pid)) {
+          ownerFileIdentity = ownerRes.identity;
+          mode = 'owned';
+        } else {
+          ownerSnapshot = {
+            name: lock.ownerName,
+            kind: 'file',
+            identity: ownerRes.identity,
+            text: ownerRes.text,
+          };
+          mode = 'publish-owner-mismatch';
+        }
+      } else {
+        return false;
+      }
+    } else if (ownerDeletedBySelf) {
+      mode = 'owner-deleted-residual';
+    } else {
+      return false;
+    }
+
+    for (const entry of entries) {
+      if (entry === lock.ownerName) continue;
+      const snap = snapshotResidualEntry(handleFs, opened, entry, aliveCheck);
+      if (!snap.ok) return false;
+      extraSnapshots.push(snap.snapshot);
+    }
+
+    inProcessAbandonedLocks.set(abandonedLockKey(lockDir), {
+      mode,
+      lockDir,
+      lockDirName: lock.lockDirName,
+      ownerName: lock.ownerName,
+      lockToken: lock.lockToken,
+      pid: process.pid,
+      identity: opened.identity,
+      parentIdentity: pinnedParent.identity,
+      parentFinalPath: pinnedParent.finalPath,
+      expectedEntries: entries,
+      ownerFileIdentity,
+      ownerSnapshot,
+      extraSnapshots,
+      reason: typeof reason === 'string' ? reason : (reason?.code ?? reason?.reason ?? null),
+      recordedAt: Date.now(),
+    });
+    return true;
+  } finally {
+    opened.close();
+  }
 }
 
 function createLeaseOwnerId() {
@@ -187,6 +387,14 @@ function sameHandleIdentity(expected, actual) {
   if (!expected || !actual) return false;
   if (expected.vol !== actual.vol) return false;
   return expected.fileIndex === 0n || expected.fileIndex === actual.fileIndex;
+}
+
+function sameStrictHandleIdentity(expected, actual) {
+  if (!expected || !actual) return false;
+  if (expected.vol !== actual.vol) return false;
+  if (typeof expected.fileIndex !== 'bigint' || expected.fileIndex === 0n) return false;
+  if (typeof actual.fileIndex !== 'bigint' || actual.fileIndex === 0n) return false;
+  return expected.fileIndex === actual.fileIndex;
 }
 
 let cachedHandleFs = null;
@@ -358,7 +566,12 @@ function loadHandleFs() {
         return true;
       };
 
-      const openPinnedDir = (pinnedParent, dirPath, expectedName, { shareDelete = false, expectedIdentity = null } = {}) => {
+      const openPinnedDir = (
+        pinnedParent,
+        dirPath,
+        expectedName,
+        { shareDelete = false, expectedIdentity = null, strictIdentity = false } = {},
+      ) => {
         const parentReal = pinnedParent && pinnedParent.finalPath ? pinnedParent.finalPath : String(pinnedParent);
         const share = shareDelete ? WIN_SHARE_RWD : WIN_SHARE_RW;
         const access = WIN_DELETE | WIN_FILE_LIST_DIRECTORY | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
@@ -366,7 +579,11 @@ function loadHandleFs() {
         const handle = CreateFileW(toWin32Path(dirPath), access, share, null, WIN_OPEN_EXISTING, flags, null);
         if (isInvalidHandle(handle)) {
           const err = GetLastError();
-          return { ok: false, notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND, errorCode: err };
+          const notFound = err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND;
+          const transientBusy = err === WIN_ERROR_SHARING_VIOLATION
+            || err === WIN_ERROR_LOCK_VIOLATION
+            || err === WIN_ERROR_ACCESS_DENIED;
+          return { ok: false, notFound, transientBusy, errorCode: err };
         }
         const close = () => {
           try { CloseHandle(handle); } catch { /* ignore */ }
@@ -376,17 +593,22 @@ function loadHandleFs() {
           || (info.attrs & WIN_ATTR_REPARSE_POINT) !== 0
           || (info.attrs & WIN_ATTR_DIRECTORY) === 0) {
           close();
-          return { ok: false, notFound: false, errorCode: 0 };
+          return { ok: false, notFound: false, notDirectory: true, errorCode: 0 };
         }
-        if (expectedIdentity !== null && !sameHandleIdentity(expectedIdentity, info)) {
-          close();
-          return { ok: false, notFound: false, errorCode: 0 };
+        if (expectedIdentity !== null) {
+          const identityMatches = strictIdentity
+            ? sameStrictHandleIdentity(expectedIdentity, info)
+            : sameHandleIdentity(expectedIdentity, info);
+          if (!identityMatches) {
+            close();
+            return { ok: false, notFound: false, identityMismatch: true, errorCode: 0 };
+          }
         }
         const finalPath = getFinalPath(handle);
         const expectedDirPath = path.join(parentReal, expectedName);
         if (finalPath === null || normalizeRealPath(finalPath) !== normalizeRealPath(expectedDirPath)) {
           close();
-          return { ok: false, notFound: false, errorCode: 0 };
+          return { ok: false, notFound: false, identityMismatch: true, errorCode: 0 };
         }
         return {
           ok: true,
@@ -439,30 +661,121 @@ function loadHandleFs() {
         }
       };
 
-      const readChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
-        if (!verifyPinnedDirAtPath(pinnedDir)) return null;
+      const inspectChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
+        if (!verifyPinnedDirAtPath(pinnedDir)) {
+          return {
+            ok: false,
+            notFound: false,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy: false,
+            errorCode: 0,
+            reason: 'dir-moved',
+          };
+        }
         const childPath = path.join(pinnedDir.expectedDirPath, fileName);
         const access = WIN_FILE_READ_DATA | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
-        const handle = CreateFileW(toWin32Path(childPath), access, WIN_SHARE_RWD, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
-        if (isInvalidHandle(handle)) return null;
+        const flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT;
+        const handle = CreateFileW(toWin32Path(childPath), access, WIN_SHARE_RWD, null, WIN_OPEN_EXISTING, flags, null);
+        if (isInvalidHandle(handle)) {
+          const err = GetLastError();
+          const notFound = err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND;
+          const transientBusy = err === WIN_ERROR_SHARING_VIOLATION
+            || err === WIN_ERROR_LOCK_VIOLATION
+            || err === WIN_ERROR_ACCESS_DENIED;
+          return {
+            ok: false,
+            notFound,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy,
+            errorCode: err,
+            reason: 'open-failed',
+          };
+        }
         try {
-          if (!verifyPinnedDirAtPath(pinnedDir)) return null;
+          if (!verifyPinnedDirAtPath(pinnedDir)) {
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: false,
+              tooLarge: false,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'dir-moved',
+            };
+          }
           const info = getHandleInfo(handle);
           if (info === null
             || (info.attrs & WIN_ATTR_REPARSE_POINT) !== 0
-            || (info.attrs & WIN_ATTR_DIRECTORY) !== 0
-            || info.size > BigInt(maxBytes)) {
-            return null;
+            || (info.attrs & WIN_ATTR_DIRECTORY) !== 0) {
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: true,
+              tooLarge: false,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'not-regular-file',
+            };
+          }
+          if (info.size > BigInt(maxBytes)) {
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: false,
+              tooLarge: true,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'too-large',
+            };
           }
           const finalPath = getFinalPath(handle);
           const expectedFilePath = path.join(pinnedDir.finalPath, fileName);
           if (finalPath === null || normalizeRealPath(finalPath) !== normalizeRealPath(expectedFilePath)) {
-            return null;
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: true,
+              tooLarge: false,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'final-path-mismatch',
+            };
           }
-          return readHandleUtf8(handle, maxBytes);
+          const text = readHandleUtf8(handle, maxBytes);
+          if (text === null) {
+            const err = GetLastError();
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: false,
+              tooLarge: false,
+              transientBusy: err === WIN_ERROR_SHARING_VIOLATION || err === WIN_ERROR_LOCK_VIOLATION,
+              errorCode: err,
+              reason: 'read-failed',
+            };
+          }
+          return {
+            ok: true,
+            text,
+            info,
+            identity: { vol: info.vol, fileIndex: info.fileIndex },
+            notFound: false,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy: false,
+            errorCode: 0,
+            reason: null,
+          };
         } finally {
           try { CloseHandle(handle); } catch { /* ignore */ }
         }
+      };
+
+      const readChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
+        const inspected = inspectChildFileNoFollow(pinnedDir, fileName, { maxBytes });
+        return inspected.ok ? inspected.text : null;
       };
 
       const inspectAndDeleteChildFile = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES, shareDelete = false, shouldDelete }) => {
@@ -564,6 +877,7 @@ function loadHandleFs() {
         openPinnedDir,
         verifyPinnedDirAtPath,
         createExclusiveChildFile,
+        inspectChildFileNoFollow,
         readChildFileNoFollow,
         inspectAndDeleteChildFile,
         deletePinnedDir,
@@ -588,8 +902,8 @@ function loadHandleFs() {
       const AT_REMOVEDIR = process.platform === 'darwin' ? 0x80 : 0x200;
       const ERRNO_TABLE = koffi.os?.errno ?? (
         process.platform === 'darwin'
-          ? { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTEMPTY: 66 }
-          : { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTEMPTY: 39 }
+          ? { EPERM: 1, ENOENT: 2, EACCES: 13, EBUSY: 16, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EAGAIN: 35, ELOOP: 62, ENOTEMPTY: 66 }
+          : { EPERM: 1, ENOENT: 2, EAGAIN: 11, EACCES: 13, EBUSY: 16, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, ENOTEMPTY: 39, ELOOP: 40 }
       );
       const errnoNumber = (name) => Number(ERRNO_TABLE[name]);
       const errnoCode = (err) => {
@@ -662,14 +976,23 @@ function loadHandleFs() {
         }
       };
 
-      const openPinnedDir = (pinnedParent, _dirPath, expectedName, { expectedIdentity = null } = {}) => {
+      const openPinnedDir = (
+        pinnedParent,
+        _dirPath,
+        expectedName,
+        { expectedIdentity = null, strictIdentity = false } = {},
+      ) => {
         const parentFd = pinnedParent && typeof pinnedParent.fd === 'number' ? pinnedParent.fd : -1;
         if (parentFd < 0) return { ok: false, notFound: false, errorCode: 0 };
         const parentReal = pinnedParent.finalPath;
         const dirFd = cOpenAt(parentFd, expectedName, O_DIR_NOFOLLOW);
         if (dirFd < 0) {
           const err = koffi.errno();
-          return { ok: false, notFound: err === ENOENT_ERRNO, errorCode: err };
+          const code = errnoCode(err);
+          const notFound = err === ENOENT_ERRNO;
+          const notDirectory = code === 'ENOTDIR' || code === 'ELOOP';
+          const transientBusy = code === 'EACCES' || code === 'EPERM' || code === 'EBUSY' || code === 'EAGAIN';
+          return { ok: false, notFound, notDirectory, transientBusy, errorCode: err };
         }
         let closed = false;
         const close = () => {
@@ -686,12 +1009,17 @@ function loadHandleFs() {
         }
         if (!st.isDirectory()) {
           close();
-          return { ok: false, notFound: false, errorCode: 0 };
+          return { ok: false, notFound: false, notDirectory: true, errorCode: 0 };
         }
         const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
-        if (expectedIdentity !== null && !sameHandleIdentity(expectedIdentity, info)) {
-          close();
-          return { ok: false, notFound: false, errorCode: 0 };
+        if (expectedIdentity !== null) {
+          const identityMatches = strictIdentity
+            ? sameStrictHandleIdentity(expectedIdentity, info)
+            : sameHandleIdentity(expectedIdentity, info);
+          if (!identityMatches) {
+            close();
+            return { ok: false, notFound: false, identityMismatch: true, errorCode: 0 };
+          }
         }
         return {
           ok: true,
@@ -752,12 +1080,59 @@ function loadHandleFs() {
         }
       };
 
-      const readChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
+      const inspectChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
+        if (!verifyPinnedDirAtPath(pinnedDir)) {
+          return {
+            ok: false,
+            notFound: false,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy: false,
+            errorCode: 0,
+            reason: 'dir-moved',
+          };
+        }
         const childFd = cOpenAt(pinnedDir.dirFd, fileName, O_FILE_NOFOLLOW);
-        if (childFd < 0) return null;
+        if (childFd < 0) {
+          const err = koffi.errno();
+          const code = errnoCode(err);
+          const notFound = err === ENOENT_ERRNO;
+          const notRegularFile = code === 'ELOOP' || code === 'EISDIR';
+          const transientBusy = code === 'EACCES' || code === 'EPERM' || code === 'EBUSY' || code === 'EAGAIN';
+          return {
+            ok: false,
+            notFound,
+            notRegularFile,
+            tooLarge: false,
+            transientBusy,
+            errorCode: err,
+            reason: 'open-failed',
+          };
+        }
         try {
           const st = fstatSync(childFd, { bigint: true });
-          if (!st.isFile() || st.size > BigInt(maxBytes)) return null;
+          if (!st.isFile()) {
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: true,
+              tooLarge: false,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'not-regular-file',
+            };
+          }
+          if (st.size > BigInt(maxBytes)) {
+            return {
+              ok: false,
+              notFound: false,
+              notRegularFile: false,
+              tooLarge: true,
+              transientBusy: false,
+              errorCode: 0,
+              reason: 'too-large',
+            };
+          }
           const buf = Buffer.alloc(Number(st.size));
           let offset = 0;
           while (offset < buf.length) {
@@ -765,12 +1140,37 @@ function loadHandleFs() {
             if (n <= 0) break;
             offset += n;
           }
-          return buf.subarray(0, offset).toString('utf8');
+          const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
+          return {
+            ok: true,
+            text: buf.subarray(0, offset).toString('utf8'),
+            info,
+            identity: { vol: st.dev, fileIndex: st.ino },
+            notFound: false,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy: false,
+            errorCode: 0,
+            reason: null,
+          };
         } catch {
-          return null;
+          return {
+            ok: false,
+            notFound: false,
+            notRegularFile: false,
+            tooLarge: false,
+            transientBusy: false,
+            errorCode: 0,
+            reason: 'read-failed',
+          };
         } finally {
           try { closeSync(childFd); } catch { /* ignore */ }
         }
+      };
+
+      const readChildFileNoFollow = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES } = {}) => {
+        const inspected = inspectChildFileNoFollow(pinnedDir, fileName, { maxBytes });
+        return inspected.ok ? inspected.text : null;
       };
 
       const inspectAndDeleteChildFile = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES, shouldDelete }) => {
@@ -872,6 +1272,7 @@ function loadHandleFs() {
         openPinnedDir,
         verifyPinnedDirAtPath,
         createExclusiveChildFile,
+        inspectChildFileNoFollow,
         readChildFileNoFollow,
         inspectAndDeleteChildFile,
         deletePinnedDir,
@@ -999,6 +1400,7 @@ function releaseLock(lock) {
     }
     const deadline = Date.now() + RELEASE_LOCK_RETRY_MS;
     let ownerDeleted = false;
+    let ownerDeletedBySelf = false;
     let dirDeleted = false;
     for (;;) {
       const opened = handleFs.openPinnedDir(
@@ -1022,24 +1424,18 @@ function releaseLock(lock) {
             maxBytes: MAX_STAGE_OWNER_BYTES,
             shareDelete: true,
             shouldDelete: ({ text }) => {
-              try {
-                const parsed = JSON.parse(text);
-                const match = parsed !== null
-                  && typeof parsed === 'object'
-                  && parsed.lockToken === lock.lockToken
-                  && parsed.pid === process.pid;
-                if (!match) tokenMismatch = true;
-                return match;
-              } catch {
-                tokenMismatch = true;
-                return false;
-              }
+              const match = isValidOwnerJsonForLock(text, lock.lockToken, process.pid);
+              if (!match) tokenMismatch = true;
+              return match;
             },
           });
           if (tokenMismatch) {
             return { released: false, reason: 'owner-mismatch' };
           }
-          if (fileRes.deleted || fileRes.notFound) {
+          if (fileRes.deleted) {
+            ownerDeleted = true;
+            ownerDeletedBySelf = true;
+          } else if (fileRes.notFound) {
             ownerDeleted = true;
           }
         }
@@ -1063,6 +1459,10 @@ function releaseLock(lock) {
       sleepSync(5);
     }
     if (!ownerDeleted || !dirDeleted) {
+      registerAbandonedLock(handleFs, lock.pinnedParent, lock, 'update-lease-lock-release-failed', {
+        source: 'release-failed',
+        ownerDeletedBySelf,
+      });
       const err = new Error('failed to release update activity gate lock cleanly');
       err.code = 'update-lease-lock-release-failed';
       throw err;
@@ -1088,20 +1488,21 @@ function quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, loc
 }
 
 /**
- * 发布后身份丢失或目录不净时的显式恢复：
+ * 发布后身份丢失或目录不净时的即时清理（仅用于 acquireLock 发布失败当下，绝不做 quarantine）：
  * - 只经无跟随句柄删除本锁自身 token/pid 的 owner 文件、重解析链接本身（绝不跟随到外部目标）；
- * - 目录删净才移除 lockDir；仍有额外条目时保持 fail-closed 不删未知内容，
- *   仅在后续恢复调用（quarantine=true）把整个残留 lockDir 改名隔离以恢复可用性。
+ * - 目录删净才移除 lockDir；仍有额外条目时保持 fail-closed 不删未知内容，由后续严格身份校验的
+ *   recoverAbandonedLock 仅在 dev/ino、目录项与 owner 绑定完全匹配时再隔离或清理。
  */
-function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { quarantine = false } = {}) {
+function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { allowIdentityFallback = false } = {}) {
   if (!handleFs.verifyPinnedParent(pinnedParent)) return { ok: false, residual: true, reason: 'parent-changed' };
   const lockDirName = lockInfo.lockDirName ?? path.basename(lockInfo.lockDir);
   const lockDirPath = path.join(pinnedParent.finalPath, lockDirName);
   let opened = handleFs.openPinnedDir(pinnedParent, lockDirPath, lockDirName, {
     shareDelete: true,
     expectedIdentity: lockInfo.identity ?? null,
+    strictIdentity: !allowIdentityFallback,
   });
-  if (!opened.ok && !opened.notFound && lockInfo.identity !== null && lockInfo.identity !== undefined) {
+  if (allowIdentityFallback && !opened.ok && !opened.notFound && lockInfo.identity !== null && lockInfo.identity !== undefined) {
     opened = handleFs.openPinnedDir(pinnedParent, lockDirPath, lockDirName, { shareDelete: true });
   }
   if (!opened.ok) {
@@ -1111,15 +1512,7 @@ function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { quarantine 
     if (st !== null && st.isSymbolicLink()) {
       const delLink = handleFs.deleteChildEntryNoFollow(pinnedParent, lockDirName);
       if (delLink.ok || delLink.notFound) return { ok: true, residual: false, cleaned: 'reparse-link' };
-      if (quarantine) {
-        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
-        if (quarantined.ok) return quarantined;
-      }
       return { ok: false, residual: true, reason: 'reparse-delete-failed' };
-    }
-    if (quarantine && st !== null) {
-      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
-      if (quarantined.ok) return quarantined;
     }
     return { ok: false, residual: true, reason: 'lock-dir-open-failed' };
   }
@@ -1139,30 +1532,21 @@ function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { quarantine 
     }
     if (entries === null) {
       closeOpened();
-      if (quarantine) {
-        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
-        if (quarantined.ok) return quarantined;
-      }
       return { ok: false, residual: true, reason: 'list-failed' };
     }
+    let ownerDeleted = false;
     if (lockInfo.ownerName && entries.includes(lockInfo.ownerName)) {
       const res = handleFs.inspectAndDeleteChildFile(opened, lockInfo.ownerName, {
         maxBytes: MAX_STAGE_OWNER_BYTES,
         shareDelete: true,
         shouldDelete: ({ text }) => {
           if (text.trim() === '') return true;
-          try {
-            const parsed = JSON.parse(text);
-            return parsed !== null
-              && typeof parsed === 'object'
-              && parsed.lockToken === lockInfo.lockToken
-              && parsed.pid === process.pid;
-          } catch {
-            return false;
-          }
+          return isValidOwnerJsonForLock(text, lockInfo.lockToken, process.pid);
         },
       });
-      if (!res.deleted && !res.notFound) {
+      if (res.deleted) {
+        ownerDeleted = true;
+      } else if (!res.notFound) {
         let isLink = false;
         try { isLink = lstatSync(path.join(lockDirPath, lockInfo.ownerName)).isSymbolicLink(); } catch { isLink = false; }
         if (isLink) {
@@ -1178,40 +1562,177 @@ function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { quarantine 
     }
     if (remaining === null) {
       closeOpened();
-      if (quarantine) {
-        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
-        if (quarantined.ok) return quarantined;
-      }
       return { ok: false, residual: true, reason: 'list-failed' };
     }
     if (remaining.length === 0) {
       const delDir = handleFs.deletePinnedDir(opened);
       closeOpened();
-      if (delDir.ok) return { ok: true, residual: false, cleaned: 'directory' };
+      if (delDir.ok) return { ok: true, residual: false, cleaned: 'directory', ownerDeleted };
     } else {
       closeOpened();
     }
-    if (quarantine) {
-      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
-      if (quarantined.ok) return quarantined;
-      return { ok: false, residual: true, reason: quarantined.reason ?? 'quarantine-failed' };
-    }
-    return { ok: false, residual: true, reason: 'lock-dir-not-empty', entries: remaining };
+    return { ok: false, residual: true, reason: 'lock-dir-not-empty', entries: remaining, ownerDeleted };
   } finally {
     closeOpened();
   }
 }
 
-function recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName) {
+/**
+ * 严格的进程内遗留锁恢复：绝不复用 cleanupPublishedLockDir 的无身份 fallback。
+ * 必须精确匹配父目录身份、当前 lockDir 的 dev/ino（非零）、目录项集合、ownerName、lockToken 与
+ * owner/残留快照；任一不匹配一律只删除陈旧 Map 记录并保持当前 lockDir 原样。
+ */
+function cleanupAbandonedLockStrict(handleFs, pinnedParent, lockDirInParent, lockDirName, record, aliveCheck) {
+  if (!handleFs.verifyPinnedParent(pinnedParent)) return { status: 'stale-mismatch' };
+  if (!sameStrictHandleIdentity(record.parentIdentity, pinnedParent.identity)) return { status: 'stale-mismatch' };
+  if (!sameStrictHandleIdentity(record.identity, record.identity)) return { status: 'stale-mismatch' };
+  if (record.lockDirName !== lockDirName) return { status: 'stale-mismatch' };
+
+  const opened = handleFs.openPinnedDir(pinnedParent, lockDirInParent, lockDirName, {
+    shareDelete: true,
+    expectedIdentity: record.identity,
+    strictIdentity: true,
+  });
+  if (!opened.ok) {
+    if (opened.transientBusy) return { status: 'transient-busy' };
+    return { status: 'stale-mismatch' };
+  }
+
+  let closed = false;
+  const closeOpened = () => {
+    if (closed) return;
+    closed = true;
+    opened.close();
+  };
+
+  try {
+    if (!handleFs.verifyPinnedParent(pinnedParent) || !handleFs.verifyPinnedDirAtPath(opened)) {
+      return { status: 'stale-mismatch' };
+    }
+    if (!sameStrictHandleIdentity(record.identity, opened.identity)) {
+      return { status: 'stale-mismatch' };
+    }
+    let currentEntries;
+    try {
+      currentEntries = readdirSync(opened.expectedDirPath).sort();
+    } catch {
+      return { status: 'transient-busy' };
+    }
+    if (!sameSortedEntries(record.expectedEntries, currentEntries)) {
+      return { status: 'stale-mismatch' };
+    }
+
+    if (record.mode === 'owned') {
+      if (!currentEntries.includes(record.ownerName)) return { status: 'stale-mismatch' };
+      const ownerRes = handleFs.inspectChildFileNoFollow(opened, record.ownerName, { maxBytes: MAX_STAGE_OWNER_BYTES });
+      if (!ownerRes.ok) {
+        return { status: ownerRes.transientBusy ? 'transient-busy' : 'stale-mismatch' };
+      }
+      if (record.ownerFileIdentity !== null && !sameStrictHandleIdentity(record.ownerFileIdentity, ownerRes.identity)) {
+        return { status: 'stale-mismatch' };
+      }
+      if (!isValidOwnerJsonForLock(ownerRes.text, record.lockToken, record.pid)) {
+        return { status: 'stale-mismatch' };
+      }
+      for (const snap of record.extraSnapshots ?? []) {
+        const verified = verifyResidualEntrySnapshot(handleFs, opened, snap, aliveCheck);
+        if (!verified.ok) {
+          return { status: verified.transientBusy ? 'transient-busy' : 'stale-mismatch' };
+        }
+      }
+
+      const delOwner = handleFs.inspectAndDeleteChildFile(opened, record.ownerName, {
+        maxBytes: MAX_STAGE_OWNER_BYTES,
+        shareDelete: true,
+        shouldDelete: ({ text }) => isValidOwnerJsonForLock(text, record.lockToken, record.pid),
+      });
+      if (!delOwner.deleted) {
+        if (delOwner.notFound) return { status: 'stale-mismatch' };
+        if (delOwner.ok) return { status: 'stale-mismatch' };
+        return { status: 'transient-busy' };
+      }
+
+      let remaining;
+      try {
+        remaining = readdirSync(opened.expectedDirPath).sort();
+      } catch {
+        return { status: 'transient-busy' };
+      }
+      if (remaining.length === 0) {
+        const delDir = handleFs.deletePinnedDir(opened);
+        closeOpened();
+        return delDir.ok ? { status: 'cleaned' } : { status: 'transient-busy' };
+      }
+      const expectedAfterOwnerDelete = record.expectedEntries.filter((entry) => entry !== record.ownerName);
+      if (!sameSortedEntries(expectedAfterOwnerDelete, remaining)) {
+        return { status: 'stale-mismatch' };
+      }
+      if (!handleFs.verifyPinnedParent(pinnedParent) || !handleFs.verifyPinnedDirAtPath(opened)) {
+        return { status: 'stale-mismatch' };
+      }
+      closeOpened();
+      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirInParent, lockDirName, record);
+      if (quarantined.ok) return { status: 'cleaned' };
+      return quarantined.errorCode === 'ENOENT' ? { status: 'stale-mismatch' } : { status: 'transient-busy' };
+    }
+
+    if (record.mode === 'owner-deleted-residual') {
+      if (currentEntries.includes(record.ownerName)) return { status: 'stale-mismatch' };
+      for (const snap of record.extraSnapshots ?? []) {
+        const verified = verifyResidualEntrySnapshot(handleFs, opened, snap, aliveCheck);
+        if (!verified.ok) {
+          return { status: verified.transientBusy ? 'transient-busy' : 'stale-mismatch' };
+        }
+      }
+      if (currentEntries.length === 0) {
+        const delDir = handleFs.deletePinnedDir(opened);
+        closeOpened();
+        return delDir.ok ? { status: 'cleaned' } : { status: 'transient-busy' };
+      }
+      if (!handleFs.verifyPinnedParent(pinnedParent) || !handleFs.verifyPinnedDirAtPath(opened)) {
+        return { status: 'stale-mismatch' };
+      }
+      closeOpened();
+      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirInParent, lockDirName, record);
+      if (quarantined.ok) return { status: 'cleaned' };
+      return quarantined.errorCode === 'ENOENT' ? { status: 'stale-mismatch' } : { status: 'transient-busy' };
+    }
+
+    if (record.mode === 'publish-owner-mismatch') {
+      if (!record.ownerSnapshot || !currentEntries.includes(record.ownerName)) return { status: 'stale-mismatch' };
+      const ownerVerified = verifyResidualEntrySnapshot(handleFs, opened, record.ownerSnapshot, aliveCheck);
+      if (!ownerVerified.ok) {
+        return { status: ownerVerified.transientBusy ? 'transient-busy' : 'stale-mismatch' };
+      }
+      for (const snap of record.extraSnapshots ?? []) {
+        const verified = verifyResidualEntrySnapshot(handleFs, opened, snap, aliveCheck);
+        if (!verified.ok) {
+          return { status: verified.transientBusy ? 'transient-busy' : 'stale-mismatch' };
+        }
+      }
+      if (!handleFs.verifyPinnedParent(pinnedParent) || !handleFs.verifyPinnedDirAtPath(opened)) {
+        return { status: 'stale-mismatch' };
+      }
+      closeOpened();
+      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirInParent, lockDirName, record);
+      if (quarantined.ok) return { status: 'cleaned' };
+      return quarantined.errorCode === 'ENOENT' ? { status: 'stale-mismatch' } : { status: 'transient-busy' };
+    }
+
+    return { status: 'stale-mismatch' };
+  } finally {
+    closeOpened();
+  }
+}
+
+function recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName, aliveCheck = isProcessAlive) {
   const key = abandonedLockKey(lockDirInParent);
   const record = inProcessAbandonedLocks.get(key);
   if (!record) return;
-  if (!sameHandleIdentity(record.parentIdentity, pinnedParent.identity)) {
+  const result = cleanupAbandonedLockStrict(handleFs, pinnedParent, lockDirInParent, lockDirName, record, aliveCheck);
+  if (result.status === 'cleaned' || result.status === 'stale-mismatch') {
     inProcessAbandonedLocks.delete(key);
-    return;
   }
-  const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, { ...record, lockDirName }, { quarantine: true });
-  if (cleanup.ok) inProcessAbandonedLocks.delete(key);
 }
 
 function cleanupStagedLockDir(handleFs, pinnedParent, stagedDir, stagedDirName, ownerName, lockToken, expectedIdentity) {
@@ -1340,7 +1861,7 @@ function acquireLock(lockDir, options = {}) {
     const stagedDirName = `${stagePrefix}${lockToken}`;
     const stagedDir = path.join(pinnedParent.finalPath, stagedDirName);
 
-    recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName);
+    recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName, aliveCheck);
     if (!handleFs.verifyPinnedParent(pinnedParent)) {
       const err = new Error('update activity gate parent directory changed during lock recovery');
       err.code = 'update-lease-parent-changed';
@@ -1429,7 +1950,6 @@ function acquireLock(lockDir, options = {}) {
         };
         // 严格将新锁身份绑定到 rename 前的 stagedIdentity，拦截 rename 后瞬间替换为同内容异目录的竞态。
         if (!handleFs.verifyPinnedParent(pinnedParent)) {
-          registerAbandonedLock(lock, 'parent-changed');
           const err = new Error('update activity gate parent directory changed after lock publish');
           err.code = 'update-lease-lock-lost';
           err.lockDirCleanup = { ok: false, residual: true, reason: 'parent-changed' };
@@ -1442,8 +1962,7 @@ function acquireLock(lockDir, options = {}) {
           { shareDelete: true, expectedIdentity: stagedIdentity },
         );
         if (!postPublish.ok) {
-          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock);
-          if (cleanup.residual) registerAbandonedLock(lock, 'lock-lost');
+          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock, { allowIdentityFallback: true });
           const lost = new Error('update activity gate lock directory identity changed after publish');
           lost.code = 'update-lease-lock-lost';
           lost.lockDirCleanup = cleanup;
@@ -1452,8 +1971,14 @@ function acquireLock(lockDir, options = {}) {
         postPublish.close();
 
         if (!isLockOwnedBy(lock)) {
-          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock);
-          if (cleanup.residual) registerAbandonedLock(lock, 'lock-lost');
+          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock, { allowIdentityFallback: false });
+          if (cleanup.residual) {
+            registerAbandonedLock(handleFs, pinnedParent, lock, 'lock-lost', {
+              source: 'publish-lost',
+              ownerDeletedBySelf: cleanup.ownerDeleted === true,
+              aliveCheck,
+            });
+          }
           const lost = new Error('update activity gate lock lost immediately after publish');
           lost.code = 'update-lease-lock-lost';
           lost.lockDirCleanup = cleanup;
@@ -1492,9 +2017,6 @@ export function withUpdateActivityLock(paths, fn, options = {}) {
   }
   const releaseFailed = releaseError !== null
     || (releaseResult !== null && releaseResult?.released === false);
-  if (releaseFailed) {
-    registerAbandonedLock(lock, releaseError ?? releaseResult);
-  }
   if (fnError !== null) throw fnError;
   if (releaseFailed) {
     // fn 已提交（如写入新租约并签发 ownerId）后锁目录未删净时，保留可重试结果/ownerId 并登记遗留锁，

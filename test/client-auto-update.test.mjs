@@ -3973,3 +3973,334 @@ test('update lock publish cleanup (P3): identity loss or extra entries stay fail
     }
   }
 });
+
+test('update lock abandoned recovery (P1 dual-process): retry after abandoned lock never quarantines or bypasses another live process Host or lease lock', async (t) => {
+  const leaseModuleUrl = pathToFileURL(path.join(ROOT, 'host', 'update-activity-lease.js')).href;
+
+  const triggerAbandonedExtra = (paths) => {
+    let injected = false;
+    let firstError = null;
+    try {
+      withPatchedFs((wrap) => {
+        wrap('readdirSync', (orig, dir, ...rest) => {
+          const res = orig(dir, ...rest);
+          const dirStr = String(dir);
+          if (!injected
+            && res.length === 0
+            && path.basename(dirStr).startsWith('.activity-lease.json.lock.stage-')
+            && path.resolve(path.dirname(dirStr)) === path.resolve(paths.directory)) {
+            injected = true;
+            writeFileSync(path.join(dirStr, 'extra.txt'), 'intruder-extra', 'utf8');
+          }
+          return res;
+        });
+      }, () => {
+        acquireUpdateActivityLease(paths, { state: 'applying' });
+      });
+    } catch (error) {
+      firstError = error;
+    }
+    assert.equal(injected, true, 'must inject extra.txt into stage dir');
+    assert.equal(firstError?.code, 'update-lease-lock-lost', JSON.stringify(firstError));
+    assert.equal(firstError?.lockDirCleanup?.residual, true);
+    assert.deepEqual(readdirSync(paths.lockDir), ['extra.txt']);
+    const aged = new Date(Date.now() - 12_000);
+    utimesSync(path.join(paths.lockDir, 'extra.txt'), aged, aged);
+  };
+
+  const runDualProcessScenario = async (kind) => {
+    const workspace = tempDir(t, `update-abandoned-dual-${kind}-`);
+    const storageRoot = path.join(workspace, 'storage');
+    const paths = updateActivityPaths(storageRoot);
+    triggerAbandonedExtra(paths);
+
+    const readyFile = path.join(workspace, 'q-ready');
+    const releaseBarrier = path.join(workspace, 'p-done');
+    const childScript = `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const [storageRoot, readyFile, releaseBarrier, kind] = process.argv.slice(1);
+      const mod = await import(${JSON.stringify(leaseModuleUrl)});
+      const p = mod.updateActivityPaths(storageRoot);
+      const targetFile = kind === 'host' ? p.activeFile : p.leaseFile;
+      const origRename = fs.renameSync;
+      let intercepted = false;
+      fs.renameSync = (from, to) => {
+        if (!intercepted && path.resolve(String(to)) === path.resolve(targetFile)) {
+          intercepted = true;
+          fs.writeFileSync(readyFile, String(process.pid), 'utf8');
+          const cell = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = Date.now() + 15000;
+          while (!fs.existsSync(releaseBarrier) && Date.now() < deadline) Atomics.wait(cell, 0, 0, 5);
+        }
+        return origRename(from, to);
+      };
+      syncBuiltinESMExports();
+      try {
+        if (kind === 'host') {
+          const res = mod.beginHostHardwareOperation(p, 'serial.flash');
+          console.log(JSON.stringify({
+            allowed: res?.allowed === true,
+            token: res?.token ?? null,
+            lockReleasePending: res?.lockReleasePending === true,
+            thrown: null,
+          }));
+        } else {
+          const res = mod.acquireUpdateActivityLease(p, { state: 'applying' });
+          console.log(JSON.stringify({
+            ok: res?.ok === true,
+            ownerId: res?.ownerId ?? null,
+            lockReleasePending: res?.lockReleasePending === true,
+            thrown: null,
+          }));
+        }
+      } catch (error) {
+        console.log(JSON.stringify({ thrown: error?.code ?? error?.message ?? String(error) }));
+      }
+    `;
+
+    const child = spawn(
+      process.execPath,
+      ['--input-type=module', '-e', childScript, storageRoot, readyFile, releaseBarrier, kind],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let childOut = '';
+    let childErr = '';
+    child.stdout.on('data', (chunk) => { childOut += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { childErr += chunk.toString('utf8'); });
+    const childExit = new Promise((resolve) => child.on('exit', resolve));
+    t.after(() => {
+      try { writeFileSync(releaseBarrier, 'cleanup', 'utf8'); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+    });
+
+    const waitDeadline = Date.now() + 10_000;
+    while (!existsSync(readyFile) && Date.now() < waitDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(existsSync(readyFile), true, `${kind}: child Q must enter critical section (stderr=${childErr})`);
+    const qLockBefore = lstatSync(paths.lockDir, { bigint: true });
+    const qEntriesBefore = readdirSync(paths.lockDir);
+    assert.equal(qEntriesBefore.length, 1, `${kind}: Q must hold its own single owner file`);
+    assert.ok(qEntriesBefore[0].startsWith('owner-') && qEntriesBefore[0].endsWith('.json'));
+
+    let pResult = null;
+    let pError = null;
+    try {
+      pResult = acquireUpdateActivityLease(paths, { state: kind === 'host' ? 'applying' : 'recovering' });
+    } catch (error) {
+      pError = error;
+    }
+
+    const qLockAfterPRetry = existsSync(paths.lockDir) ? lstatSync(paths.lockDir, { bigint: true }) : null;
+    const qEntriesAfterPRetry = existsSync(paths.lockDir) ? readdirSync(paths.lockDir) : null;
+    const quarantinesDuringHold = readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-'));
+
+    writeFileSync(releaseBarrier, '1', 'utf8');
+    await childExit;
+
+    assert.equal(childErr.trim(), '', `${kind}: child stderr must be empty: ${childErr}`);
+    const qResult = JSON.parse(childOut.trim().split(/\r?\n/).pop());
+
+    assert.equal(pResult, null, `${kind}: P retry must not succeed while Q holds active lock: ${JSON.stringify(pResult)}`);
+    assert.equal(pError?.code, 'update-lease-lock-busy', `${kind}: P retry must fail busy, got ${pError?.code}: ${pError?.message}`);
+    assert.deepEqual(quarantinesDuringHold, [], `${kind}: P retry must never quarantine Q active lockDir`);
+    assert.notEqual(qLockAfterPRetry, null, `${kind}: Q lockDir must still exist after P retry`);
+    assert.equal(qLockAfterPRetry.dev, qLockBefore.dev, `${kind}: Q lockDir dev must stay unchanged`);
+    assert.equal(qLockAfterPRetry.ino, qLockBefore.ino, `${kind}: Q lockDir ino must stay unchanged`);
+    assert.deepEqual(qEntriesAfterPRetry, qEntriesBefore, `${kind}: Q lockDir entries must stay unchanged`);
+    assert.deepEqual(
+      readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-')),
+      [],
+      `${kind}: no abandoned quarantine dir may be created`,
+    );
+    assert.equal(qResult.thrown, null, `${kind}: Q must complete without error: ${JSON.stringify(qResult)}`);
+    assert.equal(qResult.lockReleasePending, false, `${kind}: Q must release its own lock cleanly`);
+    assert.equal(existsSync(paths.lockDir), false, `${kind}: Q lockDir must be cleanly released after Q exits`);
+
+    if (kind === 'host') {
+      assert.equal(qResult.allowed, true, JSON.stringify(qResult));
+      assert.equal(existsSync(paths.leaseFile), false, 'P must not have committed a lease while Host Q held the lock');
+      const ledger = JSON.parse(readFileSync(paths.activeFile, 'utf8'));
+      assert.equal(ledger.operations.length, 1);
+      assert.equal(ledger.operations[0].token, qResult.token);
+      const pAfterQ = acquireUpdateActivityLease(paths, { state: 'applying' });
+      assert.equal(pAfterQ.ok, false);
+      assert.equal(pAfterQ.reason, 'host-operation-in-progress');
+      endHostHardwareOperation(paths, qResult.token);
+    } else {
+      assert.equal(qResult.ok, true, JSON.stringify(qResult));
+      const diskLease = readUpdateActivityLease(paths);
+      assert.equal(diskLease.active, true);
+      assert.equal(diskLease.record?.ownerId, qResult.ownerId, 'disk lease must belong to Q');
+      assert.equal(diskLease.record?.state, 'applying');
+      const pAfterQ = acquireUpdateActivityLease(paths, { state: 'recovering' });
+      assert.equal(pAfterQ.ok, false);
+      assert.equal(pAfterQ.reason, 'update-in-progress');
+      assert.equal(releaseUpdateActivityLease(paths, { ownerId: qResult.ownerId }).released, true);
+    }
+  };
+
+  await runDualProcessScenario('host');
+  await runDualProcessScenario('lease');
+});
+
+test('update lock abandoned recovery strict binding (P1): dev/ino, entries, ownerName or owner JSON mismatch keeps current lock untouched while exact match recovers', (t) => {
+  // 1) Cross-platform publish-lost residual: mutating entry content or adding a live owner prevents quarantine; exact match recovers.
+  for (const mode of ['mutate-extra', 'add-live-owner', 'exact-match']) {
+    const workspace = tempDir(t, `update-abandoned-publish-${mode}-`);
+    const paths = updateActivityPaths(path.join(workspace, 'storage'));
+    let injected = false;
+    assert.throws(
+      () => withPatchedFs((wrap) => {
+        wrap('readdirSync', (orig, dir, ...rest) => {
+          const res = orig(dir, ...rest);
+          const dirStr = String(dir);
+          if (!injected
+            && res.length === 0
+            && path.basename(dirStr).startsWith('.activity-lease.json.lock.stage-')
+            && path.resolve(path.dirname(dirStr)) === path.resolve(paths.directory)) {
+            injected = true;
+            writeFileSync(path.join(dirStr, 'extra.txt'), 'ORIGINAL-EXTRA', 'utf8');
+          }
+          return res;
+        });
+      }, () => acquireUpdateActivityLease(paths, { state: 'applying' })),
+      (error) => error?.code === 'update-lease-lock-lost',
+    );
+    assert.equal(injected, true);
+    const lockBefore = lstatSync(paths.lockDir, { bigint: true });
+
+    if (mode === 'mutate-extra') {
+      writeFileSync(path.join(paths.lockDir, 'extra.txt'), 'MUTATED-EXTRA', 'utf8');
+    } else if (mode === 'add-live-owner') {
+      writeFileSync(
+        path.join(paths.lockDir, 'owner-live-other.json'),
+        JSON.stringify({ pid: process.pid, lockToken: 'live-other-token' }),
+        'utf8',
+      );
+    }
+
+    if (mode === 'exact-match') {
+      const recovered = acquireUpdateActivityLease(paths, { state: 'applying' });
+      assert.equal(recovered.ok, true, JSON.stringify(recovered));
+      assert.equal(releaseUpdateActivityLease(paths, { ownerId: recovered.ownerId }).released, true);
+      const quarantines = readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-'));
+      assert.equal(quarantines.length, 1);
+      assert.equal(readFileSync(path.join(paths.directory, quarantines[0], 'extra.txt'), 'utf8'), 'ORIGINAL-EXTRA');
+    } else {
+      assert.throws(
+        () => acquireUpdateActivityLease(paths, { state: 'applying' }),
+        (error) => error?.code === 'update-lease-lock-busy',
+      );
+      assert.deepEqual(
+        readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-')),
+        [],
+        `${mode}: mismatched residual lock must not be quarantined`,
+      );
+      assert.equal(existsSync(paths.lockDir), true, `${mode}: current lockDir must stay intact`);
+      const lockAfter = lstatSync(paths.lockDir, { bigint: true });
+      assert.equal(lockAfter.dev, lockBefore.dev);
+      assert.equal(lockAfter.ino, lockBefore.ino);
+    }
+  }
+
+  if (process.platform !== 'win32') return;
+
+  // 2) Windows non-share-DELETE release failure: verify dev/ino, ownerName, and owner JSON/token mismatch keep current lock untouched,
+  //    while an unchanged abandoned lock recovers cleanly without quarantine.
+  const req = createRequire(import.meta.url);
+  const koffiMod = req('koffi');
+  const koffi = koffiMod?.default ?? koffiMod;
+  const kernel32 = koffi.load('kernel32.dll');
+  const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'void*', ['str16', 'uint32', 'uint32', 'void*', 'uint32', 'uint32', 'void*']);
+  const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'bool', ['void*']);
+  const invalidHandleAddr = process.arch === 'ia32' ? 0xffffffffn : 0xffffffffffffffffn;
+
+  for (const variant of ['dev-ino-swap', 'owner-name-swap', 'owner-token-tamper', 'exact-match']) {
+    const workspace = tempDir(t, `update-abandoned-release-${variant}-`);
+    const paths = updateActivityPaths(path.join(workspace, 'storage'));
+    let heldHandle = null;
+    let ownerName = null;
+    t.after(() => {
+      if (heldHandle !== null) {
+        try { CloseHandle(heldHandle); } catch { /* ignore */ }
+        heldHandle = null;
+      }
+    });
+
+    const first = withPatchedFs((wrap) => {
+      wrap('writeSync', (orig, fd, ...rest) => {
+        const res = orig(fd, ...rest);
+        if (heldHandle === null && existsSync(paths.lockDir)) {
+          const entry = readdirSync(paths.lockDir).find((name) => name.startsWith('owner-') && name.endsWith('.json'));
+          if (entry) {
+            ownerName = entry;
+            const handle = CreateFileW(`\\\\?\\${path.resolve(path.join(paths.lockDir, entry))}`, 0x80000000, 0x1, null, 3, 0, null);
+            if (handle !== null && handle !== undefined) {
+              const addr = BigInt(koffi.address(handle));
+              if (addr !== 0n && addr !== invalidHandleAddr) heldHandle = handle;
+            }
+          }
+        }
+        return res;
+      });
+    }, () => acquireUpdateActivityLease(paths, { state: 'applying' }));
+
+    assert.equal(first.ok, true, `${variant}: ${JSON.stringify(first)}`);
+    assert.equal(first.lockReleasePending, true);
+    assert.notEqual(heldHandle, null);
+    assert.notEqual(ownerName, null);
+    CloseHandle(heldHandle);
+    heldHandle = null;
+
+    const origOwnerPath = path.join(paths.lockDir, ownerName);
+    const origOwnerText = readFileSync(origOwnerPath, 'utf8');
+
+    if (variant === 'dev-ino-swap') {
+      const displaced = path.join(workspace, 'displaced-old-lock');
+      renameSync(paths.lockDir, displaced);
+      mkdirSync(paths.lockDir);
+      writeFileSync(path.join(paths.lockDir, ownerName), origOwnerText, 'utf8');
+    } else if (variant === 'owner-name-swap') {
+      unlinkSync(origOwnerPath);
+      writeFileSync(
+        path.join(paths.lockDir, 'owner-different-holder.json'),
+        JSON.stringify({ pid: process.pid, lockToken: 'different-holder-token' }),
+        'utf8',
+      );
+    } else if (variant === 'owner-token-tamper') {
+      const parsed = JSON.parse(origOwnerText);
+      writeFileSync(origOwnerPath, JSON.stringify({ ...parsed, lockToken: 'tampered-token' }), 'utf8');
+    }
+
+    const expectedLockStat = lstatSync(paths.lockDir, { bigint: true });
+    const expectedEntries = readdirSync(paths.lockDir).sort();
+
+    if (variant === 'exact-match') {
+      const second = acquireUpdateActivityLease(paths, { state: 'applying' });
+      assert.equal(second.ok, false);
+      assert.equal(second.reason, 'update-in-progress');
+      assert.equal(existsSync(paths.lockDir), false, 'exact-match must cleanly delete abandoned lockDir');
+      assert.deepEqual(readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-')), []);
+      assert.equal(releaseUpdateActivityLease(paths, { ownerId: first.ownerId }).released, true);
+    } else {
+      assert.throws(
+        () => acquireUpdateActivityLease(paths, { state: 'applying' }),
+        (error) => error?.code === 'update-lease-lock-busy',
+        `${variant}: mismatched lock must stay untouched and fail busy`,
+      );
+      assert.equal(existsSync(paths.lockDir), true, `${variant}: lockDir must remain intact`);
+      const afterStat = lstatSync(paths.lockDir, { bigint: true });
+      assert.equal(afterStat.dev, expectedLockStat.dev, `${variant}: lockDir dev must not change`);
+      assert.equal(afterStat.ino, expectedLockStat.ino, `${variant}: lockDir ino must not change`);
+      assert.deepEqual(readdirSync(paths.lockDir).sort(), expectedEntries, `${variant}: lockDir entries must remain intact`);
+      assert.deepEqual(
+        readdirSync(paths.directory).filter((entry) => entry.includes('.abandoned-')),
+        [],
+        `${variant}: must never quarantine mismatched lockDir`,
+      );
+    }
+  }
+});
