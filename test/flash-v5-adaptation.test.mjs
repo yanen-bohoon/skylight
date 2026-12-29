@@ -951,6 +951,251 @@ test('8193 边界成对身份：另一字段 7 字节/非法尾部/空值仍阻�
   }
 });
 
+test('legacy v4 超长 BASE 间隙 8423 空格：保留 BASE MAC 类型并阻断跨类型写入', async () => {
+  const mac = 'cc:68:c7:8d:b4:0c';
+  const streamResult = (options, text) => {
+    for (const chunk of streamOutputChunks(text)) options.onStdout(chunk);
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  for (const spaces of [8422, 8423]) {
+    {
+      const first = `Chip is ESP32-S3\nMAC: ${mac}\n`;
+      const second = `Chip is ESP32-S3\nBASE${' '.repeat(spaces)}MAC: ${mac}\nDetected flash size: 8MB\n`;
+      const { tool, calls } = createTool({
+        version: '4.14.0',
+        runner: async ({ args, options }) => {
+          if (args.includes('chip_id')) return streamResult(options, first);
+          if (args.includes('flash_id')) return streamResult(options, second);
+          return undefined;
+        },
+      });
+      const probed = await tool.execute({
+        action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+      }, { scope: FLASH_SCOPE });
+      assert.equal(probed.ok, true, `${spaces}: ${JSON.stringify(probed)}`);
+      assert.equal(probed.flashSize, '8MB', String(spaces));
+      assert.equal(probed.identityVerified, false, String(spaces));
+      assert.equal(probed.capacityVerified, false, String(spaces));
+      assert.equal(probed.usableForWrite, false, String(spaces));
+      assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified', String(spaces));
+      assert.ok(probed.probeEvidence.missing.includes('second-mac'), String(spaces));
+      assert.ok(probed.probeEvidence.missing.includes('first-base-mac'), String(spaces));
+
+      calls.length = 0;
+      const blocked = await tool.execute({
+        action: 'flash',
+        devSessionId: 'session-1',
+        firmwarePath: 'C:\\firmware.bin',
+        offset: '0x10000',
+        timeoutMs: 5000,
+      }, { scope: FLASH_SCOPE });
+      assert.equal(blocked.ok, false, String(spaces));
+      assert.equal(blocked.error.code, 'flash/capacity-unverified', String(spaces));
+      assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified', String(spaces));
+      assert.equal(blocked.executed, false, String(spaces));
+      assert.equal(blocked.outcome, 'not-executed', String(spaces));
+      assert.equal(calls.some((entry) => entry.args.includes('write_flash')), false, String(spaces));
+      assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id'], String(spaces));
+    }
+    {
+      const first = `Chip is ESP32-S3\nBASE MAC: ${mac}\n`;
+      const second = `Chip is ESP32-S3\nBASE${' '.repeat(spaces)}MAC: ${mac}\nDetected flash size: 8MB\n`;
+      const { tool, calls } = createTool({
+        version: '4.14.0',
+        runner: async ({ args, options }) => {
+          if (args.includes('chip_id')) return streamResult(options, first);
+          if (args.includes('flash_id')) return streamResult(options, second);
+          return undefined;
+        },
+      });
+      const probed = await tool.execute({
+        action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+      }, { scope: FLASH_SCOPE });
+      assert.equal(probed.ok, true, `${spaces}: ${JSON.stringify(probed)}`);
+      assert.equal(probed.chip, 'ESP32-S3', String(spaces));
+      assert.equal(probed.mac, null, String(spaces));
+      assert.equal(probed.baseMac, mac, String(spaces));
+      assert.equal(probed.flashSize, '8MB', String(spaces));
+      assert.equal(probed.identityVerified, true, String(spaces));
+      assert.equal(probed.capacityVerified, true, String(spaces));
+      assert.equal(probed.usableForWrite, true, String(spaces));
+
+      calls.length = 0;
+      const flashed = await tool.execute({
+        action: 'flash',
+        devSessionId: 'session-1',
+        firmwarePath: 'C:\\firmware.bin',
+        offset: '0x10000',
+        timeoutMs: 5000,
+      }, { scope: FLASH_SCOPE });
+      assert.equal(flashed.ok, true, `${spaces}: ${JSON.stringify(flashed)}`);
+      assert.equal(flashed.executed, true, String(spaces));
+      assert.equal(calls.some((entry) => entry.args.includes('write_flash')), true, String(spaces));
+      assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id', 'write_flash'], String(spaces));
+    }
+  }
+});
+
+test('v5 冒号后长空白：配对 MAC 非法值仍阻断，8206/8207 空格合法 MAC 通过', async () => {
+  const mac = 'cc:68:c7:8d:b4:0c';
+  const invalidCases = [
+    { name: '33 spaces plus 7-byte MAC', spaces: 33, bad: `${mac}:de` },
+    { name: '8300 spaces plus 7-byte MAC', spaces: 8300, bad: `${mac}:de` },
+    { name: '8300 spaces plus invalid-tail MAC', spaces: 8300, bad: `${mac}g` },
+  ];
+  for (const item of invalidCases) {
+    const output = v5FlashIdOutputWithMacLines(
+      `BASE MAC: ${mac}\nMAC:${' '.repeat(item.spaces)}${item.bad}`,
+    );
+    const chunks = streamOutputChunks(output);
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args, options }) => {
+        if (args.includes('flash-id')) {
+          for (const chunk of chunks) options.onStdout(chunk);
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${item.name}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.flashSize, '8MB', item.name);
+    assert.equal(probed.identityVerified, false, item.name);
+    assert.equal(probed.capacityVerified, false, item.name);
+    assert.equal(probed.usableForWrite, false, item.name);
+    assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified', item.name);
+    assert.deepEqual(probed.probeEvidence.missing, ['mac'], item.name);
+
+    calls.length = 0;
+    const blocked = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(blocked.ok, false, item.name);
+    assert.equal(blocked.error.code, 'flash/capacity-unverified', item.name);
+    assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified', item.name);
+    assert.equal(blocked.error.details.probe.identityVerified, false, item.name);
+    assert.equal(blocked.error.details.probe.capacityVerified, false, item.name);
+    assert.equal(blocked.executed, false, item.name);
+    assert.equal(blocked.outcome, 'not-executed', item.name);
+    assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false, item.name);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'], item.name);
+  }
+  for (const spaces of [8206, 8207]) {
+    const output = v5FlashIdOutputWithMacLines(
+      `BASE MAC: ${mac}\nMAC:${' '.repeat(spaces)}${mac}`,
+    );
+    const chunks = streamOutputChunks(output);
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args, options }) => {
+        if (args.includes('flash-id')) {
+          for (const chunk of chunks) options.onStdout(chunk);
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${spaces}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.chip, 'ESP32-S3', String(spaces));
+    assert.equal(probed.mac, mac, String(spaces));
+    assert.equal(probed.baseMac, mac, String(spaces));
+    assert.equal(probed.flashSize, '8MB', String(spaces));
+    assert.equal(probed.identityVerified, true, String(spaces));
+    assert.equal(probed.capacityVerified, true, String(spaces));
+    assert.equal(probed.usableForWrite, true, String(spaces));
+
+    calls.length = 0;
+    const flashed = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(flashed.ok, true, `${spaces}: ${JSON.stringify(flashed)}`);
+    assert.equal(flashed.executed, true, String(spaces));
+    assert.deepEqual(subcommandsOf(calls), ['flash-id', 'write-flash'], String(spaces));
+  }
+});
+
+test('跨块未定案畸形身份不丢失：有效 BASE/MAC 后超长畸形行仍阻断并零写入', async () => {
+  const mac = 'cc:68:c7:8d:b4:0c';
+  const cases = [
+    {
+      name: 'valid MAC plus cross-block MAC:xxxx',
+      lines: `MAC: ${mac}\nMAC:${'x'.repeat(8200)}`,
+      missing: ['mac'],
+    },
+    {
+      name: 'valid BASE MAC plus cross-block MAC:xxxx',
+      lines: `BASE MAC: ${mac}\nMAC:${'x'.repeat(8200)}`,
+      missing: ['mac'],
+    },
+    {
+      name: 'valid BASE MAC plus cross-block BASE MAC:xxxx',
+      lines: `BASE MAC: ${mac}\nBASE MAC: ${'x'.repeat(8200)}`,
+      missing: ['base-mac'],
+    },
+    {
+      name: 'valid MAC plus cross-block BASE MAC:xxxx',
+      lines: `MAC: ${mac}\nBASE MAC: ${'x'.repeat(8200)}`,
+      missing: ['base-mac'],
+    },
+  ];
+  for (const item of cases) {
+    const output = v5FlashIdOutputWithMacLines(item.lines);
+    const chunks = streamOutputChunks(output);
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args, options }) => {
+        if (args.includes('flash-id')) {
+          for (const chunk of chunks) options.onStdout(chunk);
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${item.name}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.flashSize, '8MB', item.name);
+    assert.equal(probed.identityVerified, false, item.name);
+    assert.equal(probed.capacityVerified, false, item.name);
+    assert.equal(probed.usableForWrite, false, item.name);
+    assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified', item.name);
+    assert.deepEqual(probed.probeEvidence.missing, item.missing, item.name);
+
+    calls.length = 0;
+    const blocked = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(blocked.ok, false, item.name);
+    assert.equal(blocked.error.code, 'flash/capacity-unverified', item.name);
+    assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified', item.name);
+    assert.equal(blocked.error.details.probe.identityVerified, false, item.name);
+    assert.equal(blocked.error.details.probe.capacityVerified, false, item.name);
+    assert.equal(blocked.executed, false, item.name);
+    assert.equal(blocked.outcome, 'not-executed', item.name);
+    assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false, item.name);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'], item.name);
+  }
+});
+
 test('legacy v4 第二次 flash_id 非零退出：合并已解析容量并标失败 partial，零写入', async () => {
   const { tool, calls } = createTool({
     version: '4.14.0',

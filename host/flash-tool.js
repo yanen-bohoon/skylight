@@ -820,51 +820,182 @@ export { createBoundedText };
 function extractProbeFlashSize(line) {
   const match = /(?:Detected flash size|Flash memory size|Flash size):\s*([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(line);
   if (match === null) return null;
-  const value = match[1].replace(/\s+/g, '').trim() || null;
-  return { value, end: match.index + match[0].length };
+  return match[1].replace(/\s+/g, '').trim() || null;
 }
 
-function probeLineTruncationCut(line, target) {
-  let cut = Math.max(0, Math.min(target, line.length));
-  const isSpace = (ch) => /\s/.test(ch);
-  // 裁剪点若落在 token 中间，优先保留完整短 token；超长噪声 token 则跳到其后的
-  // 空白边界，绝不在 token 内部凭空制造 ^ 起始语义。
-  if (cut > 0 && cut < line.length && !isSpace(line[cut]) && !isSpace(line[cut - 1])) {
-    let tokenStart = cut;
-    while (tokenStart > 0 && !isSpace(line[tokenStart - 1])) tokenStart -= 1;
-    let tokenEnd = cut;
-    while (tokenEnd < line.length && !isSpace(line[tokenEnd])) tokenEnd += 1;
-    cut = tokenEnd - tokenStart <= 128 ? tokenStart : tokenEnd;
-  }
-  // 裁剪点落在可识别字段标签（含 BASE MAC）内部时退到标签前真实边界字符，
-  // 保留原始字段类型与相邻边界，不注入任何合成前缀。
-  const labelPatterns = [
-    /BASE[ \t]+MAC[ \t]*:[ \t]{0,32}/gi,
-    /MAC[ \t]*:[ \t]{0,32}/gi,
-    /Chip[ \t]+is[ \t]+/gi,
-    /Chip[ \t]+type:[ \t]*/gi,
-    /Detected[ \t]+chip:[ \t]*/gi,
-    /Detecting[ \t]+chip[ \t]+type\.\.\.[ \t]*/gi,
-    /(?:Detected[ \t]+flash[ \t]+size|Flash[ \t]+memory[ \t]+size|Flash[ \t]+size):[ \t]*/gi,
-  ];
-  for (const pattern of labelPatterns) {
-    pattern.lastIndex = 0;
-    let match = pattern.exec(line);
-    while (match !== null) {
-      const start = match.index;
-      const end = start + match[0].length;
-      const boundaryChar = start > 0 ? line[start - 1] : '';
-      const realBoundary = start === 0 || !/[A-Za-z0-9_]/.test(boundaryChar);
-      if (realBoundary) {
-        const preserveStart = start > 0 ? start - 1 : 0;
-        if (cut > preserveStart && cut < end && cut - preserveStart <= 256) {
-          cut = preserveStart;
-        }
+const OVERLONG_TOKEN_MAX_CHARS = 256;
+
+/**
+ * 超长单行的增量字段解析器（跨分块保留状态）。
+ *
+ * 按空白切分 token，但跨 chunk 保留当前 token 前缀/溢出标记、待定字段类型、
+ * 未定案的 BASE 标签与 chip/flash 短语状态；任何 MAC/BASE MAC 标签一旦识别，
+ * 即使后续 token 跨块或超长，也必须在 token 边界按完整值判合法/畸形。
+ */
+function createOverlongLineParser(fields) {
+  let token = '';
+  let tokenOverflow = false;
+  let expecting = null;
+  let pendingBase = false;
+  let phrase = null;
+
+  const processMacValue = (kind, value, overflow) => {
+    const normalized = overflow ? null : normalizeProbeMac(value);
+    if (normalized !== null) {
+      if (kind === 'baseMac') {
+        if (fields.baseMac === null) fields.baseMac = normalized;
+      } else if (fields.mac === null) {
+        fields.mac = normalized;
       }
-      match = pattern.exec(line);
+      return;
     }
-  }
-  return Math.max(0, cut);
+    if (kind === 'baseMac') fields.baseMacMalformed = true;
+    else fields.macMalformed = true;
+  };
+
+  const processValue = (kind, value, overflow) => {
+    if (kind === 'mac' || kind === 'baseMac') {
+      processMacValue(kind, value, overflow);
+      return;
+    }
+    if (overflow) return;
+    if (kind === 'chip') {
+      if (fields.chip !== null) return;
+      const paren = value.indexOf('(');
+      const chip = paren >= 0 ? value.slice(0, paren) : value;
+      if (chip !== '') fields.chip = chip;
+      return;
+    }
+    if (kind === 'flashSize') {
+      if (fields.flashSize !== null) return;
+      const match = /^([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(value);
+      if (match !== null) fields.flashSize = match[1].replace(/\s+/g, '').trim() || null;
+    }
+  };
+
+  const startValue = (kind, remainder) => {
+    if (remainder !== '') processValue(kind, remainder, false);
+    else expecting = kind;
+  };
+
+  const scanToken = (value, overflow) => {
+    if (pendingBase) {
+      const baseMatch = /^MAC\s*:\s*(.*)$/i.exec(value);
+      if (baseMatch !== null) {
+        pendingBase = false;
+        phrase = null;
+        if (overflow) fields.baseMacMalformed = true;
+        else startValue('baseMac', baseMatch[1]);
+        return;
+      }
+      pendingBase = false;
+    }
+    const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*(.*)$/i.exec(value);
+    if (macMatch !== null) {
+      phrase = null;
+      if (overflow) fields.macMalformed = true;
+      else startValue('mac', macMatch[1]);
+      return;
+    }
+    if (overflow) {
+      phrase = null;
+      return;
+    }
+    const lower = value.toLowerCase();
+    if (phrase === 'chip') {
+      if (lower === 'is' || lower === 'type:') {
+        phrase = null;
+        expecting = 'chip';
+        return;
+      }
+      const attached = /^type:(.+)$/i.exec(value);
+      if (attached !== null) {
+        phrase = null;
+        startValue('chip', attached[1]);
+        return;
+      }
+      phrase = null;
+    } else if (phrase === 'detected') {
+      if (lower === 'chip:') { phrase = null; expecting = 'chip'; return; }
+      if (lower === 'flash') { phrase = 'detected-flash'; return; }
+      phrase = null;
+    } else if (phrase === 'detected-flash') {
+      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
+      phrase = null;
+    } else if (phrase === 'detecting') {
+      if (lower === 'chip') { phrase = 'detecting-chip'; return; }
+      phrase = null;
+    } else if (phrase === 'detecting-chip') {
+      if (lower === 'type...') { phrase = null; expecting = 'chip'; return; }
+      phrase = null;
+    } else if (phrase === 'flash') {
+      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
+      if (lower === 'memory') { phrase = 'flash-memory'; return; }
+      phrase = null;
+    } else if (phrase === 'flash-memory') {
+      if (lower === 'size:') { phrase = null; expecting = 'flashSize'; return; }
+      phrase = null;
+    }
+    if (/(?:^|[^A-Za-z0-9_])BASE$/i.test(value)) {
+      pendingBase = true;
+      return;
+    }
+    if (lower === 'chip') { phrase = 'chip'; return; }
+    if (lower === 'detected') { phrase = 'detected'; return; }
+    if (lower === 'detecting') { phrase = 'detecting'; return; }
+    if (lower === 'flash') { phrase = 'flash'; return; }
+  };
+
+  const handleToken = (value, overflow) => {
+    if (expecting !== null) {
+      const kind = expecting;
+      expecting = null;
+      pendingBase = false;
+      phrase = null;
+      processValue(kind, value, overflow);
+      return;
+    }
+    scanToken(value, overflow);
+  };
+
+  const finishToken = () => {
+    if (token === '' && !tokenOverflow) return;
+    const value = token;
+    const overflow = tokenOverflow;
+    token = '';
+    tokenOverflow = false;
+    handleToken(value, overflow);
+  };
+
+  return {
+    feed(text) {
+      const value = typeof text === 'string' ? text : String(text ?? '');
+      for (let index = 0; index < value.length; index += 1) {
+        const ch = value[index];
+        if (/\s/.test(ch)) {
+          finishToken();
+          continue;
+        }
+        if (tokenOverflow) continue;
+        if (token.length >= OVERLONG_TOKEN_MAX_CHARS) {
+          tokenOverflow = true;
+          continue;
+        }
+        token += ch;
+      }
+    },
+    finishLine() {
+      finishToken();
+      if (expecting !== null) {
+        processValue(expecting, '', false);
+        expecting = null;
+      }
+      token = '';
+      tokenOverflow = false;
+      pendingBase = false;
+      phrase = null;
+    },
+  };
 }
 
 function createProbeFieldScanner() {
@@ -877,32 +1008,23 @@ function createProbeFieldScanner() {
     baseMacMalformed: false,
   };
   let partial = '';
-  const scanLine = (line, { completeEnd = true } = {}) => {
-    // 非完整行（超长单行尚未等到换行）只有在 token 后已出现空白分隔时才可定案；
-    // token 一直顶到当前缓冲末尾时可能还有下一块字符，必须保持待定。
-    const tokenConfirmed = (match, source) => completeEnd || match.index + match[0].length < source.length;
+  let overlong = null;
+  const scanLine = (line) => {
     if (fields.chip === null) {
-      const chipPatterns = [
-        /Chip is\s+([^\s(]+)/i,
-        /Chip type:\s+([^\s(]+)/i,
-        /Detected chip:\s+([^\s(]+)/i,
-        /Detecting chip type\.\.\.\s+([^\s(]+)/i,
-      ];
-      for (const pattern of chipPatterns) {
-        const match = pattern.exec(line);
-        if (match === null) continue;
-        if (tokenConfirmed(match, line)) fields.chip = match[1];
-        break;
-      }
+      fields.chip = /Chip is\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Chip type:\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Detected chip:\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? null;
     }
     // 复审1：MAC 与 BASE MAC 按字段独立解析，必须整 token 校验：完整 6 字节 MAC
     // 或既有契约要求的 8 字节 EUI64；7 字节、截断、越界和非十六进制尾部一律丢弃，
     // 绝不截取前六字节。BASE MAC 行不能被当成普通 MAC 行吞掉。
     // 复审2：显式空字段（MAC:/BASE MAC: 后无值）也按缺失/畸形标记，不能因为另一
-    // 方有效就静默放行；超长单行跨块时，token 末尾未确认分隔符前不得提前判定。
+    // 方有效就静默放行。
     {
       const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]*)/i.exec(line);
-      if (baseMatch !== null && tokenConfirmed(baseMatch, line)) {
+      if (baseMatch !== null) {
         const baseMac = normalizeProbeMac(baseMatch[1]);
         if (baseMac !== null) {
           if (fields.baseMac === null) fields.baseMac = baseMac;
@@ -914,7 +1036,7 @@ function createProbeFieldScanner() {
     {
       const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]*/gi, ' ');
       const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]*)/i.exec(withoutBase);
-      if (macMatch !== null && tokenConfirmed(macMatch, withoutBase)) {
+      if (macMatch !== null) {
         const mac = normalizeProbeMac(macMatch[1]);
         if (mac !== null) {
           if (fields.mac === null) fields.mac = mac;
@@ -923,34 +1045,42 @@ function createProbeFieldScanner() {
         }
       }
     }
-    if (fields.flashSize === null) {
-      const flash = extractProbeFlashSize(line);
-      if (flash !== null && flash.value !== null
-        && (completeEnd || flash.end < line.length)) {
-        fields.flashSize = flash.value;
-      }
-    }
+    if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
   };
   return {
     push(chunk) {
-      const value = typeof chunk === 'string' ? chunk : String(chunk ?? '');
-      if (value === '') return;
-      partial += value;
+      let rest = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      if (rest === '') return;
+      if (overlong !== null) {
+        const newline = rest.indexOf('\n');
+        if (newline < 0) {
+          overlong.feed(rest);
+          return;
+        }
+        overlong.feed(rest.slice(0, newline));
+        overlong.finishLine();
+        overlong = null;
+        rest = rest.slice(newline + 1);
+        if (rest === '') return;
+      }
+      partial += rest;
       let newline = partial.indexOf('\n');
       while (newline >= 0) {
         scanLine(partial.slice(0, newline).replace(/\r$/, ''));
         partial = partial.slice(newline + 1);
         newline = partial.indexOf('\n');
       }
-      // 一整行都没有换行（异常工具）：先扫一遍可确认的字段，再裁剪为保留真实
-      // token/字段标签语义的尾段，等待下一块继续校验（不注入合成前缀）。
       if (partial.length > PROBE_LINE_MAX_CHARS) {
-        scanLine(partial, { completeEnd: false });
-        const cut = probeLineTruncationCut(partial, partial.length - PROBE_LINE_MAX_CHARS);
-        partial = partial.slice(cut);
+        overlong = createOverlongLineParser(fields);
+        overlong.feed(partial);
+        partial = '';
       }
     },
     finish() {
+      if (overlong !== null) {
+        overlong.finishLine();
+        overlong = null;
+      }
       if (partial !== '') {
         scanLine(partial);
         partial = '';
