@@ -37,6 +37,7 @@ mod icons;
 mod log_model;
 mod terminal_replay;
 mod tokens;
+mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -607,6 +608,8 @@ struct State {
     host_projects_requested: bool,
     projects_seq: u64,
     project_dialog: projects::ProjectDialog,
+    /// 客户端自动更新（正式生产入口启用；策略/空闲安全门/失败回滚状态见 `update`）。
+    update: update::Update,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -1179,6 +1182,7 @@ impl Default for State {
             host_projects_requested: false,
             projects_seq: 0,
             project_dialog: projects::ProjectDialog::default(),
+            update: update::Update::default(),
         };
         // 首帧布局恢复（≤500ms 目标：同步小文件读取）：只恢复布局 id，不等待 Host 确认。
         // 损坏/缺失回默认；恢复的会话在 Host 确认前按未知态展示，确认后按 sessions.list 对账。
@@ -2424,6 +2428,8 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     serial::sync_draft(s);
     flash::sync(s);
     let _ = ssh::poll_worker(s);
+    // 客户端自动更新：仅正式生产入口启用；调试/烧录/采集中只延后，不弹审批确认。
+    crate::update::poll(s, now, tx);
     if s.pending_bottom && visible {
         s.pending_bottom = false;
         tx.scroll_to_bottom_instant("log");

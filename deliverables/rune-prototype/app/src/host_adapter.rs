@@ -43,6 +43,8 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
         host_source::spawn(discovery, tx, cmd_rx);
         return;
     }
+    // 正式生产入口启用客户端自动更新（仅非 debug Windows 构建生效；见 update 模块）。
+    crate::update::enable(s);
     // 生产入口：首帧不等待 Host。数据面先起并静默等待共享发现；生命周期线程在后台
     // 解析/附着/拉起 Host，失败后停在重试通道上，由「重试」按钮重新执行发现/启动。
     let shared: host_source::SharedDiscovery = Arc::new(std::sync::Mutex::new(None));
