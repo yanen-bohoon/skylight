@@ -9,10 +9,12 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   statSync,
@@ -29,6 +31,8 @@ export const UPDATE_LEASE_STALE_LOCK_MS = 5_000;
 const UPDATE_LEASE_STATES = new Set(['applying', 'rolling-back', 'recovering']);
 const LOCK_OWNER_PREFIX = 'owner-';
 const LOCK_OWNER_SUFFIX = '.json';
+const STAGE_TOKEN_RE = /^([1-9]\d*)-([1-9]\d*)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const MAX_STAGE_OWNER_BYTES = 4096;
 
 let tokenSequence = 0;
 const inProcessHandedOffOwners = new Set();
@@ -91,7 +95,74 @@ function isConfirmedDead(pid, aliveCheck) {
   }
 }
 
+function realpathNative(targetPath) {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(targetPath) : realpathSync(targetPath);
+}
+
+function normalizeRealPath(rawPath) {
+  let value = String(rawPath);
+  if (value.startsWith('\\\\?\\UNC\\')) value = `\\\\${value.slice(8)}`;
+  else if (value.startsWith('\\\\?\\')) value = value.slice(4);
+  const root = path.parse(value).root;
+  if (value !== root) value = value.replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function isDirectNonLinkChildDir(parentReal, childPath, expectedName) {
+  let lstat;
+  try {
+    lstat = lstatSync(childPath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) return null;
+  let childReal;
+  try {
+    childReal = realpathNative(childPath);
+  } catch {
+    return null;
+  }
+  if (normalizeRealPath(path.dirname(childReal)) !== normalizeRealPath(parentReal)) return null;
+  if (normalizeRealPath(childReal) !== normalizeRealPath(path.join(parentReal, expectedName))) return null;
+  return { lstat, realPath: childReal };
+}
+
+function isDirectNonLinkChildFile(dirReal, filePath, expectedName) {
+  let lstat;
+  try {
+    lstat = lstatSync(filePath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
+  let fileReal;
+  try {
+    fileReal = realpathNative(filePath);
+  } catch {
+    return null;
+  }
+  if (normalizeRealPath(path.dirname(fileReal)) !== normalizeRealPath(dirReal)) return null;
+  if (normalizeRealPath(fileReal) !== normalizeRealPath(path.join(dirReal, expectedName))) return null;
+  return { lstat, realPath: fileReal };
+}
+
+function sameDirIdentity(before, after) {
+  if (!before || !after) return false;
+  if (before.dev !== after.dev) return false;
+  return before.ino === 0n || before.ino === after.ino;
+}
+
 function tryEvictStaleLock(lockDir, aliveCheck) {
+  let parentReal;
+  try {
+    parentReal = realpathNative(path.dirname(lockDir));
+  } catch {
+    return false;
+  }
+  const checkedLock = isDirectNonLinkChildDir(parentReal, lockDir, path.basename(lockDir));
+  if (checkedLock === null) {
+    return !existsSync(lockDir);
+  }
   let entries;
   try {
     entries = readdirSync(lockDir);
@@ -100,7 +171,7 @@ function tryEvictStaleLock(lockDir, aliveCheck) {
   }
   if (entries.length === 0) {
     try {
-      const age = Date.now() - statSync(lockDir).mtimeMs;
+      const age = Date.now() - Number(checkedLock.lstat.mtimeMs);
       if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
       rmdirSync(lockDir);
       return true;
@@ -111,6 +182,8 @@ function tryEvictStaleLock(lockDir, aliveCheck) {
   let evictedAny = false;
   for (const entry of entries) {
     const entryPath = path.join(lockDir, entry);
+    const checkedEntry = isDirectNonLinkChildFile(checkedLock.realPath, entryPath, entry);
+    if (checkedEntry === null) return false;
     if (entry.startsWith(LOCK_OWNER_PREFIX) && entry.endsWith(LOCK_OWNER_SUFFIX)) {
       let text;
       try {
@@ -137,7 +210,7 @@ function tryEvictStaleLock(lockDir, aliveCheck) {
         }
       } else {
         try {
-          const age = Date.now() - statSync(entryPath).mtimeMs;
+          const age = Date.now() - Number(checkedEntry.lstat.mtimeMs);
           if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
           unlinkSync(entryPath);
           evictedAny = true;
@@ -147,7 +220,7 @@ function tryEvictStaleLock(lockDir, aliveCheck) {
       }
     } else {
       try {
-        const age = Date.now() - statSync(entryPath).mtimeMs;
+        const age = Date.now() - Number(checkedEntry.lstat.mtimeMs);
         if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
         unlinkSync(entryPath);
         evictedAny = true;
@@ -209,23 +282,51 @@ function cleanupStagedLockDir(stagedDir, stagedOwnerFile) {
   try { rmdirSync(stagedDir); } catch { /* ignore */ }
 }
 
-function parseStageDirPid(entry, stagePrefix) {
-  const rest = entry.slice(stagePrefix.length);
-  const dash = rest.indexOf('-');
-  if (dash <= 0) return null;
-  const raw = rest.slice(0, dash);
-  if (!/^\d+$/.test(raw)) return null;
-  return validPid(Number(raw));
+function parseStageDirToken(entry, stagePrefix) {
+  const token = entry.slice(stagePrefix.length);
+  const match = STAGE_TOKEN_RE.exec(token);
+  if (match === null) return null;
+  const pid = validPid(Number(match[1]));
+  if (pid === null) return null;
+  return { token, pid, expectedOwnerName: `${LOCK_OWNER_PREFIX}${token}${LOCK_OWNER_SUFFIX}` };
+}
+
+function isSafeSweepableStageOwnerFile(dirReal, ownerPath, expectedOwnerName, stageToken, aliveCheck) {
+  const checkedFile = isDirectNonLinkChildFile(dirReal, ownerPath, expectedOwnerName);
+  if (checkedFile === null) return false;
+  if (checkedFile.lstat.size > BigInt(MAX_STAGE_OWNER_BYTES)) return false;
+  let text;
+  try {
+    text = readFileSync(ownerPath, 'utf8');
+  } catch {
+    return false;
+  }
+  if (text.trim() === '') return true;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // 仅允许已死进程写一半截断的小文件被清理；非对象/异常大文件已在上面拒绝。
+    return true;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const innerPid = validPid(parsed.pid);
+  if (innerPid !== null && !isConfirmedDead(innerPid, aliveCheck)) return false;
+  if (typeof parsed.lockToken === 'string' && parsed.lockToken !== stageToken) return false;
+  return true;
 }
 
 /**
  * 清理发布前异常退出遗留的过期私有 stage 目录：
- * 仅当目录年龄超过 UPDATE_LEASE_STALE_LOCK_MS 且目录名/内部标记的归属 PID 均确认已退出时才回收，
- * 绝不触碰存活进程（含持锁或暂停 >5s 的进程）的 stage 目录。
+ * - 先以 lstatSync 拒绝符号链接/Windows junction 与重解析点，并用 realpath 确认是 lockParent 直接子目录；
+ * - 只接受精确匹配 stage-<pid>-<seq>-<uuid> 的目录，且目录内只能有 0 个或恰好 1 个同名 owner-<token>.json 普通文件；
+ * - 绝不对任意目录条目全量 unlink，且通过原子 rename 隔离 + 二次 lstat/dev/ino/realpath 校验防护 stat→unlink 替换竞态。
  */
-function sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, ownStagedDir) {
+function sweepStaleStagedLockDirs(lockParent, lockDirName, stagePrefix, aliveCheck, ownStagedDir) {
+  let parentReal;
   let entries;
   try {
+    parentReal = realpathNative(lockParent);
     entries = readdirSync(lockParent);
   } catch {
     return;
@@ -235,41 +336,80 @@ function sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, ownStaged
     if (!entry.startsWith(stagePrefix)) continue;
     const full = path.join(lockParent, entry);
     if (full === ownStagedDir) continue;
-    let dirStat;
-    try {
-      dirStat = statSync(full);
-    } catch {
-      continue;
-    }
-    if (!dirStat.isDirectory()) continue;
-    if (now - dirStat.mtimeMs <= UPDATE_LEASE_STALE_LOCK_MS) continue;
-    const namePid = parseStageDirPid(entry, stagePrefix);
-    if (namePid === null || !isConfirmedDead(namePid, aliveCheck)) continue;
+    const parsedStage = parseStageDirToken(entry, stagePrefix);
+    if (parsedStage === null || !isConfirmedDead(parsedStage.pid, aliveCheck)) continue;
+
+    const checkedDir = isDirectNonLinkChildDir(parentReal, full, entry);
+    if (checkedDir === null) continue;
+    if (now - Number(checkedDir.lstat.mtimeMs) <= UPDATE_LEASE_STALE_LOCK_MS) continue;
+
     let innerEntries;
     try {
       innerEntries = readdirSync(full);
     } catch {
       continue;
     }
-    let hasLiveInnerOwner = false;
-    for (const inner of innerEntries) {
-      if (!inner.startsWith(LOCK_OWNER_PREFIX) || !inner.endsWith(LOCK_OWNER_SUFFIX)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(path.join(full, inner), 'utf8'));
-        const innerPid = parsed !== null && typeof parsed === 'object' ? validPid(parsed.pid) : null;
-        if (innerPid !== null && !isConfirmedDead(innerPid, aliveCheck)) {
-          hasLiveInnerOwner = true;
-          break;
-        }
-      } catch {
-        // corrupt inner file under confirmed-dead stagePid; safe to sweep below
+    if (innerEntries.length > 1) continue;
+    if (innerEntries.length === 1) {
+      if (innerEntries[0] !== parsedStage.expectedOwnerName) continue;
+      const innerPath = path.join(full, parsedStage.expectedOwnerName);
+      if (!isSafeSweepableStageOwnerFile(
+        checkedDir.realPath,
+        innerPath,
+        parsedStage.expectedOwnerName,
+        parsedStage.token,
+        aliveCheck,
+      )) {
+        continue;
       }
     }
-    if (hasLiveInnerOwner) continue;
-    for (const inner of innerEntries) {
-      try { unlinkSync(path.join(full, inner)); } catch { /* ignore */ }
+
+    // 二次核验目录身份后再原子 rename 到不可预测隔离名，防 stat→unlink 目录替换竞态。
+    const preRenameCheck = isDirectNonLinkChildDir(parentReal, full, entry);
+    if (preRenameCheck === null || !sameDirIdentity(checkedDir.lstat, preRenameCheck.lstat)) continue;
+
+    const quarantineName = `.${lockDirName}.sweep-${createLeaseOwnerId()}`;
+    const quarantinePath = path.join(lockParent, quarantineName);
+    try {
+      renameSync(full, quarantinePath);
+    } catch {
+      continue;
     }
-    try { rmdirSync(full); } catch { /* ignore */ }
+
+    const postRenameCheck = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
+    if (postRenameCheck === null || !sameDirIdentity(checkedDir.lstat, postRenameCheck.lstat)) {
+      // 检测到替换竞态（如被换为 junction/其他目录）：绝不对其内部执行任何 unlink。
+      try { renameSync(quarantinePath, full); } catch { /* ignore */ }
+      continue;
+    }
+
+    let qEntries;
+    try {
+      qEntries = readdirSync(quarantinePath);
+    } catch {
+      continue;
+    }
+    if (qEntries.length > 1) continue;
+    if (qEntries.length === 1) {
+      if (qEntries[0] !== parsedStage.expectedOwnerName) continue;
+      const qInnerPath = path.join(quarantinePath, parsedStage.expectedOwnerName);
+      if (!isSafeSweepableStageOwnerFile(
+        postRenameCheck.realPath,
+        qInnerPath,
+        parsedStage.expectedOwnerName,
+        parsedStage.token,
+        aliveCheck,
+      )) {
+        continue;
+      }
+      const preUnlinkDir = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
+      if (preUnlinkDir === null || !sameDirIdentity(checkedDir.lstat, preUnlinkDir.lstat)) continue;
+      try { unlinkSync(qInnerPath); } catch { continue; }
+    }
+
+    const preRmdirDir = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
+    if (preRmdirDir === null || !sameDirIdentity(checkedDir.lstat, preRmdirDir.lstat)) continue;
+    try { rmdirSync(quarantinePath); } catch { /* ignore */ }
   }
 }
 
@@ -279,10 +419,11 @@ function acquireLock(lockDir, options = {}) {
   mkdirSync(lockParent, { recursive: true });
   const lockToken = createLeaseOwnerId();
   const ownerName = `${LOCK_OWNER_PREFIX}${lockToken}${LOCK_OWNER_SUFFIX}`;
-  const stagePrefix = `.${path.basename(lockDir)}.stage-`;
+  const lockDirName = path.basename(lockDir);
+  const stagePrefix = `.${lockDirName}.stage-`;
   const stagedDir = path.join(lockParent, `${stagePrefix}${lockToken}`);
   const stagedOwnerFile = path.join(stagedDir, ownerName);
-  sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, stagedDir);
+  sweepStaleStagedLockDirs(lockParent, lockDirName, stagePrefix, aliveCheck, stagedDir);
 
   // 先在私有暂存目录内完整落盘所有者标记，再原子 rename 发布到 lockDir：
   // 锁目录对外可见的瞬间已带存活所有者身份，消除 mkdir -> owner 落盘之间的空目录回收窗口。

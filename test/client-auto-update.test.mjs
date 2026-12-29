@@ -2998,13 +2998,19 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   assert.equal(cleanedApply, null);
   assert.equal(existsSync(paths.leaseFile), false, 'dead applying orphan lease must be self-cleaned');
 
-  // P3: stale abandoned .stage-<deadPid>-* dirs are swept after age > UPDATE_LEASE_STALE_LOCK_MS,
-  // while a live-PID stage dir aged >5s is NEVER swept.
-  const deadStageWithFile = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-99-dead1`);
-  const deadStageEmpty = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-100-dead2`);
-  const liveStageOld = path.join(updateRoot, `.activity-lease.json.lock.stage-${process.pid}-101-live`);
+  // P3: stale abandoned .stage-<deadPid>-<seq>-<uuid> dirs are swept after age > UPDATE_LEASE_STALE_LOCK_MS,
+  // while live-PID stage dirs, junctions, symlinks, arbitrary files, and stat->unlink swapped junctions are NEVER unlinked.
+  const deadToken1 = `${deadApplyHolder.pid}-99-11111111-1111-4111-8111-111111111111`;
+  const deadToken2 = `${deadApplyHolder.pid}-100-22222222-2222-4222-8222-222222222222`;
+  const liveToken = `${process.pid}-101-33333333-3333-4333-8333-333333333333`;
+  const deadStageWithFile = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadToken1}`);
+  const deadStageEmpty = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadToken2}`);
+  const liveStageOld = path.join(updateRoot, `.activity-lease.json.lock.stage-${liveToken}`);
   mkdirSync(deadStageWithFile, { recursive: true });
-  writeFileSync(path.join(deadStageWithFile, 'owner-dead.json'), JSON.stringify({ pid: deadApplyHolder.pid, lockToken: 'dead' }));
+  writeFileSync(
+    path.join(deadStageWithFile, `owner-${deadToken1}.json`),
+    JSON.stringify({ pid: deadApplyHolder.pid, lockToken: deadToken1 }),
+  );
   mkdirSync(deadStageEmpty, { recursive: true });
   mkdirSync(liveStageOld, { recursive: true });
   const oldTime = new Date(Date.now() - 10_000);
@@ -3014,8 +3020,119 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   const trigger = acquireUpdateActivityLease(paths, { state: 'applying', target });
   assert.equal(trigger.ok, true);
   assert.equal(releaseUpdateActivityLease(paths, { ownerId: trigger.ownerId }).released, true);
-  assert.equal(existsSync(deadStageWithFile), false, 'expired dead-PID stage dir with owner file must be swept');
+  assert.equal(existsSync(deadStageWithFile), false, 'expired dead-PID stage dir with exact owner file must be swept');
   assert.equal(existsSync(deadStageEmpty), false, 'expired dead-PID empty stage dir must be swept');
   assert.equal(existsSync(liveStageOld), true, 'live-PID stage dir must never be swept even when aged >5s');
   rmSync(liveStageOld, { recursive: true, force: true });
+
+  // P1 security guard 1: Windows junction (or POSIX dir symlink) named like a dead stage dir pointing to an outside victim dir
+  // must NEVER be followed or have any victim files deleted.
+  const victimDir = path.join(workspace, 'outside-victim');
+  mkdirSync(victimDir, { recursive: true });
+  const junctionToken = `${deadApplyHolder.pid}-77-44444444-4444-4444-8444-444444444444`;
+  const victimSentinel = path.join(victimDir, 'sentinel.txt');
+  const victimMatchingOwner = path.join(victimDir, `owner-${junctionToken}.json`);
+  writeFileSync(victimSentinel, 'keep-outside-file', 'utf8');
+  writeFileSync(victimMatchingOwner, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: junctionToken }), 'utf8');
+  utimesSync(victimDir, oldTime, oldTime);
+
+  const junctionStagePath = path.join(updateRoot, `.activity-lease.json.lock.stage-${junctionToken}`);
+  symlinkSync(victimDir, junctionStagePath, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // P1 security guard 2: real dead stage dir containing arbitrary/extra files must NOT unlink anything.
+  const extraToken = `${deadApplyHolder.pid}-78-55555555-5555-4555-8555-555555555555`;
+  const extraStageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${extraToken}`);
+  mkdirSync(extraStageDir, { recursive: true });
+  const extraSentinel = path.join(extraStageDir, 'sentinel.txt');
+  const extraOwner = path.join(extraStageDir, `owner-${extraToken}.json`);
+  writeFileSync(extraSentinel, 'do-not-delete', 'utf8');
+  writeFileSync(extraOwner, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: extraToken }), 'utf8');
+  utimesSync(extraStageDir, oldTime, oldTime);
+
+  // P1 security guard 3: non-matching directory name / arbitrary owner filename must NOT be unlinked.
+  const oddStageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-79-not-a-uuid`);
+  mkdirSync(oddStageDir, { recursive: true });
+  const oddFile = path.join(oddStageDir, 'anything.txt');
+  writeFileSync(oddFile, 'keep-me', 'utf8');
+  utimesSync(oddStageDir, oldTime, oldTime);
+
+  // P1 security guard 4 (when OS permits file/dir symlinks): symlinked owner file inside a real dead stage dir
+  // pointing outside must NOT be unlinked, and dir symlink must NOT be followed.
+  let fileSymlinkStageDir = null;
+  let fileSymlinkVictim = null;
+  const symToken = `${deadApplyHolder.pid}-80-66666666-6666-4666-8666-666666666666`;
+  try {
+    fileSymlinkVictim = path.join(workspace, 'symlink-victim.txt');
+    writeFileSync(fileSymlinkVictim, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: symToken }), 'utf8');
+    fileSymlinkStageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${symToken}`);
+    mkdirSync(fileSymlinkStageDir, { recursive: true });
+    symlinkSync(fileSymlinkVictim, path.join(fileSymlinkStageDir, `owner-${symToken}.json`), 'file');
+    utimesSync(fileSymlinkStageDir, oldTime, oldTime);
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error;
+    if (fileSymlinkStageDir) rmSync(fileSymlinkStageDir, { recursive: true, force: true });
+    fileSymlinkStageDir = null;
+  }
+
+  const triggerSec = acquireUpdateActivityLease(paths, { state: 'applying', target });
+  assert.equal(triggerSec.ok, true);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: triggerSec.ownerId }).released, true);
+
+  assert.equal(lstatSync(junctionStagePath).isSymbolicLink(), true, 'junction/symlink stage entry must remain untouched');
+  assert.equal(existsSync(victimSentinel), true, 'victim sentinel.txt must survive junction sweep attempt');
+  assert.equal(existsSync(victimMatchingOwner), true, 'victim matching owner file must survive junction sweep attempt');
+  assert.equal(existsSync(extraSentinel), true, 'extra sentinel file in stage dir must not be unlinked');
+  assert.equal(existsSync(extraOwner), true, 'stage dir with extra files must be skipped completely');
+  assert.equal(existsSync(oddFile), true, 'non-UUID stage dir must be skipped completely');
+  if (fileSymlinkStageDir !== null) {
+    assert.equal(existsSync(fileSymlinkVictim), true, 'file symlink target outside update dir must survive');
+    assert.equal(lstatSync(path.join(fileSymlinkStageDir, `owner-${symToken}.json`)).isSymbolicLink(), true);
+  }
+
+  // P1 security guard 5: stat -> unlink directory replacement race!
+  // Real dead stage dir passes initial lstat/readdir, then is swapped with a junction to victim right before quarantine rename.
+  const raceVictim = path.join(workspace, 'race-victim');
+  mkdirSync(raceVictim, { recursive: true });
+  const raceToken = `${deadApplyHolder.pid}-81-77777777-7777-4777-8777-777777777777`;
+  const raceVictimOwner = path.join(raceVictim, `owner-${raceToken}.json`);
+  const raceVictimSentinel = path.join(raceVictim, 'sentinel.txt');
+  writeFileSync(raceVictimOwner, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: raceToken }), 'utf8');
+  writeFileSync(raceVictimSentinel, 'must-not-be-deleted', 'utf8');
+
+  const raceStageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${raceToken}`);
+  mkdirSync(raceStageDir, { recursive: true });
+  writeFileSync(
+    path.join(raceStageDir, `owner-${raceToken}.json`),
+    JSON.stringify({ pid: deadApplyHolder.pid, lockToken: raceToken }),
+    'utf8',
+  );
+  utimesSync(raceStageDir, oldTime, oldTime);
+
+  let swappedToJunction = false;
+  withPatchedFs((wrap) => {
+    wrap('renameSync', (orig, from, to) => {
+      if (!swappedToJunction
+        && path.resolve(String(from)) === path.resolve(raceStageDir)
+        && path.basename(String(to)).startsWith('.activity-lease.json.lock.sweep-')) {
+        swappedToJunction = true;
+        rmSync(raceStageDir, { recursive: true, force: true });
+        symlinkSync(raceVictim, raceStageDir, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      return orig(from, to);
+    });
+  }, () => {
+    const triggerRace = acquireUpdateActivityLease(paths, { state: 'applying', target });
+    assert.equal(triggerRace.ok, true);
+    assert.equal(releaseUpdateActivityLease(paths, { ownerId: triggerRace.ownerId }).released, true);
+  });
+
+  assert.equal(swappedToJunction, true, 'must inject stat->unlink junction swap race');
+  assert.equal(existsSync(raceVictimSentinel), true, 'race victim sentinel must survive directory swap');
+  assert.equal(existsSync(raceVictimOwner), true, 'race victim matching owner file must survive directory swap');
+  // Clean up test fixtures before tempDir teardown.
+  for (const linkPath of [junctionStagePath, raceStageDir]) {
+    try { unlinkSync(linkPath); } catch {
+      try { rmdirSync(linkPath); } catch { /* ignore */ }
+    }
+  }
 });
