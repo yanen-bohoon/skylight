@@ -333,6 +333,45 @@ test('LineAssembler: overwrite mode keeps CRLF and LF line endings', () => {
   assert.deepEqual(assembler.push('a\r\nb\n', 10).map((line) => line.text), ['a', 'b']);
 });
 
+test('LineAssembler: overwrite mode flush counts a trailing bare CR before the next line', () => {
+  const assembler = new LineAssembler({ crMode: 'overwrite' });
+  assert.deepEqual(assembler.pushWithOffsets('old\r', 10), []);
+  assert.deepEqual(assembler.flushWithOffsets(20), [
+    { text: 'old', hostTime: 20, byteOffset: 0 },
+  ]);
+  assert.equal(assembler.pendingChars, 0);
+  assert.deepEqual(assembler.pushWithOffsets('new\n', 30), [
+    { text: 'new', hostTime: 30, byteOffset: 4 },
+  ]);
+});
+
+test('LineAssembler: overwrite mode flush handles an incomplete UTF-8 tail after a bare CR', () => {
+  const bytes = Buffer.from('你', 'utf8');
+  for (const n of [1, 2]) {
+    const prefix = Buffer.concat([Buffer.from('old\r'), bytes.subarray(0, n)]);
+
+    const overwrite = new LineAssembler({ crMode: 'overwrite' });
+    assert.deepEqual(overwrite.pushWithOffsets(prefix, 10), []);
+    const flushed = overwrite.flushWithOffsets(20);
+    assert.deepEqual(flushed, [
+      { text: '\uFFFD', hostTime: 20, byteOffset: 4, byteLength: n },
+    ]);
+    assert.equal(overwrite.pendingChars, 0);
+    assert.deepEqual(overwrite.pushWithOffsets('next\n', 30), [
+      { text: 'next', hostTime: 30, byteOffset: 4 + n },
+    ]);
+
+    const control = new LineAssembler();
+    assert.deepEqual(control.pushWithOffsets(prefix, 10).map((line) => line.text), ['old']);
+    assert.deepEqual(control.flushWithOffsets(20), [
+      { text: '\uFFFD', hostTime: 20, byteOffset: 4, byteLength: n },
+    ]);
+    assert.deepEqual(control.pushWithOffsets('next\n', 30), [
+      { text: 'next', hostTime: 30, byteOffset: 4 + n },
+    ]);
+  }
+});
+
 test('LineAssembler: rejects an invalid maxLineChars', () => {
   assert.throws(() => new LineAssembler({ maxLineChars: 0 }), TypeError);
   assert.throws(() => new LineAssembler({ maxLineChars: 1.5 }), TypeError);
