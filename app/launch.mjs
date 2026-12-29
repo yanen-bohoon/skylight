@@ -81,9 +81,23 @@ export async function waitForHost({
   if (!running) {
     return failure('host/start-failed', '管道 hello 没有报 state:"running"', { details: { reason: 'not-running' } });
   }
+  if (hello.protocol === undefined) {
+    return failure('host/protocol-mismatch', 'hello 缺少 protocol', {
+      details: { reason: 'protocol-mismatch', protocol: null, expected: protocol },
+    });
+  }
   if (hello.protocol !== protocol) {
     return failure('host/protocol-mismatch', `主机 protocol 是 ${hello.protocol}，启动器要 ${protocol}`, {
       details: { reason: 'protocol-mismatch', protocol: hello.protocol, expected: protocol },
+    });
+  }
+  if (hello.devSessionModelVersion === undefined) {
+    return failure('host/protocol-mismatch', 'hello 缺少 devSessionModelVersion', {
+      details: {
+        reason: 'dev-session-model-mismatch',
+        devSessionModelVersion: null,
+        expected: devSessionModelVersion,
+      },
     });
   }
   if (hello.devSessionModelVersion !== devSessionModelVersion) {
