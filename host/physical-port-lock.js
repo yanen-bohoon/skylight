@@ -228,6 +228,19 @@ export class PhysicalPortLock {
   }
 
   /**
+   * 仅在服务已独立确认旧句柄真正释放后，解除隔离但仍保留该持有者的键占位，
+   * 让同一会话能在不放给其他项目的前提下安全重试。
+   */
+  unquarantine(ownerId, token = undefined) {
+    if (!this.#quarantined.has(ownerId)) return false;
+    const owned = this.#owners.get(ownerId);
+    if (owned === undefined) return false;
+    if (token !== undefined && owned.token !== token) return false;
+    this.#quarantined.delete(ownerId);
+    return true;
+  }
+
+  /**
    * 仅在服务已独立确认旧句柄真正释放后，解除隔离并释放该持有者的全部键。
    * 普通失败保持隔离；clear() 仍是服务销毁的兜底。
    */
