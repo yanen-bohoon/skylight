@@ -11,8 +11,10 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -40,7 +42,14 @@ import {
   validateReleaseManifest,
 } from '../app/update/contract.mjs';
 import { extractZip } from '../app/update/archive.mjs';
-import { applyStagedUpdate, checkForUpdate, loadUpdateConfig } from '../app/update/engine.mjs';
+import {
+  applyStagedUpdate,
+  canonicalizeTargetPath,
+  checkForUpdate,
+  loadUpdateConfig,
+  recoverPendingUpdate,
+  sameTargetPath,
+} from '../app/update/engine.mjs';
 import {
   acquireUpdateActivityLease,
   beginHostHardwareOperation,
@@ -1263,6 +1272,91 @@ test('update rehearsal (Windows): restart entry recovers an interrupted transact
   assert.equal(mirror.version, '0.6.0');
   assert.equal(mirror.channel, 'stable');
   assert.equal(mirror.sourceSha, SOURCE_SHA_V2);
+
+  // 3) Target completely missing (backup-ready abort) + alternate Windows path spelling (case/slashes/..): must still recover.
+  const env3 = setupWindowsRehearsal(t, { keys });
+  const txPath3 = path.join(env3.storageRoot, 'update', 'update-transaction.json');
+  const abortedMissing = runPowerShellFile(
+    path.join(env3.workspace, 'pkg-v2', 'install.ps1'),
+    ['-Target', env3.target, '-Force', '-NoShortcuts', '-Transaction', txPath3, '-ReleaseVersion', '0.6.0', '-ReleaseChannel', 'stable', '-SourceSha', SOURCE_SHA_V2],
+    { SKYLIGHT_TEST_INSTALL_ABORT_AT: 'backup-ready' },
+  );
+  assert.equal(abortedMissing.status, 97, `${abortedMissing.stdout}\n${abortedMissing.stderr}`);
+  assert.equal(existsSync(env3.target), false, 'backup-ready abort leaves target missing');
+  const altTargetSpelling = `${path.join(path.dirname(env3.target), 'app', '..', 'APP').replace(/\\/g, '/')}/`;
+  const recoveredAlt = await recoverPendingUpdate({
+    updateRoot: path.join(env3.storageRoot, 'update'),
+    installDir: altTargetSpelling,
+  });
+  assert.equal(recoveredAlt.status, 'rolled-back', JSON.stringify(recoveredAlt));
+  assert.equal(recoveredAlt.recovered, true);
+  assert.equal(recoveredAlt.restored, true);
+  assert.deepEqual(snapshotTree(env3.target), env3.installedBefore, 'missing target recovered through alternate spelling');
+  assert.equal(existsSync(txPath3), false);
+
+  // 4) Cross-target transaction must still be rejected without invoking rollback or touching either directory.
+  const env4 = setupWindowsRehearsal(t, { keys });
+  const otherTarget = path.join(env4.workspace, 'other-install', 'app');
+  mkdirSync(otherTarget, { recursive: true });
+  const txPath4 = path.join(env4.storageRoot, 'update', 'update-transaction.json');
+  const abortedOther = runPowerShellFile(
+    path.join(env4.workspace, 'pkg-v2', 'install.ps1'),
+    ['-Target', env4.target, '-Force', '-NoShortcuts', '-Transaction', txPath4, '-ReleaseVersion', '0.6.0', '-ReleaseChannel', 'stable', '-SourceSha', SOURCE_SHA_V2],
+    { SKYLIGHT_TEST_INSTALL_ABORT_AT: 'backup-ready' },
+  );
+  assert.equal(abortedOther.status, 97, `${abortedOther.stdout}\n${abortedOther.stderr}`);
+  const mismatch = await recoverPendingUpdate({
+    updateRoot: path.join(env4.storageRoot, 'update'),
+    installDir: otherTarget,
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.status, 'rollback-failed');
+  assert.equal(mismatch.reason, 'update-transaction-target-mismatch');
+  assert.equal(mismatch.rollbackInvoked, false);
+  assert.equal(mismatch.restored, false);
+  assert.equal(existsSync(txPath4), true, 'cross-target rejection must preserve the original transaction');
+  // Cleanup env4 via the true target.
+  const recoveredReal = await recoverPendingUpdate({
+    updateRoot: path.join(env4.storageRoot, 'update'),
+    installDir: env4.target,
+  });
+  assert.equal(recoveredReal.status, 'rolled-back', JSON.stringify(recoveredReal));
+  assert.equal(recoveredReal.restored, true);
+});
+
+test('update transaction target canonicalization: handles Windows case/slash/8.3 short paths while rejecting cross-target and junction aliases', (t) => {
+  const root = tempDir(t, 'update-canon-');
+  const installDir = path.join(root, 'install', 'app');
+  mkdirSync(installDir, { recursive: true });
+
+  // Equivalent spellings (slashes, trailing slash, dot segments, and Windows case).
+  const dotted = path.join(root, 'install', '.', 'sub', '..', 'app');
+  assert.equal(sameTargetPath(installDir, dotted), true);
+  assert.equal(sameTargetPath(installDir, `${installDir}${path.sep}`), true);
+  assert.equal(
+    sameTargetPath('C:\\Users\\runneradmin\\AppData\\Local\\Temp\\app', 'c:/users/RUNNERADMIN/AppData/Local/Temp/sub/../app/', { platform: 'win32' }),
+    true,
+  );
+  assert.equal(
+    sameTargetPath('C:\\Users\\runneradmin\\AppData\\Local\\Temp\\app-a', 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\app-b', { platform: 'win32' }),
+    false,
+  );
+
+  // Real Windows 8.3 short path expansion for a missing target leaf (CI runner RUNNER~1 <-> runneradmin equivalent).
+  if (process.platform === 'win32' && existsSync('C:\\PROGRA~1')) {
+    const expanded = realpathSync.native('C:\\PROGRA~1');
+    if (expanded.toLowerCase() !== 'c:\\progra~1') {
+      const shortMissing = 'C:\\PROGRA~1\\skylight-missing-parent\\install\\app';
+      const longMissing = `${expanded}\\skylight-missing-parent\\install\\app`;
+      assert.equal(sameTargetPath(shortMissing, longMissing), true, `${canonicalizeTargetPath(shortMissing)} vs ${canonicalizeTargetPath(longMissing)}`);
+      assert.equal(sameTargetPath(shortMissing, `${expanded}\\skylight-missing-parent\\install\\other`), false);
+    }
+  }
+
+  // Symlink/junction alias pointing to installDir must NOT match installDir.
+  const aliasDir = path.join(root, 'alias-app');
+  symlinkSync(installDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(sameTargetPath(installDir, aliasDir), false, 'symlink/junction alias must not match real target');
 });
 
 test('update activity lease: delayed install blocks Host flash/debug with the shared reason until completion', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {

@@ -3,10 +3,12 @@ import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -747,6 +749,82 @@ function sameInstallId(a, b) {
   return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 }
 
+function stripExtendedWinPrefix(value) {
+  if (typeof value !== 'string') return '';
+  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`;
+  if (value.startsWith('\\\\?\\')) return value.slice(4);
+  return value;
+}
+
+function pathExistsNoFollow(targetPath) {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasSymlinkAncestor(existingPath, pathImpl) {
+  let current = existingPath;
+  const parsedRoot = pathImpl.parse(current).root;
+  for (;;) {
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+    if (current === parsedRoot) return false;
+    const parent = pathImpl.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/**
+ * 规范化安装目标路径以便跨 Node/PowerShell 比较（处理大小写、斜杠、末尾分隔符与
+ * Windows 8.3 短路径，如 CI runner 的 RUNNER~1 <-> runneradmin）；当目标目录在安装中断时
+ * 已被移走或不存在时，回溯到最长存在的无符号链接祖先目录做 native realpath 展开，
+ * 不追随符号链接/目录联接以避免跨目标别名绕过。
+ */
+export function canonicalizeTargetPath(rawPath, { platform = process.platform } = {}) {
+  const input = stripExtendedWinPrefix(String(rawPath ?? '').trim());
+  const pathImpl = platform === 'win32' ? path.win32 : path;
+  let resolved = stripExtendedWinPrefix(pathImpl.resolve(input));
+  if (platform === process.platform) {
+    const tail = [];
+    let probe = resolved;
+    const root = pathImpl.parse(probe).root;
+    while (probe !== root && !pathExistsNoFollow(probe)) {
+      tail.unshift(pathImpl.basename(probe));
+      const parent = pathImpl.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (pathExistsNoFollow(probe) && !hasSymlinkAncestor(probe, pathImpl)) {
+      try {
+        const realBase = stripExtendedWinPrefix(
+          typeof realpathSync.native === 'function' ? realpathSync.native(probe) : realpathSync(probe),
+        );
+        resolved = tail.length > 0 ? pathImpl.join(realBase, ...tail) : realBase;
+      } catch {
+        // 无法展开时回退到 path.resolve 结果，避免误放行。
+      }
+    }
+  }
+  const root = pathImpl.parse(resolved).root;
+  if (resolved !== root) {
+    resolved = resolved.replace(/[\\/]+$/, '');
+  }
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function sameTargetPath(left, right, options = {}) {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  if (left.trim() === '' || right.trim() === '') return false;
+  return canonicalizeTargetPath(left, options) === canonicalizeTargetPath(right, options);
+}
+
 /**
  * 重启/崩溃后的未决更新事务恢复：安装已完成则补齐精确发布记录；否则用事务 + rollback.ps1
  * 在目标缺失或新清单未产生时恢复旧树。恢复期间持有活动租约阻止新硬件操作，成功后释放。
@@ -775,7 +853,7 @@ export async function recoverPendingUpdate({
     };
   }
   const resolvedInstall = path.resolve(installDir);
-  const targetMatches = path.resolve(tx.target).toLowerCase() === resolvedInstall.toLowerCase();
+  const targetMatches = sameTargetPath(tx.target, resolvedInstall, { platform });
   if (!targetMatches) {
     return {
       ok: false,
