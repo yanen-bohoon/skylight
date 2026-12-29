@@ -3686,6 +3686,290 @@ test('update lock publish identity (P3): lockDir swapped immediately after renam
   }
   assert.equal(swapped, true, 'must replace lockDir immediately after rename publish');
   assert.equal(acquireError?.code, 'update-lease-lock-lost', `expected lock-lost, got ${acquireError?.code}: ${acquireError?.message}`);
+  assert.equal(acquireError?.lockDirCleanup?.ok, true, JSON.stringify(acquireError?.lockDirCleanup));
+  assert.equal(acquireError?.lockDirCleanup?.cleaned, 'directory');
+  assert.equal(existsSync(paths.lockDir), false, 'replacement lockDir must be cleaned after lock-lost');
   assert.equal(existsSync(paths.leaseFile), false, 'rejected publish must not write the lease');
   assert.equal(existsSync(savedLock), true, 'original staged lockDir was displaced by the injected swap');
+  const recovered = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(recovered.ok, true, `next acquire after lock-lost cleanup must not stay busy: ${JSON.stringify(recovered)}`);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: recovered.ownerId }).released, true);
+});
+
+test('update lock long paths (P2): 259/260 owner path boundary and long UNC paths acquire/release without MAX_PATH failure', (t) => {
+  const workspace = tempDir(t, 'update-long-path-');
+  const acquireOnce = (storageRoot) => {
+    const paths = updateActivityPaths(storageRoot);
+    let observedOwnerLen = null;
+    let result = null;
+    let error = null;
+    try {
+      withPatchedFs((wrap) => {
+        wrap('renameSync', (orig, from, to) => {
+          const res = orig(from, to);
+          if (observedOwnerLen === null
+            && path.basename(String(to)) === 'activity-lease.json.lock'
+            && path.basename(String(from)).startsWith('.activity-lease.json.lock.stage-')) {
+            try {
+              const entries = readdirSync(String(to));
+              if (entries.length > 0) observedOwnerLen = path.join(String(to), entries[0]).length;
+            } catch { /* observe best-effort */ }
+          }
+          return res;
+        });
+      }, () => {
+        result = acquireUpdateActivityLease(paths, { state: 'applying' });
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    assert.equal(error, null, `acquire threw at storage length ${storageRoot.length}: ${error?.code ?? error?.message}`);
+    assert.equal(result?.ok, true, `acquire failed at storage length ${storageRoot.length}: ${JSON.stringify(result)}`);
+    assert.equal(releaseUpdateActivityLease(paths, { ownerId: result.ownerId }).released, true);
+    assert.equal(existsSync(paths.lockDir), false);
+    assert.notEqual(observedOwnerLen, null, 'must observe published owner path length');
+    return observedOwnerLen;
+  };
+
+  let deep = path.join(workspace, 'd');
+  while (deep.length < 110) deep = path.join(deep, 'deepsegmentabcdefghij');
+  mkdirSync(deep, { recursive: true });
+  const observedLengths = [];
+  const pidLen = String(process.pid).length;
+  let pad = Math.max(1, 259 - deep.length - 84 - pidLen - 2);
+  for (let attempt = 0; attempt < 16 && !(observedLengths.includes(259) && observedLengths.includes(260)); attempt += 1) {
+    const storageRoot = path.join(deep, 's'.repeat(pad));
+    const ownerLen = acquireOnce(storageRoot);
+    observedLengths.push(ownerLen);
+    try { rmSync(storageRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* ignore */ }
+    if (ownerLen < 259) pad += 259 - ownerLen;
+    else if (ownerLen > 260) pad -= ownerLen - 260;
+    else if (ownerLen === 259) pad += 1;
+    else pad -= 1;
+    if (pad < 1) pad = 1;
+  }
+  assert.ok(
+    observedLengths.includes(259) && observedLengths.includes(260),
+    `must exercise both 259 and 260 owner path lengths, observed: ${JSON.stringify(observedLengths)}`,
+  );
+
+  const driveMatch = /^([A-Za-z]):\\(.*)$/.exec(workspace);
+  if (driveMatch === null) {
+    t.diagnostic('skipping long UNC regression: workspace is not on a drive-letter path');
+    return;
+  }
+  const drive = driveMatch[1].toUpperCase();
+  const adminShareRoot = `\\\\localhost\\${drive}$\\`;
+  if (!existsSync(adminShareRoot)) {
+    t.diagnostic(`skipping long UNC regression: admin share ${adminShareRoot} is unavailable`);
+    return;
+  }
+  let localDeep = path.join(workspace, 'u');
+  while (localDeep.length < 230) localDeep = path.join(localDeep, 'uncsegmentabcdefghij');
+  mkdirSync(localDeep, { recursive: true });
+  const uncDeep = localDeep.replace(/^([A-Za-z]):\\/, (_, letter) => `\\\\localhost\\${letter.toUpperCase()}$\\`);
+  for (let uncPad = 1; uncPad <= 3; uncPad += 1) {
+    const storageName = 'u'.repeat(uncPad);
+    const uncStorage = path.join(uncDeep, storageName);
+    const ownerLen = acquireOnce(uncStorage);
+    assert.ok(ownerLen > 260, `long UNC owner path must exceed MAX_PATH: ${ownerLen}`);
+    try { rmSync(path.join(localDeep, storageName), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* ignore */ }
+  }
+});
+
+test('update lock release failure after commit (P2): non-share-DELETE owner handle preserves result/ownerId and recovers without stuck lockDir or lease', { skip: process.platform !== 'win32' ? 'Windows share-mode semantics only' : false }, (t) => {
+  const req = createRequire(import.meta.url);
+  const koffiMod = req('koffi');
+  const koffi = koffiMod?.default ?? koffiMod;
+  const kernel32 = koffi.load('kernel32.dll');
+  const CreateFileW = kernel32.func('__stdcall', 'CreateFileW', 'void*', ['str16', 'uint32', 'uint32', 'void*', 'uint32', 'uint32', 'void*']);
+  const CloseHandle = kernel32.func('__stdcall', 'CloseHandle', 'bool', ['void*']);
+  const invalidHandleAddr = process.arch === 'ia32' ? 0xffffffffn : 0xffffffffffffffffn;
+  const workspace = tempDir(t, 'update-nonshare-release-');
+  const paths = updateActivityPaths(path.join(workspace, 'storage'));
+  let heldHandle = null;
+  let heldPath = null;
+  t.after(() => {
+    if (heldHandle !== null) {
+      try { CloseHandle(heldHandle); } catch { /* ignore */ }
+      heldHandle = null;
+    }
+  });
+
+  let first = null;
+  let firstError = null;
+  try {
+    withPatchedFs((wrap) => {
+      wrap('writeSync', (orig, fd, ...rest) => {
+        const res = orig(fd, ...rest);
+        if (heldHandle === null && existsSync(paths.lockDir)) {
+          const ownerEntry = readdirSync(paths.lockDir).find(
+            (entry) => entry.startsWith('owner-') && entry.endsWith('.json'),
+          );
+          if (ownerEntry) {
+            heldPath = path.join(paths.lockDir, ownerEntry);
+            const handle = CreateFileW(`\\\\?\\${path.resolve(heldPath)}`, 0x80000000, 0x1, null, 3, 0, null);
+            if (handle !== null && handle !== undefined) {
+              const addr = BigInt(koffi.address(handle));
+              if (addr !== 0n && addr !== invalidHandleAddr) heldHandle = handle;
+            }
+          }
+        }
+        return res;
+      });
+    }, () => {
+      first = acquireUpdateActivityLease(paths, { state: 'applying' });
+    });
+  } catch (error) {
+    firstError = error;
+  }
+  assert.equal(firstError, null, `release failure must not throw away committed result: ${firstError?.code ?? firstError?.message}`);
+  assert.notEqual(heldHandle, null, `must hold owner file without FILE_SHARE_DELETE: ${heldPath}`);
+  assert.equal(first?.ok, true, JSON.stringify(first));
+  assert.equal(typeof first?.ownerId, 'string');
+  assert.ok(first.ownerId.length > 0);
+  assert.equal(first.lockReleasePending, true, 'committed result must expose pending lock release diagnostics');
+  assert.equal(first.lockReleaseError?.code, 'update-lease-lock-release-failed');
+  assert.equal(existsSync(paths.lockDir), true, 'lockDir remains until external non-share handle closes');
+  const leaseAfterFirst = readUpdateActivityLease(paths);
+  assert.equal(leaseAfterFirst.active, true);
+  assert.equal(leaseAfterFirst.record?.ownerId, first.ownerId, 'committed lease owns the returned ownerId');
+
+  CloseHandle(heldHandle);
+  heldHandle = null;
+  const second = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(second.ok, false, JSON.stringify(second));
+  assert.equal(second.reason, 'update-in-progress', `next acquire must recover abandoned lockDir: ${JSON.stringify(second)}`);
+  assert.equal(existsSync(paths.lockDir), false, 'abandoned lockDir must be cleaned on recovery');
+  const host = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(host.allowed, false, JSON.stringify(host));
+  assert.equal(host.reason, 'update-in-progress', `Host must not be stuck lock-busy: ${JSON.stringify(host)}`);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: first.ownerId }).released, true);
+  assert.equal(existsSync(paths.leaseFile), false);
+  assert.equal(existsSync(paths.lockDir), false);
+  const third = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(third.ok, true, JSON.stringify(third));
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: third.ownerId }).released, true);
+});
+
+test('update lock publish cleanup (P3): identity loss or extra entries stay fail-closed, report cleanup and recover on next acquire', (t) => {
+  const variants = ['stage-swap-dir', 'stage-junction', 'owner-symlink', 'owner-mismatch', 'extra-file', 'extra-dir', 'extra-owner'];
+  const stagePrefix = '.activity-lease.json.lock.stage-';
+  const cleanVariants = new Set(['stage-swap-dir', 'stage-junction', 'owner-symlink']);
+  for (const variant of variants) {
+    const workspace = tempDir(t, `update-publish-cleanup-${variant}-`);
+    const paths = updateActivityPaths(path.join(workspace, 'storage'));
+    const victimDir = path.join(workspace, 'victim-dir');
+    const victimSentinel = path.join(victimDir, 'sentinel.txt');
+    const victimFile = path.join(workspace, 'victim.txt');
+    mkdirSync(victimDir, { recursive: true });
+    writeFileSync(victimFile, 'KEEP-VICTIM', 'utf8');
+    writeFileSync(victimSentinel, 'KEEP-VICTIM', 'utf8');
+    let injected = false;
+    let skipped = false;
+    let acquireResult = null;
+    let acquireError = null;
+    try {
+      withPatchedFs((wrap) => {
+        wrap('renameSync', (orig, from, to) => {
+          const fromStr = String(from);
+          const toStr = String(to);
+          if (!injected
+            && path.basename(toStr) === 'activity-lease.json.lock'
+            && path.basename(fromStr).startsWith(stagePrefix)) {
+            injected = true;
+            const token = path.basename(fromStr).slice(stagePrefix.length);
+            const ownerPath = path.join(fromStr, `owner-${token}.json`);
+            if (variant === 'stage-swap-dir') {
+              renameSync(fromStr, `${fromStr}-saved`);
+              mkdirSync(fromStr);
+            } else if (variant === 'stage-junction') {
+              renameSync(fromStr, `${fromStr}-saved`);
+              symlinkSync(victimDir, fromStr, process.platform === 'win32' ? 'junction' : 'dir');
+            } else if (variant === 'owner-symlink') {
+              const probeLink = path.join(workspace, 'symlink-probe');
+              try {
+                symlinkSync(victimFile, probeLink, 'file');
+                unlinkSync(probeLink);
+              } catch (error) {
+                if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+                  skipped = true;
+                  return orig(from, to);
+                }
+                throw error;
+              }
+              unlinkSync(ownerPath);
+              symlinkSync(victimFile, ownerPath, 'file');
+            } else if (variant === 'owner-mismatch') {
+              const parsed = JSON.parse(readFileSync(ownerPath, 'utf8'));
+              writeFileSync(ownerPath, JSON.stringify({ ...parsed, lockToken: 'wrong-token' }), 'utf8');
+            } else if (variant === 'extra-file') {
+              writeFileSync(path.join(fromStr, 'extra.txt'), 'EXTRA-CONTENT', 'utf8');
+            } else if (variant === 'extra-dir') {
+              mkdirSync(path.join(fromStr, 'extra-dir'));
+            } else if (variant === 'extra-owner') {
+              writeFileSync(path.join(fromStr, 'owner-intruder.json'), JSON.stringify({ pid: 999999, lockToken: 'intruder' }), 'utf8');
+            }
+          }
+          return orig(from, to);
+        });
+      }, () => {
+        acquireResult = acquireUpdateActivityLease(paths, { state: 'applying' });
+      });
+    } catch (error) {
+      acquireError = error;
+    }
+    assert.equal(injected, true, `${variant}: publish mutation must inject`);
+    if (skipped) {
+      if (acquireResult?.ok) releaseUpdateActivityLease(paths, { ownerId: acquireResult.ownerId });
+      assert.equal(readFileSync(victimFile, 'utf8'), 'KEEP-VICTIM');
+      assert.equal(readFileSync(victimSentinel, 'utf8'), 'KEEP-VICTIM');
+      continue;
+    }
+    assert.equal(acquireResult, null, `${variant}: publish rejection must throw: ${JSON.stringify(acquireResult)}`);
+    assert.equal(acquireError?.code, 'update-lease-lock-lost', `${variant}: expected lock-lost, got ${acquireError?.code}: ${acquireError?.message}`);
+    assert.ok(acquireError?.lockDirCleanup, `${variant}: lock-lost must report explicit cleanup result`);
+    assert.equal(existsSync(paths.leaseFile), false, `${variant}: lock-lost must not commit lease`);
+    assert.equal(readFileSync(victimFile, 'utf8'), 'KEEP-VICTIM', `${variant}: victim file must survive`);
+    assert.equal(readFileSync(victimSentinel, 'utf8'), 'KEEP-VICTIM', `${variant}: victim sentinel must survive`);
+    if (cleanVariants.has(variant)) {
+      assert.equal(acquireError.lockDirCleanup.ok, true, `${variant}: ${JSON.stringify(acquireError.lockDirCleanup)}`);
+      assert.equal(
+        acquireError.lockDirCleanup.cleaned,
+        variant === 'stage-junction' ? 'reparse-link' : 'directory',
+        `${variant}: unexpected cleanup mode`,
+      );
+      assert.equal(existsSync(paths.lockDir), false, `${variant}: lockDir must be cleaned immediately`);
+    } else {
+      assert.equal(acquireError.lockDirCleanup.ok, false, `${variant}: ${JSON.stringify(acquireError.lockDirCleanup)}`);
+      assert.equal(acquireError.lockDirCleanup.residual, true, `${variant}: residual must be reported`);
+      assert.equal(acquireError.lockDirCleanup.reason, 'lock-dir-not-empty', `${variant}: unexpected residual reason`);
+      assert.equal(existsSync(paths.lockDir), true, `${variant}: unknown extra entries must stay fail-closed until recovery`);
+    }
+
+    const recovered = acquireUpdateActivityLease(paths, { state: 'applying' });
+    assert.equal(recovered.ok, true, `${variant}: next acquire must recover quarantine and not stay busy: ${JSON.stringify(recovered)}`);
+    assert.equal(releaseUpdateActivityLease(paths, { ownerId: recovered.ownerId }).released, true);
+    assert.equal(existsSync(paths.lockDir), false, `${variant}: lockDir must be gone after recovery and release`);
+    if (!cleanVariants.has(variant)) {
+      const quarantined = readdirSync(paths.directory).filter(
+        (entry) => entry.startsWith('.activity-lease.json.lock.abandoned-'),
+      );
+      assert.ok(quarantined.length >= 1, `${variant}: residual lockDir must be quarantined explicitly`);
+      const quarantineDir = path.join(paths.directory, quarantined[0]);
+      if (variant === 'extra-file') {
+        assert.equal(readFileSync(path.join(quarantineDir, 'extra.txt'), 'utf8'), 'EXTRA-CONTENT');
+      } else if (variant === 'extra-dir') {
+        assert.equal(lstatSync(path.join(quarantineDir, 'extra-dir')).isDirectory(), true);
+      } else if (variant === 'extra-owner') {
+        assert.equal(existsSync(path.join(quarantineDir, 'owner-intruder.json')), true);
+      } else if (variant === 'owner-mismatch') {
+        assert.equal(existsSync(path.join(quarantineDir, 'owner-mismatch-probe.json')), false);
+        assert.ok(
+          readdirSync(quarantineDir).some((entry) => entry.startsWith('owner-') && entry.endsWith('.json')),
+          'mismatched owner entry must be preserved in quarantine',
+        );
+      }
+    }
+  }
 });

@@ -67,6 +67,28 @@ const RELEASE_LOCK_RETRY_MS = 500;
 
 let tokenSequence = 0;
 const inProcessHandedOffOwners = new Set();
+// 本进程已提交但释放未删净的锁目录：保留身份/owner 供后续取锁前显式重试清理或隔离，避免永久 busy。
+const inProcessAbandonedLocks = new Map();
+
+function abandonedLockKey(lockDirPath) {
+  return normalizeRealPath(path.resolve(String(lockDirPath)));
+}
+
+function registerAbandonedLock(lock, reason) {
+  if (!lock || !lock.pinnedParent || !lock.lockDirName) return;
+  const lockDir = path.join(lock.pinnedParent.finalPath, lock.lockDirName);
+  inProcessAbandonedLocks.set(abandonedLockKey(lockDir), {
+    lockDir,
+    lockDirName: lock.lockDirName,
+    ownerName: lock.ownerName ?? null,
+    lockToken: lock.lockToken ?? null,
+    identity: lock.identity ?? null,
+    parentIdentity: lock.pinnedParent.identity ?? null,
+    parentFinalPath: lock.pinnedParent.finalPath ?? null,
+    reason: typeof reason === 'string' ? reason : (reason?.code ?? reason?.reason ?? null),
+    recordedAt: Date.now(),
+  });
+}
 
 function createLeaseOwnerId() {
   tokenSequence += 1;
@@ -142,6 +164,23 @@ function normalizeRealPath(rawPath) {
   const root = path.parse(value).root;
   if (value !== root) value = value.replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+/**
+ * Win32 CreateFileW 调用统一恢复扩展长度前缀：getFinalPath 会剥掉 \\?\ 供 Node fs 与比较使用，
+ * 若直接用普通路径调 CreateFileW，路径达到 MAX_PATH（259/260 边界）时会失败。
+ * 已带 \\?\ 前缀原样返回；UNC 转为 \\?\UNC\...；盘符绝对路径转为 \\?\<drive>\...。
+ */
+function toWin32Path(rawPath) {
+  const value = String(rawPath);
+  if (value.startsWith('\\\\?\\') || value.startsWith('\\\\.\\')) return value;
+  if (process.platform !== 'win32') return value;
+  const normalized = path.win32.normalize(value);
+  if (normalized.startsWith('\\\\')) return `\\\\?\\UNC\\${normalized.slice(2)}`;
+  if (/^[A-Za-z]:[\\/]/.test(normalized)) return `\\\\?\\${normalized}`;
+  const absolute = path.win32.resolve(value);
+  if (absolute.startsWith('\\\\')) return `\\\\?\\UNC\\${absolute.slice(2)}`;
+  return `\\\\?\\${absolute}`;
 }
 
 function sameHandleIdentity(expected, actual) {
@@ -270,7 +309,7 @@ function loadHandleFs() {
         // 多进程可同时打开父目录并在其下读写，但任何重命名/删除/替换为 junction 的行为都会被内核 EBUSY 阻断。
         const access = WIN_FILE_LIST_DIRECTORY | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
         const flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT;
-        const handle = CreateFileW(parentPath, access, WIN_SHARE_RW, null, WIN_OPEN_EXISTING, flags, null);
+        const handle = CreateFileW(toWin32Path(parentPath), access, WIN_SHARE_RW, null, WIN_OPEN_EXISTING, flags, null);
         if (isInvalidHandle(handle)) {
           const err = GetLastError();
           return { ok: false, notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND, errorCode: err };
@@ -296,6 +335,7 @@ function loadHandleFs() {
           info,
           identity: { vol: info.vol, fileIndex: info.fileIndex },
           finalPath,
+          expectedDirPath: finalPath,
           requestedPath: parentPath,
           close,
         };
@@ -318,11 +358,12 @@ function loadHandleFs() {
         return true;
       };
 
-      const openPinnedDir = (parentReal, dirPath, expectedName, { shareDelete = false, expectedIdentity = null } = {}) => {
+      const openPinnedDir = (pinnedParent, dirPath, expectedName, { shareDelete = false, expectedIdentity = null } = {}) => {
+        const parentReal = pinnedParent && pinnedParent.finalPath ? pinnedParent.finalPath : String(pinnedParent);
         const share = shareDelete ? WIN_SHARE_RWD : WIN_SHARE_RW;
         const access = WIN_DELETE | WIN_FILE_LIST_DIRECTORY | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
         const flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT;
-        const handle = CreateFileW(dirPath, access, share, null, WIN_OPEN_EXISTING, flags, null);
+        const handle = CreateFileW(toWin32Path(dirPath), access, share, null, WIN_OPEN_EXISTING, flags, null);
         if (isInvalidHandle(handle)) {
           const err = GetLastError();
           return { ok: false, notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND, errorCode: err };
@@ -369,7 +410,7 @@ function loadHandleFs() {
         const childPath = path.join(pinnedDir.expectedDirPath, fileName);
         const access = WIN_GENERIC_WRITE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
         // CREATE_NEW + FILE_FLAG_OPEN_REPARSE_POINT：若同名文件/symlink/hardlink 已存在立即失败，绝不覆盖外部目标。
-        const handle = CreateFileW(childPath, access, WIN_SHARE_RW, null, WIN_CREATE_NEW, WIN_FLAG_OPEN_REPARSE_POINT, null);
+        const handle = CreateFileW(toWin32Path(childPath), access, WIN_SHARE_RW, null, WIN_CREATE_NEW, WIN_FLAG_OPEN_REPARSE_POINT, null);
         if (isInvalidHandle(handle)) {
           return { ok: false, reason: 'create-failed', errorCode: GetLastError() };
         }
@@ -402,7 +443,7 @@ function loadHandleFs() {
         if (!verifyPinnedDirAtPath(pinnedDir)) return null;
         const childPath = path.join(pinnedDir.expectedDirPath, fileName);
         const access = WIN_FILE_READ_DATA | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
-        const handle = CreateFileW(childPath, access, WIN_SHARE_RWD, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
+        const handle = CreateFileW(toWin32Path(childPath), access, WIN_SHARE_RWD, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
         if (isInvalidHandle(handle)) return null;
         try {
           if (!verifyPinnedDirAtPath(pinnedDir)) return null;
@@ -429,7 +470,7 @@ function loadHandleFs() {
         const childPath = path.join(pinnedDir.expectedDirPath, fileName);
         const share = shareDelete ? WIN_SHARE_RWD : WIN_SHARE_RW;
         const access = WIN_DELETE | WIN_FILE_READ_DATA | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
-        const handle = CreateFileW(childPath, access, share, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
+        const handle = CreateFileW(toWin32Path(childPath), access, share, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
         if (isInvalidHandle(handle)) {
           const err = GetLastError();
           return {
@@ -473,6 +514,50 @@ function loadHandleFs() {
         return setDeleteDisposition(pinnedDir.handle);
       };
 
+      const deleteChildEntryNoFollow = (pinnedDir, fileName) => {
+        if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+        const childPath = path.join(pinnedDir.expectedDirPath, fileName);
+        const access = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
+        const flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT;
+        const handle = CreateFileW(toWin32Path(childPath), access, WIN_SHARE_RWD, null, WIN_OPEN_EXISTING, flags, null);
+        if (isInvalidHandle(handle)) {
+          const err = GetLastError();
+          return {
+            ok: false,
+            notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND,
+            deleted: false,
+            errorCode: err,
+          };
+        }
+        try {
+          if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          const info = getHandleInfo(handle);
+          if (info === null) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          const finalPath = getFinalPath(handle);
+          const expectedFilePath = path.join(pinnedDir.finalPath, fileName);
+          if (finalPath === null) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          const finalNormalized = normalizeRealPath(finalPath);
+          const expectedNormalized = normalizeRealPath(expectedFilePath);
+          const isReparse = (info.attrs & WIN_ATTR_REPARSE_POINT) !== 0;
+          if (!isReparse && finalNormalized !== expectedNormalized) {
+            return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          }
+          if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          const disp = setDeleteDisposition(handle);
+          return { ok: disp.ok, notFound: false, deleted: disp.ok, errorCode: disp.errorCode };
+        } finally {
+          try { CloseHandle(handle); } catch { /* ignore */ }
+        }
+      };
+
+      const createChildDir = (_pinnedParent, dirPath) => {
+        mkdirSync(dirPath);
+      };
+
+      const renameChildEntry = (_pinnedParent, fromPath, toPath) => {
+        renameSync(fromPath, toPath);
+      };
+
       cachedHandleFs = {
         openPinnedParentDir,
         verifyPinnedParent,
@@ -482,6 +567,9 @@ function loadHandleFs() {
         readChildFileNoFollow,
         inspectAndDeleteChildFile,
         deletePinnedDir,
+        deleteChildEntryNoFollow,
+        createChildDir,
+        renameChildEntry,
       };
       cachedHandleFsError = null;
       cachedHandleFsLoaded = true;
@@ -495,7 +583,28 @@ function loadHandleFs() {
       const cOpenAt = libc.func('int openat(int dirfd, const char *path, int oflag)');
       const cOpenAtMode = libc.func('int openat(int dirfd, const char *path, int oflag, uint32 mode)');
       const cUnlinkAt = libc.func('int unlinkat(int dirfd, const char *path, int flag)');
+      const cMkdirAt = libc.func('int mkdirat(int dirfd, const char *path, uint32 mode)');
+      const cRenameAt = libc.func('int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)');
       const AT_REMOVEDIR = process.platform === 'darwin' ? 0x80 : 0x200;
+      const ERRNO_TABLE = koffi.os?.errno ?? (
+        process.platform === 'darwin'
+          ? { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTEMPTY: 66 }
+          : { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTEMPTY: 39 }
+      );
+      const errnoNumber = (name) => Number(ERRNO_TABLE[name]);
+      const errnoCode = (err) => {
+        for (const [name, value] of Object.entries(ERRNO_TABLE)) {
+          if (Number(value) === Number(err)) return name;
+        }
+        return 'EIO';
+      };
+      const throwErrnoError = (action) => {
+        const err = koffi.errno();
+        const code = errnoCode(err);
+        const error = new Error(`${action} failed: ${code}`);
+        error.code = code;
+        throw error;
+      };
       const O_DIR_NOFOLLOW = (fsConstants.O_RDONLY ?? 0)
         | (fsConstants.O_DIRECTORY ?? 0)
         | (fsConstants.O_NOFOLLOW ?? 0)
@@ -508,7 +617,7 @@ function loadHandleFs() {
         | (fsConstants.O_EXCL ?? 0)
         | (fsConstants.O_NOFOLLOW ?? 0)
         | (fsConstants.O_CLOEXEC ?? 0);
-      const ENOENT_ERRNO = Number(koffi.os?.errno?.ENOENT ?? 2);
+      const ENOENT_ERRNO = errnoNumber('ENOENT');
 
       const openPinnedParentDir = (parentPath) => {
         const fd = cOpen(parentPath, O_DIR_NOFOLLOW);
@@ -531,9 +640,11 @@ function loadHandleFs() {
         return {
           ok: true,
           fd,
+          dirFd: fd,
           info,
           identity: { vol: st.dev, fileIndex: st.ino },
           finalPath,
+          expectedDirPath: finalPath,
           requestedPath: parentPath,
           close,
         };
@@ -551,18 +662,20 @@ function loadHandleFs() {
         }
       };
 
-      const openPinnedDir = (parentReal, _dirPath, expectedName, { expectedIdentity = null } = {}) => {
-        const parentFd = cOpen(parentReal, (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_CLOEXEC ?? 0));
-        if (parentFd < 0) return { ok: false, notFound: koffi.errno() === ENOENT_ERRNO, errorCode: koffi.errno() };
+      const openPinnedDir = (pinnedParent, _dirPath, expectedName, { expectedIdentity = null } = {}) => {
+        const parentFd = pinnedParent && typeof pinnedParent.fd === 'number' ? pinnedParent.fd : -1;
+        if (parentFd < 0) return { ok: false, notFound: false, errorCode: 0 };
+        const parentReal = pinnedParent.finalPath;
         const dirFd = cOpenAt(parentFd, expectedName, O_DIR_NOFOLLOW);
         if (dirFd < 0) {
           const err = koffi.errno();
-          try { closeSync(parentFd); } catch { /* ignore */ }
           return { ok: false, notFound: err === ENOENT_ERRNO, errorCode: err };
         }
+        let closed = false;
         const close = () => {
+          if (closed) return;
+          closed = true;
           try { closeSync(dirFd); } catch { /* ignore */ }
-          try { closeSync(parentFd); } catch { /* ignore */ }
         };
         let st;
         try {
@@ -594,6 +707,18 @@ function loadHandleFs() {
       };
 
       const verifyPinnedDirAtPath = (pinnedDir) => {
+        if (!pinnedDir || typeof pinnedDir.dirFd !== 'number') return false;
+        if (!pinnedDir.expectedName) {
+          try {
+            const st = lstatSync(pinnedDir.requestedPath, { bigint: true });
+            if (st.isSymbolicLink() || !st.isDirectory()) return false;
+            const fdStat = fstatSync(pinnedDir.fd, { bigint: true });
+            return sameHandleIdentity(pinnedDir.identity, { vol: fdStat.dev, fileIndex: fdStat.ino })
+              && sameHandleIdentity(pinnedDir.identity, { vol: st.dev, fileIndex: st.ino });
+          } catch {
+            return false;
+          }
+        }
         const checkFd = cOpenAt(pinnedDir.parentFd, pinnedDir.expectedName, O_DIR_NOFOLLOW);
         if (checkFd < 0) return false;
         try {
@@ -655,35 +780,90 @@ function loadHandleFs() {
           return { ok: false, notFound: err === ENOENT_ERRNO, deleted: false, errorCode: err };
         }
         try {
-          const st = fstatSync(childFd, { bigint: true });
-          if (!st.isFile() || st.size > BigInt(maxBytes)) {
+          let st;
+          let text;
+          try {
+            st = fstatSync(childFd, { bigint: true });
+            if (!st.isFile() || st.size > BigInt(maxBytes)) {
+              return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+            }
+            const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
+            const buf = Buffer.alloc(Number(st.size));
+            let offset = 0;
+            while (offset < buf.length) {
+              const n = readSync(childFd, buf, offset, buf.length - offset, offset);
+              if (n <= 0) break;
+              offset += n;
+            }
+            text = buf.subarray(0, offset).toString('utf8');
+            if (typeof shouldDelete === 'function' && shouldDelete({ text, info }) !== true) {
+              return { ok: true, notFound: false, deleted: false, errorCode: 0 };
+            }
+          } catch {
             return { ok: false, notFound: false, deleted: false, errorCode: 0 };
           }
-          const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
-          const buf = Buffer.alloc(Number(st.size));
-          let offset = 0;
-          while (offset < buf.length) {
-            const n = readSync(childFd, buf, offset, buf.length - offset, offset);
-            if (n <= 0) break;
-            offset += n;
+          // Keep the verified child fd open across unlinkat, then confirm the same inode was unlinked
+          // (nlink -> 0); if the directory entry was swapped in between, fail closed as not deleted.
+          const okDel = cUnlinkAt(pinnedDir.dirFd, fileName, 0) === 0;
+          const delErr = okDel ? 0 : koffi.errno();
+          if (!okDel) {
+            return { ok: false, notFound: delErr === ENOENT_ERRNO, deleted: false, errorCode: delErr };
           }
-          const text = buf.subarray(0, offset).toString('utf8');
-          if (typeof shouldDelete === 'function' && shouldDelete({ text, info }) !== true) {
-            return { ok: true, notFound: false, deleted: false, errorCode: 0 };
+          let stillLinked = true;
+          try {
+            const after = fstatSync(childFd, { bigint: true });
+            stillLinked = after.nlink !== 0n;
+          } catch {
+            stillLinked = true;
           }
-        } catch {
-          return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          if (stillLinked) {
+            return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+          }
+          return { ok: true, notFound: false, deleted: true, errorCode: 0 };
         } finally {
           try { closeSync(childFd); } catch { /* ignore */ }
         }
-        const okDel = cUnlinkAt(pinnedDir.dirFd, fileName, 0) === 0;
-        return { ok: okDel, notFound: false, deleted: okDel, errorCode: okDel ? 0 : koffi.errno() };
       };
 
       const deletePinnedDir = (pinnedDir) => {
         if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, errorCode: 0 };
         const okDel = cUnlinkAt(pinnedDir.parentFd, pinnedDir.expectedName, AT_REMOVEDIR) === 0;
-        return { ok: okDel, errorCode: okDel ? 0 : koffi.errno() };
+        const delErr = okDel ? 0 : koffi.errno();
+        if (!okDel) return { ok: false, errorCode: delErr };
+        let stillLinked = true;
+        try {
+          const after = fstatSync(pinnedDir.dirFd, { bigint: true });
+          stillLinked = after.nlink !== 0n;
+        } catch {
+          stillLinked = true;
+        }
+        if (stillLinked) return { ok: false, errorCode: 0 };
+        return { ok: true, errorCode: 0 };
+      };
+
+      const deleteChildEntryNoFollow = (pinnedDir, fileName) => {
+        if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+        const targetFd = typeof pinnedDir.dirFd === 'number' ? pinnedDir.dirFd : -1;
+        if (targetFd < 0) return { ok: false, notFound: false, deleted: false, errorCode: 0 };
+        const okDel = cUnlinkAt(targetFd, fileName, 0) === 0;
+        const delErr = okDel ? 0 : koffi.errno();
+        return {
+          ok: okDel,
+          notFound: delErr === ENOENT_ERRNO,
+          deleted: okDel,
+          errorCode: delErr,
+        };
+      };
+
+      const createChildDir = (pinnedParent, dirPath) => {
+        const name = path.basename(String(dirPath));
+        if (cMkdirAt(pinnedParent.fd, name, 0o700) !== 0) throwErrnoError('mkdirat');
+      };
+
+      const renameChildEntry = (pinnedParent, fromPath, toPath) => {
+        const fromName = path.basename(String(fromPath));
+        const toName = path.basename(String(toPath));
+        if (cRenameAt(pinnedParent.fd, fromName, pinnedParent.fd, toName) !== 0) throwErrnoError('renameat');
       };
 
       cachedHandleFs = {
@@ -695,6 +875,9 @@ function loadHandleFs() {
         readChildFileNoFollow,
         inspectAndDeleteChildFile,
         deletePinnedDir,
+        deleteChildEntryNoFollow,
+        createChildDir,
+        renameChildEntry,
       };
       cachedHandleFsError = null;
       cachedHandleFsLoaded = true;
@@ -724,7 +907,7 @@ function requireHandleFs() {
 function tryEvictStaleLock(handleFs, pinnedParent, lockDir, lockDirName, aliveCheck) {
   if (!handleFs.verifyPinnedParent(pinnedParent)) return false;
   // 允许存活持有者并发释放，因此用 shareDelete:true；所有子项读删与目录删除均基于无跟随句柄与最终路径校验。
-  const opened = handleFs.openPinnedDir(pinnedParent.finalPath, lockDir, lockDirName, { shareDelete: true });
+  const opened = handleFs.openPinnedDir(pinnedParent, lockDir, lockDirName, { shareDelete: true });
   if (!opened.ok) return opened.notFound;
   try {
     let entries;
@@ -782,7 +965,7 @@ function isLockOwnedBy(lock) {
   if (handleFs === null) return false;
   if (!handleFs.verifyPinnedParent(lock.pinnedParent)) return false;
   const opened = handleFs.openPinnedDir(
-    lock.pinnedParent.finalPath,
+    lock.pinnedParent,
     lock.lockDir,
     lock.lockDirName,
     { shareDelete: true, expectedIdentity: lock.identity },
@@ -790,10 +973,7 @@ function isLockOwnedBy(lock) {
   if (!opened.ok) return false;
   try {
     const entries = readdirSync(opened.expectedDirPath);
-    const ownerEntries = entries.filter(
-      (entry) => entry.startsWith(LOCK_OWNER_PREFIX) && entry.endsWith(LOCK_OWNER_SUFFIX),
-    );
-    if (ownerEntries.length !== 1 || ownerEntries[0] !== lock.ownerName) {
+    if (entries.length !== 1 || entries[0] !== lock.ownerName) {
       return false;
     }
     const text = handleFs.readChildFileNoFollow(opened, lock.ownerName, { maxBytes: MAX_STAGE_OWNER_BYTES });
@@ -822,7 +1002,7 @@ function releaseLock(lock) {
     let dirDeleted = false;
     for (;;) {
       const opened = handleFs.openPinnedDir(
-        lock.pinnedParent.finalPath,
+        lock.pinnedParent,
         lock.lockDir,
         lock.lockDirName,
         { shareDelete: true, expectedIdentity: lock.identity },
@@ -869,14 +1049,12 @@ function releaseLock(lock) {
             dirDeleted = true;
             break;
           }
-          if (delDir.errorCode === WIN_ERROR_DIR_NOT_EMPTY) {
-            try {
-              const remaining = readdirSync(opened.expectedDirPath);
-              if (remaining.some((entry) => entry !== lock.ownerName)) {
-                otherEntriesRemain = true;
-              }
-            } catch { /* ignore */ }
-          }
+          try {
+            const remaining = readdirSync(opened.expectedDirPath);
+            if (remaining.some((entry) => entry !== lock.ownerName)) {
+              otherEntriesRemain = true;
+            }
+          } catch { /* ignore */ }
         }
       } finally {
         opened.close();
@@ -895,9 +1073,150 @@ function releaseLock(lock) {
   }
 }
 
+function quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo) {
+  if (!handleFs.verifyPinnedParent(pinnedParent)) return { ok: false, residual: true, reason: 'parent-changed' };
+  const token = lockInfo.lockToken ?? `${process.pid}-${Date.now()}`;
+  const quarantineName = `.${lockDirName}.abandoned-${token}`;
+  const quarantinePath = path.join(pinnedParent.finalPath, quarantineName);
+  try {
+    handleFs.renameChildEntry(pinnedParent, lockDirPath, quarantinePath);
+  } catch (error) {
+    return { ok: false, residual: true, reason: 'quarantine-failed', errorCode: error?.code ?? null };
+  }
+  if (!handleFs.verifyPinnedParent(pinnedParent)) return { ok: false, residual: true, reason: 'parent-changed' };
+  return { ok: true, residual: true, quarantined: true, quarantinePath, cleaned: 'quarantined' };
+}
+
+/**
+ * 发布后身份丢失或目录不净时的显式恢复：
+ * - 只经无跟随句柄删除本锁自身 token/pid 的 owner 文件、重解析链接本身（绝不跟随到外部目标）；
+ * - 目录删净才移除 lockDir；仍有额外条目时保持 fail-closed 不删未知内容，
+ *   仅在后续恢复调用（quarantine=true）把整个残留 lockDir 改名隔离以恢复可用性。
+ */
+function cleanupPublishedLockDir(handleFs, pinnedParent, lockInfo, { quarantine = false } = {}) {
+  if (!handleFs.verifyPinnedParent(pinnedParent)) return { ok: false, residual: true, reason: 'parent-changed' };
+  const lockDirName = lockInfo.lockDirName ?? path.basename(lockInfo.lockDir);
+  const lockDirPath = path.join(pinnedParent.finalPath, lockDirName);
+  let opened = handleFs.openPinnedDir(pinnedParent, lockDirPath, lockDirName, {
+    shareDelete: true,
+    expectedIdentity: lockInfo.identity ?? null,
+  });
+  if (!opened.ok && !opened.notFound && lockInfo.identity !== null && lockInfo.identity !== undefined) {
+    opened = handleFs.openPinnedDir(pinnedParent, lockDirPath, lockDirName, { shareDelete: true });
+  }
+  if (!opened.ok) {
+    if (opened.notFound) return { ok: true, residual: false, cleaned: 'absent' };
+    let st = null;
+    try { st = lstatSync(lockDirPath); } catch { st = null; }
+    if (st !== null && st.isSymbolicLink()) {
+      const delLink = handleFs.deleteChildEntryNoFollow(pinnedParent, lockDirName);
+      if (delLink.ok || delLink.notFound) return { ok: true, residual: false, cleaned: 'reparse-link' };
+      if (quarantine) {
+        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
+        if (quarantined.ok) return quarantined;
+      }
+      return { ok: false, residual: true, reason: 'reparse-delete-failed' };
+    }
+    if (quarantine && st !== null) {
+      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
+      if (quarantined.ok) return quarantined;
+    }
+    return { ok: false, residual: true, reason: 'lock-dir-open-failed' };
+  }
+  let closed = false;
+  const closeOpened = () => {
+    if (closed) return;
+    closed = true;
+    opened.close();
+  };
+  try {
+    if (!handleFs.verifyPinnedParent(pinnedParent)) return { ok: false, residual: true, reason: 'parent-changed' };
+    let entries;
+    try {
+      entries = readdirSync(opened.expectedDirPath);
+    } catch {
+      entries = null;
+    }
+    if (entries === null) {
+      closeOpened();
+      if (quarantine) {
+        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
+        if (quarantined.ok) return quarantined;
+      }
+      return { ok: false, residual: true, reason: 'list-failed' };
+    }
+    if (lockInfo.ownerName && entries.includes(lockInfo.ownerName)) {
+      const res = handleFs.inspectAndDeleteChildFile(opened, lockInfo.ownerName, {
+        maxBytes: MAX_STAGE_OWNER_BYTES,
+        shareDelete: true,
+        shouldDelete: ({ text }) => {
+          if (text.trim() === '') return true;
+          try {
+            const parsed = JSON.parse(text);
+            return parsed !== null
+              && typeof parsed === 'object'
+              && parsed.lockToken === lockInfo.lockToken
+              && parsed.pid === process.pid;
+          } catch {
+            return false;
+          }
+        },
+      });
+      if (!res.deleted && !res.notFound) {
+        let isLink = false;
+        try { isLink = lstatSync(path.join(lockDirPath, lockInfo.ownerName)).isSymbolicLink(); } catch { isLink = false; }
+        if (isLink) {
+          handleFs.deleteChildEntryNoFollow(opened, lockInfo.ownerName);
+        }
+      }
+    }
+    let remaining;
+    try {
+      remaining = readdirSync(opened.expectedDirPath);
+    } catch {
+      remaining = null;
+    }
+    if (remaining === null) {
+      closeOpened();
+      if (quarantine) {
+        const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
+        if (quarantined.ok) return quarantined;
+      }
+      return { ok: false, residual: true, reason: 'list-failed' };
+    }
+    if (remaining.length === 0) {
+      const delDir = handleFs.deletePinnedDir(opened);
+      closeOpened();
+      if (delDir.ok) return { ok: true, residual: false, cleaned: 'directory' };
+    } else {
+      closeOpened();
+    }
+    if (quarantine) {
+      const quarantined = quarantineLockDir(handleFs, pinnedParent, lockDirPath, lockDirName, lockInfo);
+      if (quarantined.ok) return quarantined;
+      return { ok: false, residual: true, reason: quarantined.reason ?? 'quarantine-failed' };
+    }
+    return { ok: false, residual: true, reason: 'lock-dir-not-empty', entries: remaining };
+  } finally {
+    closeOpened();
+  }
+}
+
+function recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName) {
+  const key = abandonedLockKey(lockDirInParent);
+  const record = inProcessAbandonedLocks.get(key);
+  if (!record) return;
+  if (!sameHandleIdentity(record.parentIdentity, pinnedParent.identity)) {
+    inProcessAbandonedLocks.delete(key);
+    return;
+  }
+  const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, { ...record, lockDirName }, { quarantine: true });
+  if (cleanup.ok) inProcessAbandonedLocks.delete(key);
+}
+
 function cleanupStagedLockDir(handleFs, pinnedParent, stagedDir, stagedDirName, ownerName, lockToken, expectedIdentity) {
   if (expectedIdentity === null || !handleFs.verifyPinnedParent(pinnedParent)) return;
-  const opened = handleFs.openPinnedDir(pinnedParent.finalPath, stagedDir, stagedDirName, {
+  const opened = handleFs.openPinnedDir(pinnedParent, stagedDir, stagedDirName, {
     shareDelete: false,
     expectedIdentity,
   });
@@ -957,7 +1276,7 @@ function sweepStaleStagedLockDirs(handleFs, pinnedParent, stagePrefix, aliveChec
     if (parsedStage === null || !isConfirmedDead(parsedStage.pid, aliveCheck)) continue;
 
     const full = path.join(pinnedParent.finalPath, entry);
-    const opened = handleFs.openPinnedDir(pinnedParent.finalPath, full, entry, { shareDelete: false });
+    const opened = handleFs.openPinnedDir(pinnedParent, full, entry, { shareDelete: false });
     if (!opened.ok) continue;
     try {
       if (now - opened.info.mtimeMs <= UPDATE_LEASE_STALE_LOCK_MS) continue;
@@ -1021,6 +1340,12 @@ function acquireLock(lockDir, options = {}) {
     const stagedDirName = `${stagePrefix}${lockToken}`;
     const stagedDir = path.join(pinnedParent.finalPath, stagedDirName);
 
+    recoverAbandonedLock(handleFs, pinnedParent, lockDirInParent, lockDirName);
+    if (!handleFs.verifyPinnedParent(pinnedParent)) {
+      const err = new Error('update activity gate parent directory changed during lock recovery');
+      err.code = 'update-lease-parent-changed';
+      throw err;
+    }
     sweepStaleStagedLockDirs(handleFs, pinnedParent, stagePrefix, aliveCheck, stagedDirName);
     if (!handleFs.verifyPinnedParent(pinnedParent)) {
       const err = new Error('update activity gate parent directory changed before lock staging');
@@ -1029,11 +1354,11 @@ function acquireLock(lockDir, options = {}) {
     }
 
     // 先在私有暂存目录内通过已钉住的无跟随目录句柄独占创建并写入 owner，再原子 rename 发布到 lockDir。
-    mkdirSync(stagedDir);
+    handleFs.createChildDir(pinnedParent, stagedDir);
     let stagedIdentity = null;
     let published = false;
     try {
-      const openedStage = handleFs.openPinnedDir(pinnedParent.finalPath, stagedDir, stagedDirName, { shareDelete: false });
+      const openedStage = handleFs.openPinnedDir(pinnedParent, stagedDir, stagedDirName, { shareDelete: false });
       if (!openedStage.ok) {
         const err = new Error('update activity gate stage directory validation failed');
         err.code = 'update-lease-stage-invalid';
@@ -1072,7 +1397,7 @@ function acquireLock(lockDir, options = {}) {
           throw err;
         }
         try {
-          renameSync(stagedDir, lockDirInParent);
+          handleFs.renameChildEntry(pinnedParent, stagedDir, lockDirInParent);
           published = true;
         } catch (error) {
           if (!contentionCodes.has(error?.code)) throw error;
@@ -1093,25 +1418,6 @@ function acquireLock(lockDir, options = {}) {
           sleepSync(10);
           continue;
         }
-        // 严格将新锁身份绑定到 rename 前的 stagedIdentity，拦截 rename 后瞬间替换为同内容异目录的竞态。
-        if (!handleFs.verifyPinnedParent(pinnedParent)) {
-          const err = new Error('update activity gate parent directory changed after lock publish');
-          err.code = 'update-lease-lock-lost';
-          throw err;
-        }
-        const postPublish = handleFs.openPinnedDir(
-          pinnedParent.finalPath,
-          lockDirInParent,
-          lockDirName,
-          { shareDelete: true, expectedIdentity: stagedIdentity },
-        );
-        if (!postPublish.ok) {
-          const lost = new Error('update activity gate lock directory identity changed after publish');
-          lost.code = 'update-lease-lock-lost';
-          throw lost;
-        }
-        postPublish.close();
-
         const lock = {
           lockDir: lockDirInParent,
           lockDirName,
@@ -1121,11 +1427,36 @@ function acquireLock(lockDir, options = {}) {
           identity: stagedIdentity,
           pinnedParent,
         };
+        // 严格将新锁身份绑定到 rename 前的 stagedIdentity，拦截 rename 后瞬间替换为同内容异目录的竞态。
+        if (!handleFs.verifyPinnedParent(pinnedParent)) {
+          registerAbandonedLock(lock, 'parent-changed');
+          const err = new Error('update activity gate parent directory changed after lock publish');
+          err.code = 'update-lease-lock-lost';
+          err.lockDirCleanup = { ok: false, residual: true, reason: 'parent-changed' };
+          throw err;
+        }
+        const postPublish = handleFs.openPinnedDir(
+          pinnedParent,
+          lockDirInParent,
+          lockDirName,
+          { shareDelete: true, expectedIdentity: stagedIdentity },
+        );
+        if (!postPublish.ok) {
+          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock);
+          if (cleanup.residual) registerAbandonedLock(lock, 'lock-lost');
+          const lost = new Error('update activity gate lock directory identity changed after publish');
+          lost.code = 'update-lease-lock-lost';
+          lost.lockDirCleanup = cleanup;
+          throw lost;
+        }
+        postPublish.close();
+
         if (!isLockOwnedBy(lock)) {
-          transferredParent = true;
-          try { releaseLock(lock); } catch { /* ignore */ }
+          const cleanup = cleanupPublishedLockDir(handleFs, pinnedParent, lock);
+          if (cleanup.residual) registerAbandonedLock(lock, 'lock-lost');
           const lost = new Error('update activity gate lock lost immediately after publish');
           lost.code = 'update-lease-lock-lost';
+          lost.lockDirCleanup = cleanup;
           throw lost;
         }
         transferredParent = true;
@@ -1159,12 +1490,30 @@ export function withUpdateActivityLock(paths, fn, options = {}) {
   } catch (error) {
     releaseError = error;
   }
+  const releaseFailed = releaseError !== null
+    || (releaseResult !== null && releaseResult?.released === false);
+  if (releaseFailed) {
+    registerAbandonedLock(lock, releaseError ?? releaseResult);
+  }
   if (fnError !== null) throw fnError;
-  if (releaseError !== null) throw releaseError;
-  if (releaseResult !== null && releaseResult?.released === false) {
-    const err = new Error(`failed to release update activity gate lock cleanly: ${releaseResult.reason ?? 'unknown'}`);
-    err.code = 'update-lease-lock-release-failed';
-    throw err;
+  if (releaseFailed) {
+    // fn 已提交（如写入新租约并签发 ownerId）后锁目录未删净时，保留可重试结果/ownerId 并登记遗留锁，
+    // 由后续取锁前的显式恢复清理/隔离；不丢失 result 或让活动租约永久卡在 busy。
+    if (result !== null && typeof result === 'object') {
+      try {
+        Object.defineProperty(result, 'lockReleasePending', {
+          value: true,
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(result, 'lockReleaseError', {
+          value: releaseError ?? new Error(`lock release failed: ${releaseResult?.reason ?? 'unknown'}`),
+          enumerable: false,
+          configurable: true,
+        });
+      } catch { /* ignore */ }
+    }
+    return result;
   }
   return result;
 }
@@ -1184,6 +1533,7 @@ function writeJsonAtomic(filePath, value, lock = null) {
   const targetPath = lock !== null && lock.pinnedParent
     ? path.join(lock.pinnedParent.finalPath, path.basename(filePath))
     : filePath;
+  const pinnedPosix = lock !== null && lock.pinnedParent && typeof lock.pinnedParent.fd === 'number';
   if (lock !== null && lock.pinnedParent) {
     const handleFs = loadHandleFs();
     if (handleFs === null || !handleFs.verifyPinnedParent(lock.pinnedParent)) {
@@ -1195,19 +1545,35 @@ function writeJsonAtomic(filePath, value, lock = null) {
     mkdirSync(targetDir, { recursive: true });
   }
   const temp = `${targetPath}.tmp-${process.pid}-${Date.now()}-${tokenSequence += 1}`;
-  const exclFlags = (fsConstants.O_WRONLY ?? 1)
-    | (fsConstants.O_CREAT ?? 0)
-    | (fsConstants.O_EXCL ?? 0)
-    | (fsConstants.O_NOFOLLOW ?? 0);
-  const fd = openSync(temp, exclFlags, 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(value, null, 2)}\n`);
-  } finally {
-    closeSync(fd);
+  const tempName = path.basename(temp);
+  const payload = `${JSON.stringify(value, null, 2)}\n`;
+  if (pinnedPosix) {
+    const handleFs = requireHandleFs();
+    const created = handleFs.createExclusiveChildFile(lock.pinnedParent, tempName, payload);
+    if (!created.ok) {
+      const err = new Error(`failed to create temp file: ${created.reason}`);
+      err.code = 'EIO';
+      throw err;
+    }
+  } else {
+    const exclFlags = (fsConstants.O_WRONLY ?? 1)
+      | (fsConstants.O_CREAT ?? 0)
+      | (fsConstants.O_EXCL ?? 0)
+      | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(temp, exclFlags, 0o600);
+    try {
+      writeSync(fd, payload);
+    } finally {
+      closeSync(fd);
+    }
   }
   try {
     assertLockHeld(lock);
-    renameSync(temp, targetPath);
+    if (pinnedPosix) {
+      requireHandleFs().renameChildEntry(lock.pinnedParent, tempName, path.basename(targetPath));
+    } else {
+      renameSync(temp, targetPath);
+    }
     if (lock !== null && lock.pinnedParent) {
       const handleFs = loadHandleFs();
       if (handleFs === null || !handleFs.verifyPinnedParent(lock.pinnedParent)) {
@@ -1218,7 +1584,12 @@ function writeJsonAtomic(filePath, value, lock = null) {
     }
   } catch (error) {
     try {
-      if (lock === null || !lock.pinnedParent) {
+      if (pinnedPosix) {
+        const handleFs = loadHandleFs();
+        if (handleFs !== null && handleFs.verifyPinnedParent(lock.pinnedParent)) {
+          handleFs.deleteChildEntryNoFollow(lock.pinnedParent, tempName);
+        }
+      } else if (lock === null || !lock.pinnedParent) {
         unlinkSync(temp);
       } else {
         const handleFs = loadHandleFs();
@@ -1275,7 +1646,17 @@ function readActiveOperationsFile(activeFile) {
 function writeActiveOperationsLocked(activeFile, operations, lock = null) {
   if (operations.length === 0) {
     assertLockHeld(lock);
-    try { unlinkSync(activeFile); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    if (lock !== null && lock.pinnedParent && typeof lock.pinnedParent.fd === 'number') {
+      const handleFs = requireHandleFs();
+      const del = handleFs.deleteChildEntryNoFollow(lock.pinnedParent, path.basename(activeFile));
+      if (!del.ok && !del.notFound) {
+        const err = new Error('failed to remove host active operations file');
+        err.code = 'update-lease-write-failed';
+        throw err;
+      }
+    } else {
+      try { unlinkSync(activeFile); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    }
     return;
   }
   writeJsonAtomic(activeFile, { schemaVersion: 1, operations }, lock);
@@ -1480,10 +1861,20 @@ export function releaseUpdateActivityLease(paths, ownerOrOptions = null) {
       return { released: false, reason: 'owner-mismatch', currentOwnerId };
     }
     assertLockHeld(lock);
-    try {
-      unlinkSync(paths.leaseFile);
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
+    if (lock !== null && lock.pinnedParent && typeof lock.pinnedParent.fd === 'number') {
+      const handleFs = requireHandleFs();
+      const del = handleFs.deleteChildEntryNoFollow(lock.pinnedParent, path.basename(paths.leaseFile));
+      if (!del.ok && !del.notFound) {
+        const err = new Error('failed to remove update activity lease file');
+        err.code = 'EACCES';
+        throw err;
+      }
+    } else {
+      try {
+        unlinkSync(paths.leaseFile);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
     }
     inProcessHandedOffOwners.delete(ownerId);
     return { released: true, reason: null };
