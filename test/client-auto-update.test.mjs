@@ -2982,7 +2982,8 @@ test('update recovery self-cleanup: handed-off recovering lease clears cleanly o
     wrap('statSync', (orig, targetPath, ...rest) => {
       if (sameFsPath(targetPath, txPath)) {
         statCount += 1;
-        if (statCount === 2) {
+        // Initial probe + lock-internal transaction recheck precede the post-takeover confirmation probe.
+        if (statCount === 3) {
           injectedConfirmEacces = true;
           const err = new Error('EACCES: permission denied, stat');
           err.code = 'EACCES';
@@ -5408,4 +5409,225 @@ test('update lock abandoned recovery strict binding (P1): dev/ino, entries, owne
       );
     }
   }
+});
+
+test('update release diagnostics (item 280 round 3): recovery checks original lease identity and transaction condition inside lock before self-clean', async (t) => {
+  for (const handedOff of [true, false]) {
+    for (const withTx of [false, true]) {
+      const workspace = tempDir(t, `round3-identity-${handedOff ? 'handoff' : 'active'}-${withTx ? 'tx' : 'notx'}-`);
+      const storageRoot = path.join(workspace, 'storage');
+      const updateRoot = path.join(storageRoot, 'update');
+      mkdirSync(updateRoot, { recursive: true });
+      const paths = updateActivityPaths(storageRoot);
+      const targetA = path.join(workspace, 'install', 'a');
+      const targetB = path.join(workspace, 'install', 'b');
+      const txPath = path.join(updateRoot, 'update-transaction.json');
+
+      const acquiredA = acquireUpdateActivityLease(paths, { state: 'applying', target: targetA });
+      assert.equal(acquiredA.ok, true, JSON.stringify(acquiredA));
+      const handoffA = handoffUpdateActivityLease(paths, 'recovering', { target: targetA }, { ownerId: acquiredA.ownerId });
+      assert.equal(handoffA.handedOff, true, JSON.stringify(handoffA));
+
+      const txText = `${JSON.stringify({
+        schemaVersion: 1,
+        product: 'Skylight',
+        target: targetB,
+        oldVersion: '0.5.0',
+        newVersion: '0.7.0',
+        newChannel: 'stable',
+        sourceSha: SOURCE_SHA_V2,
+        oldInstallId: '1'.repeat(32),
+        newInstallId: '7'.repeat(32),
+        backup: path.join(workspace, 'backup-b'),
+        sourcePackage: path.join(workspace, 'pkg-b'),
+        treeIdentity: 'tree-b',
+        backupContainerIdentity: 'backup-b',
+        state: 'installed',
+      }, null, 2)}\n`;
+      let raced = false;
+      let leaseB = null;
+      let expectedLeaseText = null;
+      let expectedTxText = null;
+      const result = await withPatchedFs((wrap) => {
+        wrap('readFileSync', (orig, filePath, ...rest) => {
+          const value = orig(filePath, ...rest);
+          if (!raced && sameFsPath(filePath, paths.leaseFile)) {
+            raced = true;
+            const cleanup = releaseUpdateActivityLease(paths, acquiredA.ownerId);
+            assert.equal(cleanup.released, true, JSON.stringify(cleanup));
+            leaseB = acquireUpdateActivityLease(paths, { state: 'applying', target: targetB });
+            assert.equal(leaseB.ok, true, JSON.stringify(leaseB));
+            if (handedOff) {
+              const handed = handoffUpdateActivityLease(paths, 'recovering', { target: targetB }, { ownerId: leaseB.ownerId });
+              assert.equal(handed.handedOff, true, JSON.stringify(handed));
+            }
+            if (withTx) {
+              writeFileSync(txPath, txText, 'utf8');
+              expectedTxText = readFileSync(txPath, 'utf8');
+            }
+            expectedLeaseText = readFileSync(paths.leaseFile, 'utf8');
+          }
+          return value;
+        });
+      }, () => recoverPendingUpdate({ updateRoot, installDir: targetA, platform: 'win32' }));
+
+      assert.equal(raced, true, 'race injection must have run during recovery lease read');
+      assert.equal(result.status, 'deferred', JSON.stringify(result));
+      assert.equal(result.reason, 'update-lease-changed', JSON.stringify(result));
+      assert.equal(result.pendingRecovery, true, JSON.stringify(result));
+      assert.equal(readFileSync(paths.leaseFile, 'utf8'), expectedLeaseText, 'other target lease bytes must remain unchanged');
+      const current = readUpdateActivityLease(paths);
+      assert.equal(current.active, true);
+      assert.equal(current.record.ownerId, leaseB.ownerId);
+      assert.equal(current.record.target, targetB);
+      assert.equal(current.record.handoff === true, handedOff);
+      if (withTx) {
+        assert.equal(readFileSync(txPath, 'utf8'), expectedTxText, 'other target transaction bytes must remain unchanged');
+      } else {
+        assert.equal(existsSync(txPath), false);
+      }
+      assert.equal(beginHostHardwareOperation(paths, 'serial.flash').allowed, false, 'other target lease must remain protected');
+    }
+  }
+
+  // Same lease identity but transaction reappears before the self-clean takeover: the lock-internal
+  // transaction recheck must defer without rewriting the lease.
+  const workspace = tempDir(t, 'round3-identity-tx-reappeared-');
+  const storageRoot = path.join(workspace, 'storage');
+  const updateRoot = path.join(storageRoot, 'update');
+  mkdirSync(updateRoot, { recursive: true });
+  const paths = updateActivityPaths(storageRoot);
+  const target = path.join(workspace, 'install', 'app');
+  const txPath = path.join(updateRoot, 'update-transaction.json');
+  const acquired = acquireUpdateActivityLease(paths, { state: 'applying', target });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const handed = handoffUpdateActivityLease(paths, 'recovering', { target }, { ownerId: acquired.ownerId });
+  assert.equal(handed.handedOff, true, JSON.stringify(handed));
+  const originalLeaseText = readFileSync(paths.leaseFile, 'utf8');
+  const txText = `${JSON.stringify({
+    schemaVersion: 1,
+    product: 'Skylight',
+    target,
+    oldVersion: '0.5.0',
+    newVersion: '0.7.0',
+    newChannel: 'stable',
+    sourceSha: SOURCE_SHA_V2,
+    oldInstallId: '1'.repeat(32),
+    newInstallId: '7'.repeat(32),
+    backup: path.join(workspace, 'backup'),
+    sourcePackage: path.join(workspace, 'pkg'),
+    treeIdentity: 'tree',
+    backupContainerIdentity: 'backup-container',
+    state: 'installed',
+  }, null, 2)}\n`;
+  let injected = false;
+  const rechecked = await withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, filePath, ...rest) => {
+      const value = orig(filePath, ...rest);
+      if (!injected && sameFsPath(filePath, paths.leaseFile)) {
+        injected = true;
+        writeFileSync(txPath, txText, 'utf8');
+      }
+      return value;
+    });
+  }, () => recoverPendingUpdate({ updateRoot, installDir: target, platform: 'win32' }));
+  assert.equal(injected, true);
+  assert.equal(rechecked.status, 'deferred', JSON.stringify(rechecked));
+  assert.equal(rechecked.reason, 'update-transaction-changed', JSON.stringify(rechecked));
+  assert.equal(rechecked.pendingRecovery, true, JSON.stringify(rechecked));
+  assert.equal(readFileSync(paths.leaseFile, 'utf8'), originalLeaseText, 'lease must not be taken over or handed off when transaction reappears');
+  assert.equal(readFileSync(txPath, 'utf8'), txText);
+});
+
+test('update release diagnostics (item 280 round 3): old diagnostic supplement never overwrites successor subprocess rolled-back status', async (t) => {
+  const env = await setupStagedApplyFixture(t, 'round3-status-successor-');
+  const statusPath = path.join(env.updateRoot, 'status.json');
+  const txPath = path.join(env.updateRoot, 'update-transaction.json');
+  const engineUrl = pathToFileURL(path.join(ROOT, 'app', 'update', 'engine.mjs')).href;
+  const childScript = [
+    `import { applyStagedUpdate } from ${JSON.stringify(engineUrl)};`,
+    `const config = ${JSON.stringify({
+      storageRoot: env.storageRoot,
+      updateRoot: env.updateRoot,
+      feedUrl: '',
+      publicKey: '',
+      channel: 'stable',
+      testMode: true,
+    })};`,
+    'const result = await applyStagedUpdate({',
+    `  config,`,
+    `  installDir: ${JSON.stringify(env.target)},`,
+    '  idle: true,',
+    "  platform: 'win32',",
+    '});',
+    'console.log(JSON.stringify(result));',
+  ].join('\n');
+  let injected = false;
+  let childResult = null;
+  let statusBeforeSuccessor = null;
+  let successorStatusText = null;
+  let successorStatus = null;
+  const result = await withPatchedFs((wrap) => {
+    wrap('writeFileSync', (orig, filePath, ...rest) => {
+      if (!injected && typeof filePath === 'string'
+        && path.basename(filePath).startsWith('status.json.supplement-')) {
+        injected = true;
+        statusBeforeSuccessor = JSON.parse(readFileSync(statusPath, 'utf8'));
+        assert.equal(statusBeforeSuccessor.status, 'applied', JSON.stringify(statusBeforeSuccessor));
+        assert.equal(typeof statusBeforeSuccessor.operationId, 'string');
+        writeFileSync(txPath, `${JSON.stringify({
+          schemaVersion: 1,
+          product: 'Skylight',
+          target: env.target,
+          oldVersion: '0.6.0',
+          newVersion: '0.7.0',
+          newChannel: 'stable',
+          sourceSha: SOURCE_SHA_V2,
+          oldInstallId: env.newId,
+          newInstallId: '7'.repeat(32),
+          backup: path.join(env.workspace, 'backup-v1'),
+          sourcePackage: path.join(env.workspace, 'mock-pkg-070'),
+          treeIdentity: 'mock-tree-070',
+          backupContainerIdentity: 'mock-backup-070',
+          state: 'installed',
+        }, null, 2)}\n`, 'utf8');
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 30_000,
+          cwd: ROOT,
+        });
+        assert.equal(child.status, 0, `successor subprocess failed: ${child.stderr ?? ''}`);
+        childResult = JSON.parse(String(child.stdout ?? '').trim());
+        assert.equal(childResult.status, 'rolled-back', JSON.stringify(childResult));
+        assert.equal(childResult.reason, 'update-recovered-old-tree', JSON.stringify(childResult));
+        successorStatusText = readFileSync(statusPath, 'utf8');
+        successorStatus = JSON.parse(successorStatusText);
+        assert.equal(successorStatus.status, 'rolled-back', JSON.stringify(successorStatus));
+        assert.equal(successorStatus.reason, 'update-recovered-old-tree', JSON.stringify(successorStatus));
+        assert.equal(typeof successorStatus.operationId, 'string');
+        assert.notEqual(successorStatus.operationId, statusBeforeSuccessor.operationId, 'successor must persist its own operation id');
+      }
+      return orig(filePath, ...rest);
+    });
+  }, () => applyStagedUpdate({
+    config: env.config,
+    installDir: env.target,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: stagedInstallPowerShell(env),
+  }));
+
+  assert.equal(injected, true, 'supplement write must have paused for the successor subprocess');
+  assert.notEqual(successorStatusText, null);
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(result.executed, true, JSON.stringify(result));
+  assert.equal(result.leaseReleaseOutcome, 'released', JSON.stringify(result));
+  assert.equal(readFileSync(statusPath, 'utf8'), successorStatusText, 'old supplement must not overwrite successor rolled-back status');
+  const finalStatus = JSON.parse(readFileSync(statusPath, 'utf8'));
+  assert.equal(finalStatus.status, 'rolled-back');
+  assert.equal(finalStatus.reason, 'update-recovered-old-tree');
+  assert.equal(finalStatus.operationId, successorStatus.operationId);
+  assert.equal(finalStatus.recordedAt, successorStatus.recordedAt);
+  assert.equal(existsSync(txPath), false, 'successor recovery removed its own transaction');
 });

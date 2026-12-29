@@ -2435,12 +2435,32 @@ export function handoffUpdateActivityLease(paths, state, patch = {}, options = {
  */
 export function takeoverUpdateActivityLease(paths, record = {}, options = {}) {
   const aliveCheck = typeof options?.isProcessAlive === 'function' ? options.isProcessAlive : isProcessAlive;
+  const expectedLease = options?.expectedLease ?? null;
+  const verifyLocked = typeof options?.verifyLocked === 'function' ? options.verifyLocked : null;
   return withUpdateActivityLock(paths, (lock) => {
     const active = readActiveOperationsFile(paths.activeFile);
     if (active.length > 0) return { ok: false, reason: 'host-operation-in-progress', active };
     const existing = readUpdateActivityLease(paths);
     let previousOwnerId = null;
     let previousPid = null;
+    if (expectedLease !== null) {
+      if (typeof expectedLease !== 'object'
+        || typeof expectedLease.ownerId !== 'string'
+        || validPid(expectedLease.pid) === null
+        || typeof expectedLease.target !== 'string') {
+        return { ok: false, reason: 'update-lease-expected-invalid' };
+      }
+      if (!existing.active
+        || existing.record === null
+        || existing.record.ownerId !== expectedLease.ownerId
+        || existing.record.pid !== expectedLease.pid
+        || existing.record.target !== expectedLease.target) {
+        return { ok: false, reason: 'update-lease-changed' };
+      }
+    }
+    if (verifyLocked !== null && verifyLocked(lock) !== true) {
+      return { ok: false, reason: options?.verifyFailureReason ?? 'update-transaction-changed' };
+    }
     if (existing.active) {
       if (existing.record === null) {
         return { ok: false, reason: existing.reason ?? 'update-lease-invalid' };

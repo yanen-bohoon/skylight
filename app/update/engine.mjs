@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -31,6 +31,7 @@ import {
   releaseUpdateActivityLease,
   takeoverUpdateActivityLease,
   updateActivityPaths,
+  withUpdateActivityLock,
 } from '../../host/update-activity-lease.js';
 import { extractZip, findPackageRoot } from './archive.mjs';
 import {
@@ -114,11 +115,66 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
-function writeStatus(updateRoot, result) {
+function statusLockPathsOf(updateRoot) {
+  return { lockDir: path.join(updateRoot, `${STATUS_FILE_NAME}.lock`) };
+}
+
+function readStatusOperationId(statusPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(statusPath, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { readable: false, operationId: null };
+    }
+    return { readable: true, operationId: typeof parsed.operationId === 'string' ? parsed.operationId : null };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { readable: true, operationId: null };
+    return { readable: false, operationId: null };
+  }
+}
+
+function statusText(result, operationId) {
+  return `${JSON.stringify({
+    ...result,
+    ...(typeof operationId === 'string' && operationId !== '' ? { operationId } : {}),
+    recordedAt: new Date().toISOString(),
+  }, null, 2)}\n`;
+}
+
+function writeStatus(updateRoot, result, options = {}) {
   try {
     mkdirSync(updateRoot, { recursive: true });
-    const text = `${JSON.stringify({ ...result, recordedAt: new Date().toISOString() }, null, 2)}\n`;
-    writeFileAtomic(path.join(updateRoot, STATUS_FILE_NAME), text);
+    const statusPath = path.join(updateRoot, STATUS_FILE_NAME);
+    const operationId = typeof options?.operationId === 'string' && options.operationId !== ''
+      ? options.operationId
+      : null;
+    const onlyIfOperation = typeof options?.onlyIfOperation === 'string' && options.onlyIfOperation !== ''
+      ? options.onlyIfOperation
+      : null;
+    if (onlyIfOperation !== null) {
+      if (operationId === null || operationId !== onlyIfOperation) return;
+      atomicWriteSequence += 1;
+      const temp = `${statusPath}.supplement-${process.pid}-${Date.now()}-${atomicWriteSequence}`;
+      const text = statusText(result, operationId);
+      writeFileSync(temp, text);
+      let committed = false;
+      try {
+        withUpdateActivityLock(statusLockPathsOf(updateRoot), () => {
+          const current = readStatusOperationId(statusPath);
+          if (!current.readable || current.operationId !== onlyIfOperation) return;
+          renameSync(temp, statusPath);
+          committed = true;
+        });
+      } finally {
+        if (!committed) {
+          try { unlinkSync(temp); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
+    const text = statusText(result, operationId);
+    withUpdateActivityLock(statusLockPathsOf(updateRoot), () => {
+      writeFileAtomic(statusPath, text);
+    });
   } catch {
     // 状态报告是诊断信息，写失败不得变成执行更新的理由。
   }
@@ -1120,7 +1176,16 @@ export async function recoverPendingUpdate({
                 state: 'recovering',
                 target: resolvedInstall,
               },
-              { isProcessAlive: aliveCheck },
+              {
+                isProcessAlive: aliveCheck,
+                expectedLease: {
+                  ownerId: existingLease.record.ownerId,
+                  pid: existingLease.record.pid,
+                  target: existingLease.record.target,
+                },
+                verifyLocked: () => !probeRegularFile(txPath).exists,
+                verifyFailureReason: 'update-transaction-changed',
+              },
             );
           } catch (error) {
             return {
@@ -1591,10 +1656,11 @@ export async function applyStagedUpdate({
   } catch (error) {
     return { ok: true, status: 'unavailable', reason: error?.code ?? 'invalid-update-config', executed: false };
   }
+  const operationId = randomUUID();
   let finalResult = null;
   const finish = (result) => {
     finalResult = result;
-    writeStatus(updateRoot, result);
+    writeStatus(updateRoot, result, { operationId });
     return result;
   };
   const unavailable = (reason, extra = {}) => finish({
@@ -2033,7 +2099,10 @@ export async function applyStagedUpdate({
       leaseHeld = false;
       if (finalResult !== null) {
         Object.assign(finalResult, leaseReleaseDiagnostics(leaseRelease));
-        writeStatus(updateRoot, finalResult);
+        writeStatus(updateRoot, finalResult, {
+          operationId,
+          onlyIfOperation: operationId,
+        });
       }
     }
     if (extractDir !== null) {
