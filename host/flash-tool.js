@@ -824,6 +824,49 @@ function extractProbeFlashSize(line) {
   return { value, end: match.index + match[0].length };
 }
 
+function probeLineTruncationCut(line, target) {
+  let cut = Math.max(0, Math.min(target, line.length));
+  const isSpace = (ch) => /\s/.test(ch);
+  // 裁剪点若落在 token 中间，优先保留完整短 token；超长噪声 token 则跳到其后的
+  // 空白边界，绝不在 token 内部凭空制造 ^ 起始语义。
+  if (cut > 0 && cut < line.length && !isSpace(line[cut]) && !isSpace(line[cut - 1])) {
+    let tokenStart = cut;
+    while (tokenStart > 0 && !isSpace(line[tokenStart - 1])) tokenStart -= 1;
+    let tokenEnd = cut;
+    while (tokenEnd < line.length && !isSpace(line[tokenEnd])) tokenEnd += 1;
+    cut = tokenEnd - tokenStart <= 128 ? tokenStart : tokenEnd;
+  }
+  // 裁剪点落在可识别字段标签（含 BASE MAC）内部时退到标签前真实边界字符，
+  // 保留原始字段类型与相邻边界，不注入任何合成前缀。
+  const labelPatterns = [
+    /BASE[ \t]+MAC[ \t]*:[ \t]{0,32}/gi,
+    /MAC[ \t]*:[ \t]{0,32}/gi,
+    /Chip[ \t]+is[ \t]+/gi,
+    /Chip[ \t]+type:[ \t]*/gi,
+    /Detected[ \t]+chip:[ \t]*/gi,
+    /Detecting[ \t]+chip[ \t]+type\.\.\.[ \t]*/gi,
+    /(?:Detected[ \t]+flash[ \t]+size|Flash[ \t]+memory[ \t]+size|Flash[ \t]+size):[ \t]*/gi,
+  ];
+  for (const pattern of labelPatterns) {
+    pattern.lastIndex = 0;
+    let match = pattern.exec(line);
+    while (match !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const boundaryChar = start > 0 ? line[start - 1] : '';
+      const realBoundary = start === 0 || !/[A-Za-z0-9_]/.test(boundaryChar);
+      if (realBoundary) {
+        const preserveStart = start > 0 ? start - 1 : 0;
+        if (cut > preserveStart && cut < end && cut - preserveStart <= 256) {
+          cut = preserveStart;
+        }
+      }
+      match = pattern.exec(line);
+    }
+  }
+  return Math.max(0, cut);
+}
+
 function createProbeFieldScanner() {
   const fields = {
     chip: null,
@@ -857,21 +900,27 @@ function createProbeFieldScanner() {
     // 绝不截取前六字节。BASE MAC 行不能被当成普通 MAC 行吞掉。
     // 复审2：显式空字段（MAC:/BASE MAC: 后无值）也按缺失/畸形标记，不能因为另一
     // 方有效就静默放行；超长单行跨块时，token 末尾未确认分隔符前不得提前判定。
-    if (fields.baseMac === null) {
+    {
       const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]*)/i.exec(line);
       if (baseMatch !== null && tokenConfirmed(baseMatch, line)) {
         const baseMac = normalizeProbeMac(baseMatch[1]);
-        if (baseMac !== null) fields.baseMac = baseMac;
-        else fields.baseMacMalformed = true;
+        if (baseMac !== null) {
+          if (fields.baseMac === null) fields.baseMac = baseMac;
+        } else {
+          fields.baseMacMalformed = true;
+        }
       }
     }
-    if (fields.mac === null) {
+    {
       const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]*/gi, ' ');
       const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]*)/i.exec(withoutBase);
       if (macMatch !== null && tokenConfirmed(macMatch, withoutBase)) {
         const mac = normalizeProbeMac(macMatch[1]);
-        if (mac !== null) fields.mac = mac;
-        else fields.macMalformed = true;
+        if (mac !== null) {
+          if (fields.mac === null) fields.mac = mac;
+        } else {
+          fields.macMalformed = true;
+        }
       }
     }
     if (fields.flashSize === null) {
@@ -893,13 +942,12 @@ function createProbeFieldScanner() {
         partial = partial.slice(newline + 1);
         newline = partial.indexOf('\n');
       }
-      // 一整行都没有换行（异常工具）：先扫一遍可确认的字段，再只留尾部等下一块。
-      // 截断丢弃前缀时不能凭空制造字段边界：去掉前导空白并用非边界字符封口，
-      // 防止被截断的 BASE MAC 标签残片被当成普通 MAC（宁可少认，不可误放行）。
+      // 一整行都没有换行（异常工具）：先扫一遍可确认的字段，再裁剪为保留真实
+      // token/字段标签语义的尾段，等待下一块继续校验（不注入合成前缀）。
       if (partial.length > PROBE_LINE_MAX_CHARS) {
         scanLine(partial, { completeEnd: false });
-        const tail = partial.slice(-PROBE_LINE_MAX_CHARS).replace(/^\s+/, '');
-        partial = tail === '' ? '' : `x${tail}`;
+        const cut = probeLineTruncationCut(partial, partial.length - PROBE_LINE_MAX_CHARS);
+        partial = partial.slice(cut);
       }
     },
     finish() {
