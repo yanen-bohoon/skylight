@@ -168,32 +168,30 @@ function baselineFromStatusDocument(document) {
   };
 }
 
-function canRepairStatusDocument(current, { baseline, baselineCaptured, expectedDigest }) {
-  if (!current.readable) return false;
-  if (!current.exists) return true;
+/**
+ * 返回阻止首次写失败修复的主动保护原因；null 表示允许修复。
+ * 与旧版 allow 判定保持一致：未变化的基线（含上一操作已完成的文档）可覆盖，
+ * 后继 operationId、摘要变化、不可读文档和不可用/已变基线一律保护性跳过。
+ */
+function repairStatusSkipReason(current, { baseline, baselineCaptured, expectedDigest, onlyIfOperation }) {
+  if (!current.readable) return 'status-unreadable';
+  if (!current.exists) return null;
   if (expectedDigest !== null && current.digest !== null && current.digest === expectedDigest) {
-    return true;
+    return null;
   }
   if (baselineCaptured && baseline !== null) {
-    if (!baseline.exists) return false;
-    if (baseline.readable
-      && baseline.digest !== null
-      && current.digest !== null
-      && current.digest === baseline.digest) {
-      return true;
+    if (!baseline.exists) return 'baseline-changed';
+    if (!baseline.readable || baseline.digest === null) return 'baseline-unavailable';
+    if (current.digest !== null && current.digest === baseline.digest) return null;
+    if (current.operationId !== null && current.operationId !== onlyIfOperation) {
+      return 'successor-operation';
     }
+    return 'baseline-changed';
   }
   // 兼容首写因锁忙未取得基线时的旧 ready 文档；已有基线但摘要变化视为后继。
   const legacyReady = current.status === 'ready' && current.operationId === null;
-  if (legacyReady) {
-    if (!baselineCaptured) return true;
-    return baseline !== null
-      && baseline.exists
-      && baseline.readable
-      && baseline.digest !== null
-      && current.digest === baseline.digest;
-  }
-  return false;
+  if (!baselineCaptured && legacyReady) return null;
+  return 'baseline-unavailable';
 }
 
 function statusText(result, operationId) {
@@ -207,10 +205,18 @@ function statusText(result, operationId) {
 function writeStatus(updateRoot, result, options = {}) {
   const outcome = {
     written: false,
+    skipped: false,
+    skipReason: null,
+    failed: false,
     digest: null,
     attemptedDigest: null,
     baseline: null,
     errorCode: null,
+  };
+  const skip = (reason) => {
+    outcome.skipped = true;
+    outcome.skipReason = reason;
+    return outcome;
   };
   try {
     mkdirSync(updateRoot, { recursive: true });
@@ -230,7 +236,9 @@ function writeStatus(updateRoot, result, options = {}) {
       : null;
     const baselineCaptured = baseline !== null && typeof baseline.exists === 'boolean';
     if (onlyIfOperation !== null) {
-      if (operationId === null || operationId !== onlyIfOperation) return outcome;
+      if (operationId === null || operationId !== onlyIfOperation) {
+        return skip('operation-id-mismatch');
+      }
       atomicWriteSequence += 1;
       const temp = `${statusPath}.supplement-${process.pid}-${Date.now()}-${atomicWriteSequence}`;
       const text = statusText(result, operationId);
@@ -240,17 +248,33 @@ function writeStatus(updateRoot, result, options = {}) {
         writeFileSync(temp, text);
         withUpdateActivityLock(statusLockPathsOf(updateRoot), () => {
           const current = readStatusDocument(statusPath);
-          if (!current.readable) return;
-          let allow = false;
+          if (!current.readable) {
+            skip('status-unreadable');
+            return;
+          }
+          let rejectReason = null;
           if (current.operationId === onlyIfOperation) {
             // 同 UUID 始终要求摘要匹配，首次写失败后的修复也不得放行任意同 operationId 文档。
-            allow = expectedDigest !== null
+            const digestMatches = expectedDigest !== null
               && current.digest !== null
               && current.digest === expectedDigest;
+            if (!digestMatches) rejectReason = 'status-digest-mismatch';
           } else if (repairInitialWrite) {
-            allow = canRepairStatusDocument(current, { baseline, baselineCaptured, expectedDigest });
+            rejectReason = repairStatusSkipReason(current, {
+              baseline,
+              baselineCaptured,
+              expectedDigest,
+              onlyIfOperation,
+            });
+          } else if (current.operationId !== null) {
+            rejectReason = 'successor-operation';
+          } else {
+            rejectReason = 'operation-id-mismatch';
           }
-          if (!allow) return;
+          if (rejectReason !== null) {
+            skip(rejectReason);
+            return;
+          }
           renameSync(temp, statusPath);
           committed = true;
         });
@@ -276,6 +300,9 @@ function writeStatus(updateRoot, result, options = {}) {
     outcome.digest = outcome.attemptedDigest;
     return outcome;
   } catch (error) {
+    outcome.skipped = false;
+    outcome.skipReason = null;
+    outcome.failed = true;
     outcome.errorCode = error?.code ?? 'status-write-failed';
     // 状态报告是诊断信息，写失败不得变成执行更新的理由。
     return outcome;
@@ -1822,11 +1849,11 @@ export async function applyStagedUpdate({
   let initialStatusWriteFailed = false;
   let initialStatusBaseline = null;
   let attemptedStatusDigest = null;
-  let lastStatusOutcome = null;
+  let initialStatusOutcome = null;
   const finish = (result) => {
     finalResult = result;
     const statusWrite = writeStatus(updateRoot, result, { operationId });
-    lastStatusOutcome = statusWrite;
+    initialStatusOutcome = statusWrite;
     initialStatusBaseline = statusWrite.baseline ?? null;
     attemptedStatusDigest = typeof statusWrite.attemptedDigest === 'string' ? statusWrite.attemptedDigest : null;
     initialStatusDigest = statusWrite.written === true ? statusWrite.digest : null;
@@ -2271,21 +2298,24 @@ export async function applyStagedUpdate({
     }
     return rejected('update-apply-failed', { detail: error?.message ?? String(error) });
   } finally {
+    let supplementStatusOutcome = null;
+    let supplementHadLeaseDiagnostics = false;
     if (leaseHeld && !keepLease && leasePaths !== null && leaseOwnerId !== null) {
       const leaseRelease = releaseCompletedLeaseOrHandoff(leasePaths, leaseOwnerId, leaseIdentity);
       leaseHeld = false;
       if (finalResult !== null) {
         Object.assign(finalResult, leaseReleaseDiagnostics(leaseRelease));
-        lastStatusOutcome = writeStatus(updateRoot, finalResult, {
+        supplementStatusOutcome = writeStatus(updateRoot, finalResult, {
           operationId,
           onlyIfOperation: operationId,
           expectedDigest: initialStatusWriteFailed ? attemptedStatusDigest : initialStatusDigest,
           baseline: initialStatusBaseline,
           repairInitialWrite: initialStatusWriteFailed,
         });
+        supplementHadLeaseDiagnostics = true;
       }
     } else if (initialStatusWriteFailed && finalResult !== null) {
-      lastStatusOutcome = writeStatus(updateRoot, finalResult, {
+      supplementStatusOutcome = writeStatus(updateRoot, finalResult, {
         operationId,
         onlyIfOperation: operationId,
         expectedDigest: attemptedStatusDigest,
@@ -2293,9 +2323,45 @@ export async function applyStagedUpdate({
         repairInitialWrite: true,
       });
     }
-    if (finalResult !== null && lastStatusOutcome !== null && lastStatusOutcome.written !== true) {
-      finalResult.statusPersisted = false;
-      finalResult.statusWriteError = lastStatusOutcome.errorCode ?? 'status-write-failed';
+    if (finalResult !== null) {
+      const initialError = initialStatusOutcome?.failed === true
+        ? (initialStatusOutcome.errorCode ?? 'status-write-failed')
+        : null;
+      const supplement = supplementStatusOutcome;
+      const supplementSkipped = supplement?.skipped === true;
+      const supplementSkipReason = supplementSkipped ? (supplement.skipReason ?? 'status-skip') : null;
+      const supplementError = supplement?.failed === true
+        ? (supplement.errorCode ?? 'status-write-failed')
+        : null;
+      // 业务终态由首次落盘或失败后的修复写入确认；含 lease 诊断的补写单独报告。
+      const businessPersisted = initialStatusWriteFailed
+        ? supplement?.written === true
+        : true;
+      finalResult.statusPersisted = businessPersisted;
+      if (initialStatusWriteFailed) {
+        // 即使修复成功或后续被后继保护跳过，也保留首次写失败的根因错误码。
+        finalResult.statusInitialWriteError = initialError
+          ?? initialStatusOutcome?.skipReason
+          ?? 'status-write-failed';
+      }
+      if (supplementHadLeaseDiagnostics) {
+        finalResult.statusSupplementPersisted = supplement?.written === true;
+      }
+      if (!businessPersisted) {
+        finalResult.statusWriteError = initialError
+          ?? supplementError
+          ?? 'status-write-failed';
+        if (supplementSkipReason !== null) finalResult.statusSkipReason = supplementSkipReason;
+        if (supplementError !== null && supplementError !== finalResult.statusWriteError) {
+          finalResult.statusSupplementWriteError = supplementError;
+        }
+      } else if (supplement !== null && supplement.written !== true) {
+        if (supplementSkipReason !== null) finalResult.statusSkipReason = supplementSkipReason;
+        if (supplementError !== null) {
+          finalResult.statusWriteError = supplementError;
+          finalResult.statusSupplementWriteError = supplementError;
+        }
+      }
     }
     if (extractDir !== null) {
       try {
