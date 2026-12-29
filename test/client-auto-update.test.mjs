@@ -5625,6 +5625,10 @@ test('update release diagnostics (item 280 round 3): old diagnostic supplement n
   assert.equal(result.status, 'applied', JSON.stringify(result));
   assert.equal(result.executed, true, JSON.stringify(result));
   assert.equal(result.leaseReleaseOutcome, 'released', JSON.stringify(result));
+  assert.equal(result.statusPersisted, true, JSON.stringify(result));
+  assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+  assert.equal(result.statusSkipReason, 'successor-operation', JSON.stringify(result));
+  assert.equal(result.statusWriteError, undefined, JSON.stringify(result));
   assert.equal(readFileSync(statusPath, 'utf8'), successorStatusText, 'old supplement must not overwrite successor rolled-back status');
   const finalStatus = JSON.parse(readFileSync(statusPath, 'utf8'));
   assert.equal(finalStatus.status, 'rolled-back');
@@ -5785,6 +5789,10 @@ test('update release diagnostics (item 280 round 4): single transient main statu
     assert.equal(injected, true, `${mode}: first terminal status write must have failed once`);
     assert.equal(result.status, 'applied', JSON.stringify(result));
     assert.equal(result.executed, true, JSON.stringify(result));
+    assert.equal(result.statusPersisted, true, `${mode}: repaired business status must be persisted`);
+    assert.equal(result.statusSupplementPersisted, true, `${mode}: repaired lease supplement must be persisted`);
+    assert.equal(result.statusInitialWriteError, 'EACCES', `${mode}: first write root cause must be retained`);
+    assert.equal(result.statusSkipReason, undefined, `${mode}: repaired write must not report a skip`);
     const finalStatus = JSON.parse(readFileSync(statusPath, 'utf8'));
     assert.equal(finalStatus.status, 'applied', `${mode}: transient failure must not leave ready status`);
     assert.equal(finalStatus.executed, true, `${mode}: ${JSON.stringify(finalStatus)}`);
@@ -5828,6 +5836,11 @@ test('update release diagnostics (item 280 round 4): single transient main statu
   }));
   assert.equal(protectedInjected, true);
   assert.equal(protectedResult.status, 'applied', JSON.stringify(protectedResult));
+  assert.equal(protectedResult.statusPersisted, false, JSON.stringify(protectedResult));
+  assert.equal(protectedResult.statusSupplementPersisted, false, JSON.stringify(protectedResult));
+  assert.equal(protectedResult.statusSkipReason, 'successor-operation', JSON.stringify(protectedResult));
+  assert.equal(protectedResult.statusInitialWriteError, 'EACCES', JSON.stringify(protectedResult));
+  assert.equal(protectedResult.statusWriteError, 'EACCES', JSON.stringify(protectedResult));
   assert.equal(readFileSync(protectedStatusPath, 'utf8'), protectedText, 'different non-empty operationId status must be preserved');
 
   // P3-3: successor reusing the same operationId but different document content must not be overwritten.
@@ -5861,6 +5874,10 @@ test('update release diagnostics (item 280 round 4): single transient main statu
   }));
   assert.equal(reusedInjected, true);
   assert.equal(reusedResult.status, 'applied', JSON.stringify(reusedResult));
+  assert.equal(reusedResult.statusPersisted, true, JSON.stringify(reusedResult));
+  assert.equal(reusedResult.statusSupplementPersisted, false, JSON.stringify(reusedResult));
+  assert.equal(reusedResult.statusSkipReason, 'status-digest-mismatch', JSON.stringify(reusedResult));
+  assert.equal(reusedResult.statusWriteError, undefined, JSON.stringify(reusedResult));
   assert.equal(readFileSync(reusedStatusPath, 'utf8'), reusedText, 'reused operationId must not allow overwrite of successor status document');
 });
 
@@ -6176,4 +6193,206 @@ test('update release diagnostics (item 280 round 5): status lock busy surfaces s
   assert.equal(childResult.executed, true, JSON.stringify(childResult));
   assert.equal(childResult.statusPersisted, false, JSON.stringify(childResult));
   assert.equal(childResult.statusWriteError, 'update-lease-lock-busy', JSON.stringify(childResult));
+  assert.equal(childResult.statusInitialWriteError, 'update-lease-lock-busy', JSON.stringify(childResult));
+});
+
+test('update release diagnostics (item 287): protective status skips report skipReason and preserve first write failure root cause', async (t) => {
+  // A: initial write fails with lease lock busy and a successor appears; root cause must survive the protective skip.
+  {
+    const env = await setupStagedApplyFixture(t, 'item287-root-cause-successor-');
+    const statusPath = path.join(env.updateRoot, 'status.json');
+    const successorText = `${JSON.stringify({
+      ok: false,
+      status: 'rolled-back',
+      reason: 'successor-took-over',
+      executed: true,
+      operationId: 'successor-item-287',
+      recordedAt: '2026-01-01T00:00:00.000Z',
+    }, null, 2)}\n`;
+    let injected = false;
+    const result = await withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        if (!injected && sameFsPath(to, statusPath)) {
+          injected = true;
+          writeFileSync(statusPath, successorText, 'utf8');
+          const err = new Error('update lease lock busy');
+          err.code = 'update-lease-lock-busy';
+          throw err;
+        }
+        return orig(from, to);
+      });
+    }, () => applyStagedUpdate({
+      config: env.config,
+      installDir: env.target,
+      idle: true,
+      platform: 'win32',
+      runPowerShell: stagedInstallPowerShell(env),
+    }));
+    assert.equal(injected, true);
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    assert.equal(result.statusPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSkipReason, 'successor-operation', JSON.stringify(result));
+    assert.equal(result.statusWriteError, 'update-lease-lock-busy', JSON.stringify(result));
+    assert.equal(result.statusInitialWriteError, 'update-lease-lock-busy', JSON.stringify(result));
+    assert.equal(readFileSync(statusPath, 'utf8'), successorText, 'successor status must be preserved');
+  }
+
+  // B: unreadable current status is a protective skip, not a write failure.
+  {
+    const env = await setupStagedApplyFixture(t, 'item287-unreadable-');
+    const statusPath = path.join(env.updateRoot, 'status.json');
+    const corruptText = '{not-json\n';
+    let injected = false;
+    const result = await withPatchedFs((wrap) => {
+      wrap('writeFileSync', (orig, targetPath, ...rest) => {
+        if (!injected && typeof targetPath === 'string'
+          && sameFsPath(path.dirname(targetPath), env.updateRoot)
+          && path.basename(targetPath).startsWith('status.json.supplement-')) {
+          injected = true;
+          writeFileSync(statusPath, corruptText, 'utf8');
+        }
+        return orig(targetPath, ...rest);
+      });
+    }, () => applyStagedUpdate({
+      config: env.config,
+      installDir: env.target,
+      idle: true,
+      platform: 'win32',
+      runPowerShell: stagedInstallPowerShell(env),
+    }));
+    assert.equal(injected, true);
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    assert.equal(result.statusPersisted, true, JSON.stringify(result));
+    assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSkipReason, 'status-unreadable', JSON.stringify(result));
+    assert.equal(result.statusWriteError, undefined, JSON.stringify(result));
+    assert.equal(readFileSync(statusPath, 'utf8'), corruptText, 'unreadable status must not be overwritten');
+  }
+
+  // C: baseline unavailable (captured baseline unreadable) skips repair and retains the first failure code.
+  {
+    const env = await setupStagedApplyFixture(t, 'item287-baseline-unavailable-');
+    const statusPath = path.join(env.updateRoot, 'status.json');
+    const previousText = readFileSync(statusPath, 'utf8');
+    let readInjected = false;
+    let renameInjected = false;
+    const result = await withPatchedFs((wrap) => {
+      wrap('readFileSync', (orig, targetPath, ...rest) => {
+        if (!readInjected && typeof targetPath === 'string' && sameFsPath(targetPath, statusPath)) {
+          readInjected = true;
+          const err = new Error('EACCES: permission denied, read');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return orig(targetPath, ...rest);
+      });
+      wrap('renameSync', (orig, from, to) => {
+        if (!renameInjected && sameFsPath(to, statusPath)) {
+          renameInjected = true;
+          const err = new Error('EACCES: permission denied, rename');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return orig(from, to);
+      });
+    }, () => applyStagedUpdate({
+      config: env.config,
+      installDir: env.target,
+      idle: true,
+      platform: 'win32',
+      runPowerShell: stagedInstallPowerShell(env),
+    }));
+    assert.equal(readInjected, true);
+    assert.equal(renameInjected, true);
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    assert.equal(result.statusPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSkipReason, 'baseline-unavailable', JSON.stringify(result));
+    assert.equal(result.statusWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(result.statusInitialWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(readFileSync(statusPath, 'utf8'), previousText, 'unavailable baseline must keep prior status');
+  }
+
+  // D: baseline changed to a different document skips repair and preserves the successor document.
+  {
+    const env = await setupStagedApplyFixture(t, 'item287-baseline-changed-');
+    const statusPath = path.join(env.updateRoot, 'status.json');
+    const replacementText = `${JSON.stringify({
+      ok: true,
+      status: 'ready',
+      reason: 'replacement-before-repair',
+      executed: false,
+      recordedAt: '2026-02-02T00:00:00.000Z',
+    }, null, 2)}\n`;
+    let injected = false;
+    const result = await withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        if (!injected && sameFsPath(to, statusPath)) {
+          injected = true;
+          writeFileSync(statusPath, replacementText, 'utf8');
+          const err = new Error('EACCES: permission denied, rename');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return orig(from, to);
+      });
+    }, () => applyStagedUpdate({
+      config: env.config,
+      installDir: env.target,
+      idle: true,
+      platform: 'win32',
+      runPowerShell: stagedInstallPowerShell(env),
+    }));
+    assert.equal(injected, true);
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    assert.equal(result.statusPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSkipReason, 'baseline-changed', JSON.stringify(result));
+    assert.equal(result.statusWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(result.statusInitialWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(readFileSync(statusPath, 'utf8'), replacementText, 'changed baseline document must be preserved');
+  }
+
+  // E: an actual supplement write failure is reported as a write error, not a protective skip.
+  {
+    const env = await setupStagedApplyFixture(t, 'item287-supplement-write-failure-');
+    const statusPath = path.join(env.updateRoot, 'status.json');
+    let injected = false;
+    const result = await withPatchedFs((wrap) => {
+      wrap('writeFileSync', (orig, targetPath, ...rest) => {
+        if (!injected && typeof targetPath === 'string'
+          && sameFsPath(path.dirname(targetPath), env.updateRoot)
+          && path.basename(targetPath).startsWith('status.json.supplement-')) {
+          injected = true;
+          const err = new Error('EACCES: permission denied, open');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return orig(targetPath, ...rest);
+      });
+    }, () => applyStagedUpdate({
+      config: env.config,
+      installDir: env.target,
+      idle: true,
+      platform: 'win32',
+      runPowerShell: stagedInstallPowerShell(env),
+    }));
+    assert.equal(injected, true);
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    assert.equal(result.leaseReleaseOutcome, 'released', JSON.stringify(result));
+    assert.equal(result.statusPersisted, true, JSON.stringify(result));
+    assert.equal(result.statusSupplementPersisted, false, JSON.stringify(result));
+    assert.equal(result.statusSkipReason, undefined, JSON.stringify(result));
+    assert.equal(result.statusWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(result.statusSupplementWriteError, 'EACCES', JSON.stringify(result));
+    assert.equal(result.statusInitialWriteError, undefined, JSON.stringify(result));
+    const finalStatus = JSON.parse(readFileSync(statusPath, 'utf8'));
+    assert.equal(finalStatus.status, 'applied', JSON.stringify(finalStatus));
+    assert.equal(finalStatus.executed, true, JSON.stringify(finalStatus));
+    assert.equal(finalStatus.leaseReleaseOutcome, undefined, JSON.stringify(finalStatus));
+    const leftovers = readdirSync(env.updateRoot)
+      .filter((name) => name.startsWith('status.json.supplement-'));
+    assert.deepEqual(leftovers, [], 'failed supplement temp file must be cleaned');
+  }
 });
