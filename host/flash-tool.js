@@ -1026,17 +1026,20 @@ async function resolveEsptoolSafe(resolveEsptool, options = undefined) {
  * 旧下划线命令，绝不把未验证的新命令当默认。版本探测是离线小命令，按
  * command+args 缓存一次，失败/未知只回退旧命令，不阻断实际烧录诊断。
  */
-async function detectEsptoolCapabilities({ esptool, processRunner, cache }) {
+async function detectEsptoolCapabilities({ esptool, processRunner, cache, allowProbe = true }) {
   if (esptool === null) return null;
   if (esptool.commandStyle !== null) return esptool;
   const cacheable = esptool.autoDetect === true || esptool.detectFromOutput === true;
   const key = `${esptool.command}\0${esptool.args.join('\0')}`;
+  // 缓存命中优先于 capabilityProbe:false：已确认过的能力（含 plan/dryRun/ELF 转换）
+  // 必须继续沿用，不得因为关闭探测又退回旧命令。
   if (cacheable && cache instanceof Map && cache.has(key)) {
     const cached = cache.get(key);
     return { ...esptool, ...cached, commands: esptoolCommandsForStyle(cached.commandStyle) };
   }
-  // detectFromOutput 只在真实工具输出里已验证过版本后才升级命令，不额外拉起探测进程。
-  if (esptool.autoDetect !== true) return esptool;
+  // detectFromOutput 只在真实工具输出里已验证过版本后才升级命令，不额外拉起探测进程；
+  // capabilityProbe:false 只禁止发起新的探测，不跳过已有能力结论。
+  if (allowProbe !== true || esptool.autoDetect !== true) return esptool;
   let capability = {
     commandStyle: 'legacy',
     version: null,
@@ -1090,10 +1093,14 @@ function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
   const resolver = async (options = undefined) => {
     const esptool = await resolveEsptoolSafe(resolveEsptool, options);
     if (esptool === null) return null;
-    // plan/dryRun 与 ELF 离线转换不得为了预览/选项拼写额外拉起探测进程；只有实际
-    // 触碰硬件的探测/擦写路径才允许先跑版本/能力探测。
-    if (options?.capabilityProbe === false) return esptool;
-    return await detectEsptoolCapabilities({ esptool, processRunner, cache });
+    // plan/dryRun 与 ELF 离线转换不得为了预览/选项拼写额外拉起新的探测进程；
+    // 但已缓存的能力结论仍需先取出复用。
+    return await detectEsptoolCapabilities({
+      esptool,
+      processRunner,
+      cache,
+      allowProbe: options?.capabilityProbe !== false,
+    });
   };
   // 默认解析器不额外拉起 version/--help；从真实工具输出里的 esptool 版本横幅
   // 观察到 v5 后缓存升级，后续操作自动改用连字符命令与单连接 flash-id。
@@ -1892,6 +1899,23 @@ function crossCheckProbeIdentity(first, second) {
   return { verified: true, conflicts: [], reason: null, identityConflict: false };
 }
 
+/**
+ * v5 单条 flash-id 在同一物理连接内同时给出芯片与容量，但仍必须从真实响应里
+ * 拿到芯片名和至少一个完整 MAC/BASE MAC（secure download 可能跳过 read_mac）。
+ * 缺任一必需字段都只能标记为未验证证据，不能授权写入。
+ */
+function verifySingleProbeIdentity(parsed) {
+  const missing = [];
+  if (parsed.chip === null) missing.push('chip');
+  const hasMac = (parsed.mac !== null && normalizeProbeMac(parsed.mac) !== null)
+    || (parsed.baseMac !== null && normalizeProbeMac(parsed.baseMac) !== null);
+  if (!hasMac) missing.push('mac');
+  if (missing.length > 0) {
+    return { verified: false, reason: 'flash-capacity-identity-unverified', missing };
+  }
+  return { verified: true, reason: null, missing: [] };
+}
+
 function liveIdentitySnapshotMatches({ session, identity, generation = null }) {
   let live = null;
   try {
@@ -2322,9 +2346,11 @@ async function runProbeWithTool({
   if (!timedOut && result.exitCode === 0) {
     if (singleFlashIdProbe) {
       // 单条 v5 flash-id：同一物理连接内的芯片/容量证据，无跨进程换板间隙；
-      // 仍要求芯片字段可解析，缺失即不授权写入。
-      identityVerified = parsed.chip !== null;
-      if (!identityVerified) capacityUnverifiedReason = 'flash-capacity-identity-unverified';
+      // 仍要求芯片名与完整 MAC/BASE MAC 都来自真实响应，缺任一必需字段都不授权写入。
+      const singleIdentityCheck = verifySingleProbeIdentity(parsed);
+      identityVerified = singleIdentityCheck.verified;
+      identityEvidenceMissing = singleIdentityCheck.missing ?? [];
+      if (!identityVerified) capacityUnverifiedReason = singleIdentityCheck.reason ?? 'flash-capacity-identity-unverified';
     } else if (!usedFlashId) {
       // 单条 chip_id 同时报告 chip 与容量：同一进程内证据，仍要求芯片字段可解析。
       identityVerified = parsed.chip !== null;
@@ -2341,7 +2367,12 @@ async function runProbeWithTool({
   const probeEvidence = usedFlashId
     ? { first: firstIdentity, second: secondIdentity, missing: identityEvidenceMissing }
     : (singleFlashIdProbe
-      ? { singleProcess: true, command: commands.flashId, identity: firstIdentity }
+      ? {
+        singleProcess: true,
+        command: commands.flashId,
+        identity: firstIdentity,
+        ...(identityEvidenceMissing.length > 0 ? { missing: identityEvidenceMissing } : {}),
+      }
       : null);
   if (timedOut) {
     if (parsed.chip !== null) {
@@ -2371,7 +2402,26 @@ async function runProbeWithTool({
   if (result.aborted) return { ...failure('flash/aborted', 'esptool probe was aborted'), ...boundedProcess(result) };
   if (result.exitCode !== 0) {
     const code = esptoolFailureCode(result, 'flash/probe-failed');
-    return { ...failure(code, `esptool probe failed with exit code ${String(result.exitCode)}`), ...boundedProcess(result) };
+    // 非零退出仍可能已经输出了芯片/MAC/容量等部分证据；不要丢掉已解析字段，
+    // 同时明确标为部分失败并保持不可写入，避免诊断与超时分支不一致。
+    const hasPartialEvidence = parsed.chip !== null || parsed.mac !== null
+      || parsed.baseMac !== null || parsed.flashSize !== null;
+    return {
+      ...failure(code, `esptool probe failed with exit code ${String(result.exitCode)}`),
+      chip: parsed.chip,
+      mac: parsed.mac,
+      baseMac: parsed.baseMac,
+      flashSize: parsed.flashSize,
+      flashSizeBytes,
+      capacitySource,
+      capacityVerified: false,
+      identityVerified: false,
+      usableForWrite: false,
+      ...(hasPartialEvidence ? { partial: true, capacityUnverifiedReason: 'flash-capacity-probe-incomplete' } : {}),
+      ...(probeEvidence === null ? {} : { probeEvidence }),
+      exitCode: result.exitCode,
+      ...boundedProcess(result),
+    };
   }
 
   return {

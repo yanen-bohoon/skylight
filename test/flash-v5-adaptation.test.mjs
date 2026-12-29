@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import * as nodeFs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
+import { actionHarness } from './action-harness.mjs';
+import { createHostServices } from '../app/services.mjs';
 import {
   adaptEsptoolSubcommandOptions,
   checkEsptoolArgvOrder,
@@ -54,6 +60,85 @@ Basic commands:
   flash-id
   chip-id
 `;
+
+const V5_SECURE_DOWNLOAD_OUTPUT = `esptool v5.7.0
+Connected to ESP32-S3 on COM7:
+Chip type:          ESP32-S3 (QFN56) (revision v0.2)
+Manufacturer: ef
+Device: 4016
+Detected flash size: 8MB
+Hard resetting via RTS pin...
+`;
+
+const V5_APP_IMAGE = Buffer.alloc(256, 0x55);
+V5_APP_IMAGE[0] = 0xe9;
+
+function buildMinimalEspElf() {
+  const ehdrSize = 52;
+  const phdrSize = 32;
+  const shdrSize = 40;
+  const codeOffset = 0x100;
+  const codeLen = 64;
+  const strOffset = 0x140;
+  const shstrtab = Buffer.from('\0.text\0.shstrtab\0');
+  const shoff = 0x180;
+  const entry = 0x40378000;
+  const buf = Buffer.alloc(shoff + shdrSize * 3, 0);
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0]).copy(buf, 0);
+  buf.writeUInt16LE(2, 16);
+  buf.writeUInt16LE(94, 18);
+  buf.writeUInt32LE(1, 20);
+  buf.writeUInt32LE(entry, 24);
+  buf.writeUInt32LE(ehdrSize, 28);
+  buf.writeUInt32LE(shoff, 32);
+  buf.writeUInt16LE(ehdrSize, 40);
+  buf.writeUInt16LE(phdrSize, 42);
+  buf.writeUInt16LE(1, 44);
+  buf.writeUInt16LE(shdrSize, 46);
+  buf.writeUInt16LE(3, 48);
+  buf.writeUInt16LE(2, 50);
+  buf.writeUInt32LE(1, ehdrSize + 0);
+  buf.writeUInt32LE(codeOffset, ehdrSize + 4);
+  buf.writeUInt32LE(entry, ehdrSize + 8);
+  buf.writeUInt32LE(entry, ehdrSize + 12);
+  buf.writeUInt32LE(codeLen, ehdrSize + 16);
+  buf.writeUInt32LE(codeLen, ehdrSize + 20);
+  buf.writeUInt32LE(5, ehdrSize + 24);
+  buf.writeUInt32LE(4, ehdrSize + 28);
+  Buffer.from([0x00, 0x41, 0x36, 0x0d, 0xf0, 0x00, 0x00, 0x00]).copy(buf, codeOffset);
+  shstrtab.copy(buf, strOffset);
+  const s1 = shoff + shdrSize;
+  buf.writeUInt32LE(1, s1 + 0);
+  buf.writeUInt32LE(1, s1 + 4);
+  buf.writeUInt32LE(6, s1 + 8);
+  buf.writeUInt32LE(entry, s1 + 12);
+  buf.writeUInt32LE(codeOffset, s1 + 16);
+  buf.writeUInt32LE(codeLen, s1 + 20);
+  buf.writeUInt32LE(4, s1 + 32);
+  const s2 = shoff + shdrSize * 2;
+  buf.writeUInt32LE(7, s2 + 0);
+  buf.writeUInt32LE(3, s2 + 4);
+  buf.writeUInt32LE(strOffset, s2 + 16);
+  buf.writeUInt32LE(shstrtab.length, s2 + 20);
+  buf.writeUInt32LE(1, s2 + 32);
+  return buf;
+}
+
+async function writeElfProject(dir) {
+  const csv = '# Name,Type,SubType,Offset,Size,Flags\n'
+    + 'nvs,data,nvs,0x9000,0x6000,\n'
+    + 'factory,app,factory,0x10000,1M,\n';
+  await nodeFs.writeFile(path.join(dir, 'partition-table.csv'), csv);
+  await nodeFs.writeFile(path.join(dir, 'flasher_args.json'), JSON.stringify({
+    flash_settings: { flash_mode: 'dio', flash_size: '4MB', flash_freq: '80m' },
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_files: { '0x8000': 'partition-table.csv', '0x10000': 'fw.bin' },
+    partition_table: 'partition-table.csv',
+  }));
+  const elfPath = path.join(dir, 'fw.elf');
+  await nodeFs.writeFile(elfPath, buildMinimalEspElf());
+  return elfPath;
+}
 
 function createTool({ version, autoDetect = false, detectFromOutput = false, runner, now = () => 1000, fileSystem } = {}) {
   const calls = [];
@@ -256,6 +341,69 @@ test('v5 能力探测：autoDetect 先离线跑 version，再选新命令并缓�
   assert.deepEqual(subcommandsOf(fallback.calls), ['version', '--help', 'chip_id', 'flash_id']);
 });
 
+test('v5 缓存命中优先于 capabilityProbe:false：plan/dry-run/ELF 转换沿用 v5 命令与选项', async (t) => {
+  const dir = await nodeFs.mkdtemp(path.join(os.tmpdir(), 'flash-v5-cache-'));
+  t.after(() => nodeFs.rm(dir, { recursive: true, force: true }));
+  const binPath = path.join(dir, 'firmware.bin');
+  await nodeFs.writeFile(binPath, FIRMWARE);
+  const elfPath = await writeElfProject(dir);
+  const { tool, calls } = createTool({
+    autoDetect: true,
+    fileSystem: nodeFs,
+    runner: async ({ args }) => {
+      if (args.includes('elf2image')) {
+        const outputPath = args[args.indexOf('--output') + 1];
+        await nodeFs.writeFile(outputPath, V5_APP_IMAGE);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      return undefined;
+    },
+  });
+
+  const probed = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.deepEqual(subcommandsOf(calls), ['version', 'flash-id']);
+  assert.equal(probed.commandStyle, 'v5');
+
+  calls.length = 0;
+  const planned = await tool.execute({
+    action: 'plan', devSessionId: 'session-1', firmwarePath: binPath, offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(planned.ok, true, JSON.stringify(planned));
+  assert.equal(planned.command.args.includes('write-flash'), true);
+  assert.equal(planned.command.args.includes('write_flash'), false);
+  assert.match(planned.commandPreview, /write-flash 0x10000/);
+  assert.equal(calls.length, 0, '已缓存能力后 plan 不拉起探测或写入进程');
+
+  calls.length = 0;
+  const dryBin = await tool.execute({
+    action: 'flash', dryRun: true, devSessionId: 'session-1', firmwarePath: binPath, offset: '0x10000',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(dryBin.ok, true, JSON.stringify(dryBin));
+  assert.equal(dryBin.action, 'plan');
+  assert.equal(dryBin.command.args.includes('write-flash'), true);
+  assert.equal(calls.length, 0, '已缓存能力后 dry-run 不拉起探测或写入进程');
+
+  calls.length = 0;
+  const dryElf = await tool.execute({
+    action: 'flash', dryRun: true, devSessionId: 'session-1', firmwarePath: elfPath,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(dryElf.ok, true, JSON.stringify(dryElf));
+  const elfCall = calls.find((entry) => entry.args.includes('elf2image'));
+  assert.ok(elfCall, 'ELF dry-run 应触发离线转换');
+  const elfTail = elfCall.args.slice(elfCall.args.indexOf('elf2image') + 1);
+  assert.equal(elfTail.includes('--flash-mode'), true);
+  assert.equal(elfTail.includes('--flash-size'), true);
+  assert.equal(elfTail.includes('--flash-freq'), true);
+  assert.equal(elfTail.includes('--flash_mode'), false);
+  assert.equal(elfTail.includes('--flash_size'), false);
+  assert.equal(elfTail.includes('--flash_freq'), false);
+  assert.equal(calls.some((entry) => entry.args.includes('version')), false,
+    '缓存命中后 ELF 转换不再重新探测 version');
+});
+
 test('v5 输出观察：默认不额外探测，从真实输出观察到 v5 后缓存并升级后续连接', async () => {
   const { tool, calls } = createTool({
     detectFromOutput: true,
@@ -404,6 +552,106 @@ test('v5 flash/flash-id 失败与身份缺失：保留失败结局证据并零�
   assert.deepEqual(subcommandsOf(noIdentity.calls), ['flash-id']);
 });
 
+test('v5 secure download 缺 MAC：单连接探测可展示芯片/容量但身份未验证，写入有界拒绝', async () => {
+  const { tool, calls } = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('flash-id')) return { exitCode: 0, stdout: V5_SECURE_DOWNLOAD_OUTPUT, stderr: '' };
+      return undefined;
+    },
+  });
+  const probed = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(probed.chip, 'ESP32-S3');
+  assert.equal(probed.mac, null);
+  assert.equal(probed.flashSize, '8MB');
+  assert.equal(probed.flashSizeBytes, 8 * 1024 * 1024);
+  assert.equal(probed.identityVerified, false);
+  assert.equal(probed.capacityVerified, false);
+  assert.equal(probed.usableForWrite, false);
+  assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified');
+  assert.deepEqual(probed.probeEvidence.missing, ['mac']);
+  assert.equal(probed.probeProcesses, 1);
+
+  calls.length = 0;
+  const blocked = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/capacity-unverified');
+  assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified');
+  assert.equal(blocked.error.details.probe.identityVerified, false);
+  assert.equal(blocked.error.details.probe.capacityVerified, false);
+  assert.equal(blocked.executed, false);
+  assert.equal(blocked.outcome, 'not-executed');
+  assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['flash-id']);
+});
+
+test('v5 非零退出：保留已解析 chip/MAC/flashSize 证据并标明 partial 部分失败', async () => {
+  const { tool, calls } = createTool({
+    version: '5.7.0',
+    runner: async ({ args }) => {
+      if (args.includes('flash-id')) {
+        return {
+          exitCode: 1,
+          stdout: V5_FLASH_ID_OUTPUT,
+          stderr: 'probe interrupted after identity\n',
+          timedOut: false,
+          aborted: false,
+        };
+      }
+      return undefined;
+    },
+  });
+  const probed = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, false);
+  assert.equal(probed.error.code, 'flash/probe-failed');
+  assert.equal(probed.chip, 'ESP32-S3');
+  assert.equal(probed.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(probed.flashSize, '8MB');
+  assert.equal(probed.flashSizeBytes, 8 * 1024 * 1024);
+  assert.equal(probed.capacitySource, 'flash-id');
+  assert.equal(probed.partial, true);
+  assert.equal(probed.capacityVerified, false);
+  assert.equal(probed.identityVerified, false);
+  assert.equal(probed.usableForWrite, false);
+  assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-probe-incomplete');
+  assert.equal(probed.exitCode, 1);
+  assert.equal(probed.stdout, V5_FLASH_ID_OUTPUT);
+  assert.equal(probed.stderr, 'probe interrupted after identity\n');
+  assert.deepEqual(probed.probeCommands, ['flash-id']);
+  assert.equal(probed.probeProcesses, 1);
+  assert.equal(probed.probeEvidence.singleProcess, true);
+
+  calls.length = 0;
+  const blocked = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/probe-failed');
+  assert.equal(blocked.chip, 'ESP32-S3');
+  assert.equal(blocked.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(blocked.flashSize, '8MB');
+  assert.equal(blocked.partial, true);
+  assert.equal(blocked.executed, false);
+  assert.equal(blocked.outcome, 'not-executed');
+  assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['flash-id']);
+});
+
 test('v5 erase/expectedChip：使用 chip-id 与 erase-flash，芯片不匹配时零擦除', async () => {
   const matched = createTool({ version: '5.7.0' });
   const erased = await matched.tool.execute({
@@ -544,4 +792,168 @@ test('esptool v5 argv：识别连字符子命令，并按已证实 v5 改写 elf
   assert.deepEqual(adaptEsptoolSubcommandOptions(['--use_segments', '--fill-flash-size', '8MB'], 'v5'), [
     '--use-segments', '--pad-to-size', '8MB',
   ]);
+});
+
+test('实工具 esptool v5.7.0 对照：v5 适配参数转换合成 ESP32-S3 ELF 无 Deprecated 警告', async (t) => {
+  const probe = spawnSync('python', ['-m', 'esptool', 'version'], { encoding: 'utf8' });
+  if (probe.status !== 0 || !/esptool v5\.7\./.test(probe.stdout)) {
+    t.skip('当前环境无真实 esptool 5.7.x');
+    return;
+  }
+  const dir = await nodeFs.mkdtemp(path.join(os.tmpdir(), 'flash-v5-real-'));
+  t.after(() => nodeFs.rm(dir, { recursive: true, force: true }));
+  const elfPath = path.join(dir, 'app.elf');
+  await nodeFs.writeFile(elfPath, buildMinimalEspElf());
+  const legacyArgs = ['-m', 'esptool', '--chip', 'esp32s3', 'elf2image',
+    '--flash_mode', 'dio', '--flash_size', '4MB', '--flash_freq', '80m',
+    '--output', path.join(dir, 'legacy.bin'), elfPath];
+  const legacyRun = spawnSync('python', legacyArgs, { encoding: 'utf8' });
+  assert.equal(legacyRun.status, 0, `legacy esptool conversion failed: ${legacyRun.stderr}`);
+  assert.match(`${legacyRun.stdout}\n${legacyRun.stderr}`, /Deprecated/,
+    '旧式选项拼写在实工具 v5 上应暴露 Deprecated 警告作为对照');
+
+  const adaptedOptions = adaptEsptoolSubcommandOptions(
+    ['--flash_mode', 'dio', '--flash_size', '4MB', '--flash_freq', '80m'],
+    'v5',
+  );
+  const adaptedArgs = ['-m', 'esptool', '--chip', 'esp32s3', 'elf2image',
+    ...adaptedOptions, '--output', path.join(dir, 'adapted.bin'), elfPath];
+  const adaptedRun = spawnSync('python', adaptedArgs, { encoding: 'utf8' });
+  assert.equal(adaptedRun.status, 0, `adapted esptool conversion failed: ${adaptedRun.stderr}`);
+  assert.doesNotMatch(`${adaptedRun.stdout}\n${adaptedRun.stderr}`, /Deprecated/i,
+    'v5 适配后的连字符选项不应再产生 Deprecated 警告');
+});
+
+test('生产入口回归：autoDetect 缓存命中、secure download 缺 MAC 零写入与非零退出证据保留', async (t) => {
+  const dir = await nodeFs.mkdtemp(path.join(os.tmpdir(), 'flash-v5-prod-'));
+  t.after(() => nodeFs.rm(dir, { recursive: true, force: true }));
+  const binPath = path.join(dir, 'firmware.bin');
+  await nodeFs.writeFile(binPath, FIRMWARE);
+  const elfPath = await writeElfProject(dir);
+  const project = 'prod-v5-project';
+  let mode = 'normal';
+  const calls = [];
+  const processRunner = async (command, args) => {
+    calls.push({ command, args: [...args] });
+    if (args.includes('version')) return { exitCode: 0, stdout: 'esptool v5.7.0\n5.7.0\n', stderr: '' };
+    if (args.includes('flash-id')) {
+      if (mode === 'no-mac') return { exitCode: 0, stdout: V5_SECURE_DOWNLOAD_OUTPUT, stderr: '' };
+      if (mode === 'nonzero') {
+        return { exitCode: 1, stdout: V5_FLASH_ID_OUTPUT, stderr: 'probe interrupted after identity\n' };
+      }
+      return { exitCode: 0, stdout: V5_FLASH_ID_OUTPUT, stderr: '' };
+    }
+    if (args.includes('elf2image')) {
+      await nodeFs.writeFile(args[args.indexOf('--output') + 1], V5_APP_IMAGE);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    if (args.includes('write-flash') || args.includes('write_flash')) {
+      return { exitCode: 0, stdout: 'Wrote 16 bytes\nHash of data verified.\n', stderr: '' };
+    }
+    if (args.includes('erase-flash') || args.includes('erase_flash')) {
+      return { exitCode: 0, stdout: 'Erasing flash\n', stderr: '' };
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  const root = createHostServices({
+    env: {},
+    dataDir: path.join(dir, 'data'),
+    logsDir: path.join(dir, 'logs'),
+    warn: () => {},
+    now: () => 1_760_000_000_000,
+    catalog: {
+      list: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }],
+      discover: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }],
+      dispose() {},
+    },
+    transportFactory: () => ({
+      async open() {},
+      async close() {},
+      onClose() { return () => {}; },
+      onError() { return () => {}; },
+      onData() { return () => {}; },
+      async write() {},
+      async setSignals() {},
+    }),
+    flashToolOptions: {
+      resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'], autoDetect: true }),
+      processRunner,
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const harness = actionHarness({ services: root });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: project }).token;
+  const call = (action, params = {}) => harness.dispatcher.dispatch(
+    { action, params: { projectKey: project, ...params }, client: { kind: 'mcp', pid: 9 } },
+    { token },
+  );
+  const opened = await call('serial.open', { path: 'COM7', stableId: 'A', baudRate: 115200 });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+
+  const probed = await call('serial.flash', { action: 'probe', devSessionId, timeoutMs: 5000 });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(probed.probeProcesses, 1);
+  assert.equal(calls.some((entry) => entry.args.includes('version')), true, 'autoDetect 应先做版本探测');
+  assert.equal(calls.some((entry) => entry.args.includes('flash-id')), true);
+
+  calls.length = 0;
+  const planned = await call('serial.flash', {
+    action: 'plan', devSessionId, firmwarePath: binPath, offset: '0x10000', timeoutMs: 5000,
+  });
+  assert.equal(planned.ok, true, JSON.stringify(planned));
+  assert.equal(planned.command.args.includes('write-flash'), true);
+  assert.equal(planned.commandPreview.includes('write-flash'), true);
+  assert.equal(calls.length, 0, '缓存命中后生产入口 plan 不拉起探测或写入进程');
+
+  calls.length = 0;
+  const dryRun = await call('serial.flash', {
+    action: 'flash', dryRun: true, devSessionId, firmwarePath: binPath, offset: '0x10000', timeoutMs: 5000,
+  });
+  assert.equal(dryRun.ok, true, JSON.stringify(dryRun));
+  assert.equal(dryRun.action, 'plan');
+  assert.equal(dryRun.command.args.includes('write-flash'), true);
+  assert.equal(calls.length, 0, '缓存命中后生产入口 dry-run 不拉起探测或写入进程');
+
+  calls.length = 0;
+  const dryElf = await call('serial.flash', {
+    action: 'flash', dryRun: true, devSessionId, firmwarePath: elfPath, timeoutMs: 5000,
+  });
+  assert.equal(dryElf.ok, true, JSON.stringify(dryElf));
+  const elfCall = calls.find((entry) => entry.args.includes('elf2image'));
+  assert.ok(elfCall, '生产入口 ELF dry-run 应执行离线转换');
+  const elfTail = elfCall.args.slice(elfCall.args.indexOf('elf2image') + 1);
+  assert.equal(elfTail.includes('--flash-mode'), true);
+  assert.equal(elfTail.includes('--flash-size'), true);
+  assert.equal(elfTail.includes('--flash-freq'), true);
+  assert.equal(elfTail.includes('--flash_mode'), false);
+  assert.equal(calls.some((entry) => entry.args.includes('version')), false);
+
+  mode = 'no-mac';
+  calls.length = 0;
+  const blocked = await call('serial.flash', {
+    action: 'flash', devSessionId, firmwarePath: binPath, offset: '0x10000', expectedChip: 'esp32s3', timeoutMs: 5000,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/capacity-unverified');
+  assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified');
+  assert.equal(blocked.error.details.probe.identityVerified, false);
+  assert.equal(blocked.error.details.probe.capacityVerified, false);
+  assert.equal(blocked.executed, false);
+  assert.equal(calls.some((entry) => entry.args.includes('write-flash') || entry.args.includes('write_flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['flash-id']);
+
+  mode = 'nonzero';
+  calls.length = 0;
+  const broken = await call('serial.flash', { action: 'probe', devSessionId, timeoutMs: 5000 });
+  assert.equal(broken.ok, false);
+  assert.equal(broken.error.code, 'flash/probe-failed');
+  assert.equal(broken.chip, 'ESP32-S3');
+  assert.equal(broken.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(broken.flashSize, '8MB');
+  assert.equal(broken.partial, true);
+  assert.equal(broken.capacityVerified, false);
+  assert.equal(broken.usableForWrite, false);
+  assert.equal(broken.capacityUnverifiedReason, 'flash-capacity-probe-incomplete');
+  assert.equal(calls.some((entry) => entry.args.includes('write-flash') || entry.args.includes('write_flash')), false);
 });
