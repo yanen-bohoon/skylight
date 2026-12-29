@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   readlinkSync,
@@ -3260,4 +3263,429 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
       try { rmdirSync(linkPath); } catch { /* ignore */ }
     }
   }
+});
+
+test('update lock release contention (P1): concurrent open owner handle cannot leave an empty lockDir and fresh empty lockDir self-heals', (t) => {
+  const workspace = tempDir(t, 'update-release-contention-');
+  const paths = updateActivityPaths(path.join(workspace, 'storage'));
+
+  const acquired = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  let injected = false;
+  let heldFd = null;
+  let releaseResult = null;
+  withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, targetPath, ...rest) => {
+      const res = orig(targetPath, ...rest);
+      if (!injected && path.resolve(String(targetPath)) === path.resolve(paths.leaseFile)) {
+        injected = true;
+        const entries = readdirSync(paths.lockDir);
+        assert.equal(entries.length, 1, 'published lockDir must contain exactly one owner entry');
+        heldFd = openSync(path.join(paths.lockDir, entries[0]), 'r');
+      }
+      return res;
+    });
+  }, () => {
+    releaseResult = releaseUpdateActivityLease(paths, { ownerId: acquired.ownerId });
+  });
+
+  assert.equal(injected, true, 'must hold a competing owner handle while releaseLock runs');
+  assert.notEqual(heldFd, null);
+  assert.equal(releaseResult.released, true, JSON.stringify(releaseResult));
+  assert.equal(existsSync(paths.lockDir), false, 'lockDir must be unlinked while the competing owner handle is still open');
+  closeSync(heldFd);
+  assert.equal(existsSync(paths.lockDir), false, 'closing the competing handle must not reveal an empty lockDir');
+
+  const immediatelyAfter = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(immediatelyAfter.ok, true, `immediate re-acquire must not fail busy: ${JSON.stringify(immediatelyAfter)}`);
+  assert.equal(immediatelyAfter.reason, null);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: immediatelyAfter.ownerId }).released, true);
+
+  // A fresh empty lockDir can only be a release tail/crash artifact (stage+rename never publishes empty lockDir),
+  // so acquisition must self-heal immediately instead of throwing update-lease-lock-busy until the 5s stale timeout.
+  mkdirSync(paths.lockDir, { recursive: true });
+  const healed = acquireUpdateActivityLease(paths, { state: 'applying' });
+  assert.equal(healed.ok, true, `fresh empty lockDir must self-heal immediately: ${JSON.stringify(healed)}`);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: healed.ownerId }).released, true);
+  assert.equal(existsSync(paths.lockDir), false);
+});
+
+test('update lock six-process race (P1): each acquire/takeover round has one live winner and all losers return update-in-progress, never lock-busy or empty lockDir', async (t) => {
+  const leaseModuleUrl = pathToFileURL(path.join(ROOT, 'host', 'update-activity-lease.js')).href;
+  const script = [
+    'import fs from "node:fs";',
+    'const [modUrl, storageRoot, action, barrierPath, donePath] = process.argv.slice(1);',
+    'const mod = await import(modUrl);',
+    'const paths = mod.updateActivityPaths(storageRoot);',
+    'const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);',
+    'while (!fs.existsSync(barrierPath)) sleep(2);',
+    'let outcome;',
+    'try {',
+    '  if (action === "acquire") outcome = mod.acquireUpdateActivityLease(paths, { state: "applying" });',
+    '  else outcome = mod.takeoverUpdateActivityLease(paths, { state: "recovering" });',
+    '} catch (error) {',
+    '  outcome = { ok: false, thrown: error?.code ?? error?.message ?? String(error) };',
+    '}',
+    'process.stdout.write(`${JSON.stringify({ ok: outcome?.ok === true, reason: outcome?.reason ?? null, thrown: outcome?.thrown ?? null, ownerId: outcome?.ownerId ?? null })}\\n`);',
+    'while (!fs.existsSync(donePath)) sleep(2);',
+    'if (outcome?.ok && action === "acquire") {',
+    '  try { mod.releaseUpdateActivityLease(paths, { ownerId: outcome.ownerId }); } catch { /* ignore */ }',
+    '}',
+  ].join('\n');
+
+  const runRound = async (storageRoot, action, roundIndex) => {
+    const barrierPath = path.join(workspaceRoot(storageRoot), `.barrier-${action}-${roundIndex}`);
+    const donePath = path.join(workspaceRoot(storageRoot), `.done-${action}-${roundIndex}`);
+    const procs = [];
+    for (let index = 0; index < 6; index += 1) {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', script, leaseModuleUrl, storageRoot, action, barrierPath, donePath],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let resolved = false;
+      let stdout = '';
+      let stderr = '';
+      const resultPromise = new Promise((resolve, reject) => {
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString('utf8');
+          const nl = stdout.indexOf('\n');
+          if (!resolved && nl >= 0) {
+            resolved = true;
+            try {
+              resolve(JSON.parse(stdout.slice(0, nl).trim()));
+            } catch (error) {
+              reject(new Error(`invalid race output: ${stdout} / ${stderr}: ${error.message}`));
+            }
+          }
+        });
+        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+        child.once('exit', (code) => {
+          if (!resolved) reject(new Error(`race process exited early (${code}): ${stderr}`));
+        });
+      });
+      const exitPromise = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+      t.after(async () => {
+        if (child.exitCode === null) {
+          try { child.kill(); } catch { /* ignore */ }
+        }
+        await exitPromise.catch(() => {});
+      });
+      procs.push({ child, resultPromise, exitPromise });
+    }
+    writeFileSync(barrierPath, 'go');
+    let results;
+    try {
+      results = await Promise.all(procs.map((proc) => proc.resultPromise));
+    } finally {
+      writeFileSync(donePath, 'done');
+    }
+    await Promise.all(procs.map((proc) => proc.exitPromise));
+    return results;
+  };
+
+  const workspaceRoot = (storageRoot) => path.dirname(storageRoot);
+
+  for (const action of ['acquire', 'takeover']) {
+    for (let round = 0; round < 3; round += 1) {
+      const workspace = tempDir(t, `update-six-race-${action}-${round}-`);
+      const storageRoot = path.join(workspace, 'storage');
+      const paths = updateActivityPaths(storageRoot);
+      const results = await runRound(storageRoot, action, round);
+      const winners = results.filter((result) => result.ok === true);
+      assert.equal(winners.length, 1, `${action} round ${round} must have exactly one winner: ${JSON.stringify(results)}`);
+      const losers = results.filter((result) => result.ok !== true);
+      for (const loser of losers) {
+        assert.equal(loser.thrown, null, `${action} round ${round} must not throw: ${JSON.stringify(results)}`);
+        assert.equal(loser.reason, 'update-in-progress', `${action} round ${round} loser must see update-in-progress: ${JSON.stringify(results)}`);
+      }
+      assert.equal(existsSync(paths.lockDir), false, `${action} round ${round} must not leave lockDir behind`);
+      if (action === 'acquire') {
+        assert.equal(existsSync(paths.leaseFile), false, 'acquire winner must release its lease when done');
+      }
+    }
+  }
+});
+
+test('update stage owner write (P2): symlink or hardlink at the exact stage owner path never overwrites an external victim file', (t) => {
+  const victimContent = 'external-victim-must-survive';
+  const modes = ['symlink-before-open', 'hardlink-before-open', 'symlink-after-identity', 'hardlink-after-identity'];
+  for (const mode of modes) {
+    const workspace = tempDir(t, `update-stage-owner-${mode}-`);
+    const storageRoot = path.join(workspace, 'storage');
+    const updateRoot = path.join(storageRoot, 'update');
+    const paths = updateActivityPaths(storageRoot);
+    const victim = path.join(workspace, 'victim.txt');
+    writeFileSync(victim, victimContent, 'utf8');
+    const samePath = (left, right) => {
+      const a = path.resolve(String(left));
+      const b = path.resolve(String(right));
+      return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+    };
+    let injected = false;
+    let skipped = false;
+    const stageOwnerPath = (stageDir) => {
+      const base = path.basename(String(stageDir));
+      const token = base.slice('.activity-lease.json.lock.stage-'.length);
+      return path.join(String(stageDir), `owner-${token}.json`);
+    };
+    const createVictimLink = (ownerPath) => {
+      try {
+        if (mode.startsWith('symlink')) symlinkSync(victim, ownerPath, 'file');
+        else linkSync(victim, ownerPath);
+        return true;
+      } catch (error) {
+        if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'ENOSYS' || error?.code === 'ENOTSUP') {
+          skipped = true;
+          return false;
+        }
+        throw error;
+      }
+    };
+    const beforeOpen = mode.endsWith('before-open');
+    let acquireError = null;
+    let acquireResult = null;
+    try {
+      withPatchedFs((wrap) => {
+        if (beforeOpen) {
+          wrap('mkdirSync', (orig, targetPath, options) => {
+            const res = orig(targetPath, options);
+            const base = path.basename(String(targetPath));
+            if (!injected && base.startsWith('.activity-lease.json.lock.stage-')) {
+              injected = true;
+              const stageDir = path.resolve(String(targetPath));
+              const replacement = path.join(workspace, 'replacement-stage');
+              mkdirSync(replacement, { recursive: true });
+              if (!createVictimLink(stageOwnerPath(replacement))) {
+                rmSync(replacement, { recursive: true, force: true });
+                return res;
+              }
+              renameSync(stageDir, path.join(workspace, 'moved-stage'));
+              renameSync(replacement, stageDir);
+            }
+            return res;
+          });
+        } else {
+          wrap('readdirSync', (orig, targetPath, ...rest) => {
+            const res = orig(targetPath, ...rest);
+            const base = path.basename(String(targetPath));
+            if (!injected
+              && base.startsWith('.activity-lease.json.lock.stage-')
+              && samePath(path.dirname(String(targetPath)), updateRoot)) {
+              injected = true;
+              createVictimLink(stageOwnerPath(targetPath));
+            }
+            return res;
+          });
+        }
+      }, () => {
+        acquireResult = acquireUpdateActivityLease(paths, { state: 'applying' });
+      });
+    } catch (error) {
+      acquireError = error;
+    }
+
+    assert.equal(injected, true, `${mode}: injection must fire`);
+    if (skipped) {
+      assert.equal(readFileSync(victim, 'utf8'), victimContent, `${mode}: skipped link attempt must not overwrite victim`);
+      if (acquireResult?.ok) releaseUpdateActivityLease(paths, { ownerId: acquireResult.ownerId });
+      continue;
+    }
+    assert.notEqual(acquireError, null, `${mode}: malicious stage owner path must abort acquisition: ${JSON.stringify(acquireResult)}`);
+    assert.equal(readFileSync(victim, 'utf8'), victimContent, `${mode}: victim file must never be overwritten`);
+    assert.equal(existsSync(paths.leaseFile), false, `${mode}: failed acquisition must not publish lease`);
+    assert.equal(existsSync(paths.lockDir), false, `${mode}: failed acquisition must not publish lockDir`);
+  }
+});
+
+test('update lock parent pinning (P2): junction swap of lockParent during sweep or commit is blocked or aborts without touching an external victim', (t) => {
+  const samePath = (left, right) => {
+    const a = path.resolve(String(left));
+    const b = path.resolve(String(right));
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  };
+  for (const injectPoint of ['sweep', 'commit']) {
+    const workspace = tempDir(t, `update-parent-pin-${injectPoint}-`);
+    const storageRoot = path.join(workspace, 'storage');
+    const paths = updateActivityPaths(storageRoot);
+    const updateRoot = paths.directory;
+    mkdirSync(updateRoot, { recursive: true });
+    const victimParent = path.join(workspace, 'victim-parent');
+    const victimLock = path.join(victimParent, 'activity-lease.json.lock');
+    mkdirSync(victimLock, { recursive: true });
+    const victimSecret = path.join(victimParent, 'secret.txt');
+    const victimOwner = path.join(victimLock, 'owner-dead.json');
+    writeFileSync(victimSecret, 'victim-secret', 'utf8');
+    writeFileSync(victimOwner, JSON.stringify({ pid: 999999, lockToken: 'dead-owner' }), 'utf8');
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(victimSecret, oldTime, oldTime);
+    utimesSync(victimOwner, oldTime, oldTime);
+    utimesSync(victimLock, oldTime, oldTime);
+
+    let swapAttempted = false;
+    let swapSucceeded = false;
+    let swapError = null;
+    const attemptSwap = () => {
+      swapAttempted = true;
+      try {
+        renameSync(updateRoot, `${updateRoot}-moved`);
+        symlinkSync(victimParent, updateRoot, process.platform === 'win32' ? 'junction' : 'dir');
+        swapSucceeded = true;
+      } catch (error) {
+        swapError = error?.code ?? error?.message ?? 'swap-failed';
+      }
+    };
+    let acquireResult = null;
+    let acquireError = null;
+    try {
+      withPatchedFs((wrap) => {
+        if (injectPoint === 'sweep') {
+          wrap('readdirSync', (orig, targetPath, ...rest) => {
+            const res = orig(targetPath, ...rest);
+            if (!swapAttempted && samePath(targetPath, updateRoot)) attemptSwap();
+            return res;
+          });
+        } else {
+          wrap('writeSync', (orig, fd, ...rest) => {
+            const res = orig(fd, ...rest);
+            if (!swapAttempted && existsSync(paths.lockDir)) attemptSwap();
+            return res;
+          });
+        }
+      }, () => {
+        acquireResult = acquireUpdateActivityLease(paths, { state: 'applying' });
+      });
+    } catch (error) {
+      acquireError = error;
+    }
+
+    assert.equal(swapAttempted, true, `${injectPoint}: parent swap injection must fire`);
+    if (swapSucceeded) {
+      assert.notEqual(acquireError, null, `${injectPoint}: parent swap must abort acquisition instead of redirecting into victim`);
+      assert.ok(
+        ['update-lease-parent-changed', 'update-lease-parent-invalid', 'update-lease-lock-lost'].includes(acquireError?.code),
+        `${injectPoint}: unexpected abort code ${acquireError?.code}: ${acquireError?.message}`,
+      );
+    } else {
+      assert.notEqual(swapError, null, `${injectPoint}: expected pinned parent handle to block swap`);
+      assert.equal(acquireResult?.ok, true, `${injectPoint}: acquisition must still succeed in original parent: ${JSON.stringify(acquireResult)}`);
+      assert.equal(releaseUpdateActivityLease(paths, { ownerId: acquireResult.ownerId }).released, true);
+    }
+    assert.equal(existsSync(victimSecret), true, `${injectPoint}: victim secret.txt must survive`);
+    assert.equal(existsSync(victimOwner), true, `${injectPoint}: victim dead owner file must survive`);
+    assert.equal(existsSync(victimLock), true, `${injectPoint}: victim lock dir must survive`);
+    assert.equal(existsSync(path.join(victimParent, 'activity-lease.json')), false, `${injectPoint}: lease must never be written into victim parent`);
+    if (swapSucceeded) {
+      try { unlinkSync(updateRoot); } catch {
+        try { rmdirSync(updateRoot); } catch { /* ignore */ }
+      }
+    }
+  }
+});
+
+test('update handle backend fail-closed (P2): missing koffi or native init/call failure refuses lock, release and Host operations without leaving lockDir or stage dirs', (t) => {
+  const specs = ['missing', 'load-throws', 'func-setup-throws', 'call-throws'];
+  const childScript = [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const [modUrl, storageRoot] = process.argv.slice(1);',
+    'const mod = await import(modUrl);',
+    'const paths = mod.updateActivityPaths(storageRoot);',
+    'const out = [];',
+    'const run = (label, fn) => {',
+    '  try { out.push({ label, result: fn() }); }',
+    '  catch (error) { out.push({ label, error: error?.code ?? error?.message ?? String(error), message: error?.message ?? null }); }',
+    '};',
+    'run("acquire1", () => mod.acquireUpdateActivityLease(paths, { state: "applying" }));',
+    'run("acquire2", () => mod.acquireUpdateActivityLease(paths, { state: "applying" }));',
+    'run("release", () => mod.releaseUpdateActivityLease(paths, { ownerId: "missing-owner" }));',
+    'run("host", () => mod.beginHostHardwareOperation(paths, "serial.flash"));',
+    'const dir = path.join(storageRoot, "update");',
+    'out.push({ entries: fs.existsSync(dir) ? fs.readdirSync(dir) : null });',
+    'process.stdout.write(`${JSON.stringify(out)}\\n`);',
+  ].join('\n');
+
+  for (const spec of specs) {
+    const workspace = tempDir(t, `update-handle-fs-${spec}-`);
+    const hostDir = path.join(workspace, 'host');
+    mkdirSync(hostDir, { recursive: true });
+    const hostFile = path.join(hostDir, 'update-activity-lease.js');
+    copyFileSync(path.join(ROOT, 'host', 'update-activity-lease.js'), hostFile);
+    writeFileSync(path.join(workspace, 'package.json'), '{"type":"module"}\n', 'utf8');
+    const nodeModules = path.join(workspace, 'node_modules');
+    mkdirSync(nodeModules, { recursive: true });
+    if (spec !== 'missing') {
+      const koffiDir = path.join(nodeModules, 'koffi');
+      mkdirSync(koffiDir, { recursive: true });
+      writeFileSync(
+        path.join(koffiDir, 'package.json'),
+        `${JSON.stringify({ name: 'koffi', version: '3.4.0', main: 'index.cjs' })}\n`,
+        'utf8',
+      );
+      let fakeBody;
+      if (spec === 'load-throws') {
+        fakeBody = "module.exports = { load() { throw new Error('mock koffi load failure'); } };\n";
+      } else if (spec === 'func-setup-throws') {
+        fakeBody = "module.exports = { load() { return { get func() { throw new Error('mock koffi func setup failure'); } }; } };\n";
+      } else {
+        fakeBody = "module.exports = { load() { return { func() { return function () { const err = new Error('EIO: mock native call failure'); err.code = 'EIO'; throw err; }; } }; } };\n";
+      }
+      writeFileSync(path.join(koffiDir, 'index.cjs'), fakeBody, 'utf8');
+    }
+    const storageRoot = path.join(workspace, 'storage');
+    const modUrl = pathToFileURL(hostFile).href;
+    const proc = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', childScript, modUrl, storageRoot],
+      { encoding: 'utf8' },
+    );
+    assert.equal(proc.status, 0, `${spec}: child failed: ${proc.stderr}`);
+    const parsed = parseJsonOutput(proc.stdout);
+    const attempts = parsed.filter((entry) => typeof entry.label === 'string');
+    assert.equal(attempts.length, 4, `${spec}: expected four fail-closed attempts`);
+    for (const attempt of attempts) {
+      assert.ok(attempt.error, `${spec} ${attempt.label} must fail closed, got ${JSON.stringify(attempt)}`);
+      if (spec !== 'call-throws') {
+        assert.equal(attempt.error, 'update-lease-handle-fs-unavailable', `${spec} ${attempt.label}: ${JSON.stringify(attempt)}`);
+      }
+    }
+    const state = parsed.find((entry) => Object.prototype.hasOwnProperty.call(entry, 'entries'));
+    assert.ok(state !== undefined, `${spec}: missing directory state`);
+    assert.ok(
+      state.entries === null || state.entries.length === 0,
+      `${spec}: failed attempts must not leave lockDir, lease or stage dirs: ${JSON.stringify(state.entries)}`,
+    );
+  }
+});
+
+test('update lock publish identity (P3): lockDir swapped immediately after rename is rejected as update-lease-lock-lost', (t) => {
+  const workspace = tempDir(t, 'update-post-rename-swap-');
+  const paths = updateActivityPaths(path.join(workspace, 'storage'));
+  const savedLock = path.join(workspace, 'saved-lock');
+  let swapped = false;
+  let acquireError = null;
+  try {
+    withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        const res = orig(from, to);
+        if (!swapped && path.resolve(String(to)) === path.resolve(paths.lockDir)) {
+          swapped = true;
+          const entries = readdirSync(String(to));
+          orig(String(to), savedLock);
+          mkdirSync(String(to));
+          for (const entry of entries) {
+            copyFileSync(path.join(savedLock, entry), path.join(String(to), entry));
+          }
+        }
+        return res;
+      });
+    }, () => acquireUpdateActivityLease(paths, { state: 'applying' }));
+  } catch (error) {
+    acquireError = error;
+  }
+  assert.equal(swapped, true, 'must replace lockDir immediately after rename publish');
+  assert.equal(acquireError?.code, 'update-lease-lock-lost', `expected lock-lost, got ${acquireError?.code}: ${acquireError?.message}`);
+  assert.equal(existsSync(paths.leaseFile), false, 'rejected publish must not write the lease');
+  assert.equal(existsSync(savedLock), true, 'original staged lockDir was displaced by the injected swap');
 });
