@@ -280,6 +280,115 @@ test('SerialSession: invalid UTF-8 replacement keeps raw offsets, lengths, and e
   }
 });
 
+test('SerialSession: leading BOM is stripped after suspend and hard reset stream boundaries', async () => {
+  const sha = (buffer) => createHash('sha256').update(buffer).digest('hex');
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  for (const mode of ['suspend', 'reset']) {
+    const transport = new FakeTransport();
+    const session = new SerialSession({
+      id: `bom-boundary-${mode}`,
+      path: 'COM27',
+      baudRate: 115200,
+      transport,
+    });
+    const rawChunks = [];
+    session.setRawPersister({
+      append(chunk) { rawChunks.push(Buffer.from(chunk)); },
+      evidenceAt(offset, length) {
+        const all = Buffer.concat(rawChunks);
+        if (offset + length > all.length) return null;
+        const slice = all.subarray(offset, offset + length);
+        return { byteOffset: offset, length, sha256: sha(slice) };
+      },
+    });
+    await session.open();
+    transport.emitData(Buffer.concat([bom, Buffer.from('INIT\n')]));
+    transport.emitData(Buffer.from('OLD\n'));
+    if (mode === 'suspend') {
+      await session.suspendForFlash();
+      await session.resumeAfterFlash();
+      transport.emitData(Buffer.concat([bom, Buffer.from('APP\n')]));
+    } else {
+      const originalSetSignals = transport.setSignals.bind(transport);
+      transport.setSignals = async (signal) => {
+        await originalSetSignals(signal);
+        if (signal.rts === true) transport.emitData(Buffer.concat([bom, Buffer.from('APP\n')]));
+      };
+      await session.hardReset({ holdMs: 0 });
+    }
+    session.flushPendingData();
+    assert.deepEqual(session.getSnapshot().lines.map((line) => line.text), ['INIT', 'OLD', 'APP']);
+    assert.deepEqual(
+      [1, 2, 3].map((cursor) => session.getLineRawOffset(cursor)),
+      [3, 8, 15],
+      '行偏移计入已剥离 BOM 的真实源字节',
+    );
+    assert.deepEqual(
+      [1, 2, 3].map((cursor) => session.getLineRawLength(cursor)),
+      [4, 3, 3],
+      'APP 行 rawLength 只计文本三字节而不是 BOM 加文本',
+    );
+    assert.equal(session.getRawEvidence(15, 3)?.sha256, sha(Buffer.from('APP')));
+    await session.close();
+  }
+});
+
+test('SerialSession: leading BOM is stripped after reconnect while mid-stream U+FEFF is preserved', async () => {
+  const sha = (buffer) => createHash('sha256').update(buffer).digest('hex');
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const transports = [new FakeTransport(), new FakeTransport()];
+  let factoryCalls = 0;
+  const session = new SerialSession({
+    id: 'bom-reconnect',
+    path: 'COM28',
+    baudRate: 115200,
+    kind: 'native',
+    autoReconnect: true,
+    stableId: 'usb-bom-reconnect',
+    reconnectDelaysMs: [5, 5],
+    transportFactory: () => transports[factoryCalls++],
+  });
+  const rawChunks = [];
+  session.setRawPersister({
+    append(chunk) { rawChunks.push(Buffer.from(chunk)); },
+    evidenceAt(offset, length) {
+      const all = Buffer.concat(rawChunks);
+      if (offset + length > all.length) return null;
+      const slice = all.subarray(offset, offset + length);
+      return { byteOffset: offset, length, sha256: sha(slice) };
+    },
+  });
+  await session.open();
+  transports[0].emitData(Buffer.concat([bom, Buffer.from('INIT\n')]));
+  transports[0].emitData(Buffer.from('OLD\n'));
+  transports[0].closeListener?.();
+  await waitFor(() => factoryCalls >= 2 && session.getState() === 'connected');
+  transports[1].emitData(Buffer.concat([bom, Buffer.from('APP\n')]));
+  transports[1].emitData(Buffer.concat([Buffer.from('MID'), bom, Buffer.from('X\n')]));
+  session.flushPendingData();
+  const texts = session.getSnapshot().lines.map((line) => line.text);
+  assert.deepEqual(
+    texts.filter((text) => ['INIT', 'OLD', 'APP', 'MID\uFEFFX'].includes(text)),
+    ['INIT', 'OLD', 'APP', 'MID\uFEFFX'],
+    '重连后首部 BOM 剥离，流中段字面 U+FEFF 保留',
+  );
+  assert.equal(texts.some((text) => text.includes('\uFEFF') && text !== 'MID\uFEFFX'), false);
+  const appCursor = texts.indexOf('APP') + 1;
+  const midCursor = texts.indexOf('MID\uFEFFX') + 1;
+  const appOffset = session.getLineRawOffset(appCursor);
+  assert.equal(appOffset, 15);
+  assert.equal(session.getLineRawLength(appCursor), 3);
+  assert.equal(session.getRawEvidence(appOffset, 3)?.sha256, sha(Buffer.from('APP')));
+  const midOffset = session.getLineRawOffset(midCursor);
+  assert.equal(midOffset, 19);
+  assert.equal(session.getLineRawLength(midCursor), 7, '字面 U+FEFF 占三字节并保留在行内');
+  assert.equal(
+    session.getRawEvidence(midOffset, 7)?.sha256,
+    sha(Buffer.concat([Buffer.from('MID'), bom, Buffer.from('X')])),
+  );
+  await session.close();
+});
+
 test('SerialSession: resumeAfterFlash reports an error if the port cannot reopen', async () => {
   const transport = new FakeTransport();
   const session = new SerialSession({ id: 'flash-fail', path: 'COM21', baudRate: 115200, transport });

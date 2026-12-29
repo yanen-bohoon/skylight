@@ -225,6 +225,9 @@ export class LineAssembler {
   flushWithOffsets(hostTime = Date.now()) {
     const pendingBytes = this.#pendingUtf8;
     this.#pendingUtf8 = EMPTY_UTF8;
+    // flush 是流边界：与 TextDecoder 在流结束后重新判定 BOM 一致，新的字节流
+    // 首部若是 UTF-8 BOM 仍应剥离；同一流中段的字面 U+FEFF 不受影响。
+    this.#bomPending = true;
     const tail = pendingBytes.length > 0 ? '\uFFFD' : '';
     const tailWeights = pendingBytes.length > 0 ? [pendingBytes.length] : [];
     const lines = [];

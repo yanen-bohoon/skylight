@@ -105,6 +105,63 @@ test('LineAssembler: a UTF-8 character completed across three chunks does not sk
   assert.equal(next[0].byteOffset, 5, '你(3)+q(1)+换行(1) 之后的真实字节偏移');
 });
 
+test('LineAssembler: leading BOM is stripped per stream and mid-stream U+FEFF is preserved', () => {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const rawLength = (line) => (Number.isInteger(line.byteLength)
+    ? line.byteLength
+    : Buffer.byteLength(line.text, 'utf8'));
+
+  // 初始 BOM 与 flush 流边界后的新首部 BOM 都剥离，源偏移仍计入已消费的 BOM 字节。
+  const direct = new LineAssembler();
+  const initial = direct.pushWithOffsets(Buffer.concat([bom, Buffer.from('INIT\n')]), 10);
+  assert.deepEqual(initial.map((line) => line.text), ['INIT']);
+  assert.equal(initial[0].byteOffset, 3);
+  assert.equal(rawLength(initial[0]), 4);
+  assert.deepEqual(direct.flushWithOffsets(20), []);
+  const afterFlush = direct.pushWithOffsets(Buffer.concat([bom, Buffer.from('APP\n')]), 30);
+  assert.deepEqual(afterFlush.map((line) => line.text), ['APP']);
+  assert.equal(afterFlush[0].byteOffset, 11);
+  assert.equal(rawLength(afterFlush[0]), 3, '剥离后行跨度只剩 APP，不再覆盖 BOM 三字节');
+
+  // 初始与流分界后的 BOM 拆分到多个 chunk 时同样剥离。
+  const split = new LineAssembler();
+  assert.deepEqual(split.pushWithOffsets(bom.subarray(0, 1), 1), []);
+  const splitInitial = split.pushWithOffsets(Buffer.concat([bom.subarray(1), Buffer.from('X\n')]), 2);
+  assert.deepEqual(splitInitial.map((line) => line.text), ['X']);
+  assert.equal(splitInitial[0].byteOffset, 3);
+  split.flushWithOffsets(3);
+  assert.deepEqual(split.pushWithOffsets(bom.subarray(0, 2), 4), []);
+  const splitAfter = split.pushWithOffsets(Buffer.concat([bom.subarray(2), Buffer.from('Y\n')]), 5);
+  assert.deepEqual(splitAfter.map((line) => line.text), ['Y']);
+  assert.equal(splitAfter[0].byteOffset, 8);
+  assert.equal(rawLength(splitAfter[0]), 1);
+
+  // 流中段字面 U+FEFF（含剥离首个 BOM 后再次出现的字面 U+FEFF）不得误剥离。
+  const midStream = new LineAssembler();
+  const mid = midStream.pushWithOffsets(Buffer.concat([Buffer.from('A'), bom, Buffer.from('B\n')]), 10);
+  assert.deepEqual(mid.map((line) => line.text), ['A\uFEFFB']);
+  assert.equal(mid[0].byteOffset, 0);
+  assert.equal(rawLength(mid[0]), 5);
+
+  const leadingThenLiteral = new LineAssembler();
+  const leading = leadingThenLiteral.pushWithOffsets(
+    Buffer.concat([bom, Buffer.from('A'), bom, Buffer.from('B\n')]),
+    10,
+  );
+  assert.deepEqual(leading.map((line) => line.text), ['A\uFEFFB']);
+  assert.equal(leading[0].byteOffset, 3);
+  assert.equal(rawLength(leading[0]), 5);
+
+  leadingThenLiteral.flushWithOffsets(20);
+  const nextStream = leadingThenLiteral.pushWithOffsets(
+    Buffer.concat([bom, Buffer.from('C'), bom, Buffer.from('D\n')]),
+    30,
+  );
+  assert.deepEqual(nextStream.map((line) => line.text), ['C\uFEFFD']);
+  assert.equal(nextStream[0].byteOffset, 12);
+  assert.equal(rawLength(nextStream[0]), 5);
+});
+
 test('LineAssembler: invalid UTF-8 replacement preserves raw offsets and evidence spans', () => {
   const bytes = Buffer.from([0x61, 0xff, 0x62, 0x0a, 0x63, 0x0a]);
   const assembler = new LineAssembler();
