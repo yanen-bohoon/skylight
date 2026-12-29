@@ -305,6 +305,9 @@ export class SerialSession {
   // Bounded close-pending/degraded observation while a stream-initiated native
   // close has not been confirmed released by the driver.
   #closePending = null;
+  // Terminal timeout settlement metadata so a late close keeps the fatal error
+  // frame/snapshot consistent after the pending close record is cleared.
+  #closeSettlement = null;
   // 成功关闭是终态：之后再次 open() 必须拒绝，不能把关闭标志重置回可连接。
   #closed = false;
   #suspendedForFlash = false;
@@ -426,14 +429,14 @@ export class SerialSession {
     info.offlineSince = this.#offlineSince;
     info.reconnectAttempt = this.#reconnectAttempt;
     info.absenceTimeoutMs = this.#absenceTimeoutMs;
-    if (this.#closePending !== null) {
-      const close = this.#closePending;
+    const close = this.#closePending ?? this.#closeSettlement;
+    if (close !== null) {
       info.degraded = close.degraded === true;
       info.closePending = close.pending === true;
       info.failed = close.failed === true;
       info.closeFailed = close.failed === true;
-      info.closePendingSince = close.since;
-      info.closePendingTimeoutMs = close.timeoutMs;
+      info.closePendingSince = close.since ?? null;
+      info.closePendingTimeoutMs = close.timeoutMs ?? null;
       if (close.failed === true) {
         info.closeErrorCode = close.error?.code ?? null;
         info.closeErrorMessage = close.error?.message ?? null;
@@ -456,6 +459,36 @@ export class SerialSession {
 
   get closeFailed() {
     return this.#closePending?.failed === true;
+  }
+
+  #isTerminalTimeoutError() {
+    return this.#state === 'error' && this.#lastErrorCode === DEVICE_TIMEOUT;
+  }
+
+  #absenceTimeoutMessage() {
+    return `设备离线超时（${this.#absenceTimeoutMs}ms），会话与日志仍保留`;
+  }
+
+  #hasUnreleasedTransport() {
+    if (this.#closePending !== null
+      && (this.#closePending.pending === true
+        || this.#closePending.degraded === true
+        || this.#closePending.failed === true)) {
+      return true;
+    }
+    const activeStates = ['connected', 'connecting', 'flashing', 'resuming', 'reconnecting'];
+    if (!activeStates.includes(this.#state)) {
+      const transport = this.#transport;
+      if (transport !== null && transport !== undefined && transport.isOpen !== false) {
+        return true;
+      }
+    }
+    for (const entry of this.#retiredTransports) {
+      if (entry.released) continue;
+      if (entry.transport?.isOpen === false) continue;
+      return true;
+    }
+    return false;
   }
 
   /** Bounded close-pending/degraded/failed view, or null when no driver close issue is tracked. */
@@ -1312,8 +1345,9 @@ export class SerialSession {
     if (this.#closed || this.#closing) {
       throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
     }
-    if (this.#closePending !== null) {
-      // A degraded/failed close still owns the old transport and its OS handle.
+    if (this.#hasUnreleasedTransport()) {
+      // A degraded/failed or timed-out close still owns the old transport and
+      // its OS handle, even after an explicit close cleared the cached record.
       // Opening a new transport here would abandon that handle and make the
       // service's physical-lock release check lie; keep the gate closed until
       // the driver-confirmed close settles.
@@ -1330,6 +1364,7 @@ export class SerialSession {
     this.#manualClose = false;
     this.#suspendedForFlash = false;
     this.#closePending = null;
+    this.#closeSettlement = null;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#reconnectGeneration += 1;
@@ -1676,6 +1711,7 @@ export class SerialSession {
     this.#closing = true;
     this.#suspendedForFlash = false;
     this.#closePending = null;
+    this.#closeSettlement = null;
     // 先把未换行的尾巴行与已缓冲的增量 data 帧按旧代次冲刷，再推进 generation：
     // close 前到达的 boot 行等不能以 authority+1 落盘并被证据层 future 门丢弃。
     this.#flush();
@@ -2515,6 +2551,10 @@ export class SerialSession {
     // waiting-device → 重连，日志里凭空多出「设备离线 / 设备重新上线」两条。
     // 真正拔掉设备时 close/error 会由驱动另行发出，仍走下面的掉线路径。
     if (normalized.code === 'session/write-failed') return;
+    // A terminal absence timeout must not be rewritten by late driver errors
+    // emitted while the failed close settles; waitForOnline/service retry rely
+    // on device/timeout remaining the terminal error code.
+    if (this.#isTerminalTimeoutError()) return;
     if (this.#state === 'connected' || this.#state === 'connecting') {
       this.#handleTransportLoss(normalized.message, true);
       return;
@@ -2535,6 +2575,7 @@ export class SerialSession {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash || this.#state === 'reconnecting') return;
     if (this.#state !== 'connected' && this.#state !== 'connecting') return;
     if (this.#closePending !== null) return;
+    this.#closeSettlement = null;
     const timeoutMs = Number.isFinite(closeState?.timeoutMs) ? closeState.timeoutMs : null;
     const since = Number.isFinite(closeState?.startedAt) ? closeState.startedAt : Date.now();
     this.#closePending = {
@@ -2565,13 +2606,20 @@ export class SerialSession {
       ? `串口关闭挂起，驱动仍握有句柄（超过 ${timeoutMs}ms 未释放），已降级为等待设备恢复`
       : '串口关闭挂起，驱动仍握有句柄，已降级为等待设备恢复';
     this.#setState('waiting-device', message, 'session/close-timeout');
-    this.#armAbsenceTimeout(this.#reconnectGeneration);
+    const generation = this.#reconnectGeneration;
+    // A subscriber may synchronously close the session from the degraded
+    // frame; in that case close() has already cancelled/invalidated this
+    // generation and no absence timer may be armed afterwards.
+    if (!this.#manualClose && !this.#closing && generation === this.#reconnectGeneration) {
+      this.#armAbsenceTimeout(generation);
+    }
   }
 
   #handleCloseFailed(closeState) {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     if (this.#closePending === null) return;
     if (this.#closePending.failed === true) return;
+    const terminalTimeout = this.#isTerminalTimeoutError();
     const error = closeState?.error !== null && typeof closeState?.error === 'object'
       ? { ...closeState.error }
       : null;
@@ -2583,6 +2631,14 @@ export class SerialSession {
       failed: true,
       error,
     };
+    if (terminalTimeout) {
+      // The absence timeout already became the terminal error. A late close
+      // rejection must update release metadata without downgrading it back to
+      // waiting-device (which would also make service.retry return null).
+      this.#lastErrorCode = DEVICE_TIMEOUT;
+      this.#setState('error', this.#absenceTimeoutMessage(), DEVICE_TIMEOUT);
+      return;
+    }
     this.#lastErrorCode = 'session/close-failed';
     const reason = typeof error?.message === 'string' && error.message !== ''
       ? error.message
@@ -2591,6 +2647,8 @@ export class SerialSession {
   }
 
   #recoverFromClosePending() {
+    const terminalTimeout = this.#isTerminalTimeoutError();
+    const previousClose = this.#closePending;
     this.#closePending = null;
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#flush();
@@ -2608,6 +2666,22 @@ export class SerialSession {
     this.#reconnectAttempt = 0;
     this.#onlineAnnounced = false;
     this.#offlineSince = this.#offlineSince ?? Date.now();
+    if (terminalTimeout) {
+      this.#closeSettlement = {
+        status: 'released',
+        pending: false,
+        degraded: false,
+        failed: false,
+        path: previousClose?.path ?? this.path,
+        since: previousClose?.since ?? null,
+        timeoutMs: previousClose?.timeoutMs ?? null,
+        error: null,
+      };
+      this.#lastErrorCode = DEVICE_TIMEOUT;
+      this.#setState('error', this.#absenceTimeoutMessage(), DEVICE_TIMEOUT);
+      return;
+    }
+    this.#closeSettlement = null;
     this.#lastErrorCode = DEVICE_OFFLINE;
     this.#schedulePresenceAttempt(generation, 0);
     if (this.#isPresenceCurrent(generation)) this.#armAbsenceTimeout(generation);
@@ -2643,6 +2717,7 @@ export class SerialSession {
   #handleTransportLoss(message, releaseTransport = false) {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#closePending = null;
+    this.#closeSettlement = null;
     this.#lastLossCause = 'transport-closed';
 
     // 掉线前已到达的行/未换行尾巴先按旧代次落盘并冲刷，再推进 generation 与发离线帧；
@@ -3326,13 +3401,13 @@ export class SerialSession {
     frame.lastSeen = this.#lastSeen;
     frame.offlineSince = this.#offlineSince;
     frame.reconnectAttempt = this.#reconnectAttempt;
-    if (this.#closePending !== null) {
-      const close = this.#closePending;
+    const close = this.#closePending ?? this.#closeSettlement;
+    if (close !== null) {
       frame.degraded = close.degraded === true;
       frame.closePending = close.pending === true;
       frame.closeFailed = close.failed === true;
-      frame.closePendingSince = close.since;
-      frame.closePendingTimeoutMs = close.timeoutMs;
+      frame.closePendingSince = close.since ?? null;
+      frame.closePendingTimeoutMs = close.timeoutMs ?? null;
       if (close.failed === true) frame.closeErrorCode = close.error?.code ?? null;
     }
     this.#emit(frame);
