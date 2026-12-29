@@ -608,6 +608,21 @@ test('非标准 MAC 矩阵：截断/7 字节/非法尾部/非十六进制均不�
     { name: 'truncated MAC', lines: 'MAC: cc:68:c7:8d:b4', missing: ['mac'] },
     { name: 'non-hex MAC', lines: 'MAC: cc:68:c7:8d:b4:gg', missing: ['mac'] },
     { name: 'empty MAC', lines: 'MAC: ', missing: ['mac'] },
+    {
+      name: 'valid BASE MAC plus empty MAC',
+      lines: 'MAC: \nBASE MAC: cc:68:c7:8d:b4:0c',
+      missing: ['mac'],
+    },
+    {
+      name: 'valid BASE MAC plus bare empty MAC label',
+      lines: 'MAC:\nBASE MAC: cc:68:c7:8d:b4:0c',
+      missing: ['mac'],
+    },
+    {
+      name: 'valid MAC plus empty BASE MAC',
+      lines: 'MAC: cc:68:c7:8d:b4:0c\nBASE MAC: ',
+      missing: ['base-mac'],
+    },
     { name: '7-byte BASE MAC', lines: 'BASE MAC: cc:68:c7:8d:b4:0c:de', missing: ['base-mac'] },
     { name: 'invalid-tail BASE MAC', lines: 'BASE MAC: cc:68:c7:8d:b4:0cg', missing: ['base-mac'] },
     {
@@ -662,6 +677,57 @@ test('非标准 MAC 矩阵：截断/7 字节/非法尾部/非十六进制均不�
   }
 });
 
+test('跨 8192 字符单行分块：MAC 尾部落在下一块的 Z/:de 仍判非法并零写入', async () => {
+  for (const tail of ['Z', ':de']) {
+    const hugePrefix = `${'x'.repeat(8192)} MAC: cc:68:c7:8d:b4:0c`;
+    const chunks = [
+      `Chip type:          ESP32-S3 (QFN56) (revision v0.2)\n${hugePrefix}`,
+      tail,
+      '\nDetected flash size: 8MB\n',
+    ];
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args, options }) => {
+        if (args.includes('flash-id')) {
+          for (const chunk of chunks) options.onStdout(chunk);
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${tail}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.chip, 'ESP32-S3', tail);
+    assert.equal(probed.flashSize, '8MB', tail);
+    assert.equal(probed.mac, null, tail);
+    assert.equal(probed.identityVerified, false, tail);
+    assert.equal(probed.capacityVerified, false, tail);
+    assert.equal(probed.usableForWrite, false, tail);
+    assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-identity-unverified', tail);
+    assert.deepEqual(probed.probeEvidence.missing, ['mac'], tail);
+
+    calls.length = 0;
+    const blocked = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(blocked.ok, false, tail);
+    assert.equal(blocked.error.code, 'flash/capacity-unverified', tail);
+    assert.equal(blocked.error.details.reason, 'flash-capacity-identity-unverified', tail);
+    assert.equal(blocked.error.details.probe.identityVerified, false, tail);
+    assert.equal(blocked.error.details.probe.capacityVerified, false, tail);
+    assert.equal(blocked.executed, false, tail);
+    assert.equal(blocked.outcome, 'not-executed', tail);
+    assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false, tail);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'], tail);
+  }
+});
+
 test('legacy v4 第二次 flash_id 非零退出：合并已解析容量并标失败 partial，零写入', async () => {
   const { tool, calls } = createTool({
     version: '4.14.0',
@@ -713,6 +779,55 @@ test('legacy v4 第二次 flash_id 非零退出：合并已解析容量并标失
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error.code, 'flash/probe-failed');
   assert.equal(blocked.exitCode, 1);
+  assert.equal(blocked.partial, true);
+  assert.equal(blocked.chip, 'ESP32-S3');
+  assert.equal(blocked.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(blocked.flashSize, '8MB');
+  assert.equal(blocked.executed, false);
+  assert.equal(blocked.outcome, 'not-executed');
+  assert.equal(calls.some((entry) => entry.args.includes('write_flash')), false);
+  assert.deepEqual(subcommandsOf(calls), ['chip_id', 'flash_id']);
+});
+
+test('legacy v4 第二次 flash_id exitCode 为 null：按未知失败处理，不冒充成功', async () => {
+  const { tool, calls } = createTool({
+    version: '4.14.0',
+    runner: async ({ args }) => {
+      if (args.includes('chip_id')) return { exitCode: 0, stdout: V4_CHIP_ID_OUTPUT, stderr: '' };
+      if (args.includes('flash_id')) {
+        return { exitCode: null, stdout: V4_FLASH_ID_OUTPUT, stderr: '' };
+      }
+      return undefined;
+    },
+  });
+  const probed = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, false, JSON.stringify(probed));
+  assert.equal(probed.error.code, 'flash/probe-failed');
+  assert.equal(probed.exitCode, null);
+  assert.equal(probed.partial, true);
+  assert.equal(probed.chip, 'ESP32-S3');
+  assert.equal(probed.mac, 'cc:68:c7:8d:b4:0c');
+  assert.equal(probed.flashSize, '8MB');
+  assert.equal(probed.flashSizeBytes, 8 * 1024 * 1024);
+  assert.equal(probed.capacitySource, 'flash_id');
+  assert.equal(probed.capacityVerified, false);
+  assert.equal(probed.identityVerified, false);
+  assert.equal(probed.usableForWrite, false);
+  assert.equal(probed.capacityUnverifiedReason, 'flash-capacity-probe-incomplete');
+
+  calls.length = 0;
+  const blocked = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'flash/probe-failed');
+  assert.equal(blocked.exitCode, null);
   assert.equal(blocked.partial, true);
   assert.equal(blocked.chip, 'ESP32-S3');
   assert.equal(blocked.mac, 'cc:68:c7:8d:b4:0c');

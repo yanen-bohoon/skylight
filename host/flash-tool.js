@@ -820,7 +820,8 @@ export { createBoundedText };
 function extractProbeFlashSize(line) {
   const match = /(?:Detected flash size|Flash memory size|Flash size):\s*([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(line);
   if (match === null) return null;
-  return match[1].replace(/\s+/g, '').trim() || null;
+  const value = match[1].replace(/\s+/g, '').trim() || null;
+  return { value, end: match.index + match[0].length };
 }
 
 function createProbeFieldScanner() {
@@ -833,35 +834,53 @@ function createProbeFieldScanner() {
     baseMacMalformed: false,
   };
   let partial = '';
-  const scanLine = (line) => {
+  const scanLine = (line, { completeEnd = true } = {}) => {
+    // 非完整行（超长单行尚未等到换行）只有在 token 后已出现空白分隔时才可定案；
+    // token 一直顶到当前缓冲末尾时可能还有下一块字符，必须保持待定。
+    const tokenConfirmed = (match, source) => completeEnd || match.index + match[0].length < source.length;
     if (fields.chip === null) {
-      fields.chip = /Chip is\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Chip type:\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Detected chip:\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
-        ?? null;
+      const chipPatterns = [
+        /Chip is\s+([^\s(]+)/i,
+        /Chip type:\s+([^\s(]+)/i,
+        /Detected chip:\s+([^\s(]+)/i,
+        /Detecting chip type\.\.\.\s+([^\s(]+)/i,
+      ];
+      for (const pattern of chipPatterns) {
+        const match = pattern.exec(line);
+        if (match === null) continue;
+        if (tokenConfirmed(match, line)) fields.chip = match[1];
+        break;
+      }
     }
     // 复审1：MAC 与 BASE MAC 按字段独立解析，必须整 token 校验：完整 6 字节 MAC
     // 或既有契约要求的 8 字节 EUI64；7 字节、截断、越界和非十六进制尾部一律丢弃，
     // 绝不截取前六字节。BASE MAC 行不能被当成普通 MAC 行吞掉。
+    // 复审2：显式空字段（MAC:/BASE MAC: 后无值）也按缺失/畸形标记，不能因为另一
+    // 方有效就静默放行；超长单行跨块时，token 末尾未确认分隔符前不得提前判定。
     if (fields.baseMac === null) {
-      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]+)/i.exec(line);
-      if (baseMatch !== null) {
+      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([^\s]*)/i.exec(line);
+      if (baseMatch !== null && tokenConfirmed(baseMatch, line)) {
         const baseMac = normalizeProbeMac(baseMatch[1]);
         if (baseMac !== null) fields.baseMac = baseMac;
         else fields.baseMacMalformed = true;
       }
     }
     if (fields.mac === null) {
-      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]+/gi, ' ');
-      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]+)/i.exec(withoutBase);
-      if (macMatch !== null) {
+      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[^\s]*/gi, ' ');
+      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([^\s]*)/i.exec(withoutBase);
+      if (macMatch !== null && tokenConfirmed(macMatch, withoutBase)) {
         const mac = normalizeProbeMac(macMatch[1]);
         if (mac !== null) fields.mac = mac;
         else fields.macMalformed = true;
       }
     }
-    if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
+    if (fields.flashSize === null) {
+      const flash = extractProbeFlashSize(line);
+      if (flash !== null && flash.value !== null
+        && (completeEnd || flash.end < line.length)) {
+        fields.flashSize = flash.value;
+      }
+    }
   };
   return {
     push(chunk) {
@@ -874,10 +893,13 @@ function createProbeFieldScanner() {
         partial = partial.slice(newline + 1);
         newline = partial.indexOf('\n');
       }
-      // 一整行都没有换行（异常工具）：先扫一遍，再只留尾部等下一块。
+      // 一整行都没有换行（异常工具）：先扫一遍可确认的字段，再只留尾部等下一块。
+      // 截断丢弃前缀时不能凭空制造字段边界：去掉前导空白并用非边界字符封口，
+      // 防止被截断的 BASE MAC 标签残片被当成普通 MAC（宁可少认，不可误放行）。
       if (partial.length > PROBE_LINE_MAX_CHARS) {
-        scanLine(partial);
-        partial = partial.slice(-PROBE_LINE_MAX_CHARS);
+        scanLine(partial, { completeEnd: false });
+        const tail = partial.slice(-PROBE_LINE_MAX_CHARS).replace(/^\s+/, '');
+        partial = tail === '' ? '' : `x${tail}`;
       }
     },
     finish() {
@@ -1863,7 +1885,8 @@ function mergeProbeResults(first, second) {
   };
   return {
     ...first,
-    exitCode: second.exitCode ?? first.exitCode,
+    // 第二次结果退出码为 null 表示未知，不能回退成第一次的 0 冒充成功。
+    exitCode: second.exitCode === undefined ? first.exitCode : second.exitCode,
     timedOut: first.timedOut === true || second.timedOut === true,
     aborted: first.aborted === true || second.aborted === true,
     stdout: mergeText(first.stdout, second.stdout),
