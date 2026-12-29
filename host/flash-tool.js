@@ -2174,7 +2174,7 @@ function workflowEvent(service, text, kind, scope, sessionId = null) {
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, beforeHardware = null }) {
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, beforeHardware = null, summaryContext = null }) {
   const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
   const target = resolveTarget({ args, service, scope });
@@ -2200,6 +2200,11 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
     || live.identity.generation !== identity.generation
     || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
     return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止探测');
+  }
+  if (summaryContext !== null && typeof summaryContext === 'object'
+    && typeof identity.id === 'string' && identity.id !== '') {
+    // 独立 probe 结果默认形状不带 sessionId；摘要从已验证目标会话生成回读引用。
+    summaryContext.sessionId = identity.id;
   }
   const resolvedBaseline = resolveHardwareTarget({ service, scope, session, identity, port });
   if (!resolvedBaseline.ok) return targetUnavailableFailure(resolvedBaseline.reason);
@@ -3535,8 +3540,9 @@ function summarizeBootLogForResult(bootLog) {
       ...lines.slice(lines.length - tailCount),
     ];
   }
+  const { firstEventCursor: _ignoredFirstCursor, ...publicBootLog } = bootLog;
   return {
-    ...bootLog,
+    ...publicBootLog,
     lines: selected,
     summaryLinesReturned: selected.length,
     summaryLinesOmitted: lines.length - selected.length,
@@ -3544,11 +3550,15 @@ function summarizeBootLogForResult(bootLog) {
   };
 }
 
-function summarizeFlashResult(result) {
+function summarizeFlashResult(result, context = null) {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
-  const sessionId = typeof result.sessionId === 'string' && result.sessionId !== ''
+  const resultSessionId = typeof result.sessionId === 'string' && result.sessionId !== ''
     ? result.sessionId
     : null;
+  const contextSessionId = typeof context?.sessionId === 'string' && context.sessionId !== ''
+    ? context.sessionId
+    : null;
+  const sessionId = resultSessionId ?? contextSessionId;
   const summary = { ...result, summary: true };
   if (typeof result.stdout === 'string' || typeof result.stderr === 'string') {
     const stdout = typeof result.stdout === 'string' ? result.stdout : '';
@@ -3573,16 +3583,21 @@ function summarizeFlashResult(result) {
     summary.bootLog = summarizeBootLogForResult(result.bootLog);
   }
   const bootLog = summary.bootLog;
-  const firstBootCursor = Array.isArray(bootLog?.lines) && Number.isInteger(bootLog.lines[0]?.cursor)
-    ? bootLog.lines[0].cursor
-    : null;
+  // 起点取裁剪前记录的首条设备行游标：空窗口没有设备行 -> 不生成无效引用；
+  // 超长首行被 16 Ki 字符上限省略时仍能从这里回读到它。firstEventCursor 是内部
+  // 捕获元数据，不暴露到默认/摘要结果形状。
+  const firstBootCursor = Number.isInteger(result.bootLog?.firstEventCursor)
+    ? result.bootLog.firstEventCursor
+    : (Array.isArray(bootLog?.lines) && Number.isInteger(bootLog.lines[0]?.cursor)
+      ? bootLog.lines[0].cursor
+      : null);
   summary.readback = {
     sessionId,
     flashId: result.flashId ?? null,
     evidenceRefs: Array.isArray(result.evidenceRefs) ? result.evidenceRefs : [],
     flashOutput: sessionId === null ? null : { tool: 'serial_read', devSessionId: sessionId, source: 'flash' },
     deviceLog: sessionId === null ? null : { tool: 'serial_read', devSessionId: sessionId, source: 'device' },
-    bootLog: sessionId === null || bootLog === null || typeof bootLog !== 'object'
+    bootLog: sessionId === null || bootLog === null || typeof bootLog !== 'object' || firstBootCursor === null
       ? null
       : {
         tool: 'serial_read',
@@ -3668,9 +3683,17 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
           retry: { auto: false },
         };
       }
+      const summaryContext = { sessionId: null };
       const finishResult = (result) => {
         const sanitized = sanitizeResult(result);
-        return parsed.value.summary === true ? summarizeFlashResult(sanitized) : sanitized;
+        if (parsed.value.summary === true) return summarizeFlashResult(sanitized, summaryContext);
+        if (sanitized !== null && typeof sanitized === 'object' && !Array.isArray(sanitized)
+          && sanitized.bootLog !== null && typeof sanitized.bootLog === 'object'
+          && !Array.isArray(sanitized.bootLog) && 'firstEventCursor' in sanitized.bootLog) {
+          const { firstEventCursor: _ignoredFirstCursor, ...bootLog } = sanitized.bootLog;
+          return { ...sanitized, bootLog };
+        }
+        return sanitized;
       };
       if (inFlight !== null) {
         return finishResult({
@@ -3693,7 +3716,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       const label = `${values.action}${values.portPath === null || values.portPath === undefined ? '' : ` ${values.portPath}`}`;
       inFlight = label;
       try {
-        return finishResult(await runParsed({ values, exec }));
+        return finishResult(await runParsed({ values, exec, summaryContext }));
       } finally {
         inFlight = null;
       }
@@ -3800,7 +3823,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     });
   }
 
-  async function runParsed({ values, exec }) {
+  async function runParsed({ values, exec, summaryContext = null }) {
     if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
     // 唯一可信作用域：exec.scope 由动作面从验证后的令牌填入；绝不从 exec 的其它
     // 项目提示回退，否则默认桶会借执行上下文跨项目接管会话（P0-1）。
@@ -3835,6 +3858,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         cancelRequested: exec?.cancelRequested,
         operationId: exec?.operationId,
         beforeHardware,
+        summaryContext,
       });
     }
 
@@ -4255,86 +4279,108 @@ async function resetAndCaptureBootLog({
     gapReasons: [],
     aborted: false,
     complete: false,
+    firstEventCursor: null,
     lastEventCursor: 0,
   };
-  // 复位前先把旧半行独立落行（且不进本次启动日志），避免旧半行与新启动行粘连；
-  // 再用会话账本的 totalLines 作为本次捕获的游标基点，保证每行 cursor 是稳定绝对行号。
-  if (typeof session?.flushPendingLine === 'function') {
-    try {
-      session.flushPendingLine();
-    } catch {
-      // 半行隔离失败不阻断复位；hardReset 自身也会再冲一次。
-    }
+  const preStats = typeof session?.getStats === 'function' ? session.getStats() : null;
+  if (Number.isInteger(preStats?.totalLines) && preStats.totalLines >= 0) {
+    boot.lastEventCursor = preStats.totalLines;
   }
-  const initialStats = typeof session?.getStats === 'function' ? session.getStats() : null;
-  let nextLineCursor = Number.isInteger(initialStats?.totalLines) && initialStats.totalLines >= 0
-    ? initialStats.totalLines + 1
-    : 1;
-  boot.lastEventCursor = nextLineCursor - 1;
   let resetSentAt = null;
   let off = null;
   let chars = 0;
   let sawOfflineTransition = false;
   let captureAborted = false;
+  let captureStarted = false;
+  let timelineStarted = false;
+  let nextLineCursor = boot.lastEventCursor + 1;
+  let captureSettled = false;
+  let resetAppliedOk = false;
   const recordGap = (reasonKey) => {
     if (!boot.gapReasons.includes(reasonKey)) boot.gapReasons.push(reasonKey);
   };
-  // 在 session.hardReset 发脉冲之前同步挂证据层复位窗口标记：复位瞬间同步吐出的启动行
-  // 先归入本次 reset 启动缓存，绝不落进旧 bootEpoch 或被旧 boot 标记吞掉。
-  if (timeline !== null && typeof timeline.beginResetCapture === 'function') {
-    try {
-      const stableId = typeof session?.getInfo === 'function' ? session.getInfo()?.stableId ?? null : null;
-      timeline.beginResetCapture({ scope, sessionId, port: portAtStart, stableId, flashId });
-    } catch {
-      // 证据标记失败不影响复位主流程。
+  const handleFrame = (frame) => {
+    if (frame === null || typeof frame !== 'object') return;
+    if (frame.type === 'dropped') {
+      const count = Number.isInteger(frame.count) ? frame.count : 0;
+      if (count > 0) {
+        boot.lost = true;
+        boot.lostLines += count;
+        boot.gap = true;
+        recordGap('dropped-lines');
+      }
+      return;
     }
-  }
-  let captureSettled = false;
-  let resetAppliedOk = false;
-  if (typeof session?.subscribe === 'function') {
-    // 先挂监听：订阅回调里的初始 snapshot 是历史行，不能当成复位后的启动日志。
-    off = session.subscribe((frame) => {
-      if (frame === null || typeof frame !== 'object') return;
-      if (frame.type === 'dropped') {
-        const count = Number.isInteger(frame.count) ? frame.count : 0;
-        if (count > 0) {
-          boot.lost = true;
-          boot.lostLines += count;
-          boot.gap = true;
-          recordGap('dropped-lines');
-        }
-        return;
+    if (frame.type === 'state') {
+      if (frame.state === 'ambiguous') {
+        boot.gap = true;
+        recordGap('ambiguous');
+      } else if (frame.state === 'waiting-device' || frame.state === 'disconnected'
+        || frame.state === 'reconnecting' || frame.state === 'connecting') {
+        sawOfflineTransition = true;
       }
-      if (frame.type === 'state') {
-        if (frame.state === 'ambiguous') {
-          boot.gap = true;
-          recordGap('ambiguous');
-        } else if (frame.state === 'waiting-device' || frame.state === 'disconnected'
-          || frame.state === 'reconnecting' || frame.state === 'connecting') {
-          sawOfflineTransition = true;
-        }
-        return;
+      return;
+    }
+    if (frame.type !== 'data' || !Array.isArray(frame.lines)) return;
+    for (const line of frame.lines) {
+      const cursor = nextLineCursor;
+      nextLineCursor += 1;
+      boot.lastEventCursor = cursor;
+      if (line === null || typeof line !== 'object' || typeof line.text !== 'string') continue;
+      if (line.kind === 'tx' || line.source === 'flash' || line.source === 'agent') continue;
+      if (boot.firstEventCursor === null) boot.firstEventCursor = cursor;
+      boot.totalLines += 1;
+      if (line.truncated === true) boot.truncated = true;
+      if (boot.lines.length >= BOOT_LOG_MAX_LINES || chars + line.text.length > BOOT_LOG_MAX_CHARS) {
+        boot.omittedLines += 1;
+        boot.truncated = true;
+        continue;
       }
-      if (frame.type !== 'data' || !Array.isArray(frame.lines)) return;
-      for (const line of frame.lines) {
-        const cursor = nextLineCursor;
-        nextLineCursor += 1;
-        boot.lastEventCursor = cursor;
-        if (line === null || typeof line !== 'object' || typeof line.text !== 'string') continue;
-        if (line.kind === 'tx' || line.source === 'flash' || line.source === 'agent') continue;
-        boot.totalLines += 1;
-        if (line.truncated === true) boot.truncated = true;
-        if (boot.lines.length >= BOOT_LOG_MAX_LINES || chars + line.text.length > BOOT_LOG_MAX_CHARS) {
-          boot.omittedLines += 1;
-          boot.truncated = true;
-          continue;
-        }
-        chars += line.text.length;
-        boot.lines.push(tryParseBootLine(line, cursor));
+      chars += line.text.length;
+      boot.lines.push(tryParseBootLine(line, cursor));
+    }
+  };
+  // 复位窗口只在 finalSubmit 最终复核通过后同步开启：先清旧半行/旧帧并定游标基点，
+  // 再标记时间线、订阅，紧邻 hardReset 脉冲。等待锁/审计/拒绝路径不再修改日志。
+  const startCapture = () => {
+    if (captureStarted) return;
+    if (typeof session?.flushPendingLine === 'function') {
+      try {
+        session.flushPendingLine();
+      } catch {
+        // 半行隔离失败不阻断复位；hardReset 自身也会再冲一次。
       }
-    });
-  }
+    }
+    const stats = typeof session?.getStats === 'function' ? session.getStats() : null;
+    nextLineCursor = Number.isInteger(stats?.totalLines) && stats.totalLines >= 0
+      ? stats.totalLines + 1
+      : 1;
+    boot.lastEventCursor = nextLineCursor - 1;
+    captureStarted = true;
+    if (timeline !== null && typeof timeline.beginResetCapture === 'function') {
+      try {
+        timelineStarted = true;
+        const stableId = typeof session?.getInfo === 'function' ? session.getInfo()?.stableId ?? null : null;
+        timeline.beginResetCapture({ scope, sessionId, port: portAtStart, stableId, flashId });
+      } catch {
+        // 证据标记失败不影响复位主流程。
+      }
+    }
+    if (typeof session?.subscribe === 'function') {
+      // 初始 snapshot 是历史行，不能当成复位后的启动日志。
+      off = session.subscribe(handleFrame);
+    }
+  };
   const settleCapture = (bootState, sentAt) => {
+    // 退订前交付队列里已经入账的完整帧（不强制拆分装配器中的半行），
+    // 避免窗口末尾完整行留在会话里而 bootLog/lastEventCursor 落后。
+    if (captureStarted && typeof session?.flushPendingData === 'function') {
+      try {
+        session.flushPendingData();
+      } catch {
+        // flush 失败不影响已有捕获结果。
+      }
+    }
     captureSettled = true;
     return finishBoot(bootState, sentAt, { sawOfflineTransition, captureAborted, recordGap });
   };
@@ -4394,6 +4440,8 @@ async function resetAndCaptureBootLog({
     try {
       const startHardReset = () => {
         resetSentAt = Date.now();
+        // 最终复核通过后同步清旧行、定游标基点、标记时间线并订阅，再立即发脉冲。
+        startCapture();
         // 同步调用 session.hardReset：其前缀同步进入 transport.setSignals，禁止在核验后再排队等微任务。
         let pending;
         try {
@@ -4542,7 +4590,7 @@ async function resetAndCaptureBootLog({
     return { reset, bootLog: settleCapture(boot, resetSentAt) };
   } finally {
     if (typeof off === 'function') off();
-    if ((!captureSettled || !resetAppliedOk) && timeline !== null && typeof timeline.abortResetCapture === 'function') {
+    if (timelineStarted && (!captureSettled || !resetAppliedOk) && timeline !== null && typeof timeline.abortResetCapture === 'function') {
       try {
         const stableId = typeof session?.getInfo === 'function' ? session.getInfo()?.stableId ?? null : null;
         timeline.abortResetCapture({ scope, stableId, port: portAtStart });

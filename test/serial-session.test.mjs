@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
@@ -165,6 +166,62 @@ test('SerialSession: hardReset isolates a pre-reset partial line from post-reset
     'I (101) esp_image: size',
     'INFO - visible: XCLK enabled',
   ]);
+});
+
+test('SerialSession: partial UTF-8 reset/suspend keeps offsets and raw evidence spans byte-accurate', async () => {
+  const sha = (buffer) => createHash('sha256').update(buffer).digest('hex');
+  for (const mode of ['suspend', 'reset']) {
+    for (const partialBytes of [0, 1, 2, 3]) {
+      const transport = new FakeTransport();
+      const session = new SerialSession({
+        id: `utf8-raw-${mode}-${partialBytes}`,
+        path: 'COM25',
+        baudRate: 115200,
+        transport,
+      });
+      const rawChunks = [];
+      session.setRawPersister({
+        append(chunk) { rawChunks.push(Buffer.from(chunk)); },
+        evidenceAt(offset, length) {
+          const all = Buffer.concat(rawChunks);
+          if (offset + length > all.length) return null;
+          const slice = all.subarray(offset, offset + length);
+          return { byteOffset: offset, length, sha256: sha(slice) };
+        },
+      });
+      await session.open();
+      const char = Buffer.from('你', 'utf8');
+      const prefix = Buffer.concat([Buffer.from('old'), char.subarray(0, partialBytes)]);
+      transport.emitData(prefix);
+      if (mode === 'suspend') {
+        await session.suspendForFlash();
+        await session.resumeAfterFlash();
+      } else {
+        await session.hardReset({ holdMs: 0 });
+      }
+      transport.emitData(Buffer.from('new\nend\n', 'utf8'));
+      session.flushPendingData();
+      const lines = session.getSnapshot().lines;
+      assert.deepEqual(lines.slice(0, 3).map((line) => line.text), [
+        partialBytes === 3 ? 'old你' : (partialBytes === 0 ? 'old' : 'old\uFFFD'),
+        'new',
+        'end',
+      ]);
+      assert.deepEqual(
+        [1, 2, 3].map((cursor) => session.getLineRawOffset(cursor)),
+        [0, prefix.length, prefix.length + 4],
+        `${mode} partial=${partialBytes} 行偏移必须按真实 RX 字节计`,
+      );
+      assert.equal(session.getLineRawLength(1), prefix.length);
+      assert.equal(session.getLineRawLength(2), 3);
+      assert.deepEqual(
+        session.getRawEvidence(0, prefix.length),
+        { byteOffset: 0, length: prefix.length, sha256: sha(prefix) },
+        '替换字符行证据跨度必须匹配实际 RX 字节',
+      );
+      await session.close();
+    }
+  }
 });
 
 test('SerialSession: resumeAfterFlash reports an error if the port cannot reopen', async () => {

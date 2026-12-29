@@ -2,21 +2,40 @@ const DEFAULT_MAX_LINE_CHARS = 64 * 1024;
 
 const utf8Length = (text) => Buffer.byteLength(text, 'utf8');
 
-function trailingIncompleteUtf8Bytes(bytes, previousPending) {
-  // 最多回看 4 字节：找最后一个非续字节（0x80..0xBF 以外）判断其序列是否完整。
-  const startSearch = Math.max(0, bytes.length - 4);
+const EMPTY_UTF8 = Buffer.alloc(0);
+
+// 只保留 TextDecoder 流式解码真正还在内部暂存的合法 UTF-8 前缀字节（最多 3 字节）。
+// 非法续字节/非法首字节会被解码器立刻输出替换字符，不算挂起字节。
+function pendingUtf8Suffix(previousPending, chunk) {
+  const chunkTail = chunk.length > 4 ? chunk.subarray(chunk.length - 4) : chunk;
+  const combined = previousPending.length === 0
+    ? chunkTail
+    : Buffer.concat([previousPending, chunkTail]);
+  const window = combined.length > 4 ? combined.subarray(combined.length - 4) : combined;
   let lastStart = -1;
-  for (let index = bytes.length - 1; index >= startSearch; index -= 1) {
-    if ((bytes[index] & 0xc0) !== 0x80) {
+  for (let index = window.length - 1; index >= 0; index -= 1) {
+    if ((window[index] & 0xc0) !== 0x80) {
       lastStart = index;
       break;
     }
   }
-  if (lastStart === -1) return previousPending + bytes.length;
-  const lead = bytes[lastStart];
-  const expected = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : lead < 0xf8 ? 4 : 1;
-  const available = bytes.length - lastStart;
-  return available < expected ? available : 0;
+  if (lastStart === -1) return EMPTY_UTF8;
+  const lead = window[lastStart];
+  let expected;
+  if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
+  else return EMPTY_UTF8;
+  const available = window.length - lastStart;
+  if (available >= 2) {
+    const second = window[lastStart + 1];
+    if (lead === 0xe0 && second < 0xa0) return EMPTY_UTF8;
+    if (lead === 0xed && second > 0x9f) return EMPTY_UTF8;
+    if (lead === 0xf0 && second < 0x90) return EMPTY_UTF8;
+    if (lead === 0xf4 && second > 0x8f) return EMPTY_UTF8;
+  }
+  if (available >= expected) return EMPTY_UTF8;
+  return Buffer.from(window.subarray(lastStart));
 }
 
 /**
@@ -40,7 +59,7 @@ export class LineAssembler {
   #buffer = '';
   #bufferStartByte = 0; // #buffer[0] 在原始 RX 字节流中的精确字节偏移
   #scanIndex = 0;
-  #pendingUtf8Bytes = 0; // 上一块尾部未解码完成的 UTF-8 字节数（TextDecoder 内部暂存）
+  #pendingUtf8 = EMPTY_UTF8; // 上一块尾部未解码完成的合法 UTF-8 前缀字节（TextDecoder 内部暂存）
   #skipLeadingLf = false; // newline 模式下一块以单独 '\r' 结束：本块首字符 '\n' 需吞掉
   #pendingCrOverwrite = false; // overwrite 模式下一块以行尾 '\r' 结束：待本块裁决是 CRLF 还是覆盖
   #crMode;
@@ -93,8 +112,11 @@ export class LineAssembler {
   }
 
   flushWithOffsets(hostTime = Date.now()) {
+    // 解码器里尚未拼完的 UTF-8 字节在 decode() 时会变成 U+FFFD；偏移推进必须按这些
+    // 字节在原始 RX 流中的真实数量，而不是 U+FFFD 的 UTF-8 编码长度（3 字节）。
+    const pendingUtf8Bytes = this.#pendingUtf8.length;
     const tail = this.#decoder.decode();
-    this.#pendingUtf8Bytes = 0;
+    this.#pendingUtf8 = EMPTY_UTF8;
     const lines = [];
     const pendingCrOverwrite = this.#pendingCrOverwrite;
     const skipLeadingLf = this.#skipLeadingLf;
@@ -116,18 +138,20 @@ export class LineAssembler {
     }
     // 未解码完的 UTF-8 尾字节经 decode() 变成替换字符后，留在 #buffer 的半行也必须
     // 独立成行并清空状态；否则它会和挂起/复位后的新数据粘成一行。
-    this.#emitPendingBuffer(lines, hostTime);
+    const tailRawAdjustment = pendingUtf8Bytes > 0 ? pendingUtf8Bytes - utf8Length(remaining) : 0;
+    this.#emitPendingBuffer(lines, hostTime, tailRawAdjustment);
     this.#scanIndex = 0;
     return lines;
   }
 
-  #emitPendingBuffer(lines, hostTime) {
+  #emitPendingBuffer(lines, hostTime, rawAdjustment = 0) {
     if (this.#buffer.length === 0) return;
     const text = this.#buffer;
     const startByte = this.#bufferStartByte;
+    const rawLength = Math.max(0, utf8Length(text) + rawAdjustment);
     this.#buffer = '';
-    this.#bufferStartByte += utf8Length(text);
-    this.#appendSegments(lines, text, startByte, hostTime);
+    this.#bufferStartByte += rawLength;
+    this.#appendSegments(lines, text, startByte, hostTime, rawLength);
   }
 
   #run(chunk, hostTime) {
@@ -140,14 +164,10 @@ export class LineAssembler {
       decoded = this.#decoder.decode(bytes, { stream: true });
     }
 
-    const pendingBefore = this.#pendingUtf8Bytes;
-    // 若解码文本接了上一块未完成的 UTF-8 字节，首个字符起始字节在上一块缓冲末尾（含已解码部分）。
-    const decodedStartByte = this.#bufferStartByte + utf8Length(this.#buffer);
-
     if (bytes !== null) {
-      this.#pendingUtf8Bytes = trailingIncompleteUtf8Bytes(bytes, pendingBefore);
+      this.#pendingUtf8 = pendingUtf8Suffix(this.#pendingUtf8, bytes);
     } else {
-      this.#pendingUtf8Bytes = 0;
+      this.#pendingUtf8 = EMPTY_UTF8;
     }
 
     if (decoded.length === 0) return [];
@@ -255,17 +275,33 @@ export class LineAssembler {
     }
   }
 
-  #appendSegments(lines, text, startByte, hostTime) {
+  #appendSegments(lines, text, startByte, hostTime, rawLength = null) {
+    const encodedLength = utf8Length(text);
+    const actualLength = Number.isInteger(rawLength) && rawLength >= 0 ? rawLength : encodedLength;
     if (text.length <= this.#maxLineChars) {
-      lines.push({ text, hostTime, byteOffset: startByte });
+      lines.push({
+        text,
+        hostTime,
+        byteOffset: startByte,
+        ...(actualLength !== encodedLength ? { byteLength: actualLength } : {}),
+      });
       return;
     }
     let offset = 0;
     let currentByte = startByte;
     while (offset < text.length) {
       const piece = text.slice(offset, offset + this.#maxLineChars);
-      lines.push({ text: piece, hostTime, byteOffset: currentByte, truncated: true });
-      currentByte += utf8Length(piece);
+      const isLast = offset + piece.length >= text.length;
+      const pieceEncoded = utf8Length(piece);
+      const pieceActual = isLast ? Math.max(0, actualLength - (currentByte - startByte)) : pieceEncoded;
+      lines.push({
+        text: piece,
+        hostTime,
+        byteOffset: currentByte,
+        ...(pieceActual !== pieceEncoded ? { byteLength: pieceActual } : {}),
+        truncated: true,
+      });
+      currentByte += pieceActual;
       offset += this.#maxLineChars;
     }
   }

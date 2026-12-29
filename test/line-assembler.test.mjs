@@ -70,6 +70,41 @@ test('LineAssembler: flush emits a pending partial line as its own line without 
   assert.deepEqual(assembler.push('new line\n', 30), [{ text: 'new line', hostTime: 30 }]);
 });
 
+test('LineAssembler: flush advances raw offsets by consumed bytes for incomplete UTF-8', () => {
+  const bytes = Buffer.from('你', 'utf8');
+  for (const n of [0, 1, 2, 3]) {
+    const assembler = new LineAssembler();
+    const prefix = Buffer.concat([Buffer.from('old'), bytes.subarray(0, n)]);
+    assembler.pushWithOffsets(prefix, 10);
+    const flushed = assembler.flushWithOffsets(20);
+    assert.equal(flushed.length, 1);
+    assert.equal(flushed[0].byteOffset, 0);
+    if (n === 1 || n === 2) {
+      assert.equal(flushed[0].text, 'old\uFFFD');
+      assert.equal(flushed[0].byteLength, prefix.length, '替换字符行的真实字节跨度按已消费 RX 字节计');
+    }
+    const next = assembler.pushWithOffsets('new\n', 30);
+    assert.equal(next[0].byteOffset, prefix.length, `n=${n} 后续行偏移必须等于真实原始字节数`);
+    assert.equal(next[0].text, 'new');
+  }
+});
+
+test('LineAssembler: a UTF-8 character completed across three chunks does not skew later offsets', () => {
+  const assembler = new LineAssembler();
+  const bytes = Buffer.from('你', 'utf8');
+  assembler.pushWithOffsets(bytes.subarray(0, 1), 10);
+  assembler.pushWithOffsets(bytes.subarray(1, 2), 11);
+  assembler.pushWithOffsets(bytes.subarray(2), 12);
+  const line = assembler.pushWithOffsets('q\n', 13);
+  assert.equal(line.length, 1);
+  assert.equal(line[0].text, '你q');
+  assert.equal(line[0].byteOffset, 0);
+  const flushed = assembler.flushWithOffsets(20);
+  assert.deepEqual(flushed, []);
+  const next = assembler.pushWithOffsets('tail\n', 30);
+  assert.equal(next[0].byteOffset, 5, '你(3)+q(1)+换行(1) 之后的真实字节偏移');
+});
+
 test('LineAssembler: flush without a partial line returns an empty list', () => {
   const assembler = new LineAssembler();
   assert.deepEqual(assembler.push('complete\n', 1), [{ text: 'complete', hostTime: 1 }]);

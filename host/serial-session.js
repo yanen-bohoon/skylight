@@ -277,6 +277,7 @@ export class SerialSession {
   #ledger = new DroppedLineLedger();
   // 行游标（1 起）→ 该行首字节在原始 RX 逻辑流中的起始字节偏移（不含换行符）。
   #lineStreamOffsets = new Map();
+  #lineStreamRawLengths = new Map();
   #nextStreamByteOffset = 0;
   #lastStateFrameAt = 0;
   #dataFlushTimer = null;
@@ -608,6 +609,15 @@ export class SerialSession {
   getLineRawOffset(lineCursor) {
     if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
     return this.#lineStreamOffsets.get(lineCursor) ?? null;
+  }
+
+  /**
+   * 第三阶段：该行文本在原始 RX 字节流中占用的真实字节数（不含行结束符）。正常 UTF-8
+   * 行等于文本编码长度；拆分/非法字节被替换字符吸收的行按实际消费的源字节计。
+   */
+  getLineRawLength(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    return this.#lineStreamRawLengths.get(lineCursor) ?? null;
   }
 
   /**
@@ -2866,20 +2876,26 @@ export class SerialSession {
     for (let index = 0; index < lines.length; index += 1) {
       const byteOffset = lines[index]?.byteOffset;
       const cursor = firstCursor + index;
+      const text = typeof lines[index]?.text === 'string' ? lines[index].text : String(lines[index]?.text ?? '');
+      const rawLength = Number.isSafeInteger(lines[index]?.byteLength) && lines[index].byteLength >= 0
+        ? lines[index].byteLength
+        : Buffer.byteLength(text, 'utf8');
       if (Number.isSafeInteger(byteOffset) && byteOffset >= 0) {
         this.#lineStreamOffsets.set(cursor, byteOffset);
-        this.#nextStreamByteOffset = Math.max(this.#nextStreamByteOffset, byteOffset + Buffer.byteLength(lines[index].text ?? '', 'utf8'));
+        this.#lineStreamRawLengths.set(cursor, rawLength);
+        this.#nextStreamByteOffset = Math.max(this.#nextStreamByteOffset, byteOffset + rawLength);
       } else if (lines[index]?.source === 'flash' || lines[index]?.source === 'agent' || lines[index]?.kind === 'tx') {
         continue; // 非 RX 原始字节行不占 RX 字节流偏移。
       } else {
         this.#lineStreamOffsets.set(cursor, this.#nextStreamByteOffset);
+        this.#lineStreamRawLengths.set(cursor, rawLength);
       }
     }
     if (stripByteOffset) {
-      // 行对象本身保持既有白名单字段（不外泄内部 byteOffset 到快照/持久化行格式）；
-      // 字节偏移已在上方按游标记入 #lineStreamOffsets。
+      // 行对象本身保持既有白名单字段（不外泄内部 byteOffset/byteLength 到快照/持久化行格式）；
+      // 字节偏移与真实跨度已在上方按游标记入内部表。
       for (let index = 0; index < lines.length; index += 1) {
-        const { byteOffset: _ignored, ...rest } = lines[index];
+        const { byteOffset: _ignored, byteLength: _ignoredLength, ...rest } = lines[index];
         lines[index] = rest;
       }
     }
@@ -2887,6 +2903,7 @@ export class SerialSession {
       const oldestKey = this.#lineStreamOffsets.keys().next().value;
       if (oldestKey === undefined) break;
       this.#lineStreamOffsets.delete(oldestKey);
+      this.#lineStreamRawLengths.delete(oldestKey);
     }
     // 落盘先行：这一行能不能留下，只取决于磁盘，不取决于后面有没有人订阅。
     this.#persistLines(lines, firstCursor);
