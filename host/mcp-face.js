@@ -808,11 +808,15 @@ export function toolArgumentFailure(tool, args) {
     // 留给后端返回领域错误。
     const actionProblem = debugFiveToolActionProblem(tool.name, args);
     if (actionProblem !== null && actionProblem.code === 'invalid_argument') {
+      const hasStructuredGuidance = actionProblem.details !== undefined || actionProblem.next !== undefined;
+      const message = hasStructuredGuidance
+        ? actionProblem.message
+        : (toolArgumentProblem(tool, args) ?? actionProblem.message);
       return {
         ok: false,
         error: {
           code: 'tool/invalid-arguments',
-          message: `${tool.name}: ${actionProblem.message}`,
+          message: `${tool.name}: ${message}`,
           stage: 'validate',
           executed: false,
           retryable: false,
