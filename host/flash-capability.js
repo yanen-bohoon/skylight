@@ -16,13 +16,372 @@ import { trustedExecutionScope } from './operation-result.js';
 import { FLASH_LIVE_AUTH } from './actions.js';
 import {
   FLASH_BACKEND_OUTPUT_LIMIT_CHARS,
+  FLASH_DEVICE_AXIS_VALUES,
+  FLASH_EXECUTION_PHASES,
+  FLASH_OUTCOME_VALUES,
+  FLASH_VERIFICATION_VALUES,
   boundFlashBackendOutput,
   createFlashBackendRegistry,
   flashBackendNotExecuted,
+  flashExecutionPhaseOf,
   normalizeFlashBackendRequest,
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
 import { createFlashRecordStore } from './flash-records.js';
+
+const errorMessageOf = (error) => (error instanceof Error ? error.message : String(error));
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const SAFE_TOKEN_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/i;
+const SAFE_NAME_PATTERN = /^[^\\/\u0000-\u001f\u007f]{1,128}$/;
+const SAFE_CHIP_PATTERN = /^[a-z0-9]{1,32}$/;
+const SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/;
+
+function cleanSha256(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  return SHA256_PATTERN.test(text) ? text : null;
+}
+
+function cleanOffset(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? `0x${value.toString(16)}` : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  return /^0x[0-9a-f]+$/.test(text) ? text : null;
+}
+
+function cleanToken(value) {
+  return typeof value === 'string' && SAFE_TOKEN_PATTERN.test(value) ? value : null;
+}
+
+function cleanName(value) {
+  return typeof value === 'string' && SAFE_NAME_PATTERN.test(value) ? value : null;
+}
+
+function cleanChip(value) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  return SAFE_CHIP_PATTERN.test(normalized) ? normalized : null;
+}
+
+function cleanIdentifier(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '' || trimmed.length > 128) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed) || /[\\/]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function cleanErrorCode(value) {
+  return typeof value === 'string' && SAFE_ERROR_CODE_PATTERN.test(value) ? value : null;
+}
+
+function cleanReason(value) {
+  return cleanToken(value);
+}
+
+function sanitizeFingerprint(value) {
+  if (!isPlainObject(value)) return null;
+  if (value.format !== 'bin' && value.format !== 'elf') return null;
+  const imageSha256 = cleanSha256(value.imageSha256);
+  if (imageSha256 === null) return null;
+  if (!Number.isInteger(value.imageSize) || value.imageSize <= 0) return null;
+  const offset = cleanOffset(value.offset);
+  if (offset === null) return null;
+
+  let sourceElfSha256 = null;
+  if (value.sourceElfSha256 !== null && value.sourceElfSha256 !== undefined) {
+    sourceElfSha256 = cleanSha256(value.sourceElfSha256);
+    if (sourceElfSha256 === null) return null;
+  }
+  let sourceElfSize = null;
+  if (value.sourceElfSize !== null && value.sourceElfSize !== undefined) {
+    if (!Number.isInteger(value.sourceElfSize) || value.sourceElfSize <= 0) return null;
+    sourceElfSize = value.sourceElfSize;
+  }
+
+  let partition = null;
+  if (value.partition !== null && value.partition !== undefined) {
+    if (!isPlainObject(value.partition)) return null;
+    const label = cleanName(value.partition.label);
+    const partitionOffset = cleanOffset(value.partition.offset);
+    if (label === null || partitionOffset === null
+      || !Number.isInteger(value.partition.size) || value.partition.size <= 0) return null;
+    partition = { label, offset: partitionOffset, size: value.partition.size };
+  }
+
+  let chip = null;
+  if (value.chip !== null && value.chip !== undefined) {
+    chip = cleanChip(value.chip);
+    if (chip === null) return null;
+  }
+
+  let flashParams = null;
+  if (value.flashParams !== null && value.flashParams !== undefined) {
+    if (!isPlainObject(value.flashParams)) return null;
+    const flashMode = cleanToken(value.flashParams.flashMode);
+    const flashSize = cleanToken(value.flashParams.flashSize);
+    const flashFreq = cleanToken(value.flashParams.flashFreq);
+    if (flashMode === null || flashSize === null || flashFreq === null) return null;
+    flashParams = { flashMode, flashSize, flashFreq };
+  }
+
+  let mapping = null;
+  if (value.mapping !== null && value.mapping !== undefined) {
+    if (!isPlainObject(value.mapping)) return null;
+    const configName = cleanName(value.mapping.configName);
+    const configSha256 = cleanSha256(value.mapping.configSha256);
+    const partitionTableName = cleanName(value.mapping.partitionTableName);
+    const partitionTableSha256 = cleanSha256(value.mapping.partitionTableSha256);
+    if (configName === null || configSha256 === null
+      || partitionTableName === null || partitionTableSha256 === null) return null;
+    const cargoTarget = value.mapping.cargoTarget === undefined || value.mapping.cargoTarget === null
+      ? null
+      : cleanToken(value.mapping.cargoTarget);
+    if (value.mapping.cargoTarget !== undefined && value.mapping.cargoTarget !== null && cargoTarget === null) {
+      return null;
+    }
+    mapping = {
+      configName,
+      configSha256,
+      partitionTableName,
+      partitionTableSha256,
+      ...(cargoTarget === null ? {} : { cargoTarget }),
+    };
+  }
+
+  let chipObserved = null;
+  if (value.chipObserved !== null && value.chipObserved !== undefined) {
+    chipObserved = cleanChip(value.chipObserved);
+    if (chipObserved === null) return null;
+  }
+
+  return {
+    format: value.format,
+    sourceElfSha256,
+    sourceElfSize,
+    imageSha256,
+    imageSize: value.imageSize,
+    offset,
+    partition,
+    chip,
+    flashParams,
+    mapping,
+    chipObserved,
+  };
+}
+
+function executionPhaseOfResult(result) {
+  if (!isPlainObject(result)) return null;
+  if (FLASH_EXECUTION_PHASES.includes(result.executionPhase)) return result.executionPhase;
+  const details = isPlainObject(result.error) && isPlainObject(result.error.details)
+    ? result.error.details
+    : null;
+  if (details !== null && FLASH_EXECUTION_PHASES.includes(details.executionPhase)) {
+    return details.executionPhase;
+  }
+  return null;
+}
+
+function createAuthorizationObservation() {
+  return {
+    beforeHardwareCalls: 0,
+    authorizationCalls: [],
+    finalSubmitCalls: 0,
+    finalSubmitReturned: false,
+    finalSubmitThrew: null,
+    finalSubmitSettled: null,
+    finalSubmitError: null,
+  };
+}
+
+function wrapLiveAuthorization(beforeHardware, observation) {
+  return async (request, options) => {
+    observation.beforeHardwareCalls += 1;
+    const call = {
+      finalSubmitCalls: 0,
+      finalSubmitReturned: false,
+      finalSubmitThrew: null,
+      finalSubmitSettled: null,
+      finalSubmitError: null,
+      returned: false,
+      threw: false,
+    };
+    observation.authorizationCalls.push(call);
+    if (typeof options?.finalSubmit !== 'function') {
+      try {
+        const result = await beforeHardware(request, options);
+        call.returned = true;
+        return result;
+      } catch (error) {
+        call.threw = true;
+        throw error;
+      }
+    }
+    const originalSubmit = options.finalSubmit;
+    const wrappedOptions = {
+      ...options,
+      finalSubmit: (...args) => {
+        observation.finalSubmitCalls += 1;
+        call.finalSubmitCalls += 1;
+        let returned;
+        try {
+          returned = originalSubmit(...args);
+          observation.finalSubmitReturned = true;
+          call.finalSubmitReturned = true;
+        } catch (error) {
+          const message = errorMessageOf(error);
+          observation.finalSubmitThrew = message;
+          call.finalSubmitThrew = message;
+          throw error;
+        }
+        const settle = (state, error = undefined) => {
+          observation.finalSubmitSettled = state;
+          call.finalSubmitSettled = state;
+          if (error !== undefined) {
+            observation.finalSubmitError = errorMessageOf(error);
+            call.finalSubmitError = observation.finalSubmitError;
+          }
+        };
+        if (returned !== null && typeof returned === 'object' && typeof returned.then === 'function') {
+          settle('pending');
+          returned.then(
+            () => { settle('fulfilled'); },
+            (error) => { settle('rejected', error); },
+          );
+        } else {
+          settle('fulfilled');
+        }
+        return returned;
+      },
+    };
+    try {
+      const result = await beforeHardware(request, wrappedOptions);
+      call.returned = true;
+      return result;
+    } catch (error) {
+      call.threw = true;
+      throw error;
+    }
+  };
+}
+
+function backendThrownResult({ error, action, request, backend, observation }) {
+  let inner = null;
+  try {
+    inner = isPlainObject(error) && isPlainObject(error.result) ? error.result : null;
+  } catch {
+    inner = null;
+  }
+  const innerPhase = executionPhaseOfResult(inner);
+  let executionPhase;
+  if (innerPhase !== null) {
+    executionPhase = innerPhase;
+  } else if (inner !== null && (inner.executed === true || inner.submitted === true)) {
+    executionPhase = 'committed';
+  } else if (inner !== null && Number.isInteger(inner.processesStarted) && inner.processesStarted > 0) {
+    executionPhase = 'open-only';
+  } else if (observation.finalSubmitCalls > 0) {
+    // 只有回调调用次数、没有后端阶段证据时不能断言已提交，也不能凭空补造设备/进程事实。
+    executionPhase = 'phase-unknown';
+  } else {
+    executionPhase = 'pre-submit';
+  }
+
+  const innerError = inner !== null && isPlainObject(inner.error) ? inner.error : null;
+  const innerErrorCode = cleanErrorCode(innerError?.code);
+  const innerErrorReason = cleanReason(innerError?.details?.reason);
+  const fingerprint = inner === null ? null : sanitizeFingerprint(inner.fingerprint);
+  const cleanup = inner === null ? null : cleanupEvidenceOf(inner.cleanup);
+  const deviceId = inner === null ? null : cleanIdentifier(inner.deviceId);
+  const probeSerial = inner === null ? null : cleanIdentifier(inner.probeSerial);
+  const sessionId = inner === null ? null : cleanIdentifier(inner.sessionId);
+  const offset = cleanOffset(inner?.offset)
+    ?? cleanOffset(inner?.plan?.offset)
+    ?? cleanOffset(request.offset);
+  const exitCode = inner !== null && Number.isInteger(inner.exitCode) ? inner.exitCode : null;
+  const processesStarted = inner !== null && Number.isInteger(inner.processesStarted) && inner.processesStarted >= 0
+    ? inner.processesStarted
+    : 0;
+  const device = inner !== null && FLASH_DEVICE_AXIS_VALUES.includes(inner.device)
+    ? inner.device
+    : 'unverified';
+  const verification = inner !== null && FLASH_VERIFICATION_VALUES.includes(inner.verification)
+    ? inner.verification
+    : (request.verify === false ? 'skipped' : 'unknown');
+
+  let code;
+  let reason;
+  let message;
+  if (executionPhase === 'pre-submit') {
+    code = innerErrorCode ?? 'flash/write-failed';
+    reason = innerErrorReason ?? 'backend-threw';
+    message = 'Flash 后端在提交前抛错，未执行设备操作';
+  } else if (executionPhase === 'open-only') {
+    code = innerErrorCode ?? 'flash/write-failed';
+    reason = innerErrorReason ?? 'backend-threw';
+    message = 'Flash 后端在打开后抛错，未提交变更，设备写入未执行';
+  } else if (executionPhase === 'committed') {
+    code = 'device/outcome-unknown';
+    reason = innerErrorReason ?? 'post-submit-exception';
+    message = 'Flash 后端在设备提交后抛错，设备可能已执行，结果未知，禁止自动重试';
+  } else {
+    code = 'device/outcome-unknown';
+    reason = innerErrorReason ?? 'post-submit-phase-unknown';
+    message = 'Flash 后端提交阶段无法确认，设备可能已执行，结果未知，禁止自动重试';
+  }
+  const submitted = executionPhase === 'committed' ? true : (executionPhase === 'phase-unknown' ? null : false);
+  const executed = executionPhase === 'committed' || executionPhase === 'phase-unknown';
+  const outcome = executionPhase === 'committed' || executionPhase === 'phase-unknown'
+    ? 'unknown'
+    : 'not-executed';
+  return {
+    ok: false,
+    error: {
+      code,
+      message,
+      details: {
+        reason,
+        submitted,
+        backend: backend.id,
+        transport: backend.transport,
+        action,
+        executionPhase,
+      },
+    },
+    backend: backend.id,
+    transport: backend.transport,
+    action,
+    executed,
+    submitted,
+    processesStarted,
+    exitCode,
+    verification,
+    device,
+    outcome,
+    executionPhase,
+    ...(fingerprint === null ? {} : { fingerprint }),
+    ...(cleanup === null ? {} : { cleanup }),
+    ...(deviceId === null ? {} : { deviceId }),
+    ...(probeSerial === null ? {} : { probeSerial }),
+    ...(sessionId === null ? {} : { sessionId }),
+    ...(offset === null ? {} : { offset }),
+    retry: { auto: false },
+  };
+}
+
+function cleanupEvidenceOf(cleanup) {
+  if (!isPlainObject(cleanup)) return null;
+  const evidence = { ok: cleanup.ok === true };
+  for (const key of ['adapterClosed', 'targetStateUnknown', 'snapshotRemoved', 'noAdapter']) {
+    if (typeof cleanup[key] === 'boolean') evidence[key] = cleanup[key];
+  }
+  const reason = cleanReason(cleanup.reason);
+  if (reason !== null) evidence.reason = reason;
+  return evidence;
+}
 
 /**
  * @param {{
@@ -79,34 +438,41 @@ export function createFlashCapability({
   }
 
   async function recordFlashResult({ result, scope, backend, startedAt }) {
-    const fingerprint = result?.fingerprint;
-    if (fingerprint === null || typeof fingerprint !== 'object'
-      || typeof fingerprint.imageSha256 !== 'string') {
-      return result;
-    }
+    const fingerprint = sanitizeFingerprint(result?.fingerprint);
+    if (fingerprint === null) return result;
     const finishedAt = now();
     const finishedIso = new Date(finishedAt).toISOString();
     const flashId = `flash-${randomUUID()}`;
     const firmware = { ...fingerprint, flashId, recordedAt: finishedIso };
+    const executionPhase = FLASH_EXECUTION_PHASES.includes(result.executionPhase)
+      ? result.executionPhase
+      : flashExecutionPhaseOf(result);
+    const submitted = typeof result.submitted === 'boolean'
+      ? result.submitted
+      : (executionPhase === 'committed' ? true : (executionPhase === 'phase-unknown' ? null : false));
     const record = {
       flashId,
-      sessionId: typeof result.sessionId === 'string' && result.sessionId !== '' ? result.sessionId : null,
+      sessionId: cleanIdentifier(result.sessionId),
       deviceKey: {
         projectKey: scope.projectKey,
-        deviceId: typeof result.deviceId === 'string' && result.deviceId !== '' ? result.deviceId : null,
+        deviceId: cleanIdentifier(result.deviceId),
       },
       backend: backend.id,
       transport: backend.transport,
       portAtStart: null,
       firmware,
-      offset: typeof result.offset === 'string'
-        ? result.offset
-        : (typeof result.plan?.offset === 'string' ? result.plan.offset : null),
+      offset: cleanOffset(result.offset) ?? cleanOffset(result.plan?.offset),
       executed: result.executed === true,
       exitCode: typeof result.exitCode === 'number' ? result.exitCode : null,
-      verification: typeof result.verification === 'string' ? result.verification : 'unknown',
-      deviceAfter: typeof result.device === 'string' ? result.device : 'unverified',
-      outcome: typeof result.outcome === 'string' ? result.outcome : 'not-executed',
+      verification: FLASH_VERIFICATION_VALUES.includes(result.verification) ? result.verification : 'unknown',
+      deviceAfter: FLASH_DEVICE_AXIS_VALUES.includes(result.device) ? result.device : 'unverified',
+      outcome: FLASH_OUTCOME_VALUES.includes(result.outcome) ? result.outcome : 'not-executed',
+      executionPhase,
+      submitted,
+      errorCode: cleanErrorCode(result.error?.code),
+      errorReason: cleanReason(result.error?.details?.reason),
+      cleanup: cleanupEvidenceOf(result.cleanup),
+      retry: { auto: false },
       startedAt: new Date(startedAt).toISOString(),
       finishedAt: finishedIso,
       evidenceRefs: [],
@@ -204,12 +570,16 @@ export function createFlashCapability({
         }
       }
       const startedAt = now();
+      const authObservation = createAuthorizationObservation();
+      const observedBeforeHardware = action === 'plan'
+        ? beforeHardware
+        : wrapLiveAuthorization(beforeHardware, authObservation);
       const context = {
         scope,
         signal: exec?.signal ?? null,
         operationId: typeof exec?.operationId === 'string' && exec.operationId !== '' ? exec.operationId : null,
         cancelRequested: typeof exec?.cancelRequested === 'function' ? exec.cancelRequested : null,
-        beforeHardware,
+        beforeHardware: observedBeforeHardware,
         fileSystem,
         output: typeof exec?.output === 'function' ? exec.output : null,
       };
@@ -225,11 +595,13 @@ export function createFlashCapability({
           context,
         );
       } catch (error) {
-        rawResult = flashBackendNotExecuted(
-          'flash/write-failed',
-          error instanceof Error ? error.message : String(error),
-          { reason: 'backend-threw', action, backend: backend.id, transport: backend.transport },
-        );
+        rawResult = backendThrownResult({
+          error,
+          action,
+          request,
+          backend,
+          observation: authObservation,
+        });
       }
       let result = normalizeFlashBackendResult(rawResult, {
         backend: backend.id,
