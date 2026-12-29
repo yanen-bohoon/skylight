@@ -210,6 +210,11 @@ export class SerialPortTransport extends SerialTransport {
   #portListeners = [];
   #pendingWriteFailures = new Set();
   #driverWriteState = { inFlight: 0 };
+  // Track write-rejection artifacts emitted by Node's Writable layer so one
+  // binding failure is reported once and never closes the session by itself.
+  #writeRejectedPorts = new WeakSet();
+  #reportedWriteErrors = new WeakSet();
+  #closingPorts = new WeakSet();
   closeTimeoutMs;
   maxPendingWrites;
   maxInFlightWrites;
@@ -322,10 +327,16 @@ export class SerialPortTransport extends SerialTransport {
     };
     const onError = (error) => {
       if (this.#port !== port) return;
+      if (error !== null && typeof error === 'object' && this.#reportedWriteErrors.has(error)) return;
       for (const listener of this.#errorListeners) listener(error);
     };
     const onClose = () => {
       if (this.#port !== port) return;
+      if (this.#writeRejectedPorts.has(port)
+        && port.destroyed === true
+        && !this.#closingPorts.has(port)) {
+        return;
+      }
       for (const listener of this.#closeListeners) listener();
     };
 
@@ -398,43 +409,48 @@ export class SerialPortTransport extends SerialTransport {
     }
     const port = this.#port;
     if (port === null) return;
-    this.#failPendingWrites();
+    this.#closingPorts.add(port);
+    try {
+      this.#failPendingWrites();
 
-    if (this.#closeRun !== null) {
-      // A close that timed out left the handle with the OS. Re-sending close is
-      // pointless (serialport already cleared its fd) and reporting success
-      // would be false, so the retry gets the same honest rejection. Once the
-      // driver lets go, the port reference is dropped and this call succeeds.
-      if (this.#closeError !== null) throw this.#closeError;
+      if (this.#closeRun !== null) {
+        // A close that timed out left the handle with the OS. Re-sending close is
+        // pointless (serialport already cleared its fd) and reporting success
+        // would be false, so the retry gets the same honest rejection. Once the
+        // driver lets go, the port reference is dropped and this call succeeds.
+        if (this.#closeError !== null) throw this.#closeError;
+        try {
+          await this.#closeRun;
+          return;
+        } catch (error) {
+          this.#closeError = error;
+          this.#handleHeld = true;
+          throw error;
+        }
+      }
+
+      // The binding clears its own fd the moment close starts, so the native
+      // handle has to be captured first or a timed-out close has nothing to retry.
+      const nativeFd = this.#nativeFdOf(port);
+      this.#closeRun = this.#closePort(port, nativeFd);
       try {
         await this.#closeRun;
-        return;
       } catch (error) {
         this.#closeError = error;
         this.#handleHeld = true;
         throw error;
+      } finally {
+        this.#detachPortListeners(port);
       }
-    }
-
-    // The binding clears its own fd the moment close starts, so the native
-    // handle has to be captured first or a timed-out close has nothing to retry.
-    const nativeFd = this.#nativeFdOf(port);
-    this.#closeRun = this.#closePort(port, nativeFd);
-    try {
-      await this.#closeRun;
-    } catch (error) {
-      this.#closeError = error;
-      this.#handleHeld = true;
-      throw error;
+      if (this.#port === port) {
+        this.#port = null;
+        this.#handleHeld = false;
+        this.#closeRun = null;
+        this.#closeError = null;
+        this.#driverWriteState = { inFlight: 0 };
+      }
     } finally {
-      this.#detachPortListeners(port);
-    }
-    if (this.#port === port) {
-      this.#port = null;
-      this.#handleHeld = false;
-      this.#closeRun = null;
-      this.#closeError = null;
-      this.#driverWriteState = { inFlight: 0 };
+      this.#closingPorts.delete(port);
     }
   }
 
@@ -755,6 +771,7 @@ export class SerialPortTransport extends SerialTransport {
     };
     const onWriteCallback = (error) => {
       releaseInFlight();
+      if (error !== null && error !== undefined) this.#markWriteRejection(port, error);
       if (writeDone) return;
       const currentOwner = owner;
       if (error === null || error === undefined) {
@@ -782,6 +799,7 @@ export class SerialPortTransport extends SerialTransport {
           },
           (error) => {
             releaseInFlight();
+            this.#markWriteRejection(port, error);
             if (writeDone) return;
             const currentOwner = owner;
             const normalized = toTransportError(error, 'session/write-failed');
@@ -825,6 +843,13 @@ export class SerialPortTransport extends SerialTransport {
   #failPendingWrites() {
     for (const fail of [...this.#pendingWriteFailures]) {
       fail('session/write-unconfirmed', 'Serial port closed before the write callback confirmed the transfer');
+    }
+  }
+
+  #markWriteRejection(port, error) {
+    if (port !== null && typeof port === 'object') this.#writeRejectedPorts.add(port);
+    if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+      this.#reportedWriteErrors.add(error);
     }
   }
 
