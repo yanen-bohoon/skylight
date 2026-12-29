@@ -21,6 +21,11 @@ export const DEFAULT_MAX_PENDING_WRITES = 512;
 // observation code keep an accepted write unsettled until the driver callback
 // proves the transfer actually finished.
 const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
+// Keep a stateless error sink on detached ports so late stream errors (e.g. a
+// canceled binding.write rejection after close) neither crash the process with
+// an unhandled 'error' event nor leak into a reopened connection.
+const ignoreDetachedPortError = () => {};
+const detachedErrorPorts = new WeakSet();
 
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
   let value;
@@ -273,16 +278,24 @@ export class SerialPortTransport extends SerialTransport {
     this.#port = port;
 
     const onData = (chunk) => {
+      if (this.#port !== port) return;
       for (const listener of this.#dataListeners) listener(chunk);
     };
     const onError = (error) => {
+      if (this.#port !== port) return;
       for (const listener of this.#errorListeners) listener(error);
     };
     const onClose = () => {
+      if (this.#port !== port) return;
       for (const listener of this.#closeListeners) listener();
     };
 
     if (typeof port.on === 'function') {
+      if (detachedErrorPorts.has(port)) {
+        if (typeof port.off === 'function') port.off('error', ignoreDetachedPortError);
+        else if (typeof port.removeListener === 'function') port.removeListener('error', ignoreDetachedPortError);
+        detachedErrorPorts.delete(port);
+      }
       port.on('data', onData);
       port.on('error', onError);
       port.on('close', onClose);
@@ -723,12 +736,19 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   #detachPortListeners(port) {
-    if (port !== null && typeof port.off === 'function') {
+    if (port === null) return;
+    const hadListeners = this.#portListeners.length > 0;
+    const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
+    if (typeof port.off === 'function') {
       for (const [event, listener] of this.#portListeners) port.off(event, listener);
-    } else if (port !== null && typeof port.removeListener === 'function') {
+    } else if (typeof port.removeListener === 'function') {
       for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
     }
     this.#portListeners = [];
+    if (hadListeners && canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
+      detachedErrorPorts.add(port);
+      port.on('error', ignoreDetachedPortError);
+    }
   }
 }
 
