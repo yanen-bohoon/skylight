@@ -58,6 +58,7 @@ import {
   normalizeFlashBackendRequest,
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
+import { resolveTrustedImageBinding } from './firmware-image.js';
 
 export const FLASH_OPENOCD_BACKEND_ID = 'openocd';
 export const FLASH_OPENOCD_TRANSPORT = 'swd';
@@ -733,6 +734,54 @@ export function createOpenOcdFlashBackend({
     return { ok: true, serial };
   }
 
+  async function requestImageBinding({ request, validated, activeFileSystem, context }) {
+    return await resolveTrustedImageBinding({
+      fileSystem: activeFileSystem,
+      firmwarePath: request.firmwarePath,
+      imageSha256: validated.meta.sha256,
+      imageSize: validated.meta.size,
+      expectedSourceElfSha256: request.sourceElfSha256,
+      expectedChip: request.expectedChip,
+      expectedOffset: request.offset,
+      scope: context?.scope ?? null,
+    });
+  }
+
+  function boundFingerprint(base, binding) {
+    if (binding?.ok !== true) return base;
+    const sourceElfSize = Number.isInteger(binding.value?.sourceElfSize)
+      ? binding.value.sourceElfSize
+      : base.sourceElfSize;
+    return {
+      ...base,
+      sourceElfSha256: binding.value.sourceElfSha256,
+      sourceElfSize,
+    };
+  }
+
+  function bindingRequiredFailure({ binding, action, plan, fingerprint, request }) {
+    return flashBackendNotExecuted(
+      'flash/firmware-mismatch',
+      '受控 ELF 与固件镜像缺少可信绑定或绑定不再匹配，拒绝写入',
+      {
+        reason: 'elf-binding-unproven',
+        bindingReason: binding?.reason ?? 'binding-unavailable',
+        sourceElfSha256: request?.sourceElfSha256 ?? null,
+        backend: backendId,
+        transport,
+        action,
+      },
+      {
+        backend: backendId,
+        transport,
+        profile: requestedProfile,
+        action,
+        ...(plan === null ? {} : { ...plan, plan }),
+        ...(fingerprint === null ? {} : { fingerprint }),
+      },
+    );
+  }
+
   function createAdapterForBinding(bindingSerial) {
     const adapterOptions = {
       command: configuredCommand,
@@ -1365,7 +1414,7 @@ export function createOpenOcdFlashBackend({
     return redactPathsDeep(bounded, redactionPaths);
   }
 
-  async function planAction({ request, action, activeFileSystem }) {
+  async function planAction({ request, action, activeFileSystem, context }) {
     const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem, profileContext });
     if (!loaded.ok) {
       const failure = flashBackendNotExecuted(loaded.code, loaded.message, loaded.details, {
@@ -1377,12 +1426,23 @@ export function createOpenOcdFlashBackend({
       return failure;
     }
     const validated = loaded.value;
-    const plan = buildPlanDescriptor({ request, validated, profileContext });
+    const binding = await requestImageBinding({ request, validated, activeFileSystem, context });
+    const fingerprint = boundFingerprint(validated.fingerprint, binding);
+    const plan = {
+      ...buildPlanDescriptor({ request, validated, profileContext }),
+      ...(binding.ok === true ? {
+        sourceElfSha256: binding.value.sourceElfSha256,
+        sourceElfSize: binding.value.sourceElfSize,
+      } : {}),
+    };
+    if (request.sourceElfSha256 !== null && binding.ok !== true) {
+      return bindingRequiredFailure({ binding, action, plan, fingerprint, request });
+    }
     return {
       ok: true,
       action: 'plan',
       ...plan,
-      fingerprint: validated.fingerprint,
+      fingerprint,
       executed: false,
       processesStarted: 0,
       exitCode: null,
@@ -1529,13 +1589,27 @@ export function createOpenOcdFlashBackend({
       });
     }
     const validated = loaded.value;
-    const plan = buildPlanDescriptor({ request, validated, profileContext });
-    const fingerprint = validated.fingerprint;
+    const imageBinding = await requestImageBinding({ request, validated, activeFileSystem, context });
+    const fingerprint = boundFingerprint(validated.fingerprint, imageBinding);
+    const plan = {
+      ...buildPlanDescriptor({ request, validated, profileContext }),
+      ...(imageBinding.ok === true ? {
+        sourceElfSha256: imageBinding.value.sourceElfSha256,
+        sourceElfSize: imageBinding.value.sourceElfSize,
+      } : {}),
+    };
+    if (request.sourceElfSha256 !== null && imageBinding.ok !== true) {
+      return bindingRequiredFailure({ binding: imageBinding, action: 'flash', plan, fingerprint, request });
+    }
     const sourceCheck = async () => {
       const fresh = await readFirmwareBytes(activeFileSystem, request.firmwarePath);
       if (!fresh.ok) return { ok: false, reason: 'firmware-missing' };
       if (fresh.value.sha256 !== validated.meta.sha256 || fresh.value.size !== validated.meta.size) {
         return { ok: false, reason: 'firmware-mismatch' };
+      }
+      if (request.sourceElfSha256 !== null) {
+        const freshBinding = await requestImageBinding({ request, validated, activeFileSystem, context });
+        if (freshBinding.ok !== true) return { ok: false, reason: 'firmware-mismatch' };
       }
       return { ok: true };
     };
@@ -2208,7 +2282,7 @@ export function createOpenOcdFlashBackend({
     let result;
     try {
       if (action === 'plan') {
-        result = await planAction({ request, action, activeFileSystem });
+        result = await planAction({ request, action, activeFileSystem, context });
       } else if (action === 'probe') {
         result = await probeAction({ request, context, startedAt, binding });
       } else if (action === 'flash') {

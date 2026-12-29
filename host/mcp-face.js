@@ -106,10 +106,8 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash: probe/plan/flash/erase/reset/history; explicit devSessionId; '
-  + 'sha256; ELF uses config+partition table (no offset); four-axis '
-  + 'executed/exitCode/verification/outcome, sessionRecovery, no auto-retry. '
-  + 'Example: serial_flash({project:"d",devSessionId:"s",action:"plan"}).';
+const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash probe/plan/flash/erase/reset/history; explicit devSessionId; sha256; '
+  + 'ELF uses config+partition (no offset); executed/exitCode/verification/outcome/sessionRecovery; no auto-retry.';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait existing session presence; never creates one; afterCursor=event.cursor; '
   + 'event:"line"+match.contains; no serial_read cursor. Example: serial_wait({project:"d"}).';
@@ -184,8 +182,7 @@ const debugExperimentCompareSchema = {
 const TOOL_DEFINITIONS = [
   {
     name: 'serial_status',
-    description: 'Host status; read-only. deviceId/stableId/stableIds (+from/to/sinceSeq) report: cycles, flashes, firmware, unverified, evidenceRefs; no transport. '
-      + 'Example: serial_status({project:"d"}).',
+    description: 'Host status; read-only. deviceId/stableId/stableIds (+from/to/sinceSeq) report cycles, flashes, firmware, unverified, evidenceRefs; no transport.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -402,7 +399,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Debug probes/open/state/close; close idempotent. Example: debug_session({project:"d",action:"probes"}).',
+    description: 'Debug probes/open/launch/attach/state/close; close idempotent.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -412,6 +409,7 @@ const TOOL_DEFINITIONS = [
         probeRef: { type: 'string' },
         profileRef: { type: 'string' },
         elfRef: { type: 'string' },
+        flash: { type: 'object' },
         devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         refresh: { type: 'boolean' },
@@ -425,8 +423,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_inspect',
-    description: 'Read snapshotId or devSessionId+generation. '
-      + 'Example: debug_inspect({project:"d",action:"read",snapshotId:"s",items:[{kind:"registers"}]}).',
+    description: 'Read snapshotId or devSessionId+generation.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -445,8 +442,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Debug control; plan pure; Host auto-authorizes changes; reset/step/bp hw. '
-      + 'Example: debug_control({project:"d",action:"plan"}).',
+    description: 'Debug control; plan pure; Host auto-authorizes; reset/step/bp hw.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -481,9 +477,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_trace',
-    description: 'Real trace start needs source:"serial_event", streamRef, filter.contains; '
-      + 'read gives nextCursor+gaps; stop idempotent. Example: '
-      + 'debug_trace({project:"d",action:"start"}).',
+    description: 'Trace start needs source:"serial_event", streamRef, filter.contains; read gives nextCursor+gaps; stop idempotent.',
     inputSchema: withProject({
       type: 'object',
       properties: {

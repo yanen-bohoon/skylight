@@ -68,7 +68,7 @@ const TOOL_PARAMETERS = {
   serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
   debug_session: [
-    'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef',
+    'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'flash',
     'devSessionId', 'generation', 'refresh', 'onClose', 'reason', 'workspaceDevSessionId',
   ],
   debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'runId', 'stopId', 'items'],

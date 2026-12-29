@@ -17,12 +17,19 @@ import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createFlashCapability } from '../host/flash-capability.js';
+import { createOpenOcdFlashBackend } from '../host/flash-openocd-backend.js';
 import { createFlashRecordStore } from '../host/flash-records.js';
 import { createDeviceTimelineStore } from '../host/device-timeline.js';
 import { createDeviceEvidenceService } from '../host/device-evidence.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
+import {
+  DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  DEBUG_OPENOCD_PROFILE_SWD,
+  openOcdScriptsDirFor,
+} from '../host/debug-openocd-adapter.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
@@ -87,6 +94,46 @@ function createActiveSessionTable() {
 }
 
 /**
+ * 受控调试门开启时装配生产默认 PR-1 flash 能力（OpenOCD JTAG/SWD 多后端）。
+ *
+ * 只构造对象，不启动进程；真实适配器在 launch 按需烧录提交前才创建。测试可通过
+ * `debugFlashAdapterFactory` 替换底层适配器，仍走同一条生产组合路径。
+ */
+function createProductionDebugFlashCapability({
+  env,
+  flashRecords,
+  now,
+  adapterFactory = null,
+  fileSystem = null,
+}) {
+  if (!debugOpenOcdEnabled(env)) return null;
+  const toolPath = typeof env?.SKYLIGHT_OPENOCD_PATH === 'string' ? env.SKYLIGHT_OPENOCD_PATH.trim() : '';
+  const envScriptsDir = typeof env?.SKYLIGHT_OPENOCD_SCRIPTS === 'string'
+    ? env.SKYLIGHT_OPENOCD_SCRIPTS.trim()
+    : '';
+  const scriptsDir = envScriptsDir !== ''
+    ? envScriptsDir
+    : (toolPath === '' ? '' : openOcdScriptsDirFor(toolPath));
+  if (adapterFactory === null && (toolPath === '' || scriptsDir === '')) return null;
+  const sharedOptions = {
+    env,
+    now,
+    ...(adapterFactory === null ? {} : { adapterFactory }),
+    ...(fileSystem === null ? {} : { fileSystem }),
+  };
+  const backends = [
+    createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG, ...sharedOptions }),
+    createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_SWD, ...sharedOptions }),
+  ];
+  return createFlashCapability({
+    backends,
+    records: flashRecords,
+    now,
+    ...(fileSystem === null ? {} : { fileSystem }),
+  });
+}
+
+/**
  * 装配 §4.4 需要的全部服务。
  *
  * @param {{
@@ -141,6 +188,14 @@ export function createHostServices({
   debugListSerialPorts = null,
   debugPnpQuery = null,
   debugPnpQueryTimeoutMs = null,
+  debugFlashCapability = null,
+  debugReadFirmwareIdentity = null,
+  debugFlashAdapterFactory = null,
+  debugFlashFileSystem = null,
+  flashCapability = null,
+  flashAdapterFactory = null,
+  flashFileSystem = null,
+  readFirmwareIdentity = null,
   serialSessionFactory = null,
   sshSessionFactory = null,
   flashToolOptions = null,
@@ -338,6 +393,24 @@ export function createHostServices({
   });
 
   const enabled = debugOpenOcdEnabled(env);
+  const explicitDebugFlashCapability = debugFlashCapability ?? flashCapability;
+  const resolvedFlashAdapterFactory = debugFlashAdapterFactory ?? flashAdapterFactory;
+  const resolvedFlashFileSystem = debugFlashFileSystem ?? flashFileSystem;
+  const hostDebugFlashCapability = explicitDebugFlashCapability
+    ?? (enabled
+      ? createProductionDebugFlashCapability({
+        env,
+        flashRecords,
+        now,
+        adapterFactory: typeof resolvedFlashAdapterFactory === 'function' ? resolvedFlashAdapterFactory : null,
+        fileSystem: resolvedFlashFileSystem !== null
+          && typeof resolvedFlashFileSystem === 'object'
+          && typeof resolvedFlashFileSystem.stat === 'function'
+          && typeof resolvedFlashFileSystem.readFile === 'function'
+          ? resolvedFlashFileSystem
+          : null,
+      })
+      : null);
   // 零人工审批：Host 自持项目作用域/设备/动作/有效期/撤权记录，不读人工台账与 grant 文件。
   const controlAuthorizer = createControlAuthorizer({ now });
   serial.controlAuthorizer = controlAuthorizer;
@@ -363,6 +436,12 @@ export function createHostServices({
     ...(debugPnpQueryTimeoutMs === null || debugPnpQueryTimeoutMs === undefined
       ? {}
       : { pnpQueryTimeoutMs: debugPnpQueryTimeoutMs }),
+    ...(hostDebugFlashCapability === null || hostDebugFlashCapability === undefined
+      ? {}
+      : { flashCapability: hostDebugFlashCapability }),
+    ...((debugReadFirmwareIdentity ?? readFirmwareIdentity) === null || (debugReadFirmwareIdentity ?? readFirmwareIdentity) === undefined
+      ? {}
+      : { readFirmwareIdentity: debugReadFirmwareIdentity ?? readFirmwareIdentity }),
   });
   // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
   if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);
