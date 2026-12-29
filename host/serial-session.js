@@ -308,6 +308,9 @@ export class SerialSession {
   // Terminal timeout settlement metadata so a late close keeps the fatal error
   // frame/snapshot consistent after the pending close record is cleared.
   #closeSettlement = null;
+  // Explicit close failure metadata for the still-owned transport, used when
+  // the transport itself has no closeState fallback (diagnostic snapshot only).
+  #closeFailure = null;
   // 成功关闭是终态：之后再次 open() 必须拒绝，不能把关闭标志重置回可连接。
   #closed = false;
   #suspendedForFlash = false;
@@ -429,7 +432,7 @@ export class SerialSession {
     info.offlineSince = this.#offlineSince;
     info.reconnectAttempt = this.#reconnectAttempt;
     info.absenceTimeoutMs = this.#absenceTimeoutMs;
-    const close = this.#closePending ?? this.#closeSettlement;
+    const close = this.#closeSurfaceState();
     if (close !== null) {
       info.degraded = close.degraded === true;
       info.closePending = close.pending === true;
@@ -450,15 +453,15 @@ export class SerialSession {
   }
 
   get degraded() {
-    return this.#closePending?.degraded === true;
+    return this.#closeSurfaceState()?.degraded === true;
   }
 
   get closePending() {
-    return this.#closePending?.pending === true;
+    return this.#closeSurfaceState()?.pending === true;
   }
 
   get closeFailed() {
-    return this.#closePending?.failed === true;
+    return this.#closeSurfaceState()?.failed === true;
   }
 
   #isTerminalTimeoutError() {
@@ -469,6 +472,112 @@ export class SerialSession {
     return `设备离线超时（${this.#absenceTimeoutMs}ms），会话与日志仍保留`;
   }
 
+  #transportCloseStateHasIssue(transport) {
+    if (transport === null || transport === undefined || typeof transport.getCloseState !== 'function') return false;
+    const closeState = transport.getCloseState();
+    return closeState !== null && (closeState.pending === true
+      || closeState.degraded === true
+      || closeState.status === 'failed');
+  }
+
+  /**
+   * The transports this session still owns whose OS handle has not been
+   * confirmed released by the driver. Retired entries are always included;
+   * the current #transport is included in every non-live state (reconnecting
+   * is deliberately not exempt) and in a live state only when its own close
+   * state already reports an unconfirmed close.
+   */
+  #unreleasedOwnedTransports() {
+    const owned = [];
+    for (const entry of this.#retiredTransports) {
+      if (entry.released) continue;
+      const transport = entry.transport;
+      const openState = transport?.isOpen;
+      if (openState === false) {
+        entry.released = true;
+        entry.error = null;
+        continue;
+      }
+      if (entry.settled && entry.error === null && openState !== true) {
+        entry.released = true;
+        continue;
+      }
+      owned.push({ transport, entry });
+    }
+    const activeStates = ['connected', 'connecting', 'flashing', 'resuming'];
+    const current = this.#transport;
+    if (current !== null && current !== undefined && current.isOpen !== false) {
+      const active = activeStates.includes(this.#state);
+      if (!active || this.#transportCloseStateHasIssue(current)) {
+        owned.push({ transport: current, entry: null });
+      }
+    }
+    return owned;
+  }
+
+  #closeIssueFromTransport(transport) {
+    if (transport === null || transport === undefined || typeof transport.getCloseState !== 'function') return null;
+    const closeState = transport.getCloseState();
+    if (closeState === null) return null;
+    const failed = closeState.status === 'failed';
+    const pending = !failed && closeState.pending === true;
+    const degraded = !failed && closeState.degraded === true;
+    if (!failed && !pending && !degraded) return null;
+    return {
+      status: failed ? 'failed' : (degraded ? 'degraded' : 'close-pending'),
+      pending,
+      degraded,
+      failed,
+      path: closeState.path ?? this.path,
+      since: closeState.startedAt ?? null,
+      timeoutMs: closeState.timeoutMs ?? null,
+      error: closeState.error !== null && typeof closeState.error === 'object'
+        ? { ...closeState.error }
+        : (closeState.error ?? null),
+    };
+  }
+
+  #derivedCloseIssue() {
+    const owned = this.#unreleasedOwnedTransports();
+    for (let index = owned.length - 1; index >= 0; index -= 1) {
+      const issue = this.#closeIssueFromTransport(owned[index].transport);
+      if (issue !== null) return issue;
+    }
+    for (let index = owned.length - 1; index >= 0; index -= 1) {
+      const entry = owned[index].entry;
+      if (entry === null || entry.error === null || entry.error === undefined) continue;
+      const source = entry.error;
+      return {
+        status: 'failed',
+        pending: false,
+        degraded: false,
+        failed: true,
+        path: owned[index].transport?.path ?? this.path,
+        since: null,
+        timeoutMs: null,
+        error: {
+          name: typeof source.name === 'string' ? source.name : 'Error',
+          message: typeof source.message === 'string' ? source.message : String(source),
+          code: typeof source.code === 'string' ? source.code : null,
+        },
+      };
+    }
+    const fallback = this.#closeFailure;
+    if (fallback !== null && owned.some((item) => item.transport === fallback.transport)) {
+      return {
+        ...fallback,
+        error: fallback.error !== null && typeof fallback.error === 'object'
+          ? { ...fallback.error }
+          : fallback.error,
+      };
+    }
+    return null;
+  }
+
+  #closeSurfaceState() {
+    return this.#closePending ?? this.#closeSettlement ?? this.#derivedCloseIssue();
+  }
+
   #hasUnreleasedTransport() {
     if (this.#closePending !== null
       && (this.#closePending.pending === true
@@ -476,19 +585,8 @@ export class SerialSession {
         || this.#closePending.failed === true)) {
       return true;
     }
-    const activeStates = ['connected', 'connecting', 'flashing', 'resuming', 'reconnecting'];
-    if (!activeStates.includes(this.#state)) {
-      const transport = this.#transport;
-      if (transport !== null && transport !== undefined && transport.isOpen !== false) {
-        return true;
-      }
-    }
-    for (const entry of this.#retiredTransports) {
-      if (entry.released) continue;
-      if (entry.transport?.isOpen === false) continue;
-      return true;
-    }
-    return false;
+    if (this.#state === 'reconnecting') return true;
+    return this.#unreleasedOwnedTransports().length > 0;
   }
 
   /** Bounded close-pending/degraded/failed view, or null when no driver close issue is tracked. */
@@ -500,26 +598,7 @@ export class SerialSession {
         error: close.error !== null && typeof close.error === 'object' ? { ...close.error } : (close.error ?? null),
       };
     }
-    const transport = this.#transport;
-    if (transport !== null && typeof transport.getCloseState === 'function') {
-      const closeState = transport.getCloseState();
-      if (closeState !== null && (closeState.pending === true || closeState.status === 'failed')) {
-        const failed = closeState.status === 'failed';
-        return {
-          status: failed ? 'failed' : (closeState.degraded === true ? 'degraded' : 'close-pending'),
-          pending: !failed && closeState.pending === true,
-          degraded: !failed && closeState.degraded === true,
-          failed,
-          path: closeState.path ?? this.path,
-          since: closeState.startedAt ?? null,
-          timeoutMs: closeState.timeoutMs ?? null,
-          error: closeState.error !== null && typeof closeState.error === 'object'
-            ? { ...closeState.error }
-            : (closeState.error ?? null),
-        };
-      }
-    }
-    return null;
+    return this.#derivedCloseIssue();
   }
 
   /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
@@ -566,42 +645,30 @@ export class SerialSession {
       }
       return true;
     };
-    for (const entry of this.#retiredTransports) {
-      if (entry.released) continue;
-      const transport = entry.transport;
-      const openState = transport?.isOpen;
-      if (openState === false) {
-        entry.released = true;
-        entry.error = null;
-        continue;
-      }
-      if (entry.settled && entry.error === null && openState !== true) {
-        entry.released = true;
-        continue;
-      }
+    const owned = this.#unreleasedOwnedTransports();
+    for (const { transport, entry } of owned) {
       released = false;
-      if (!entry.settled) pending = true;
-      if (entry.error !== null) failed = true;
       const closeState = typeof transport?.getCloseState === 'function'
         ? transport.getCloseState()
         : null;
-      noteCloseIssue(closeState);
-    }
-    const activeStates = ['connected', 'connecting', 'flashing', 'resuming', 'reconnecting'];
-    if (this.#transport !== null && !activeStates.includes(this.#state)) {
-      const openState = this.#transport.isOpen;
-      const closeState = typeof this.#transport.getCloseState === 'function'
-        ? this.#transport.getCloseState()
-        : null;
-      if (openState === false) {
-        // The failed handle was confirmed released even though close() rejected earlier.
-      } else if (openState === true) {
-        released = false;
+      if (entry !== null) {
+        if (!entry.settled) pending = true;
+        if (entry.error !== null) failed = true;
+        const recognized = noteCloseIssue(closeState);
+        if (!recognized && entry.error !== null) {
+          closeFailed = true;
+          if (closeError === null && typeof entry.error === 'object') closeError = { ...entry.error };
+        }
+      } else {
         const recognized = noteCloseIssue(closeState, this.#closePending);
-        if (!recognized) failed = true;
-      } else if (this.#state === 'error' || this.#state === 'disconnected') {
-        released = false;
-        failed = true;
+        if (!recognized) {
+          if (this.#state === 'reconnecting') {
+            pending = true;
+          } else {
+            failed = true;
+            closeFailed = true;
+          }
+        }
       }
     }
     if (this.#closePending !== null) noteCloseIssue(null, this.#closePending);
@@ -1365,6 +1432,7 @@ export class SerialSession {
     this.#suspendedForFlash = false;
     this.#closePending = null;
     this.#closeSettlement = null;
+    this.#closeFailure = null;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#reconnectGeneration += 1;
@@ -1652,20 +1720,36 @@ export class SerialSession {
       throw new SerialSessionError('session/configure-failed', `Session ${this.id} cannot reopen now`);
     }
     if (oldTransport !== null) {
-      // #beginReconnect detached the old transport; keep the reference on the
-      // session until close() really hands the handle back so a failed close
-      // stays retryable and the service cannot release its physical lock early.
-      if (this.#transport === null) this.#transport = oldTransport;
+      // #beginReconnect detached the old transport; keep it in the unified
+      // unreleased ownership list until close() really hands the handle back
+      // so open guards, release views and lock reaping all observe the same
+      // held handle while configure waits for the driver to release it.
+      const releaseEntry = this.#trackRetiredTransport(oldTransport);
       try {
         await this.#discardTransport(oldTransport);
       } catch (error) {
         if (!isPortAlreadyClosed(error)) {
+          if (releaseEntry !== null) {
+            releaseEntry.settled = true;
+            releaseEntry.error = normalizeError(error, CLOSE_FAILED);
+            releaseEntry.released = oldTransport.isOpen === false;
+            if (releaseEntry.released) {
+              releaseEntry.error = null;
+              this.#pruneRetiredTransports();
+            }
+          }
           const normalized = normalizeConfigureError(error);
           this.#lastErrorCode = normalized.code;
           this.#stopStats();
           this.#setState('error', normalized.message, normalized.code);
           throw normalized;
         }
+      }
+      if (releaseEntry !== null) {
+        releaseEntry.settled = true;
+        releaseEntry.error = null;
+        releaseEntry.released = true;
+        this.#pruneRetiredTransports();
       }
     }
     if (!this.#isReconnectCurrent(generation)) {
@@ -1712,6 +1796,7 @@ export class SerialSession {
     this.#suspendedForFlash = false;
     this.#closePending = null;
     this.#closeSettlement = null;
+    this.#closeFailure = null;
     // 先把未换行的尾巴行与已缓冲的增量 data 帧按旧代次冲刷，再推进 generation：
     // close 前到达的 boot 行等不能以 authority+1 落盘并被证据层 future 门丢弃。
     this.#flush();
@@ -1735,6 +1820,24 @@ export class SerialSession {
     } catch (error) {
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#closing = false;
+      const failedTransport = this.#transport;
+      this.#closeFailure = {
+        transport: failedTransport,
+        status: 'failed',
+        pending: false,
+        degraded: false,
+        failed: true,
+        path: typeof failedTransport?.path === 'string' && failedTransport.path !== ''
+          ? failedTransport.path
+          : this.path,
+        since: Date.now(),
+        timeoutMs: null,
+        error: {
+          name: typeof normalized.name === 'string' ? normalized.name : 'Error',
+          message: normalized.message,
+          code: normalized.code ?? null,
+        },
+      };
       if (closingGeneration === this.#generation) {
         // 帧里必须带 code：同一条「断开失败」，驱动握句柄和读端进程没退出，处置不是一回事。
         this.#setState('error', normalized.message, normalized.code);
@@ -2244,13 +2347,20 @@ export class SerialSession {
     this.#retiredTransports = this.#retiredTransports.filter((entry) => !entry.released);
   }
 
-  #retireTransport(transport) {
+  #trackRetiredTransport(transport) {
     if (transport === null || transport === undefined) return null;
     this.#pruneRetiredTransports();
     const existing = this.#retiredTransports.find((entry) => entry.transport === transport);
     if (existing !== undefined) return existing;
     const entry = { transport, released: false, settled: false, error: null, promise: null };
     this.#retiredTransports.push(entry);
+    return entry;
+  }
+
+  #retireTransport(transport) {
+    const entry = this.#trackRetiredTransport(transport);
+    if (entry === null) return null;
+    if (entry.settled || entry.released || entry.promise !== null) return entry;
     if (typeof transport.close !== 'function') {
       entry.released = true;
       entry.settled = true;
@@ -2576,6 +2686,7 @@ export class SerialSession {
     if (this.#state !== 'connected' && this.#state !== 'connecting') return;
     if (this.#closePending !== null) return;
     this.#closeSettlement = null;
+    this.#closeFailure = null;
     const timeoutMs = Number.isFinite(closeState?.timeoutMs) ? closeState.timeoutMs : null;
     const since = Number.isFinite(closeState?.startedAt) ? closeState.startedAt : Date.now();
     this.#closePending = {
@@ -2620,6 +2731,7 @@ export class SerialSession {
     if (this.#closePending === null) return;
     if (this.#closePending.failed === true) return;
     const terminalTimeout = this.#isTerminalTimeoutError();
+    this.#closeFailure = null;
     const error = closeState?.error !== null && typeof closeState?.error === 'object'
       ? { ...closeState.error }
       : null;
@@ -2650,6 +2762,7 @@ export class SerialSession {
     const terminalTimeout = this.#isTerminalTimeoutError();
     const previousClose = this.#closePending;
     this.#closePending = null;
+    this.#closeFailure = null;
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#flush();
     this.#flushDataFrame();
@@ -2718,6 +2831,7 @@ export class SerialSession {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#closePending = null;
     this.#closeSettlement = null;
+    this.#closeFailure = null;
     this.#lastLossCause = 'transport-closed';
 
     // 掉线前已到达的行/未换行尾巴先按旧代次落盘并冲刷，再推进 generation 与发离线帧；
@@ -3401,7 +3515,7 @@ export class SerialSession {
     frame.lastSeen = this.#lastSeen;
     frame.offlineSince = this.#offlineSince;
     frame.reconnectAttempt = this.#reconnectAttempt;
-    const close = this.#closePending ?? this.#closeSettlement;
+    const close = this.#closeSurfaceState();
     if (close !== null) {
       frame.degraded = close.degraded === true;
       frame.closePending = close.pending === true;

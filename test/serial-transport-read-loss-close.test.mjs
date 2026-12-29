@@ -1449,6 +1449,280 @@ test('item 281 review P2: service retry after terminal timeout and late close re
   }
 });
 
+
+test('item 281 review P1: configure reconnecting window keeps the old transport in unified ownership and blocks open/retry', async () => {
+  const h = createServiceHarness({
+    path: 'COM10',
+    pnpId: 'USB\\VID_303A&PID_1001\\ITEM281-CONFIGURE',
+    closeTimeoutMs: 140,
+    absenceTimeoutMs: 0,
+    closePlan: 'gate',
+  });
+  const projectKey = 'C:/fake/project-281-configure';
+  const otherProject = 'C:/fake/project-281-configure-other';
+  try {
+    const { session, scope } = await h.openProject(projectKey);
+    const sessionId = session.getInfo().id;
+    await h.waitForRead(1);
+    const oldTransport = h.transports[0];
+
+    h.rejectRead();
+    await waitFor(() => h.metrics.closeCalls === 1, { label: 'read-loss close start before configure' });
+    const configureOutcome = h.service.configureSerialSession(sessionId, { parity: 'even' }, { scope })
+      .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+    await waitFor(() => session.getState() === 'reconnecting', { label: 'configure reconnecting window' });
+
+    assert.equal(oldTransport.isOpen, true, 'the old handle is still open while configure waits for close');
+    assert.equal(h.lockHeld, true);
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    const windowRelease = session.getTransportReleaseState();
+    assert.equal(windowRelease.released, false, 'reconnecting must not exempt the configure transport');
+    assert.equal(windowRelease.pending, true);
+    assert.equal(windowRelease.failed, false);
+    assert.equal(windowRelease.degraded, false);
+    assert.equal(windowRelease.closePending, true);
+    assert.equal(windowRelease.retired, 1, 'configure old transport belongs to unified unreleased ownership');
+    assert.equal(session.getClosePendingState()?.pending, true);
+
+    await assert.rejects(
+      () => session.open(),
+      (error) => error.code === 'session/close-timeout' && error.details?.cause === 'SessionClosePending',
+      'public open must be rejected during the configure reconnecting window',
+    );
+    assert.equal(session.getState(), 'reconnecting');
+    assert.equal(session.getAttempt(), 1);
+    assert.equal(session.getTransportReleaseState().released, false);
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(h.lockHeld, true);
+
+    const retriedDuring = await h.service.retry(sessionId, { scope });
+    assert.equal(retriedDuring, null, 'service.retry must not reopen while configure owns the reconnecting window');
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(session.getState(), 'reconnecting');
+    assert.equal(session.getTransportReleaseState().released, false);
+
+    const configureResult = await configureOutcome;
+    assert.equal(configureResult.ok, false);
+    assert.equal(configureResult.error?.code, 'session/close-timeout');
+    assert.equal(session.getState(), 'error');
+    assert.equal(h.service.getSession(sessionId, { scope }), session);
+    assert.equal(h.transports.length, 1, 'failed configure must not open a replacement transport');
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(h.lockHeld, true);
+    const failedRelease = session.getTransportReleaseState();
+    assert.equal(failedRelease.released, false);
+    assert.equal(failedRelease.failed, true);
+    assert.equal(failedRelease.retired, 1);
+
+    await assert.rejects(
+      () => h.service.retry(sessionId, { scope }),
+      (error) => error.code === 'session/close-timeout' && error.details?.cause === 'SessionClosePending',
+      'retry after configure failure must stay blocked by the held old transport',
+    );
+    assert.equal(session.getState(), 'error');
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+
+    await assert.rejects(
+      () => h.service.open({
+        projectKey: otherProject,
+        scope: { level: 'project', projectKey: otherProject },
+        path: h.path,
+        baudRate: 115200,
+      }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+      'another project must not acquire the physical lock while configure old handle is held',
+    );
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(h.lockHeld, true);
+
+    h.releaseClose();
+    await waitFor(() => oldTransport.isOpen === false, { label: 'configure old handle late release' });
+    await waitFor(
+      () => session.getTransportReleaseState().released === true,
+      { label: 'configure release view after driver confirmation' },
+    );
+    assert.equal(session.getState(), 'error');
+
+    const retried = await h.service.retry(sessionId, { scope });
+    assert.equal(retried, session);
+    assert.equal(session.getState(), 'connected');
+    assert.equal(h.transports.length, 2);
+    assert.equal(h.metrics.openAttempts, 2);
+    assert.equal(h.metrics.openSuccesses, 2);
+    await h.waitForRead(2);
+
+    assert.equal(await h.service.close(sessionId, { scope }), true);
+    await waitFor(() => h.lockHeld === false, { label: 'configure retry close releases binding lock' });
+    const other = await h.openProject(otherProject);
+    assert.equal(other.session.getState(), 'connected');
+    assert.equal(h.metrics.openAttempts, 3);
+    await h.service.close(other.session.getInfo().id, { scope: other.scope });
+  } finally {
+    await h.dispose();
+  }
+});
+
+test('item 281 review P1: service.close during configure reconnecting cannot release the physical lock', async () => {
+  const h = createServiceHarness({
+    path: 'COM11',
+    pnpId: 'USB\\VID_303A&PID_1001\\ITEM281-CONFIGURE-CLOSE',
+    closeTimeoutMs: 140,
+    absenceTimeoutMs: 0,
+    closePlan: 'gate',
+  });
+  const projectKey = 'C:/fake/project-281-configure-close';
+  const otherProject = 'C:/fake/project-281-configure-close-other';
+  try {
+    const { session, scope } = await h.openProject(projectKey);
+    const sessionId = session.getInfo().id;
+    await h.waitForRead(1);
+    const oldTransport = h.transports[0];
+
+    h.rejectRead();
+    await waitFor(() => h.metrics.closeCalls === 1, { label: 'read-loss close start before configure close' });
+    const configureOutcome = h.service.configureSerialSession(sessionId, { parity: 'even' }, { scope })
+      .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+    await waitFor(() => session.getState() === 'reconnecting', { label: 'configure reconnecting window for close' });
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(session.getTransportReleaseState().released, false);
+
+    const closeOutcome = h.service.close(sessionId, { scope })
+      .then(() => ({ ok: true }), (error) => ({ ok: false, error }));
+    const [configureResult, closeResult] = await Promise.all([configureOutcome, closeOutcome]);
+    assert.equal(configureResult.ok, false);
+    assert.equal(configureResult.error?.code, 'session/close-timeout');
+    assert.equal(closeResult.ok, false, 'service.close must not resolve while the configure handle is held');
+    assert.equal(closeResult.error?.code, 'session/close-timeout');
+    assert.equal(session.getState(), 'error');
+    assert.equal(h.service.getSession(sessionId, { scope }), session);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(h.lockHeld, true);
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    const release = session.getTransportReleaseState();
+    assert.equal(release.released, false);
+    assert.equal(release.failed, true);
+    assert.equal(release.retired, 1);
+
+    const info = session.getInfo();
+    assert.equal(info.state, 'error');
+    assert.equal(info.failed, true, 'explicit close failure must expose failed metadata');
+    assert.equal(info.closeFailed, true);
+    assert.equal(info.closePending, false);
+    assert.equal(info.degraded, false);
+    assert.ok(typeof info.closeErrorCode === 'string' && info.closeErrorCode.length > 0);
+    const failedPending = session.getClosePendingState();
+    assert.equal(failedPending?.status, 'failed');
+    assert.equal(failedPending?.failed, true);
+    assert.equal(session.closeFailed, true);
+
+    let retryResult = null;
+    let retryError = null;
+    try {
+      retryResult = await h.service.retry(sessionId, { scope });
+    } catch (error) {
+      retryError = error;
+    }
+    assert.equal(retryError === null && retryResult !== null, false, 'retry must not resume while the old handle is held');
+    assert.equal(h.transports.length, 1);
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+    assert.equal(h.lockHeld, true);
+
+    await assert.rejects(
+      () => h.service.open({
+        projectKey: otherProject,
+        scope: { level: 'project', projectKey: otherProject },
+        path: h.path,
+        baudRate: 115200,
+      }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+      'cross-project open must remain blocked during configure/close failure',
+    );
+    assert.equal(h.metrics.openAttempts, 1);
+    assert.equal(oldTransport.isOpen, true);
+
+    h.releaseClose();
+    await waitFor(() => oldTransport.isOpen === false, { label: 'configure close-failure late release' });
+    await waitFor(
+      () => session.getTransportReleaseState().released === true,
+      { label: 'configure close-failure release view' },
+    );
+    assert.equal(await h.service.close(sessionId, { scope }), true);
+    assert.equal(session.getState(), 'disconnected');
+    await waitFor(() => h.lockHeld === false, { label: 'configure close-failure final lock release' });
+    const other = await h.openProject(otherProject);
+    assert.equal(other.session.getState(), 'connected');
+    assert.equal(h.metrics.openAttempts, 2);
+    await h.service.close(other.session.getInfo().id, { scope: other.scope });
+  } finally {
+    await h.dispose();
+  }
+});
+
+test('item 281 review P3: explicit close failure exposes failed metadata in getInfo', async () => {
+  const h = createGatedHarness({
+    path: 'MOCK-281-CLOSE-FAILED-META',
+    closeTimeoutMs: 25,
+    absenceTimeoutMs: 0,
+    reconnectDelaysMs: [10],
+  });
+  await h.openAndWaitForRead();
+  const oldTransport = h.transports[0];
+  const stateFrames = [];
+  h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  h.rejectRead();
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'degraded before explicit close' });
+  await assert.rejects(
+    () => h.session.close(),
+    (error) => error.code === 'session/close-timeout',
+  );
+
+  assert.equal(h.session.getState(), 'error');
+  const info = h.session.getInfo();
+  assert.equal(info.state, 'error');
+  assert.equal(info.degraded, false);
+  assert.equal(info.closePending, false);
+  assert.equal(info.failed, true, 'explicit close failure must expose failed in getInfo');
+  assert.equal(info.closeFailed, true);
+  assert.ok(typeof info.closeErrorCode === 'string' && info.closeErrorCode.length > 0);
+  assert.ok(typeof info.closeErrorMessage === 'string' && info.closeErrorMessage.length > 0);
+  assert.equal(h.session.degraded, false);
+  assert.equal(h.session.closePending, false);
+  assert.equal(h.session.closeFailed, true);
+  const pending = h.session.getClosePendingState();
+  assert.equal(pending?.status, 'failed');
+  assert.equal(pending?.failed, true);
+  const release = h.session.getTransportReleaseState();
+  assert.equal(release.released, false);
+  assert.equal(release.failed, true);
+  assert.equal(release.closeFailed, true);
+  assert.equal(stateFrames.at(-1).state, 'error');
+  assert.equal(stateFrames.at(-1).closeFailed, true);
+  assert.equal(oldTransport.isOpen, true);
+
+  h.releaseClose();
+  await waitFor(() => oldTransport.isOpen === false, { label: 'late release after explicit close failure' });
+  await waitFor(() => h.session.getTransportReleaseState().released === true, { label: 'release after late close' });
+  assert.notEqual(h.session.getInfo().failed, true);
+  assert.notEqual(h.session.closeFailed, true);
+  assert.equal(h.session.getClosePendingState(), null);
+  await h.session.close();
+  assert.equal(h.session.getState(), 'disconnected');
+});
+
 test('item 281 review P2-2: absence timeout restarts after degraded recovery and stops unbounded polling', async () => {
   let resolveAvailable = true;
   let resolverCalls = 0;
