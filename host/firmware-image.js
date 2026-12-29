@@ -181,6 +181,36 @@ function elfMachineFamily(machine) {
   return null;
 }
 
+/** 统一校验 ELF e_machine 与目标 ESP32 芯片架构家族：未知 e_machine 一律拒绝。 */
+function validateElfMachineForChip(machine, chip, label = 'ELF') {
+  const machineFamily = elfMachineFamily(machine);
+  if (machineFamily === null) {
+    return {
+      ok: false,
+      code: 'flash/chip-mismatch',
+      message: `${label} machine ${machine} is not a supported ESP32 architecture (expected xtensa=94 or riscv=243)`,
+    };
+  }
+  if (typeof chip === 'string' && chip.trim() !== '') {
+    const targetFamily = chipFamily(chip);
+    if (targetFamily === null) {
+      return {
+        ok: false,
+        code: 'flash/unsupported',
+        message: `Target chip ${chip} has no known ESP32 architecture family`,
+      };
+    }
+    if (machineFamily !== targetFamily) {
+      return {
+        ok: false,
+        code: 'flash/chip-mismatch',
+        message: `${label} machine family ${machineFamily} does not match target chip ${chip} (${targetFamily})`,
+      };
+    }
+  }
+  return { ok: true, machineFamily };
+}
+
 /** 文件头识别：ELF magic → elf；Intel HEX/S-record → unsupported；其余按裸 bin。 */
 export function detectFirmwareFormat(buffer) {
   if (!Buffer.isBuffer(buffer)) return { format: 'unsupported', reason: 'not-buffer' };
@@ -2452,6 +2482,20 @@ export async function resolveExplicitLayout({
   }
   const chipNormalized = normalizeChipName(effectiveChip);
   const flashSizeBytes = parseExplicitFlashSizeBytes(spec.flashSize);
+  const chipLimit = ESP32_FLASH_LIMITS[chipNormalized];
+  if (chipLimit === undefined) {
+    return levelOneFailure(
+      'flash/unsupported',
+      `chip ${effectiveChip} has no confirmed physical flash size limit`,
+    );
+  }
+  if (flashSizeBytes > chipLimit) {
+    return levelOneFailure(
+      'flash/invalid-plan',
+      `explicit layout flashSize ${spec.flashSize} (${flashSizeBytes} bytes) exceeds the physical flash size limit of ${effectiveChip} (${formatFlashSizeLabel(chipLimit)})`,
+      { chip: chipNormalized, flashSize: spec.flashSize, flashSizeBytes, maxFlashSizeBytes: chipLimit },
+    );
+  }
   const tableOffset = parseOffsetValue(spec.partitionTableOffset);
   const tablePath = spec.partitionTablePath;
   const tableName = baseName(tablePath);
@@ -2785,13 +2829,9 @@ export async function resolveBinProvenance({
       { expectedSourceElfSize: sourceSpec.size, actualSourceElfSize: elfSize },
     );
   }
-  const machineFamily = elfMachineFamily(parsedElf.machine);
-  const targetFamily = confirmedChipNormalized === null ? null : chipFamily(confirmedChipNormalized);
-  if (machineFamily !== null && targetFamily !== null && machineFamily !== targetFamily) {
-    return levelOneFailure(
-      'flash/chip-mismatch',
-      `Source ELF machine family ${machineFamily} does not match target chip ${confirmedChipNormalized} (${targetFamily})`,
-    );
+  const machineCheck = validateElfMachineForChip(parsedElf.machine, confirmedChipNormalized, 'Source ELF');
+  if (!machineCheck.ok) {
+    return levelOneFailure(machineCheck.code, machineCheck.message);
   }
   const sourceElfName = baseName(sourceSpec.path);
   const generator = { ...sourceSpec.generator };
@@ -2884,14 +2924,10 @@ export async function resolveElfTarget({
     };
     config.partitionTableSha256 = table.tableSha256;
   }
-  // 第一级即校验 ELF 架构与芯片家族一致性（零进程拒绝 Xtensa vs RISC-V 错配）。
-  const machineFamily = elfMachineFamily(elf.machine);
-  const configFamily = chipFamily(config.chip);
-  if (machineFamily !== null && configFamily !== null && machineFamily !== configFamily) {
-    return levelOneFailure(
-      'flash/chip-mismatch',
-      `ELF machine family ${machineFamily} does not match build config chip ${config.chip} (${configFamily})`,
-    );
+  // 第一级即校验 ELF 架构与芯片家族一致性（零进程拒绝未知 e_machine 与 Xtensa/RISC-V 错配）。
+  const machineCheck = validateElfMachineForChip(elf.machine, config.chip, 'ELF');
+  if (!machineCheck.ok) {
+    return levelOneFailure(machineCheck.code, machineCheck.message);
   }
   // 阻断 4：清单绑定必须基于当前源 ELF 与当前构建参数，先算绑定再读清单；
   // 显式 layout 不猜目录内邻接清单，始终按确认布局执行离线转换。
@@ -3169,12 +3205,11 @@ function finalizeElfImage({
       { conversion, reusedExisting },
     );
   }
-  const machineFamily = elfMachineFamily(elf.machine);
-  const configFamily = chipFamily(config.chip);
-  if (machineFamily !== null && configFamily !== null && machineFamily !== configFamily) {
+  const machineCheck = validateElfMachineForChip(elf.machine, config.chip, 'ELF');
+  if (!machineCheck.ok) {
     return levelTwoFailure(
-      'flash/chip-mismatch',
-      `ELF machine family ${machineFamily} does not match build config chip ${config.chip} (${configFamily})`,
+      machineCheck.code,
+      machineCheck.message,
       { conversion, reusedExisting },
     );
   }

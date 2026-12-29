@@ -992,3 +992,184 @@ test('item265: BIN 仅凭 sourceElf.partition（无 layout）与 ELF 显式 layo
   assert.equal(rpc.action, 'serial.flash');
   assert.equal(rpc.params.sourceElf.generator.tool, 'espflash');
 });
+
+test('item265 review P1: 未知 ELF 架构（如 e_machine=62）在 sourceElf、显式 layout 与 ELF 直烧路径统一拒绝', async () => {
+  const x86Elf = buildMinimalEspElf({ machine: 62 });
+  const bin = buildEsp32S3AppImageFixture();
+  const x86Path = 'C:/proj/rust-hal/x86_64.elf';
+  const binPath = 'C:/proj/rust-hal/app.bin';
+  const partPath = 'C:/proj/rust-hal/partitions.csv';
+  const flasherArgs = JSON.stringify({
+    extra_esptool_args: { chip: 'esp32s3' },
+    flash_settings: { flash_mode: 'dio', flash_size: '8MB', flash_freq: '80m' },
+    flash_files: { '0x8000': 'partitions.csv', '0x10000': 'x86_64.bin' },
+    partition_table: { file: 'partitions.csv', offset: '0x8000' },
+  });
+  const fs = createFakeFs({
+    [x86Path]: x86Elf,
+    [binPath]: bin,
+    [partPath]: REAL_ESP32S3_PARTITIONS_CSV,
+    'C:/proj/idf-x86/x86_64.elf': x86Elf,
+    'C:/proj/idf-x86/flasher_args.json': flasherArgs,
+    'C:/proj/idf-x86/partitions.csv': REAL_ESP32S3_PARTITIONS_CSV,
+  });
+  const calls = [];
+  const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }) });
+  const generator = { tool: 'espflash', version: '4.7.0', command: 'save-image' };
+
+  // 1) BIN + sourceElf + layout（esp32s3 要求 Xtensa，拒绝 e_machine=62）
+  const binWithLayout = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: binPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+    sourceElf: { path: x86Path, generator },
+  }, { scope: SCOPE });
+  assert.equal(binWithLayout.ok, false);
+  assert.equal(binWithLayout.error.code, 'flash/chip-mismatch');
+  assert.equal(binWithLayout.executed, false);
+  assert.equal(binWithLayout.processesStarted, 0);
+
+  // 2) BIN + sourceElf.partition（即使未传 expectedChip，也拒绝未知 e_machine=62）
+  const binNoChip = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: binPath,
+    offset: '0x10000',
+    sourceElf: {
+      path: x86Path,
+      partition: { label: 'factory', offset: '0x10000', size: 0x3e0000 },
+      generator,
+    },
+  }, { scope: SCOPE });
+  assert.equal(binNoChip.ok, false);
+  assert.equal(binNoChip.error.code, 'flash/chip-mismatch');
+  assert.equal(binNoChip.executed, false);
+  assert.equal(binNoChip.processesStarted, 0);
+
+  // 3) ELF + 显式 layout（esp32s3 拒绝 e_machine=62）
+  const elfExplicitLayout = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: x86Path,
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '8MB' },
+  }, { scope: SCOPE });
+  assert.equal(elfExplicitLayout.ok, false);
+  assert.equal(elfExplicitLayout.error.code, 'flash/chip-mismatch');
+  assert.equal(elfExplicitLayout.executed, false);
+  assert.equal(elfExplicitLayout.processesStarted, 0);
+
+  // 4) ELF 直烧（flasher_args.json 配置发现路径）同样零进程拒绝 e_machine=62
+  const elfDirect = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: 'C:/proj/idf-x86/x86_64.elf',
+    expectedChip: 'esp32s3',
+  }, { scope: SCOPE });
+  assert.equal(elfDirect.ok, false);
+  assert.equal(elfDirect.error.code, 'flash/chip-mismatch');
+  assert.equal(elfDirect.executed, false);
+  assert.equal(elfDirect.processesStarted, 0);
+  assert.equal(calls.length, 0);
+});
+
+test('item265 review P2: 显式 layout flashSize 按芯片物理上限校验（esp32s3 16MB 通过，32MB/64MB 与 esp32c3 8MB 拒绝）', async () => {
+  const xtensaElf = buildMinimalEspElf({ machine: 94 });
+  const riscvElf = buildMinimalEspElf({ machine: 243 });
+  const bin = buildEsp32S3AppImageFixture();
+  const elfPath = 'C:/proj/rust-hal/app.elf';
+  const riscvPath = 'C:/proj/rust-hal/c3.elf';
+  const binPath = 'C:/proj/rust-hal/app.bin';
+  const partPath = 'C:/proj/rust-hal/partitions.csv';
+  const c3PartPath = 'C:/proj/rust-hal/partitions-c3.csv';
+  const fs = createFakeFs({
+    [elfPath]: xtensaElf,
+    [riscvPath]: riscvElf,
+    [binPath]: bin,
+    [partPath]: REAL_ESP32S3_PARTITIONS_CSV,
+    [c3PartPath]: 'nvs,data,nvs,0x9000,0x6000,\nfactory,app,factory,0x10000,0x100000,\n',
+  });
+  const calls = [];
+  const { tool } = createToolFor({ fs, runner: createFakeRunner({ fs, calls }) });
+
+  // 正例：esp32s3 + 16MB（恰好等于 16 MiB 上限）通过
+  const ok16mb = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: elfPath,
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '16MB' },
+  }, { scope: SCOPE });
+  assert.equal(ok16mb.ok, true, JSON.stringify(ok16mb));
+  assert.equal(ok16mb.flashParams.flashSize, '16MB');
+  assert.equal(ok16mb.chip, 'esp32s3');
+
+  // 正例：BIN + 显式 layout esp32s3 + 16MB 通过
+  const okBin16mb = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: binPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '16MB' },
+    sourceElf: { path: elfPath, generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' } },
+  }, { scope: SCOPE });
+  assert.equal(okBin16mb.ok, true, JSON.stringify(okBin16mb));
+  assert.equal(okBin16mb.flashParams.flashSize, '16MB');
+
+  const beforeRejectCalls = calls.length;
+
+  // 负例：esp32s3 + 64MB 超出 16 MiB 上限拒绝
+  const over64mb = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: elfPath,
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '64MB' },
+  }, { scope: SCOPE });
+  assert.equal(over64mb.ok, false);
+  assert.equal(over64mb.error.code, 'flash/invalid-plan');
+  assert.equal(over64mb.executed, false);
+  assert.equal(over64mb.processesStarted, 0);
+
+  // 负例：BIN + 显式 layout esp32s3 + 32MB 超出 16 MiB 上限拒绝
+  const overBin32mb = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'bin',
+    firmwarePath: binPath,
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    layout: { partitionTablePath: partPath, flashSize: '32MB' },
+    sourceElf: { path: elfPath, generator: { tool: 'espflash', version: '4.7.0', command: 'save-image' } },
+  }, { scope: SCOPE });
+  assert.equal(overBin32mb.ok, false);
+  assert.equal(overBin32mb.error.code, 'flash/invalid-plan');
+  assert.equal(overBin32mb.executed, false);
+  assert.equal(overBin32mb.processesStarted, 0);
+
+  // 负例：esp32c3 + 8MB 超出 4 MiB 上限拒绝
+  const overC3 = await tool.execute({
+    action: 'plan',
+    devSessionId: 's1',
+    format: 'elf',
+    firmwarePath: riscvPath,
+    expectedChip: 'esp32c3',
+    layout: { partitionTablePath: c3PartPath, flashSize: '8MB' },
+  }, { scope: SCOPE });
+  assert.equal(overC3.ok, false);
+  assert.equal(overC3.error.code, 'flash/invalid-plan');
+  assert.equal(overC3.executed, false);
+  assert.equal(overC3.processesStarted, 0);
+  assert.equal(calls.length, beforeRejectCalls, '超限负例不得启动任何转换进程');
+});
