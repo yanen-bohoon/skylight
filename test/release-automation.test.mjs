@@ -18,6 +18,7 @@ import {
   allowedPublicAssets,
   assertAssetAllowlist,
   assertNoConflictingRelease,
+  assertRemoteTagTarget,
   assertTagOnMain,
   buildReleaseManifest,
   buildReleaseNotes,
@@ -157,10 +158,55 @@ function releaseFixture({
   };
 }
 
-function makeGh({ releases = [], runs = null, view = null, recorded = [] } = {}) {
+function makeGh({
+  releases = [],
+  runs = null,
+  view = null,
+  recorded = [],
+  tagRefs = {},
+  tagObjects = {},
+  releaseReadbacks = null,
+  mutateAfterReleaseCreate = null,
+} = {}) {
+  const state = {
+    tagRefs: new Map(Object.entries(tagRefs).map(([tagName, ref]) => [tagName, { ...ref }])),
+    published: new Map(),
+  };
+  const optionValue = (args, flag) => {
+    const index = args.indexOf(flag);
+    return index === -1 ? null : args[index + 1];
+  };
   return (args) => {
     recorded.push(args);
-    if (args[0] === 'api') return JSON.stringify([releases]);
+    if (args[0] === 'api') {
+      const endpoint = args.find((arg) => typeof arg === 'string' && arg.startsWith('repos/')) ?? '';
+      if (endpoint.includes('/releases?per_page=')) return JSON.stringify([releases]);
+      if (endpoint.includes('/git/matching-refs/tags/')) {
+        const tag = decodeURIComponent(endpoint.split('/git/matching-refs/tags/')[1]);
+        const ref = state.tagRefs.get(tag);
+        if (!ref) return JSON.stringify([]);
+        return JSON.stringify([{
+          ref: `refs/tags/${tag}`,
+          object: { sha: ref.sha, type: ref.type ?? 'commit' },
+        }]);
+      }
+      if (/\/git\/tags\/[0-9a-f]{40}$/.test(endpoint)) {
+        const objectSha = endpoint.split('/').pop();
+        const tagObject = tagObjects[objectSha];
+        if (!tagObject) throw new Error(`unexpected git tag object: ${objectSha}`);
+        return JSON.stringify(tagObject);
+      }
+      if (endpoint.includes('/releases/tags/')) {
+        const tag = decodeURIComponent(endpoint.split('/releases/tags/')[1]);
+        if (releaseReadbacks !== null && Object.hasOwn(releaseReadbacks, tag)) {
+          return JSON.stringify(releaseReadbacks[tag]);
+        }
+        const created = state.published.get(tag);
+        if (!created) throw new Error(`release not found: ${tag}`);
+        return JSON.stringify(created);
+      }
+      throw new Error(`unexpected gh api endpoint: ${endpoint}`);
+    }
     if (args[0] === 'run' && args[1] === 'list') {
       return JSON.stringify(runs ?? [runFixture()]);
     }
@@ -171,7 +217,26 @@ function makeGh({ releases = [], runs = null, view = null, recorded = [] } = {})
         jobs: jobsFixture(),
       });
     }
-    if (args[0] === 'release' && args[1] === 'create') return '';
+    if (args[0] === 'release' && args[1] === 'create') {
+      const tag = args[2];
+      const target = optionValue(args, '--target');
+      if (!state.tagRefs.has(tag) && target) state.tagRefs.set(tag, { sha: target, type: 'commit' });
+      const created = {
+        tag_name: tag,
+        name: optionValue(args, '--title'),
+        prerelease: args.includes('--prerelease'),
+        draft: false,
+        published_at: '2026-12-29T00:00:00Z',
+        assets: args
+          .filter((arg) => typeof arg === 'string' && path.isAbsolute(arg))
+          .map((arg) => ({ name: path.basename(arg) })),
+      };
+      state.published.set(tag, created);
+      if (typeof mutateAfterReleaseCreate === 'function') {
+        mutateAfterReleaseCreate({ state, created, tag });
+      }
+      return '';
+    }
     throw new Error(`unexpected gh args: ${args.join(' ')}`);
   };
 }
@@ -484,7 +549,10 @@ test('正式标签发布校验：标签格式、指向 main、同 SHA CI 全绿�
     repo: REPO,
     outDir: stableOut,
     repoRoot: makeRepoRoot(t, VERSION),
-    runGh: makeGh({ recorded }),
+    runGh: makeGh({
+      recorded,
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    }),
     fetchPackage: () => fixture.packageResult,
     collectCommits: () => ['feat: stable change'],
     isAncestor: (ancestor, descendant) => {
@@ -502,6 +570,238 @@ test('正式标签发布校验：标签格式、指向 main、同 SHA CI 全绿�
   assert.equal(result.metadata.validationOk, true);
   assert.equal(existsSync(path.join(stableOut, packageAssetName(VERSION))), true);
   assert.equal(recorded.some((args) => args[0] === 'release'), false);
+});
+
+test('远端 peeled tag：轻量/注解标签剥离到 commit，错指与不存在按阶段拒绝', () => {
+  const recorded = [];
+  const annotatedObjectSha = 'e'.repeat(40);
+  const gh = makeGh({
+    recorded,
+    tagRefs: {
+      'v0.5.0': { sha: annotatedObjectSha, type: 'tag' },
+      'v0.6.0': { sha: OTHER_SHA, type: 'commit' },
+    },
+    tagObjects: {
+      [annotatedObjectSha]: { sha: annotatedObjectSha, object: { sha: SHA, type: 'commit' } },
+    },
+  });
+  assert.deepEqual(
+    assertRemoteTagTarget({ repo: REPO, tag: 'v0.5.0', expectedSha: SHA, runGh: gh, phase: 'verify' }),
+    {
+      exists: true,
+      tag: 'v0.5.0',
+      ref: 'refs/tags/v0.5.0',
+      objectSha: annotatedObjectSha,
+      peeledSha: SHA,
+      peeledType: 'commit',
+      annotated: true,
+    },
+  );
+  assert.throws(
+    () => assertRemoteTagTarget({ repo: REPO, tag: 'v0.6.0', expectedSha: SHA, runGh: gh, phase: 'publish-preflight' }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'publish-preflight',
+  );
+  assert.throws(
+    () => assertRemoteTagTarget({ repo: REPO, tag: 'v0.7.0', expectedSha: SHA, runGh: gh, phase: 'verify' }),
+    (error) => error.code === 'TAG_NOT_FOUND' && error.details.phase === 'verify',
+  );
+  const absent = assertRemoteTagTarget({
+    repo: REPO,
+    tag: 'v0.8.0',
+    expectedSha: SHA,
+    requireExists: false,
+    runGh: gh,
+  });
+  assert.equal(absent.exists, false);
+  assert.deepEqual(recorded.filter((args) => args[0] === 'release'), []);
+});
+
+test('标签错指零发布：stable 错指、注解标签错指与 nightly 孤立同名标签均在 verify 拒绝', (t) => {
+  const fixture = makePackageFixture(t);
+  let fetchCalls = 0;
+  const stableOut = path.join(tempDir(t, 'tag-wrong-stable-'), 'bundle');
+  const recordedStable = [];
+  assert.throws(
+    () => verifyRelease({
+      event: 'push',
+      tag: 'v0.5.0',
+      sha: SHA,
+      mainSha: SHA,
+      repo: REPO,
+      outDir: stableOut,
+      repoRoot: makeRepoRoot(t, VERSION),
+      runGh: makeGh({
+        recorded: recordedStable,
+        tagRefs: { 'v0.5.0': { sha: OTHER_SHA, type: 'commit' } },
+      }),
+      fetchPackage: () => {
+        fetchCalls += 1;
+        return fixture.packageResult;
+      },
+      collectCommits: () => ['must not collect'],
+      isAncestor: () => true,
+    }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'verify',
+  );
+  assert.equal(fetchCalls, 0);
+  assert.equal(existsSync(stableOut), false);
+  assert.equal(recordedStable.some((args) => args[0] === 'release'), false);
+
+  const annotatedObjectSha = 'f'.repeat(40);
+  const annotatedOut = path.join(tempDir(t, 'tag-wrong-annotated-'), 'bundle');
+  assert.throws(
+    () => verifyRelease({
+      event: 'push',
+      tag: 'v0.5.0',
+      sha: SHA,
+      mainSha: SHA,
+      repo: REPO,
+      outDir: annotatedOut,
+      repoRoot: makeRepoRoot(t, VERSION),
+      runGh: makeGh({
+        tagRefs: { 'v0.5.0': { sha: annotatedObjectSha, type: 'tag' } },
+        tagObjects: {
+          [annotatedObjectSha]: { object: { sha: OTHER_SHA, type: 'commit' } },
+        },
+      }),
+      fetchPackage: () => {
+        fetchCalls += 1;
+        return fixture.packageResult;
+      },
+      collectCommits: () => ['must not collect'],
+      isAncestor: () => true,
+    }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'verify',
+  );
+  assert.equal(fetchCalls, 0);
+  assert.equal(existsSync(annotatedOut), false);
+
+  const nightlyOut = path.join(tempDir(t, 'tag-wrong-nightly-'), 'bundle');
+  const recordedNightly = [];
+  assert.throws(
+    () => verifyRelease({
+      event: 'schedule',
+      sha: SHA,
+      repo: REPO,
+      outDir: nightlyOut,
+      date: NIGHTLY_DATE,
+      repoRoot: makeRepoRoot(t),
+      runGh: makeGh({
+        recorded: recordedNightly,
+        releases: [],
+        tagRefs: { [NIGHTLY_TAG]: { sha: OTHER_SHA, type: 'commit' } },
+      }),
+      fetchPackage: () => {
+        fetchCalls += 1;
+        return fixture.packageResult;
+      },
+      collectCommits: () => ['must not collect'],
+    }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'verify',
+  );
+  assert.equal(fetchCalls, 0);
+  assert.equal(existsSync(nightlyOut), false);
+  assert.equal(recordedNightly.some((args) => args[0] === 'release'), false);
+});
+
+test('改指零发布与发布后回读：verify 后标签改指拒绝发布，发布后回读不一致报错', (t) => {
+  const keys = generateSigningKeys();
+  const bundle = makeBundle(t);
+  const verifyRecorded = [];
+  const verified = verifyRelease({
+    event: 'push',
+    tag: 'v0.5.0',
+    sha: SHA,
+    mainSha: SHA,
+    repo: REPO,
+    outDir: path.join(tempDir(t, 'tag-moved-verify-'), 'bundle'),
+    repoRoot: makeRepoRoot(t, VERSION),
+    runGh: makeGh({
+      recorded: verifyRecorded,
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    }),
+    fetchPackage: () => bundle.packageResult,
+    collectCommits: () => ['feat: release test'],
+    isAncestor: () => true,
+  });
+  assert.equal(verified.publish, true);
+  assert.deepEqual(verified.metadata, bundle.metadata);
+  assert.equal(verifyRecorded.some((args) => args[0] === 'release'), false);
+
+  const movedRecorded = [];
+  const movedOut = path.join(tempDir(t, 'tag-moved-publish-'), 'assets');
+  assert.throws(
+    () => publishRelease({
+      metadata: verified.metadata,
+      bundleDir: bundle.bundleDir,
+      outDir: movedOut,
+      repo: REPO,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      runGh: makeGh({
+        recorded: movedRecorded,
+        tagRefs: { 'v0.5.0': { sha: OTHER_SHA, type: 'commit' } },
+      }),
+    }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'publish-preflight',
+  );
+  assert.equal(movedRecorded.some((args) => args[0] === 'release' && args[1] === 'create'), false);
+  assert.equal(existsSync(movedOut), false);
+
+  const readbackOut = path.join(tempDir(t, 'tag-readback-wrong-'), 'assets');
+  const readbackRecorded = [];
+  assert.throws(
+    () => publishRelease({
+      metadata: verified.metadata,
+      bundleDir: bundle.bundleDir,
+      outDir: readbackOut,
+      repo: REPO,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      runGh: makeGh({
+        recorded: readbackRecorded,
+        tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+        releaseReadbacks: {
+          'v0.5.0': {
+            tag_name: 'v0.5.0',
+            name: 'Wrong title',
+            prerelease: false,
+            draft: false,
+            assets: [
+              ...allowedPublicAssets(VERSION).map((name) => ({ name })),
+              { name: 'evil.exe' },
+            ],
+          },
+        },
+      }),
+    }),
+    (error) => error.code === 'POST_PUBLISH_READBACK_MISMATCH'
+      && error.details.issues.some((line) => line.includes('name='))
+      && error.details.issues.some((line) => line.includes('evil.exe')),
+  );
+  assert.equal(readbackRecorded.filter((args) => args[0] === 'release' && args[1] === 'create').length, 1);
+
+  const movedAfterOut = path.join(tempDir(t, 'tag-readback-moved-'), 'assets');
+  const movedAfterRecorded = [];
+  assert.throws(
+    () => publishRelease({
+      metadata: verified.metadata,
+      bundleDir: bundle.bundleDir,
+      outDir: movedAfterOut,
+      repo: REPO,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      runGh: makeGh({
+        recorded: movedAfterRecorded,
+        tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+        mutateAfterReleaseCreate: ({ state, tag }) => {
+          state.tagRefs.set(tag, { sha: OTHER_SHA, type: 'commit' });
+        },
+      }),
+    }),
+    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'publish-readback',
+  );
+  assert.equal(movedAfterRecorded.filter((args) => args[0] === 'release' && args[1] === 'create').length, 1);
 });
 
 test('同 SHA CI 全绿校验：无成功 run、run 非成功或任一 job 非成功都拒绝', () => {
@@ -651,7 +951,11 @@ test('防重复覆盖：同名 Release、同名标题或同名公开附件已存
     repo: REPO,
     signingKey: keys.signingKey,
     publicKey: keys.publicKey,
-    runGh: makeGh({ releases: [], recorded }),
+    runGh: makeGh({
+      releases: [],
+      recorded,
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    }),
   });
   assert.equal(result.ok, true);
   assert.equal(result.tag, 'v0.5.0');
@@ -663,6 +967,7 @@ test('防重复覆盖：同名 Release、同名标题或同名公开附件已存
   assert.equal(create[create.indexOf('--title') + 1], `Skylight ${VERSION}`);
   assert.match(create[create.indexOf('--notes') + 1], /feat: release test/);
   assert.equal(create.includes('--prerelease'), false);
+  assert.equal(create.includes('--verify-tag'), true);
   assert.equal(create.includes('--clobber'), false);
   const uploaded = create.filter((arg) => path.isAbsolute(arg)).map((arg) => path.basename(arg)).sort();
   assert.deepEqual(uploaded, [...allowedPublicAssets(VERSION)].sort());
@@ -696,6 +1001,7 @@ test('nightly 发布命令标记 prerelease，附件与签名清单一同公开'
   const create = recorded.find((args) => args[0] === 'release' && args[1] === 'create');
   assert.ok(create);
   assert.equal(create.includes('--prerelease'), true);
+  assert.equal(create.includes('--verify-tag'), false);
   assert.equal(create[2], NIGHTLY_TAG);
   const uploaded = create.filter((arg) => path.isAbsolute(arg)).map((arg) => path.basename(arg)).sort();
   assert.deepEqual(uploaded, [...allowedPublicAssets(NIGHTLY_VERSION)].sort());

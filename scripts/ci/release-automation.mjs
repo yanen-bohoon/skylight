@@ -345,6 +345,189 @@ export function listReleases({ repo, runGh, cwd = ROOT }) {
   return normalizeReleaseList(parseGhJson(output, 'gh api releases'));
 }
 
+export const MAX_TAG_PEEL_DEPTH = 8;
+
+function requireTagName(tag) {
+  const value = String(tag ?? '').trim();
+  if (value === '' || value.includes('/') || value.includes('\\') || value.includes('..') || /\s/.test(value)) {
+    fail('INVALID_TAG', `标签名非法：${tag ?? ''}`, { tag });
+  }
+  return value;
+}
+
+export function resolveRemoteTagTarget({ repo, tag, runGh, cwd = ROOT }) {
+  const repository = requireRepo(repo);
+  const tagName = requireTagName(tag);
+  if (typeof runGh !== 'function') fail('INVALID_ARGUMENT', 'resolveRemoteTagTarget 需要 runGh');
+  const expectedRef = `refs/tags/${tagName}`;
+  const endpoint = `repos/${repository}/git/matching-refs/tags/${encodeURIComponent(tagName)}`;
+  let refs;
+  try {
+    refs = parseGhJson(runGh(['api', endpoint], { cwd }), 'gh api matching tag refs');
+  } catch (error) {
+    if (error instanceof ReleaseAutomationError && error.code === 'INVALID_GH_OUTPUT') throw error;
+    fail('TAG_LOOKUP_FAILED', `无法读取远端标签 ${tagName} 指向：${error.message}`, { tag: tagName });
+  }
+  if (!Array.isArray(refs)) fail('INVALID_GH_OUTPUT', 'gh api matching tag refs 输出不是数组');
+  const exact = refs.filter((item) => item !== null && typeof item === 'object' && item.ref === expectedRef);
+  if (exact.length === 0) {
+    return {
+      exists: false,
+      tag: tagName,
+      ref: expectedRef,
+      objectSha: null,
+      peeledSha: null,
+      peeledType: null,
+      annotated: false,
+    };
+  }
+  if (exact.length > 1) {
+    fail('INVALID_TAG_REF', `远端标签 ${tagName} 返回多个同名引用`, { tag: tagName, count: exact.length });
+  }
+  const objectSha = String(exact[0].object?.sha ?? '').trim().toLowerCase();
+  if (!SHA_RE.test(objectSha)) {
+    fail('INVALID_TAG_REF', `远端标签 ${tagName} 的引用对象非法`, { tag: tagName, object: exact[0].object ?? null });
+  }
+  let object = exact[0].object;
+  let depth = 0;
+  while (true) {
+    const type = String(object?.type ?? '').trim();
+    const sha = String(object?.sha ?? '').trim().toLowerCase();
+    if (!SHA_RE.test(sha)) {
+      fail('INVALID_TAG_REF', `远端标签 ${tagName} 的对象 SHA 非法`, { tag: tagName, type, sha });
+    }
+    if (type === 'commit') {
+      return {
+        exists: true,
+        tag: tagName,
+        ref: expectedRef,
+        objectSha,
+        peeledSha: sha,
+        peeledType: 'commit',
+        annotated: depth > 0,
+      };
+    }
+    if (type !== 'tag') {
+      fail('INVALID_TAG_REF', `远端标签 ${tagName} 指向不支持的 Git 对象类型 ${type || 'unknown'}`, {
+        tag: tagName, type, sha,
+      });
+    }
+    depth += 1;
+    if (depth > MAX_TAG_PEEL_DEPTH) {
+      fail('INVALID_TAG_REF', `远端标签 ${tagName} 剥离层级超过 ${MAX_TAG_PEEL_DEPTH}`, { tag: tagName, depth });
+    }
+    let tagObject;
+    try {
+      tagObject = parseGhJson(runGh(['api', `repos/${repository}/git/tags/${sha}`], { cwd }), 'gh api tag object');
+    } catch (error) {
+      if (error instanceof ReleaseAutomationError && error.code === 'INVALID_GH_OUTPUT') throw error;
+      fail('TAG_LOOKUP_FAILED', `无法剥离远端标签 ${tagName} 的标签对象 ${sha}：${error.message}`, {
+        tag: tagName, sha,
+      });
+    }
+    if (tagObject === null || typeof tagObject !== 'object' || tagObject.object === null || typeof tagObject.object !== 'object') {
+      fail('INVALID_TAG_REF', `远端标签 ${tagName} 的标签对象缺少 object 字段`, { tag: tagName, sha });
+    }
+    object = tagObject.object;
+  }
+}
+
+export function assertRemoteTagTarget({
+  repo,
+  tag,
+  expectedSha,
+  requireExists = true,
+  runGh,
+  cwd = ROOT,
+  phase = 'preflight',
+}) {
+  const expected = requireSha(expectedSha, 'expectedSha');
+  const observed = resolveRemoteTagTarget({ repo, tag, runGh, cwd });
+  if (!observed.exists) {
+    if (requireExists) {
+      fail('TAG_NOT_FOUND', `[${phase}] 远端标签 ${observed.tag} 不存在，无法确认指向 ${expected}`, {
+        phase, tag: observed.tag, expectedSha: expected,
+      });
+    }
+    return observed;
+  }
+  if (observed.peeledSha !== expected) {
+    fail(
+      'TAG_TARGET_MISMATCH',
+      `[${phase}] 远端标签 ${observed.tag} 剥离后指向 ${observed.peeledSha}，与预期 ${expected} 不一致，拒绝发布`,
+      {
+        phase,
+        tag: observed.tag,
+        expectedSha: expected,
+        observedSha: observed.peeledSha,
+        objectSha: observed.objectSha,
+        annotated: observed.annotated,
+      },
+    );
+  }
+  return observed;
+}
+
+export function verifyPublishedRelease({ repo, tag, metadata, runGh, cwd = ROOT }) {
+  validateReleaseMetadata(metadata);
+  const repository = requireRepo(repo);
+  const tagName = requireTagName(tag ?? metadata.tag);
+  if (tagName !== metadata.tag) {
+    fail('INVALID_ARGUMENT', `回读标签 ${tagName} 与 metadata.tag ${metadata.tag} 不一致`, { tag: tagName });
+  }
+  let raw;
+  try {
+    raw = parseGhJson(
+      runGh(['api', `repos/${repository}/releases/tags/${encodeURIComponent(tagName)}`], { cwd }),
+      'gh api release readback',
+    );
+  } catch (error) {
+    if (error instanceof ReleaseAutomationError && error.code === 'INVALID_GH_OUTPUT') throw error;
+    fail('POST_PUBLISH_READBACK_FAILED', `发布后回读 Release ${tagName} 失败：${error.message}`, {
+      tag: tagName,
+      cause: error?.code ?? null,
+    });
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('INVALID_GH_OUTPUT', 'gh api release readback 输出不是对象');
+  }
+  const issues = [];
+  const actualTag = String(raw.tag_name ?? '').trim();
+  if (actualTag !== metadata.tag) issues.push(`tag_name=${actualTag || '(empty)'} 预期 ${metadata.tag}`);
+  const actualName = String(raw.name ?? '').trim();
+  if (actualName !== metadata.releaseName) issues.push(`name=${actualName || '(empty)'} 预期 ${metadata.releaseName}`);
+  if (raw.draft !== false) issues.push(`draft=${String(raw.draft)} 预期 false`);
+  if (raw.prerelease !== metadata.prerelease) {
+    issues.push(`prerelease=${String(raw.prerelease)} 预期 ${metadata.prerelease}`);
+  }
+  const assetNames = (Array.isArray(raw.assets) ? raw.assets : [])
+    .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string')
+    .map((asset) => asset.name);
+  try {
+    assertAssetAllowlist(assetNames, metadata.version, { exact: true });
+  } catch (error) {
+    issues.push(`assets=${assetNames.join(',') || '(empty)'} 非法：${error.message}`);
+  }
+  if (issues.length > 0) {
+    fail('POST_PUBLISH_READBACK_MISMATCH', `发布后回读 Release ${tagName} 与签名清单不一致：${issues.join('；')}`, {
+      tag: tagName, issues, actualTag, actualName, assetNames,
+    });
+  }
+  const tagTarget = assertRemoteTagTarget({
+    repo: repository,
+    tag: tagName,
+    expectedSha: metadata.sourceSha,
+    requireExists: true,
+    runGh,
+    cwd,
+    phase: 'publish-readback',
+  });
+  return {
+    release: normalizeReleaseRecord(raw),
+    tagTarget,
+  };
+}
+
 export function verifyMainCiGreen({ sha, runGh, cwd = ROOT }) {
   const targetSha = requireSha(sha, 'sha');
   let runs;
@@ -1104,6 +1287,15 @@ export function verifyRelease({
     }
     const plannedTag = nightlyTag(day, targetSha);
     assertNoConflictingRelease(releases, { tag: plannedTag });
+    assertRemoteTagTarget({
+      repo: repository,
+      tag: plannedTag,
+      expectedSha: targetSha,
+      requireExists: false,
+      runGh: gh,
+      cwd,
+      phase: 'verify',
+    });
     const ci = verifyMainCiGreen({ sha: targetSha, runGh: gh, cwd });
     const loaded = loadPackage(targetSha);
     try {
@@ -1173,6 +1365,15 @@ export function verifyRelease({
   }
   const ancestor = isAncestor ?? defaultIsAncestor(cwd);
   assertTagOnMain({ tagSha: targetSha, mainSha: mainTarget, isAncestor: ancestor });
+  assertRemoteTagTarget({
+    repo: repository,
+    tag: parsedTag.tag,
+    expectedSha: targetSha,
+    requireExists: true,
+    runGh: gh,
+    cwd,
+    phase: 'verify',
+  });
 
   const releases = listReleases({ repo: repository, runGh: gh, cwd });
   const releaseName = `Skylight ${parsedTag.version}`;
@@ -1253,6 +1454,16 @@ export function publishRelease({
     name: metadata.releaseName,
     payloadAssetNames: [metadata.packageAsset.name],
   });
+  const requireExistingTag = metadata.channel === 'stable';
+  assertRemoteTagTarget({
+    repo: repository,
+    tag: metadata.tag,
+    expectedSha: metadata.sourceSha,
+    requireExists: requireExistingTag,
+    runGh,
+    cwd,
+    phase: 'publish-preflight',
+  });
 
   const artifacts = createSignedReleaseArtifacts({
     metadata,
@@ -1268,6 +1479,15 @@ export function publishRelease({
       fail('MISSING_RELEASE_ASSET', `待上传附件不存在：${assetPath}`, { assetPath });
     }
   }
+  assertRemoteTagTarget({
+    repo: repository,
+    tag: metadata.tag,
+    expectedSha: metadata.sourceSha,
+    requireExists: requireExistingTag,
+    runGh,
+    cwd,
+    phase: 'publish-preflight',
+  });
   const args = [
     'release', 'create', metadata.tag,
     '--repo', repository,
@@ -1275,9 +1495,17 @@ export function publishRelease({
     '--title', metadata.releaseName,
     '--notes', metadata.notes,
   ];
+  if (metadata.channel === 'stable') args.push('--verify-tag');
   if (metadata.prerelease) args.push('--prerelease');
   args.push(...assetPaths);
   runGh(args, { cwd });
+  const readback = verifyPublishedRelease({
+    repo: repository,
+    tag: metadata.tag,
+    metadata,
+    runGh,
+    cwd,
+  });
 
   return {
     ok: true,
@@ -1289,6 +1517,11 @@ export function publishRelease({
     prerelease: metadata.prerelease,
     assets: artifacts.assets,
     manifest: artifacts.manifest,
+    readback: {
+      tag: readback.tagTarget.tag,
+      sourceSha: readback.tagTarget.peeledSha,
+      assets: readback.release.assets.map((asset) => asset.name).sort(),
+    },
   };
 }
 
