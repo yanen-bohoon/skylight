@@ -59,7 +59,7 @@ test('多后端契约：能力表冻结，openocd 声明 SWD、openocd-jtag 声�
   assert.equal(openocdJtag.targetBinding, 'probe-serial+target');
   assert.deepEqual([...openocdJtag.formats], ['bin']);
   assert.equal(openocdJtag.eraseNeedsRange, true);
-  for (const field of ['action', 'backend', 'transport', 'firmwarePath', 'offset', 'size', 'format', 'dryRun', 'sha256', 'expectedSha256', 'expectedChip', 'verify', 'timeoutMs', 'devSessionId', 'probeSerial', 'expectedSerial', 'resetType']) {
+  for (const field of ['action', 'backend', 'transport', 'firmwarePath', 'offset', 'size', 'format', 'dryRun', 'sha256', 'expectedSha256', 'sourceElfSha256', 'expectedChip', 'verify', 'timeoutMs', 'devSessionId', 'probeSerial', 'expectedSerial', 'resetType']) {
     assert.equal(FLASH_BACKEND_REQUEST_FIELDS.includes(field), true, `request field ${field}`);
   }
 });
@@ -84,6 +84,7 @@ test('多后端契约：请求归一化默认值、别名与逐字段校验', ()
     dryRun: false,
     sha256: SHA,
     expectedSha256: null,
+    sourceElfSha256: null,
     expectedChip: null,
     verify: true,
     timeoutMs: 60000,
@@ -146,6 +147,7 @@ test('多后端契约：请求归一化默认值、别名与逐字段校验', ()
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', sha256: 'zz' }, /sha256 must be a 64-character/],
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', expectedSha256: 42 }, /expectedSha256 must be a string/],
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', sha256: SHA, expectedSha256: 'b'.repeat(64) }, /must match/],
+    [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', sourceElfSha256: 'zz' }, /sourceElfSha256 must be a 64-character/],
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', expectedChip: '' }, /expectedChip must be a non-empty/],
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', verify: 'false' }, /verify must be a boolean/],
     [{ action: 'plan', firmwarePath: 'a.bin', offset: '0x0', timeoutMs: 0 }, /timeoutMs must be a positive/],

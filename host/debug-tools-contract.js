@@ -55,7 +55,7 @@ export const DEBUG_ERROR_CODES = Object.freeze([
 
 /** 每个工具允许的动作词表；服务在触碰任何资源前先按这张表判。 */
 export const DEBUG_ACTIONS = Object.freeze({
-  debug_session: Object.freeze(['probes', 'open', 'state', 'capabilities', 'close']),
+  debug_session: Object.freeze(['probes', 'open', 'launch', 'attach', 'state', 'capabilities', 'close']),
   debug_inspect: Object.freeze(['read']),
   debug_control: Object.freeze([
     'plan', 'capture', 'halt', 'resume', 'reset', 'step',
@@ -411,6 +411,28 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
     open: {
       allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef'],
+      oneOfRequired: [], aliases: {},
+      defaults: { onClose: 'leave' },
+      constraints: {
+        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
+      },
+      authorization: { grantAction: 'connect', impact: 'control' },
+    },
+    launch: {
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId', 'flash'],
+      required: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef'],
+      oneOfRequired: [], aliases: {},
+      defaults: { onClose: 'leave' },
+      constraints: {
+        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
+      },
+      authorization: { grantAction: 'connect', impact: 'control', flashGrantAction: 'flash', flashImpact: 'write' },
+    },
+    attach: {
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
+      required: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
       constraints: {

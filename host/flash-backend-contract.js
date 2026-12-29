@@ -29,6 +29,7 @@
  * @property {boolean} dryRun
  * @property {string|null} sha256
  * @property {string|null} expectedSha256
+ * @property {string|null} sourceElfSha256
  * @property {string|null} expectedChip
  * @property {boolean} verify
  * @property {number} timeoutMs
@@ -96,6 +97,7 @@ export const FLASH_BACKEND_REQUEST_FIELDS = Object.freeze([
   'dryRun',
   'sha256',
   'expectedSha256',
+  'sourceElfSha256',
   'expectedChip',
   'verify',
   'timeoutMs',
@@ -242,6 +244,12 @@ export function normalizeFlashBackendRequest(input) {
   if (sha256 !== null && expectedSha256 !== null && sha256 !== expectedSha256) {
     return { ok: false, message: 'sha256 and expectedSha256 must match when both are provided' };
   }
+  let sourceElfSha256 = null;
+  if (present(input.sourceElfSha256)) {
+    const parsed = normalizeShaField(input.sourceElfSha256, 'sourceElfSha256');
+    if (!parsed.ok) return parsed;
+    sourceElfSha256 = parsed.value;
+  }
 
   let expectedChip = null;
   if (present(input.expectedChip)) {
@@ -319,6 +327,7 @@ export function normalizeFlashBackendRequest(input) {
       dryRun,
       sha256,
       expectedSha256,
+      sourceElfSha256,
       expectedChip,
       verify,
       timeoutMs,
