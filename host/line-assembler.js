@@ -246,13 +246,25 @@ export class LineAssembler {
       this.#bufferStartByte += rawLength;
       this.#appendSegments(lines, text, startByte, hostTime, weights);
     };
+    let remaining = tail;
+    let remainingWeights = tailWeights;
     if (pendingCrOverwrite) {
-      emitPendingBuffer();
+      // 上一块保留了 '#buffer'（不含末尾 CR）；CR 占用 1 个原始字节。
+      const afterCrByte = this.#bufferStartByte + sumRawWeights(this.#bufferWeights) + 1;
+      if (remaining.length > 0) {
+        // CR 之后还有未解码完的 UTF-8 尾字节：按裸 CR 覆盖处理，旧行丢弃，尾字节独立成行。
+        this.#buffer = '';
+        this.#bufferWeights = [];
+        this.#bufferStartByte = afterCrByte;
+        this.#drainWeighted(lines, remaining, remainingWeights, hostTime);
+        emitPendingBuffer();
+      } else {
+        emitPendingBuffer();
+        this.#bufferStartByte = afterCrByte;
+      }
       this.#scanIndex = 0;
       return lines;
     }
-    let remaining = tail;
-    let remainingWeights = tailWeights;
     if (skipLeadingLf) {
       if (remaining.startsWith('\n')) {
         remaining = remaining.slice(1);
