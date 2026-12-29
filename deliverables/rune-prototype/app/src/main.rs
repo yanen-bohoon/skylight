@@ -37,6 +37,7 @@ mod icons;
 mod log_model;
 mod terminal_replay;
 mod tokens;
+mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -320,6 +321,11 @@ struct State {
     sidebar_drag_base: f32,
     /// 启动体验：Host 确认前状态未知（host_sessions_loaded=false 时不显示空态/不报在线）。
     host_sessions_loaded: bool,
+    /// 最近一次可信 Host 会话快照的到达时刻（`s.now` 时钟）；未知/陈旧不得视为空闲。
+    host_sessions_updated_at: Option<f64>,
+    /// 更新空闲门触发的会话快照刷新节流与序号。
+    host_sessions_refresh_at: f64,
+    host_sessions_refresh_seq: u64,
     host_stopped: bool,
     /// 启动体验：进程启动时刻（`s.now` 时钟；首拍 poll 对齐进程启动）与分级提示状态。
     /// UI 就绪：首个 poll 已完成——本地布局已在 `State::default` 恢复、视图状态已同步，
@@ -607,6 +613,8 @@ struct State {
     host_projects_requested: bool,
     projects_seq: u64,
     project_dialog: projects::ProjectDialog,
+    /// 客户端自动更新（正式生产入口启用；策略/空闲安全门/失败回滚状态见 `update`）。
+    update: update::Update,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -963,6 +971,9 @@ impl Default for State {
             sidebar_resizer_hover: false,
             sidebar_drag_base: 320.0,
             host_sessions_loaded: false,
+            host_sessions_updated_at: None,
+            host_sessions_refresh_at: 0.0,
+            host_sessions_refresh_seq: 0,
             host_stopped: false,
             ui_ready: false,
             ui_ready_ms: 0.0,
@@ -1179,6 +1190,7 @@ impl Default for State {
             host_projects_requested: false,
             projects_seq: 0,
             project_dialog: projects::ProjectDialog::default(),
+            update: update::Update::default(),
         };
         // 首帧布局恢复（≤500ms 目标：同步小文件读取）：只恢复布局 id，不等待 Host 确认。
         // 损坏/缺失回默认；恢复的会话在 Host 确认前按未知态展示，确认后按 sessions.list 对账。
@@ -2424,6 +2436,8 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     serial::sync_draft(s);
     flash::sync(s);
     let _ = ssh::poll_worker(s);
+    // 客户端自动更新：仅正式生产入口启用；调试/烧录/采集中只延后，不弹审批确认。
+    crate::update::poll(s, now, tx);
     if s.pending_bottom && visible {
         s.pending_bottom = false;
         tx.scroll_to_bottom_instant("log");
