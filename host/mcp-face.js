@@ -399,7 +399,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Debug probes/open/launch/attach/state/close; close idempotent.',
+    description: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3; elfRef(launch/attach).',
     inputSchema: withProject({
       type: 'object',
       properties: {
