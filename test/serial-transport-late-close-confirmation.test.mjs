@@ -186,3 +186,379 @@ test('item 283: two rejected closes keep the path quarantined until a real close
   assert.equal(reopened.isOpen, false);
   assert.equal(lockHeld, false);
 });
+
+test('item 283 review P2-1: native close before a rejected close promise stays released and never fails', async (t) => {
+  for (const trigger of ['emit', 'destroy']) {
+    await t.test(trigger, async () => {
+      let lockHeld = false;
+      let closeDeferred = null;
+      let closeCalls = 0;
+      let stream = null;
+      let releaseHandle = null;
+
+      const binding = {
+        async open() {
+          lockHeld = true;
+          let isOpen = true;
+          releaseHandle = () => {
+            isOpen = false;
+            lockHeld = false;
+          };
+          return {
+            get isOpen() {
+              return isOpen;
+            },
+            async set() {},
+            async flush() {},
+            close() {
+              closeCalls += 1;
+              closeDeferred = Promise.withResolvers();
+              return closeDeferred.promise.then(
+                () => {
+                  isOpen = false;
+                  lockHeld = false;
+                },
+                (error) => {
+                  throw error;
+                },
+              );
+            },
+            write() {
+              return Promise.resolve();
+            },
+            read() {
+              return new Promise(() => {});
+            },
+          };
+        },
+      };
+
+      const transport = new SerialPortTransport({
+        path: `MOCK-283-P2-1-${trigger}`,
+        closeTimeoutMs: 120,
+        nativePurge: () => false,
+        portFactory: (options) => {
+          stream = new SerialPort({ ...options, binding });
+          return stream;
+        },
+      });
+      const closeNotifications = [];
+      const closeFailedNotifications = [];
+      transport.onClose(() => {
+        closeNotifications.push(transport.getCloseState());
+      });
+      transport.onCloseFailed((state) => closeFailedNotifications.push(state));
+
+      await transport.open();
+      const closing = transport.close();
+      await waitFor(() => closeCalls === 1 && closeDeferred !== null, { label: 'pending binding close' });
+
+      releaseHandle();
+      if (trigger === 'emit') stream.emit('close');
+      else stream.destroy();
+      await closing;
+      await waitFor(() => closeNotifications.length === 1, { label: 'native close notification' });
+      assert.equal(transport.isOpen, false);
+      assert.equal(transport.getCloseState().status, 'released');
+
+      // The original binding close promise rejects only after the native close
+      // event already confirmed the release.
+      closeDeferred.reject(Object.assign(new Error('late close rejection'), { code: 'EIO', syscall: 'close' }));
+      await delay(20);
+
+      assert.equal(closeNotifications.length, 1, 'late rejection must not repeat onClose');
+      assert.equal(closeFailedNotifications.length, 0, 'late rejection after release must not emit onCloseFailed');
+      assert.equal(transport.isOpen, false, 'released handle must not be reported open again');
+      const closeState = transport.getCloseState();
+      assert.equal(closeState.status, 'released');
+      assert.equal(closeState.released, true);
+      assert.equal(closeState.pending, false);
+      assert.equal(closeState.error, null);
+      await transport.close();
+      assert.equal(closeCalls, 1, 'released transport must not call the old binding close again');
+      assert.equal(lockHeld, false);
+    });
+  }
+});
+
+test('item 283 review P2-2: native close during retry flush releases without old rejection reviving isOpen', async () => {
+  const metrics = {
+    openAttempts: 0,
+    openSuccesses: 0,
+    busyFailures: 0,
+    closeCalls: 0,
+  };
+  let lockHeld = false;
+  let flushDeferred = null;
+  let flushGateUsed = false;
+  let currentRead = null;
+  let releaseCurrentHandle = null;
+  let stream = null;
+  let connSeq = 0;
+
+  const binding = {
+    async open() {
+      metrics.openAttempts += 1;
+      if (lockHeld) {
+        metrics.busyFailures += 1;
+        throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+      }
+      lockHeld = true;
+      metrics.openSuccesses += 1;
+      connSeq += 1;
+      const connId = connSeq;
+      let isOpen = true;
+      const port = {
+        get isOpen() {
+          return isOpen;
+        },
+        async set() {},
+        flush() {
+          if (!flushGateUsed) {
+            flushGateUsed = true;
+            flushDeferred = Promise.withResolvers();
+            return flushDeferred.promise;
+          }
+          return Promise.resolve();
+        },
+        close() {
+          metrics.closeCalls += 1;
+          if (connId === 1) {
+            return Promise.reject(Object.assign(new Error('close rejected #1'), { code: 'EIO', syscall: 'close' }));
+          }
+          isOpen = false;
+          if (connId === connSeq) lockHeld = false;
+          return Promise.resolve();
+        },
+        write() {
+          return Promise.resolve();
+        },
+        read() {
+          const deferred = Promise.withResolvers();
+          currentRead = deferred;
+          return deferred.promise;
+        },
+      };
+      releaseCurrentHandle = () => {
+        isOpen = false;
+        if (connId === connSeq) lockHeld = false;
+      };
+      return port;
+    },
+  };
+
+  const portFactory = (options) => {
+    stream = new SerialPort({ ...options, binding });
+    return stream;
+  };
+  const path = 'MOCK-283-P2-2-FLUSH-CLOSE';
+  const transport = new SerialPortTransport({
+    path,
+    closeTimeoutMs: 200,
+    nativePurge: () => false,
+    portFactory,
+  });
+  const closeNotifications = [];
+  const closeFailedNotifications = [];
+  transport.onClose(() => closeNotifications.push(transport.getCloseState()));
+  transport.onCloseFailed((state) => closeFailedNotifications.push(state));
+
+  await transport.open();
+  await waitFor(() => currentRead !== null, { label: 'first binding.read' });
+
+  // First close (stream-initiated on read loss) is rejected.
+  currentRead.reject(Object.assign(new Error('unplug'), { code: 'EIO' }));
+  await waitFor(
+    () => metrics.closeCalls === 1 && transport.getCloseState().status === 'failed',
+    { label: 'first close rejection' },
+  );
+  const failuresAfterFirstReject = closeFailedNotifications.length;
+  assert.equal(failuresAfterFirstReject, 1);
+  assert.equal(closeNotifications.length, 0);
+
+  // Explicit retry enters the gated receive flush.
+  let retryOutcome = 'pending';
+  let retryError = null;
+  const retryClosing = transport.close().then(
+    () => {
+      retryOutcome = 'resolved';
+    },
+    (error) => {
+      retryOutcome = 'rejected';
+      retryError = error;
+    },
+  );
+  await waitFor(() => flushDeferred !== null, { label: 'retry flush window' });
+  assert.equal(transport.isOpen, true, 'handle must stay held before native close confirms');
+
+  // While the flush is still pending, the driver emits the native close event
+  // and releases the OS handle.
+  releaseCurrentHandle();
+  stream.emit('close');
+  await waitFor(() => transport.getCloseState().status === 'released', { label: 'native close during flush' });
+  assert.equal(closeNotifications.length, 1);
+  assert.equal(transport.isOpen, false);
+
+  // The same path is immediately usable by a rival because the quarantine is
+  // cleared and the driver handle is released.
+  const rival = new SerialPortTransport({
+    path,
+    closeTimeoutMs: 200,
+    nativePurge: () => false,
+    portFactory,
+  });
+  await rival.open();
+  assert.equal(rival.isOpen, true);
+  assert.equal(metrics.openAttempts, 2);
+  assert.equal(metrics.busyFailures, 0);
+  assert.equal(lockHeld, true);
+  assert.ok(stream !== null, 'controlled SerialPort stream must be captured');
+
+  // Let the old retry finish its flush. It must not rethrow the stale EIO or
+  // resurrect the old handle.
+  flushDeferred.resolve();
+  await retryClosing;
+  assert.equal(retryOutcome, 'resolved', `retry must resolve after native close, got ${retryError?.message ?? retryOutcome}`);
+  assert.equal(transport.isOpen, false, 'old transport must not revive isOpen after the flush');
+  const oldCloseState = transport.getCloseState();
+  assert.equal(oldCloseState.status, 'released');
+  assert.equal(oldCloseState.released, true);
+  assert.equal(oldCloseState.error, null);
+  assert.equal(closeNotifications.length, 1, 'native close must notify the old transport once');
+  assert.equal(closeFailedNotifications.length, failuresAfterFirstReject, 'stale flush error must not emit onCloseFailed');
+
+  await transport.close();
+  assert.equal(metrics.closeCalls, 1, 'old transport close must not issue another binding close');
+  assert.equal(rival.isOpen, true, 'rival connection must stay owned while open');
+
+  await rival.close();
+  assert.equal(metrics.closeCalls, 2);
+  assert.equal(rival.isOpen, false);
+  assert.equal(lockHeld, false);
+});
+
+test('item 283 review P3-1: open-failure internal close timeout then late resolve notifies onClose once', async () => {
+  let closeDeferred = null;
+  let lockHeld = false;
+
+  const binding = {
+    async open() {
+      lockHeld = true;
+      let isOpen = true;
+      return {
+        get isOpen() {
+          return isOpen;
+        },
+        async set() {
+          throw Object.assign(new Error('SetCommState failed'), { code: 'port/configure-failed' });
+        },
+        async flush() {},
+        close() {
+          closeDeferred = Promise.withResolvers();
+          return closeDeferred.promise.then(() => {
+            isOpen = false;
+            lockHeld = false;
+          });
+        },
+        write() {
+          return Promise.resolve();
+        },
+        read() {
+          return new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const transport = new SerialPortTransport({
+    path: 'MOCK-283-P3-1-OPEN-FAIL-TIMEOUT',
+    closeTimeoutMs: 30,
+    nativePurge: () => false,
+    portFactory: (options) => new SerialPort({ ...options, binding }),
+  });
+  const closeNotifications = [];
+  let throwingCalls = 0;
+  let secondObserverCalls = 0;
+  transport.onClose(() => closeNotifications.push(transport.isOpen));
+  transport.onClose(() => {
+    throwingCalls += 1;
+    throw new Error('observer must not break late close handling');
+  });
+  transport.onClose(() => {
+    secondObserverCalls += 1;
+  });
+
+  await assert.rejects(
+    () => transport.open(),
+    (error) => error.code === 'session/close-timeout',
+    'open must surface the internal close timeout',
+  );
+  assert.ok(closeDeferred !== null, 'internal close must have reached the binding');
+  assert.equal(closeNotifications.length, 0, 'timed out close must not notify yet');
+  assert.equal(lockHeld, true);
+
+  closeDeferred.resolve();
+  await waitFor(() => closeNotifications.length >= 1, { label: 'late internal close resolve' });
+  await delay(20);
+
+  assert.equal(closeNotifications.length, 1, 'close event and callback must together notify onClose only once');
+  assert.equal(transport.isOpen, false);
+  assert.equal(transport.getCloseState().status, 'released');
+  assert.equal(lockHeld, false);
+  assert.equal(throwingCalls, 1, 'throwing observer must still run once');
+  assert.equal(secondObserverCalls, 1, 'later observers must still receive the late close');
+});
+
+test('item 283 review P3-2: a throwing onClose observer is isolated from other observers and successful close', async () => {
+  let lockHeld = false;
+  const binding = {
+    async open() {
+      lockHeld = true;
+      let isOpen = true;
+      return {
+        get isOpen() {
+          return isOpen;
+        },
+        async set() {},
+        async flush() {},
+        async close() {
+          isOpen = false;
+          lockHeld = false;
+        },
+        write() {
+          return Promise.resolve();
+        },
+        read() {
+          return new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const transport = new SerialPortTransport({
+    path: 'MOCK-283-P3-2-OBSERVER-THROW',
+    closeTimeoutMs: 200,
+    nativePurge: () => false,
+    portFactory: (options) => new SerialPort({ ...options, binding }),
+  });
+  let throwingCalls = 0;
+  let secondObserverCalls = 0;
+  transport.onClose(() => {
+    throwingCalls += 1;
+    throw new Error('close observer failed');
+  });
+  transport.onClose(() => {
+    secondObserverCalls += 1;
+  });
+
+  await transport.open();
+  await transport.close();
+
+  assert.equal(throwingCalls, 1, 'the throwing observer must still be invoked once');
+  assert.equal(secondObserverCalls, 1, 'subsequent observers must still receive the close event');
+  assert.equal(transport.isOpen, false);
+  const closeState = transport.getCloseState();
+  assert.equal(closeState.status, 'released', 'observer failure must not turn a successful close into a timeout');
+  assert.equal(closeState.released, true);
+  assert.equal(lockHeld, false);
+});
