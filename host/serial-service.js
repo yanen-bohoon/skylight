@@ -2940,6 +2940,22 @@ export class SerialLogService {
   #extendPortLock(sessionId, keys, { targetKeys = false } = {}) {
     const held = this.#portLockTokens.get(sessionId);
     if (held === undefined) return true;
+    if (this.#portLock.isQuarantined(sessionId)) {
+      // Only a driver-confirmed handle release lets the same owner resume
+      // retrying; unquarantine keeps the existing physical keys reserved so
+      // another project still cannot acquire them until close/release. An
+      // active connected/flashing/resuming session still owns its live handle,
+      // which getTransportReleaseState() intentionally excludes as "old".
+      const sessionState = typeof held.session?.getState === 'function'
+        ? held.session.getState()
+        : null;
+      if (sessionState === 'connected' || sessionState === 'flashing' || sessionState === 'resuming') {
+        return false;
+      }
+      if (!this.#transportCloseConfirmed(held.session)) return false;
+      if (typeof this.#portLock.unquarantine !== 'function'
+        || !this.#portLock.unquarantine(sessionId, held.token)) return false;
+    }
     const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
     if (uniqueKeys.length === 0) return false;
     const ok = this.#portLock.extend(sessionId, held.token, uniqueKeys);

@@ -12,6 +12,9 @@ import { purgeNativeSerialInput } from './serial-native-close.js';
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
 // itself into the thing that delays the disconnect.
 const PURGE_TIMEOUT_MS = 300;
+// Node timers overflow above 2^31-1 ms and fire almost immediately, turning a
+// large finite closeTimeoutMs into a false degraded state.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 // Independent bound on unconfirmed driver write callbacks tracked by a single
 // transport instance. Kept below the takeover ledger limit so a hanging driver
 // converges its oldest entries to unconfirmed before saturating upper layers.
@@ -32,6 +35,8 @@ const ignoreDetachedPortError = () => {};
 const detachedPorts = new WeakSet();
 const detachedErrorPorts = new WeakSet();
 const HANDLE_READ_FAILURE_DISCONNECT = Symbol('skylight.serial.handleReadFailureDisconnect');
+const HANDLE_DRIVER_CLOSE_START = Symbol('skylight.serial.driverCloseStart');
+const HANDLE_DRIVER_CLOSE_SETTLED = Symbol('skylight.serial.driverCloseSettled');
 // Drivers clear their local fd before awaiting the native close, so a failed
 // close leaves later port.close() calls answering "Port is not open" while the
 // OS handle may still be held. Track unconfirmed closes per path (weakly, so a
@@ -125,6 +130,34 @@ function createPortConnectionState(port, owner, path) {
     releaseConfirmed: false,
     unconfirmedClose: null,
     restoreBinding: null,
+    // Bounded observation of a stream-initiated driver close: a driver that
+    // never answers must not leave the session silently "connected" forever.
+    closePendingTimer: null,
+    closePendingSince: null,
+    closePendingTimedOut: false,
+    closePendingNotified: false,
+    nativeCloseFd: null,
+  };
+}
+
+function describeCloseError(error) {
+  if (error === null || typeof error !== 'object') {
+    return error === null || error === undefined ? null : { name: 'Error', message: String(error), code: null };
+  }
+  return {
+    name: typeof error.name === 'string' ? error.name : 'Error',
+    message: typeof error.message === 'string' ? error.message : String(error),
+    code: typeof error.code === 'string' ? error.code : null,
+  };
+}
+
+function cloneCloseState(state) {
+  if (state === null || state === undefined) return null;
+  return {
+    ...state,
+    error: state.error !== null && typeof state.error === 'object'
+      ? { ...state.error }
+      : (state.error ?? null),
   };
 }
 
@@ -323,6 +356,14 @@ function installBindingFailureTracking(port, state) {
   if (port === null || typeof port !== 'object') return null;
   const binding = port.port !== null && typeof port.port === 'object' ? port.port : null;
   if (binding === null) return null;
+  // Keep only the weak owner reference in these callbacks: a pending driver
+  // write rejection must not retain a closed transport through a strong hook.
+  const notifyOwner = (symbol, ...args) => {
+    const owner = state?.owner?.deref?.();
+    if (owner === null || owner === undefined) return;
+    const handler = owner[symbol];
+    if (typeof handler === 'function') handler.call(owner, state, ...args);
+  };
   const originalRead = typeof binding.read === 'function' ? binding.read : null;
   const originalClose = typeof binding.close === 'function' ? binding.close : null;
   const originalPortWrite = typeof port.write === 'function' ? port.write : null;
@@ -358,6 +399,7 @@ function installBindingFailureTracking(port, state) {
         const recordedError = (error) => (
           priorFailure !== null && isPortAlreadyClosedError(error) ? priorFailure : error
         );
+        notifyOwner(HANDLE_DRIVER_CLOSE_START);
         let result;
         try {
           result = originalClose.apply(this, args);
@@ -367,6 +409,7 @@ function installBindingFailureTracking(port, state) {
           state.driverCloseSettled = true;
           state.driverCloseSucceeded = false;
           state.driverCloseError = effectiveError;
+          notifyOwner(HANDLE_DRIVER_CLOSE_SETTLED, { ok: false, error: effectiveError });
           throw effectiveError;
         }
         state.driverCloseOutcome = Promise.resolve(result).then(
@@ -375,6 +418,7 @@ function installBindingFailureTracking(port, state) {
             state.driverCloseSettled = true;
             state.driverCloseSucceeded = true;
             clearUnconfirmedClose(state);
+            notifyOwner(HANDLE_DRIVER_CLOSE_SETTLED, { ok: true });
             return { ok: true };
           },
           (error) => {
@@ -383,6 +427,7 @@ function installBindingFailureTracking(port, state) {
             state.driverCloseSettled = true;
             state.driverCloseSucceeded = false;
             state.driverCloseError = effectiveError;
+            notifyOwner(HANDLE_DRIVER_CLOSE_SETTLED, { ok: false, error: effectiveError });
             return { ok: false, error: effectiveError };
           },
         );
@@ -627,6 +672,9 @@ export class SerialPortTransport extends SerialTransport {
   #dataListeners = new Set();
   #errorListeners = new Set();
   #closeListeners = new Set();
+  #closePendingListeners = new Set();
+  #closeFailedListeners = new Set();
+  #closeState = null;
   #portListeners = [];
   #pendingWriteFailures = new Set();
   #driverWriteState = { inFlight: 0 };
@@ -681,9 +729,155 @@ export class SerialPortTransport extends SerialTransport {
     this.SerialPortClass = InjectedSerialPort ?? InjectedSerialPortLowercase ?? SerialPortClass;
     this.portFactory = SerialPortFactory ?? portFactory ?? null;
     this.nativePurge = nativePurge;
-    this.closeTimeoutMs = closeTimeoutMs;
+    this.closeTimeoutMs = Math.min(closeTimeoutMs, MAX_TIMER_DELAY_MS);
     this.maxPendingWrites = maxPendingWrites;
     this.maxInFlightWrites = maxInFlightWrites;
+    this.#resetCloseState('idle');
+  }
+
+  #resetCloseState(status) {
+    this.#closeState = {
+      status,
+      path: this.path,
+      pending: false,
+      degraded: false,
+      timedOut: false,
+      released: false,
+      timeoutMs: this.closeTimeoutMs,
+      startedAt: null,
+      error: null,
+    };
+  }
+
+  #setCloseState(patch) {
+    if (this.#closeState === null) this.#resetCloseState('idle');
+    this.#closeState = cloneCloseState({ ...this.#closeState, ...patch });
+  }
+
+  /** Current bounded close-pending/degraded view of the transport. */
+  getCloseState() {
+    return cloneCloseState(this.#closeState);
+  }
+
+  get closeState() {
+    return this.getCloseState();
+  }
+
+  get closePending() {
+    return this.#closeState?.pending === true;
+  }
+
+  get degraded() {
+    return this.#closeState?.degraded === true;
+  }
+
+  onClosePending(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onClosePending requires a function');
+    this.#closePendingListeners.add(listener);
+    return () => this.#closePendingListeners.delete(listener);
+  }
+
+  onCloseFailed(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onCloseFailed requires a function');
+    this.#closeFailedListeners.add(listener);
+    return () => this.#closeFailedListeners.delete(listener);
+  }
+
+  #clearClosePendingWatchdog(state) {
+    if (state === null || state === undefined) return;
+    if (state.closePendingTimer !== null) {
+      clearTimeout(state.closePendingTimer);
+      state.closePendingTimer = null;
+    }
+  }
+
+  [HANDLE_DRIVER_CLOSE_START](state) {
+    this.#onDriverCloseStart(state);
+  }
+
+  [HANDLE_DRIVER_CLOSE_SETTLED](state, outcome) {
+    this.#onDriverCloseSettled(state, outcome);
+  }
+
+  #onDriverCloseStart(state) {
+    this.#clearClosePendingWatchdog(state);
+    const startedAt = Date.now();
+    this.#setCloseState({
+      status: 'close-pending',
+      pending: true,
+      degraded: false,
+      timedOut: false,
+      released: false,
+      startedAt,
+      error: null,
+    });
+    if (state === null || state.driverCloseSettled || state.closing || state.detached) return;
+    state.closePendingSince = startedAt;
+    state.closePendingTimedOut = false;
+    state.closePendingNotified = false;
+    state.nativeCloseFd = state.nativeCloseFd ?? this.#nativeFdOf(state.port);
+    state.closePendingTimer = setTimeout(() => {
+      state.closePendingTimer = null;
+      this.#onDriverClosePendingTimeout(state);
+    }, this.closeTimeoutMs);
+    state.closePendingTimer.unref?.();
+  }
+
+  #onDriverClosePendingTimeout(state) {
+    if (state === null || state.detached || state.closing || state.disconnectNotified) return;
+    if (state.driverCloseSettled) return;
+    if (!state.driverCloseStarted || !state.driverClosePending) return;
+    state.closePendingTimedOut = true;
+    if (state.closePendingNotified) return;
+    state.closePendingNotified = true;
+    this.#setCloseState({
+      status: 'degraded',
+      pending: true,
+      degraded: true,
+      timedOut: true,
+      released: false,
+      startedAt: state.closePendingSince ?? Date.now(),
+    });
+    if (state.port !== null) this.#abortPendingIo(state.port, state.nativeCloseFd);
+    for (const listener of [...this.#closePendingListeners]) {
+      try {
+        listener(this.getCloseState());
+      } catch {
+        // A degraded-state observer must not break close bookkeeping.
+      }
+    }
+  }
+
+  #onDriverCloseSettled(state, outcome) {
+    this.#clearClosePendingWatchdog(state);
+    if (outcome?.ok === true) {
+      this.#setCloseState({
+        status: 'released',
+        pending: false,
+        degraded: false,
+        timedOut: false,
+        released: true,
+        startedAt: null,
+        error: null,
+      });
+      return;
+    }
+    this.#setCloseState({
+      status: 'failed',
+      pending: false,
+      degraded: false,
+      timedOut: false,
+      released: false,
+      startedAt: null,
+      error: describeCloseError(outcome?.error ?? closePendingError()),
+    });
+    for (const listener of [...this.#closeFailedListeners]) {
+      try {
+        listener(this.getCloseState());
+      } catch {
+        // A failed-close observer must not break close bookkeeping.
+      }
+    }
   }
 
   get isOpen() {
@@ -744,6 +938,7 @@ export class SerialPortTransport extends SerialTransport {
     this.#driverWriteState = { inFlight: 0 };
     const state = createPortConnectionState(port, this, this.path);
     this.#connection = state;
+    this.#resetCloseState('open');
 
     const onData = (chunk) => {
       if (this.#port !== port) return;
@@ -765,6 +960,16 @@ export class SerialPortTransport extends SerialTransport {
       state.disconnectNotified = true;
       state.releaseConfirmed = true;
       clearUnconfirmedClose(state);
+      this.#clearClosePendingWatchdog(state);
+      this.#setCloseState({
+        status: 'released',
+        pending: false,
+        degraded: false,
+        timedOut: false,
+        released: true,
+        startedAt: null,
+        error: null,
+      });
       // Clear the held-handle view before listeners run so onClose observes the
       // driver-confirmed state (isOpen === false) rather than a transient true.
       this.#handleHeld = false;
@@ -879,7 +1084,11 @@ export class SerialPortTransport extends SerialTransport {
     const priorCloseFailure = state !== null
       && state.driverCloseSettled
       && !state.driverCloseSucceeded;
-    if (state !== null) state.closing = true;
+    if (state !== null) {
+      // An active close owns the bounded wait from here on.
+      this.#clearClosePendingWatchdog(state);
+      state.closing = true;
+    }
     try {
       this.#failPendingWrites();
 
@@ -926,6 +1135,15 @@ export class SerialPortTransport extends SerialTransport {
           : error;
         this.#closeError = effectiveError;
         this.#handleHeld = true;
+        this.#setCloseState({
+          status: 'failed',
+          pending: false,
+          degraded: false,
+          timedOut: false,
+          released: false,
+          startedAt: null,
+          error: describeCloseError(effectiveError),
+        });
         throw effectiveError;
       } finally {
         this.#detachPortListeners(port);
@@ -969,6 +1187,15 @@ export class SerialPortTransport extends SerialTransport {
         if (!error) {
           onHandleReleased();
           removeCloseListener();
+          this.#setCloseState({
+            status: 'released',
+            pending: false,
+            degraded: false,
+            timedOut: false,
+            released: true,
+            startedAt: null,
+            error: null,
+          });
           // A driver-confirmed close that completes after an earlier
           // active-close timeout still earns its single close notification.
           if (timedOut && state !== null && !state.disconnectNotified) {
@@ -977,6 +1204,16 @@ export class SerialPortTransport extends SerialTransport {
             state.disconnectNotified = true;
             for (const listener of this.#closeListeners) listener();
           }
+        } else {
+          this.#setCloseState({
+            status: 'failed',
+            pending: false,
+            degraded: false,
+            timedOut: false,
+            released: false,
+            startedAt: null,
+            error: describeCloseError(error),
+          });
         }
         if (settled) return;
         settled = true;
@@ -1066,6 +1303,15 @@ export class SerialPortTransport extends SerialTransport {
         if (!error) {
           onHandleReleased();
           removeCloseListener();
+          this.#setCloseState({
+            status: 'released',
+            pending: false,
+            degraded: false,
+            timedOut: false,
+            released: true,
+            startedAt: null,
+            error: null,
+          });
           // A native close that arrives after a timeout still counts as the
           // driver-confirmed release and notifies close listeners once.
           if (timedOut && state !== null && !state.disconnectNotified) {
@@ -1074,6 +1320,16 @@ export class SerialPortTransport extends SerialTransport {
             state.disconnectNotified = true;
             for (const listener of this.#closeListeners) listener();
           }
+        } else {
+          this.#setCloseState({
+            status: 'failed',
+            pending: false,
+            degraded: false,
+            timedOut: false,
+            released: false,
+            startedAt: null,
+            error: describeCloseError(error),
+          });
         }
         if (settled) return;
         settled = true;
@@ -1449,6 +1705,16 @@ export class SerialPortTransport extends SerialTransport {
 
   #releaseInternallyClosedPort(port, state) {
     if (this.#port !== port) return;
+    this.#clearClosePendingWatchdog(state);
+    this.#setCloseState({
+      status: 'released',
+      pending: false,
+      degraded: false,
+      timedOut: false,
+      released: true,
+      startedAt: null,
+      error: null,
+    });
     // Let binding.write rejections already queued for this tick settle their
     // own completions as session/write-failed first; everything still pending
     // afterwards belongs to a hung driver write and converges to unconfirmed.
@@ -1498,6 +1764,7 @@ export class SerialPortTransport extends SerialTransport {
       ? this.#connection
       : null;
     if (connection !== null) {
+      this.#clearClosePendingWatchdog(connection);
       connection.detached = true;
       const restore = connection.restoreBinding;
       connection.restoreBinding = null;
