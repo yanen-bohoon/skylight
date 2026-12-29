@@ -20,7 +20,7 @@ import {
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 
 import {
@@ -54,7 +54,10 @@ import {
   acquireUpdateActivityLease,
   beginHostHardwareOperation,
   endHostHardwareOperation,
+  markUpdateActivityLease,
+  readUpdateActivityLease,
   releaseUpdateActivityLease,
+  takeoverUpdateActivityLease,
   updateActivityPaths,
 } from '../host/update-activity-lease.js';
 import { actionHarness } from './action-harness.mjs';
@@ -1481,7 +1484,8 @@ test('update activity gate: in-flight hardware operation defers lease acquisitio
   const gateBlocked = beginHostHardwareOperation(paths, 'serial.write');
   assert.equal(gateBlocked.allowed, false);
   assert.equal(gateBlocked.reason, 'update-in-progress');
-  releaseUpdateActivityLease(paths);
+  const released = releaseUpdateActivityLease(paths, { ownerId: acquired.ownerId });
+  assert.equal(released.released, true);
   writeFileSync(paths.leaseFile, '{not-json', 'utf8');
   const corruptAcquire = acquireUpdateActivityLease(paths, { state: 'applying' });
   assert.equal(corruptAcquire.ok, false);
@@ -1629,4 +1633,295 @@ test('update contract (#63 alignment): release directory layout serves stable/ni
   assert.equal(nightlyCheck.status, 'ready');
   assert.equal(nightlyCheck.version, '0.6.0-nightly.20261229');
   assert.equal(nightlyCheck.asset.name, 'skylight-0.6.0-nightly.20261229-windows-x64.zip');
+});
+
+async function spawnLeaseHolder(t, storageRoot) {
+  const leaseModuleUrl = pathToFileURL(path.join(ROOT, 'host', 'update-activity-lease.js')).href;
+  const script = [
+    `import { acquireUpdateActivityLease, updateActivityPaths } from ${JSON.stringify(leaseModuleUrl)};`,
+    'const paths = updateActivityPaths(process.argv[1]);',
+    'const res = acquireUpdateActivityLease(paths, { state: "applying", source: "child-holder" });',
+    'process.stdout.write(`${JSON.stringify({ ok: res.ok, ownerId: res.ownerId ?? null, pid: process.pid })}\\n`);',
+    'process.stdin.resume();',
+    'process.stdin.on("end", () => process.exit(0));',
+  ].join('\n');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, storageRoot], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let exited = false;
+  const exitPromise = new Promise((resolve) => {
+    child.once('exit', (code, signal) => {
+      exited = true;
+      resolve({ code, signal });
+    });
+  });
+  t.after(async () => {
+    if (!exited) {
+      try { child.kill(); } catch { /* ignore */ }
+      await exitPromise;
+    }
+  });
+  const ready = await new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      const nl = stdout.indexOf('\n');
+      if (nl >= 0) {
+        try {
+          resolve(JSON.parse(stdout.slice(0, nl).trim()));
+        } catch (error) {
+          reject(new Error(`invalid child output: ${stdout} / ${stderr}: ${error.message}`));
+        }
+      }
+    });
+    child.once('exit', (code) => {
+      if (!stdout.includes('\n')) reject(new Error(`child exited early (${code}): ${stderr}`));
+    });
+  });
+  return {
+    pid: child.pid,
+    ready,
+    stop: async () => {
+      if (!exited) {
+        child.stdin.end();
+        await exitPromise;
+      }
+    },
+  };
+}
+
+test('update activity lease ownership: live owner cannot be taken over, dead owner can, and stale owner cannot mutate or release new lease', async (t) => {
+  const workspace = tempDir(t, 'update-lease-owner-');
+  const storageRoot = path.join(workspace, 'storage');
+  const paths = updateActivityPaths(storageRoot);
+
+  // 1) Cross-process live owner must not be taken over.
+  const holder = await spawnLeaseHolder(t, storageRoot);
+  assert.equal(holder.ready.ok, true, JSON.stringify(holder.ready));
+  assert.equal(typeof holder.ready.ownerId, 'string', 'lease acquisition must issue a non-empty ownerId');
+  assert.ok(holder.ready.ownerId.length > 0);
+
+  const liveTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering', source: 'challenger' });
+  assert.equal(liveTakeover.ok, false, 'alive lease owner must not be taken over');
+  assert.equal(liveTakeover.reason, 'update-in-progress');
+  const afterBlocked = readUpdateActivityLease(paths);
+  assert.equal(afterBlocked.active, true);
+  assert.equal(afterBlocked.record.pid, holder.pid);
+  assert.equal(afterBlocked.record.ownerId, holder.ready.ownerId);
+  assert.equal(afterBlocked.record.state, 'applying');
+
+  // 2) Once the previous owner process exits, recovery takeover succeeds with a fresh ownerId.
+  await holder.stop();
+  const deadTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering', source: 'recovery-b' });
+  assert.equal(deadTakeover.ok, true, JSON.stringify(deadTakeover));
+  assert.equal(typeof deadTakeover.ownerId, 'string');
+  assert.notEqual(deadTakeover.ownerId, holder.ready.ownerId);
+  const afterTakeover = readUpdateActivityLease(paths);
+  assert.equal(afterTakeover.active, true);
+  assert.equal(afterTakeover.record.pid, process.pid);
+  assert.equal(afterTakeover.record.ownerId, deadTakeover.ownerId);
+  assert.equal(afterTakeover.record.state, 'recovering');
+
+  // 3) Stale owner (or missing ownerId) cannot mutate or release the newer lease.
+  const staleMark = markUpdateActivityLease(paths, 'rolling-back', { stale: true }, { ownerId: holder.ready.ownerId });
+  assert.equal(staleMark, false, 'stale owner must not mutate new lease');
+  assert.equal(readUpdateActivityLease(paths).record.state, 'recovering');
+
+  const staleRelease = releaseUpdateActivityLease(paths, { ownerId: holder.ready.ownerId });
+  assert.equal(staleRelease?.released, false, 'stale owner must not release new lease');
+  assert.equal(existsSync(paths.leaseFile), true, 'new lease file must survive stale release');
+  assert.equal(readUpdateActivityLease(paths).record.ownerId, deadTakeover.ownerId);
+
+  const unownedRelease = releaseUpdateActivityLease(paths);
+  assert.equal(unownedRelease?.released, false, 'unowned release must fail closed');
+  assert.equal(existsSync(paths.leaseFile), true, 'new lease file must survive unowned release');
+
+  // Host hardware gate must stay blocked while the new lease is intact.
+  const blockedOp = beginHostHardwareOperation(paths, 'serial.flash');
+  assert.equal(blockedOp.allowed, false);
+  assert.equal(blockedOp.reason, 'update-in-progress');
+
+  // Same-process live owner cannot be taken over unless explicitly handed off for recovery.
+  const sameProcTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering', source: 'same-proc-challenger' });
+  assert.equal(sameProcTakeover.ok, false, 'same-process active owner must not be taken over');
+  assert.equal(sameProcTakeover.reason, 'update-in-progress');
+
+  // Handed-off lease keeps Host and normal acquire blocked, while allowing one recovery takeover.
+  assert.equal(markUpdateActivityLease(paths, 'rolling-back', { handoff: true }, { ownerId: deadTakeover.ownerId }), true);
+  assert.equal(readUpdateActivityLease(paths).record.state, 'rolling-back');
+  assert.equal(beginHostHardwareOperation(paths, 'serial.flash').allowed, false);
+  assert.equal(acquireUpdateActivityLease(paths, { state: 'applying' }).ok, false);
+  const handoffTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering', source: 'handoff-recovery' });
+  assert.equal(handoffTakeover.ok, true, JSON.stringify(handoffTakeover));
+  assert.notEqual(handoffTakeover.ownerId, deadTakeover.ownerId);
+  assert.equal(takeoverUpdateActivityLease(paths, { state: 'recovering', source: 'third-challenger' }).ok, false);
+  assert.equal(releaseUpdateActivityLease(paths, { ownerId: deadTakeover.ownerId }).released, false);
+
+  // Current owner can mutate and release its own lease.
+  assert.equal(markUpdateActivityLease(paths, 'rolling-back', {}, { ownerId: handoffTakeover.ownerId }), true);
+  assert.equal(readUpdateActivityLease(paths).record.state, 'rolling-back');
+  const realRelease = releaseUpdateActivityLease(paths, { ownerId: handoffTakeover.ownerId });
+  assert.equal(realRelease?.released, true);
+  assert.equal(existsSync(paths.leaseFile), false);
+
+  // Corrupt lease fails closed on takeover as well.
+  writeFileSync(paths.leaseFile, '{broken-json', 'utf8');
+  const corruptTakeover = takeoverUpdateActivityLease(paths, { state: 'recovering' });
+  assert.equal(corruptTakeover.ok, false);
+  assert.equal(corruptTakeover.reason, 'update-lease-invalid');
+});
+
+test('update rehearsal (Windows): dual-coordinator concurrency protects alive apply and recovery leases from takeover and stale release', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  const env = setupWindowsRehearsal(t, { keys });
+  const base = await startFeedServer(t, feedRoutes(env.fixture));
+  write(env.storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }));
+  const envVars = {
+    ...process.env,
+    SKYLIGHT_HOME: env.storageRoot,
+    SKYLIGHT_UPDATE_CONFIG: env.configPath,
+    SKYLIGHT_UPDATE_TEST_MODE: '1',
+  };
+  const config = loadUpdateConfig({ env: envVars });
+  const staged = await checkForUpdate({ config, installDir: env.target });
+  assert.equal(staged.status, 'ready', JSON.stringify(staged));
+
+  const updateRoot = path.join(env.storageRoot, 'update');
+  const paths = updateActivityPaths(env.storageRoot);
+  const txPath = path.join(updateRoot, 'update-transaction.json');
+
+  // Coordinator A starts applying and pauses right after writing update-transaction.json at backup-ready.
+  const applyPromise = runRunnerAsync(
+    ['--mode', 'apply', '--install-dir', env.target, '--idle'],
+    {
+      ...envVars,
+      SKYLIGHT_TEST_INSTALL_PAUSE_AT: 'backup-ready',
+      SKYLIGHT_TEST_INSTALL_PAUSE_MS: '3000',
+    },
+  );
+  t.after(async () => { await applyPromise.catch(() => {}); });
+  await waitFor(() => existsSync(paths.leaseFile) && existsSync(txPath), 8000, 'active apply lease and transaction');
+  const leaseDuringApply = readUpdateActivityLease(paths);
+  assert.equal(leaseDuringApply.active, true);
+  assert.equal(leaseDuringApply.record.state, 'applying');
+  assert.equal(typeof leaseDuringApply.record.ownerId, 'string');
+
+  // Coordinator B concurrently invokes recoverPendingUpdate, checkForUpdate, and applyStagedUpdate:
+  // none of them may take over Coordinator A's live lease, roll back the in-flight install, or clear staging.
+  const concurrentRecover = await recoverPendingUpdate({ updateRoot, installDir: env.target });
+  assert.equal(concurrentRecover.ok, true, JSON.stringify(concurrentRecover));
+  assert.equal(concurrentRecover.status, 'deferred', JSON.stringify(concurrentRecover));
+  assert.equal(concurrentRecover.reason, 'update-in-progress', JSON.stringify(concurrentRecover));
+  assert.equal(concurrentRecover.executed, false);
+
+  const concurrentCheck = await checkForUpdate({ config, installDir: env.target });
+  assert.equal(concurrentCheck.ok, true, JSON.stringify(concurrentCheck));
+  assert.equal(concurrentCheck.status, 'deferred', JSON.stringify(concurrentCheck));
+  assert.equal(concurrentCheck.reason, 'update-in-progress', JSON.stringify(concurrentCheck));
+
+  const concurrentApply = await applyStagedUpdate({ config, installDir: env.target, idle: true });
+  assert.equal(concurrentApply.ok, true, JSON.stringify(concurrentApply));
+  assert.equal(concurrentApply.status, 'deferred', JSON.stringify(concurrentApply));
+  assert.equal(concurrentApply.reason, 'update-in-progress', JSON.stringify(concurrentApply));
+
+  const leaseStillA = readUpdateActivityLease(paths);
+  assert.equal(leaseStillA.active, true, 'Coordinator A lease must still be active');
+  assert.equal(leaseStillA.record.ownerId, leaseDuringApply.record.ownerId, 'Coordinator A ownerId must not be overwritten');
+  assert.equal(leaseStillA.record.pid, leaseDuringApply.record.pid, 'Coordinator A pid must not be overwritten');
+  assert.equal(existsSync(path.join(updateRoot, 'staged.json')), true, 'deferred check must preserve staged.json for active apply');
+
+  // Coordinator A finishes upgrading cleanly and releases its own lease.
+  const applied = await applyPromise;
+  assert.equal(applied.status, 0, `${applied.stdout}\n${applied.stderr}`);
+  assert.equal(applied.json.status, 'applied', JSON.stringify(applied.json));
+  assert.equal(applied.json.version, '0.6.0');
+  assert.equal(existsSync(paths.leaseFile), false, 'Coordinator A must release its own lease upon completion');
+  assert.equal(existsSync(txPath), false);
+
+  // Dead-owner recovery + concurrent second recovery coordinator + stale release protection.
+  const env2 = setupWindowsRehearsal(t, { keys });
+  const updateRoot2 = path.join(env2.storageRoot, 'update');
+  const paths2 = updateActivityPaths(env2.storageRoot);
+  const txPath2 = path.join(updateRoot2, 'update-transaction.json');
+  const aborted = runPowerShellFile(
+    path.join(env2.workspace, 'pkg-v2', 'install.ps1'),
+    ['-Target', env2.target, '-Force', '-NoShortcuts', '-Transaction', txPath2, '-ReleaseVersion', '0.6.0', '-ReleaseChannel', 'stable', '-SourceSha', SOURCE_SHA_V2],
+    { SKYLIGHT_TEST_INSTALL_ABORT_AT: 'mid-copy' },
+  );
+  assert.equal(aborted.status, 97, `${aborted.stdout}\n${aborted.stderr}`);
+
+  // Create a lease owned by a real process that subsequently exits (simulating crashed old coordinator).
+  const crashedHolder = await spawnLeaseHolder(t, env2.storageRoot);
+  assert.equal(crashedHolder.ready.ok, true);
+  await crashedHolder.stop();
+
+  // Recovery 1 takes over the dead owner's lease, fails rollback, and hands off the lease while keeping Host blocked.
+  let recovery1OwnerId = null;
+  const failedRecovery = await recoverPendingUpdate({
+    updateRoot: updateRoot2,
+    installDir: env2.target,
+    runPowerShell: () => {
+      const lease = readUpdateActivityLease(paths2);
+      assert.equal(lease.active, true);
+      assert.equal(lease.record.state, 'rolling-back');
+      assert.notEqual(lease.record.ownerId, crashedHolder.ready.ownerId);
+      recovery1OwnerId = lease.record.ownerId;
+      return { status: 1, stdout: '', stderr: 'simulated rollback failure' };
+    },
+  });
+  assert.equal(failedRecovery.ok, false, JSON.stringify(failedRecovery));
+  assert.equal(failedRecovery.status, 'rollback-failed', JSON.stringify(failedRecovery));
+  assert.equal(existsSync(paths2.leaseFile), true, 'failed recovery must keep lease active to block Host');
+  assert.equal(readUpdateActivityLease(paths2).record.handoff, true, 'failed recovery must mark lease for recovery handoff');
+  assert.equal(beginHostHardwareOperation(paths2, 'serial.flash').allowed, false, 'Host must stay blocked after failed recovery');
+  assert.equal(releaseUpdateActivityLease(paths2, { ownerId: crashedHolder.ready.ownerId }).released, false);
+
+  // Recovery 2 (same process) takes over the handed-off lease, blocks concurrent takeover and stale releases, and succeeds.
+  let rollbackCalls = 0;
+  let innerConcurrent = null;
+  let staleReleaseFromCrashed = null;
+  let staleReleaseFromRecovery1 = null;
+  let recovery2OwnerId = null;
+  const recovered = await recoverPendingUpdate({
+    updateRoot: updateRoot2,
+    installDir: env2.target,
+    runPowerShell: ({ script, args, timeoutMs }) => {
+      rollbackCalls += 1;
+      const currentLease = readUpdateActivityLease(paths2);
+      assert.equal(currentLease.active, true);
+      assert.equal(currentLease.record.state, 'rolling-back');
+      assert.notEqual(currentLease.record.ownerId, crashedHolder.ready.ownerId);
+      assert.notEqual(currentLease.record.ownerId, recovery1OwnerId);
+      assert.notEqual(currentLease.record.handoff, true);
+      recovery2OwnerId = currentLease.record.ownerId;
+
+      // Stale releases with older ownerIds must NOT drop the active recovery lease.
+      staleReleaseFromCrashed = releaseUpdateActivityLease(paths2, { ownerId: crashedHolder.ready.ownerId });
+      staleReleaseFromRecovery1 = releaseUpdateActivityLease(paths2, { ownerId: recovery1OwnerId });
+      assert.equal(existsSync(paths2.leaseFile), true, 'stale releases must not remove active recovery lease');
+
+      // Concurrent takeover attempt by a third recovery coordinator while rollback is running must fail.
+      innerConcurrent = takeoverUpdateActivityLease(paths2, { state: 'recovering', source: 'third-recovery' });
+      assert.equal(innerConcurrent.ok, false);
+      assert.equal(innerConcurrent.reason, 'update-in-progress');
+      assert.equal(readUpdateActivityLease(paths2).record.ownerId, recovery2OwnerId);
+
+      return runPowerShellFile(script, args, {}, timeoutMs);
+    },
+  });
+  assert.equal(rollbackCalls, 1);
+  assert.equal(staleReleaseFromCrashed?.released, false);
+  assert.equal(staleReleaseFromRecovery1?.released, false);
+  assert.equal(recovered.status, 'rolled-back', JSON.stringify(recovered));
+  assert.equal(recovered.recovered, true);
+  assert.equal(recovered.restored, true);
+  assert.deepEqual(snapshotTree(env2.target), env2.installedBefore, 'dead-owner recovery must restore old tree byte-for-byte');
+  assert.equal(existsSync(txPath2), false);
+  assert.equal(existsSync(paths2.leaseFile), false, 'recovery owner must release its own lease when done');
 });

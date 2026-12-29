@@ -5,6 +5,7 @@
  * 租约存在期间 Host 拒绝新写控制/烧录/调试/采集动作，等旧操作结算完才允许开始安装，
  * 回滚完成后由引擎释放。文件存在但损坏/不可读时按占用处理（fail-closed）。
  */
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -27,6 +28,40 @@ export const UPDATE_LEASE_STALE_LOCK_MS = 5_000;
 const UPDATE_LEASE_STATES = new Set(['applying', 'rolling-back', 'recovering']);
 
 let tokenSequence = 0;
+
+function createLeaseOwnerId() {
+  tokenSequence += 1;
+  return `${process.pid}-${tokenSequence}-${randomUUID()}`;
+}
+
+function validOwnerId(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+function validPid(value) {
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function extractOwnerId(ownerOrOptions) {
+  if (typeof ownerOrOptions === 'string') return validOwnerId(ownerOrOptions);
+  if (ownerOrOptions !== null && typeof ownerOrOptions === 'object') {
+    return validOwnerId(ownerOrOptions.ownerId);
+  }
+  return null;
+}
+
+/** 进程存活探针：ESRCH 表示已退出；EPERM 或其他异常一律按存活处理（fail-closed）。 */
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    return true;
+  }
+}
 
 export function updateActivityPaths(storageRoot) {
   const directory = path.join(path.resolve(String(storageRoot)), UPDATE_ACTIVITY_DIR_NAME);
@@ -163,50 +198,109 @@ export function acquireUpdateActivityLease(paths, record = {}) {
     const active = readActiveOperationsFile(paths.activeFile);
     if (active.length > 0) return { ok: false, reason: 'host-operation-in-progress', active };
     const now = new Date().toISOString();
-    writeJsonAtomic(paths.leaseFile, {
+    const ownerId = validOwnerId(record?.ownerId) ?? createLeaseOwnerId();
+    const pid = validPid(record?.pid) ?? process.pid;
+    const nextRecord = {
+      ...record,
       schemaVersion: 1,
       product: 'Skylight',
-      state: 'applying',
-      pid: process.pid,
+      state: UPDATE_LEASE_STATES.has(record?.state) ? record.state : 'applying',
+      ownerId,
+      pid,
       startedAt: now,
       updatedAt: now,
-      ...record,
-    });
-    return { ok: true, reason: null };
+    };
+    delete nextRecord.handoff;
+    writeJsonAtomic(paths.leaseFile, nextRecord);
+    return { ok: true, reason: null, ownerId, record: nextRecord };
   });
 }
 
-export function markUpdateActivityLease(paths, state, patch = {}) {
+export function markUpdateActivityLease(paths, state, patch = {}, options = {}) {
+  if (typeof state !== 'string' || !UPDATE_LEASE_STATES.has(state)) return false;
+  const ownerId = extractOwnerId(options);
+  if (ownerId === null) return false;
   return withUpdateActivityLock(paths, () => {
     const lease = readUpdateActivityLease(paths);
     if (!lease.active || lease.record === null) return false;
-    writeJsonAtomic(paths.leaseFile, {
+    if (lease.record.ownerId !== ownerId) return false;
+    const nextRecord = {
       ...lease.record,
       ...patch,
+      schemaVersion: 1,
+      product: 'Skylight',
       state,
+      ownerId: lease.record.ownerId,
+      pid: lease.record.pid,
+      startedAt: lease.record.startedAt,
       updatedAt: new Date().toISOString(),
-    });
+    };
+    if (patch?.handoff === true) {
+      nextRecord.handoff = true;
+    } else if (patch?.handoff === false) {
+      delete nextRecord.handoff;
+    }
+    writeJsonAtomic(paths.leaseFile, nextRecord);
     return true;
   });
 }
 
 
-/** 恢复未决事务时原子接管租约：若 Host 仍有在途旧操作（或台账不可读）则返回延后；否则接管为 recovering。 */
-export function takeoverUpdateActivityLease(paths, record = {}) {
+/**
+ * 恢复未决事务时原子接管租约：
+ * - 若 Host 仍有在途旧操作（或台账不可读），返回延后（host-operation-in-progress）；
+ * - 若已有租约文件损坏/不可读，按占用 fail-closed 拒绝接管；
+ * - 若已有有效租约且未显式交接（handoff !== true），仅当原所有者进程确认已退出时才允许接管，
+ *   存活或缺少有效 pid 时拒绝接管（update-in-progress）；
+ * - 接管成功时签发新 ownerId 并将状态置为 recovering。
+ */
+export function takeoverUpdateActivityLease(paths, record = {}, options = {}) {
+  const aliveCheck = typeof options?.isProcessAlive === 'function' ? options.isProcessAlive : isProcessAlive;
   return withUpdateActivityLock(paths, () => {
     const active = readActiveOperationsFile(paths.activeFile);
     if (active.length > 0) return { ok: false, reason: 'host-operation-in-progress', active };
+    const existing = readUpdateActivityLease(paths);
+    let previousOwnerId = null;
+    let previousPid = null;
+    if (existing.active) {
+      if (existing.record === null) {
+        return { ok: false, reason: existing.reason ?? 'update-lease-invalid' };
+      }
+      previousOwnerId = validOwnerId(existing.record.ownerId);
+      previousPid = validPid(existing.record.pid);
+      if (existing.record.handoff !== true) {
+        if (previousPid === null) {
+          return { ok: false, reason: 'update-in-progress', ownerId: previousOwnerId, pid: null };
+        }
+        let alive = true;
+        try {
+          alive = Boolean(aliveCheck(previousPid));
+        } catch {
+          alive = true;
+        }
+        if (alive) {
+          return { ok: false, reason: 'update-in-progress', ownerId: previousOwnerId, pid: previousPid };
+        }
+      }
+    }
     const now = new Date().toISOString();
-    writeJsonAtomic(paths.leaseFile, {
+    const ownerId = validOwnerId(record?.ownerId) ?? createLeaseOwnerId();
+    const pid = validPid(record?.pid) ?? process.pid;
+    const nextRecord = {
+      ...record,
       schemaVersion: 1,
       product: 'Skylight',
       state: 'recovering',
-      pid: process.pid,
+      ownerId,
+      pid,
       startedAt: now,
       updatedAt: now,
-      ...record,
-    });
-    return { ok: true, reason: null };
+      ...(previousOwnerId !== null ? { previousOwnerId } : {}),
+      ...(previousPid !== null ? { previousPid } : {}),
+    };
+    delete nextRecord.handoff;
+    writeJsonAtomic(paths.leaseFile, nextRecord);
+    return { ok: true, reason: null, ownerId, record: nextRecord };
   });
 }
 
@@ -214,26 +308,49 @@ export function takeoverUpdateActivityLease(paths, record = {}) {
 export function forceUpdateActivityLease(paths, record = {}) {
   return withUpdateActivityLock(paths, () => {
     const now = new Date().toISOString();
-    writeJsonAtomic(paths.leaseFile, {
+    const ownerId = validOwnerId(record?.ownerId) ?? createLeaseOwnerId();
+    const pid = validPid(record?.pid) ?? process.pid;
+    const nextRecord = {
+      ...record,
       schemaVersion: 1,
       product: 'Skylight',
       state: 'recovering',
-      pid: process.pid,
+      ownerId,
+      pid,
       startedAt: now,
       updatedAt: now,
-      ...record,
-    });
+    };
+    delete nextRecord.handoff;
+    writeJsonAtomic(paths.leaseFile, nextRecord);
     return true;
   });
 }
 
-export function releaseUpdateActivityLease(paths) {
+/**
+ * 释放活动租约：仅当传入的 ownerId 与磁盘租约 ownerId 匹配时才删除；
+ * 缺少 ownerId、租约损坏/不可读或归属不匹配时 fail-closed 不删除，防止旧租约释放新租约。
+ */
+export function releaseUpdateActivityLease(paths, ownerOrOptions = null) {
+  const ownerId = extractOwnerId(ownerOrOptions);
+  if (ownerId === null) {
+    return { released: false, reason: 'owner-required' };
+  }
   return withUpdateActivityLock(paths, () => {
+    const lease = readUpdateActivityLease(paths);
+    if (!lease.active) return { released: false, reason: 'not-found' };
+    if (lease.record === null) {
+      return { released: false, reason: lease.reason ?? 'update-lease-invalid' };
+    }
+    const currentOwnerId = validOwnerId(lease.record.ownerId);
+    if (currentOwnerId === null || currentOwnerId !== ownerId) {
+      return { released: false, reason: 'owner-mismatch', currentOwnerId };
+    }
     try {
       unlinkSync(paths.leaseFile);
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
+    return { released: true, reason: null };
   });
 }
 
