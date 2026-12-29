@@ -130,6 +130,7 @@ function createGatedHarness({
     transports,
     transportRefs,
     portRefs,
+    portFactory,
     closeNotifications,
     closeNotificationOpenStates,
     get currentRead() {
@@ -406,7 +407,20 @@ test('item 278: hanging driver close stays honest — no busy reconnect storm, n
   assert.equal(h.metrics.closeResolved, 0);
   assert.equal(h.lockHeld, true);
   assert.equal(h.closeNotifications.length, 0);
-  assert.equal(h.session.getState(), 'connected');
+  assert.equal(h.session.getState(), 'waiting-device', 'a hung native close must degrade out of connected without an active close');
+  assert.equal(h.session.degraded, true);
+  assert.equal(h.session.closePending, true);
+  const degradedCloseState = oldTransport.getCloseState();
+  assert.equal(degradedCloseState.status, 'degraded');
+  assert.equal(degradedCloseState.pending, true);
+  assert.equal(degradedCloseState.degraded, true);
+  assert.equal(degradedCloseState.released, false);
+  const degradedRelease = h.session.getTransportReleaseState();
+  assert.equal(degradedRelease.released, false);
+  assert.equal(degradedRelease.pending, true);
+  assert.equal(degradedRelease.degraded, true);
+  assert.equal(degradedRelease.closePending, true);
+  assert.equal(degradedRelease.failed, false);
   assert.equal(h.metrics.openAttempts, 1, 'a hung close must not trigger same-port reconnect busy loops');
   assert.equal(h.metrics.busyFailures, 0);
   assert.equal(oldTransport.isOpen, true);
@@ -437,6 +451,181 @@ test('item 278: hanging driver close stays honest — no busy reconnect storm, n
 
   await h.session.close();
   assert.equal(h.session.getState(), 'disconnected');
+});
+
+test('item 281: spontaneous read failure degrades out of connected within a bound, keeps the gate, and recovers once on late release', async () => {
+  const h = createGatedHarness({ path: 'MOCK-281-DEGRADED', closeTimeoutMs: 40, reconnectDelaysMs: [10] });
+  await h.openAndWaitForRead();
+  const oldTransport = h.transports[0];
+  const stateFrames = [];
+  const unsubscribe = h.session.subscribe((frame) => {
+    if (frame.type === 'state') stateFrames.push(frame);
+  });
+
+  const readFailedAt = Date.now();
+  h.rejectRead();
+  await waitFor(() => h.metrics.closeCalls === 1, { label: 'stream-initiated driver close' });
+  await waitFor(() => h.session.getState() === 'waiting-device', { label: 'bounded degraded state', timeoutMs: 400 });
+  assert.ok(Date.now() - readFailedAt >= 25, 'degradation must wait for the bounded close timeout, not fail immediately');
+  assert.ok(Date.now() - readFailedAt < 350, 'degradation must be bounded');
+
+  assert.equal(h.metrics.closeResolved, 0);
+  assert.equal(h.metrics.openAttempts, 1, 'degraded state must not race the held handle');
+  assert.equal(h.metrics.busyFailures, 0);
+  assert.equal(h.lockHeld, true);
+  assert.equal(oldTransport.isOpen, true, 'handle ownership stays with the transport while close is unconfirmed');
+  assert.equal(h.closeNotifications.length, 0, 'degraded state is not a driver-confirmed close');
+  assert.equal(oldTransport.closePending, true);
+  assert.equal(oldTransport.degraded, true);
+  const closeState = oldTransport.getCloseState();
+  assert.equal(closeState.status, 'degraded');
+  assert.equal(closeState.pending, true);
+  assert.equal(closeState.degraded, true);
+  assert.equal(closeState.timedOut, true);
+  assert.equal(closeState.released, false);
+  assert.equal(closeState.timeoutMs, 40);
+  assert.equal(Number.isFinite(closeState.startedAt), true);
+
+  const release = h.session.getTransportReleaseState();
+  assert.equal(release.released, false);
+  assert.equal(release.pending, true);
+  assert.equal(release.failed, false);
+  assert.equal(release.degraded, true);
+  assert.equal(release.closePending, true);
+  assert.equal(release.closePendingTimeoutMs, 40);
+  assert.equal(Number.isFinite(release.closePendingSince), true);
+  const degradedInfo = h.session.getInfo();
+  assert.equal(degradedInfo.state, 'waiting-device');
+  assert.equal(degradedInfo.degraded, true);
+  assert.equal(degradedInfo.closePending, true);
+  const degradedPending = h.session.getClosePendingState();
+  assert.equal(degradedPending.pending, true);
+  assert.equal(degradedPending.degraded, true);
+  assert.equal(degradedPending.timeoutMs, 40);
+  assert.equal(stateFrames.at(-1).state, 'waiting-device');
+  assert.equal(stateFrames.at(-1).code, 'session/close-timeout');
+  assert.equal(stateFrames.at(-1).degraded, true);
+  assert.equal(stateFrames.at(-1).closePending, true);
+  assert.equal(stateFrames.at(-1).lossCause, 'close-pending');
+
+  // Same-port path gate stays in force: another transport cannot touch the binding.
+  const rival = new SerialPortTransport({
+    path: 'MOCK-281-DEGRADED',
+    closeTimeoutMs: 40,
+    nativePurge: () => false,
+    portFactory: h.portFactory,
+  });
+  await assert.rejects(
+    () => rival.open(),
+    (error) => error.code === 'session/close-timeout' && error.name === 'SerialPortClosePendingError',
+    'same-port open must be rejected by the unconfirmed-close gate',
+  );
+  assert.equal(h.metrics.openAttempts, 1, 'the gate must reject before any binding open');
+
+  h.releaseClose();
+  await waitFor(
+    () => h.session.getState() === 'connected' && h.metrics.openSuccesses >= 2,
+    { label: 'late release recovery' },
+  );
+  await delay(15);
+  unsubscribe();
+
+  assert.equal(h.closeNotifications.length, 1, 'late driver close must notify exactly once');
+  assert.equal(h.closeNotifications[0], oldTransport);
+  assert.equal(h.closeNotificationOpenStates[0], false, 'late close must observe the released handle');
+  assert.equal(oldTransport.isOpen, false);
+  assert.equal(oldTransport.closePending, false);
+  assert.equal(oldTransport.degraded, false);
+  assert.equal(oldTransport.getCloseState().status, 'released');
+  assert.equal(oldTransport.getCloseState().released, true);
+  assert.equal(h.session.degraded, false);
+  assert.equal(h.session.closePending, false);
+  assert.equal(h.session.getClosePendingState(), null);
+  const recoveredRelease = h.session.getTransportReleaseState();
+  assert.equal(recoveredRelease.released, true);
+  assert.equal(recoveredRelease.pending, false);
+  assert.equal(recoveredRelease.degraded, false);
+  assert.equal(recoveredRelease.closePending, false);
+  assert.equal(h.metrics.openAttempts, 2);
+  assert.equal(h.metrics.busyFailures, 0);
+  assert.equal(h.lockHeld, true, 'the new connection owns the same-port lock');
+  const degradedTransitions = stateFrames.filter((frame) => frame.state === 'waiting-device');
+  assert.equal(degradedTransitions.length, 1, 'late recovery must not re-enter degraded state');
+  assert.equal(stateFrames.at(-1).state, 'connected');
+
+  await h.session.close();
+  assert.equal(h.session.getState(), 'disconnected');
+});
+
+test('item 281: transport close-pending observer fires once and late driver close notifies once without active close', async () => {
+  let currentRead = null;
+  let closeGate = Promise.withResolvers();
+  let closeCalls = 0;
+  let closeResolved = 0;
+  const binding = {
+    async open() {
+      let isOpen = true;
+      return {
+        get isOpen() { return isOpen; },
+        async set() {},
+        async flush() {},
+        async close() {
+          closeCalls += 1;
+          await closeGate.promise;
+          isOpen = false;
+          closeResolved += 1;
+        },
+        write() { return Promise.resolve(); },
+        read(buffer, offset) {
+          const deferred = Promise.withResolvers();
+          currentRead = { reject(error) { deferred.reject(error); } };
+          return deferred.promise;
+        },
+      };
+    },
+  };
+  const transport = new SerialPortTransport({
+    path: 'MOCK-281-TRANSPORT',
+    closeTimeoutMs: 35,
+    nativePurge: () => false,
+    portFactory: (options) => new SerialPort({ ...options, binding }),
+  });
+  const pendingNotifications = [];
+  const closeNotifications = [];
+  transport.onClosePending((state) => pendingNotifications.push(state));
+  transport.onClose(() => closeNotifications.push({ isOpen: transport.isOpen, state: transport.getCloseState() }));
+  await transport.open();
+  await waitFor(() => currentRead !== null, { label: 'binding read' });
+
+  currentRead.reject(Object.assign(new Error('unplug'), { code: 'EIO' }));
+  await waitFor(() => closeCalls === 1, { label: 'stream-initiated close' });
+  assert.equal(transport.getCloseState().status, 'close-pending');
+  assert.equal(transport.getCloseState().degraded, false);
+  assert.equal(transport.isOpen, true);
+
+  await waitFor(() => transport.getCloseState().degraded === true, { label: 'degraded close state', timeoutMs: 300 });
+  assert.equal(pendingNotifications.length, 1, 'close-pending degradation must notify exactly once');
+  assert.equal(pendingNotifications[0].status, 'degraded');
+  assert.equal(pendingNotifications[0].pending, true);
+  assert.equal(pendingNotifications[0].released, false);
+  assert.equal(closeNotifications.length, 0, 'degradation must not masquerade as a driver-confirmed close');
+  assert.equal(transport.isOpen, true, 'the OS handle is still owned while release is unconfirmed');
+  assert.equal(transport.closePending, true);
+  assert.equal(transport.degraded, true);
+
+  closeGate.resolve();
+  await waitFor(() => closeResolved === 1 && transport.isOpen === false, { label: 'late driver release' });
+  await waitFor(() => closeNotifications.length === 1, { label: 'single late close notification' });
+  await delay(15);
+  assert.equal(pendingNotifications.length, 1, 'late release must not repeat degradation notification');
+  assert.equal(closeNotifications.length, 1, 'late driver completion must notify close exactly once');
+  assert.equal(closeNotifications[0].isOpen, false);
+  assert.equal(closeNotifications[0].state.status, 'released');
+  assert.equal(closeNotifications[0].state.released, true);
+  assert.equal(transport.getCloseState().status, 'released');
+  assert.equal(transport.getCloseState().pending, false);
+  assert.equal(transport.getCloseState().degraded, false);
+  assert.equal(transport.getCloseState().released, true);
 });
 
 test('item 278: explicit close during a delayed read-triggered driver close waits for the handle and notifies once', async () => {
