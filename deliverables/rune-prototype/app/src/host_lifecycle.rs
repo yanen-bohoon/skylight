@@ -112,18 +112,19 @@ struct HostPaths {
 /// `host/already-running`、`host/protocol-mismatch`、`host/permission-denied` 等契约前缀）给 UI 如实显示。
 pub(crate) fn ensure_host() -> Result<HostSession, String> {
     let paths = resolve_paths()?;
-    ensure_host_with_paths(&paths, &[])
+    ensure_host_with_runtime(&paths, None, &[])
 }
 
-fn ensure_host_with_paths(
+fn ensure_host_with_runtime(
     paths: &HostPaths,
+    runtime_override: Option<host_runtime::HostRuntime>,
     extra_env: &[(&str, Option<&str>)],
 ) -> Result<HostSession, String> {
     match probe_existing(paths) {
         Probe::Attached(session) => Ok(session),
         Probe::Rejected(reason) => Err(reason),
         Probe::Alive(reason) => Err(format!("host/already-running: {reason}")),
-        Probe::NoHost(lock) => spawn_host_with_env(paths, lock, extra_env),
+        Probe::NoHost(lock) => spawn_host_with_env(paths, lock, runtime_override, extra_env),
     }
 }
 
@@ -733,6 +734,7 @@ fn owner_is_dead(lock: &LockFile) -> bool {
 fn spawn_host_with_env(
     paths: &HostPaths,
     takeover: Option<LockFile>,
+    runtime_override: Option<host_runtime::HostRuntime>,
     extra_env: &[(&str, Option<&str>)],
 ) -> Result<HostSession, String> {
     if takeover.is_some() {
@@ -743,7 +745,11 @@ fn spawn_host_with_env(
             }
         }
     }
-    let runtime = host_runtime::with_instance(host_runtime::resolve()?, &paths.instance);
+    let base_runtime = match runtime_override {
+        Some(runtime) => runtime,
+        None => host_runtime::resolve()?,
+    };
+    let runtime = host_runtime::with_instance(base_runtime, &paths.instance);
     let mut command = Command::new(&runtime.program);
     command
         .args(&runtime.args)
@@ -1258,9 +1264,94 @@ mod tests {
         }
     }
 
+    /// 零 npm 依赖的隔离测试桩 Host（仅用 Node 内置模块）：在无 node_modules 的 cargo test CI
+    /// 中真实监听命名管道与回环 /health，支持先报 state=starting 再切 running、写 lock/discovery 与协议错配。
+    fn write_stub_host_script(dir: &Path) -> PathBuf {
+        let script = dir.join("stub-host.mjs");
+        let source = r#"import http from 'node:http';
+import net from 'node:net';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+const pipe = process.env.STUB_PIPE;
+const dir = process.env.STUB_DIR;
+const startingMs = Number(process.env.STUB_STARTING_MS ?? '0');
+const protocol = Number(process.env.STUB_PROTOCOL ?? '3');
+const modelVersion = Number(process.env.STUB_MODEL ?? '1');
+const token = randomBytes(32).toString('base64url');
+const suffix = token.replace(/[^0-9a-z]/gi, '').slice(0, 8).toLowerCase() || 'anon';
+const discoveryFile = path.join(dir, `host-${process.pid}-${suffix}.json`);
+const lockFile = path.join(dir, 'host.lock.json');
+const startedAt = Date.now();
+let state = startingMs > 0 ? 'starting' : 'running';
+
+fs.mkdirSync(dir, { recursive: true });
+const httpServer = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    const body = JSON.stringify({ ok: true, pid: process.pid, state, protocol, devSessionModelVersion: modelVersion });
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+httpServer.listen(0, '127.0.0.1', () => {
+  const { port } = httpServer.address();
+  const url = `http://127.0.0.1:${port}`;
+  const publish = () => {
+    fs.writeFileSync(discoveryFile, JSON.stringify({
+      v: 1, pid: process.pid, url, token, startedAt, protocol, devSessionModelVersion: modelVersion, lock: lockFile,
+    }));
+    fs.writeFileSync(lockFile, JSON.stringify({
+      v: 1, pid: process.pid, pipe, discoveryFile, startedAt,
+    }));
+    state = 'running';
+  };
+  const pipeServer = net.createServer((socket) => {
+    socket.on('error', () => {});
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const idx = buf.indexOf('\n');
+      if (idx < 0) return;
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      try {
+        const msg = JSON.parse(line);
+        if (msg?.v === 1 && msg?.op === 'hello') {
+          socket.write(`${JSON.stringify({
+            v: 1, op: 'hello', ok: true, pid: process.pid, state, protocol,
+            devSessionModelVersion: modelVersion, startedAt, discoveryFile,
+          })}\n`);
+        }
+      } catch {}
+    });
+  });
+  pipeServer.listen(pipe, () => {
+    if (startingMs > 0) setTimeout(publish, startingMs);
+    else publish();
+  });
+});
+"#;
+        fs::write(&script, source).expect("write stub host script");
+        script
+    }
+
+    fn stub_host_runtime(script: &Path) -> host_runtime::HostRuntime {
+        let resolved = host_runtime::resolve().expect("node runtime");
+        host_runtime::HostRuntime {
+            program: resolved.program,
+            args: vec![script.to_string_lossy().into_owned()],
+            cwd: script.parent().expect("script parent").to_path_buf(),
+        }
+    }
+
     #[test]
     fn item263_isolated_cold_start_attach_and_rejection() {
-        // 隔离临时根目录：与生产用户目录和默认管道零共享。
+        // 隔离临时根目录：与生产用户目录、默认管道、node_modules 零共享。
         let root = std::env::temp_dir().join(format!("rune-item263-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let user_profile = root.join("DesktopHome");
@@ -1271,11 +1362,12 @@ mod tests {
         fs::create_dir_all(&mcp_home).expect("mcp home");
         fs::create_dir_all(&shared_dir).expect("shared dir");
         fs::create_dir_all(&temp_dir).expect("temp dir");
+        let stub_script = write_stub_host_script(&root);
+        let stub_runtime = stub_host_runtime(&stub_script);
 
         let desktop_home_str = user_profile.to_string_lossy().into_owned();
         let mcp_home_str = mcp_home.to_string_lossy().into_owned();
-        let local_str = local_app_data.to_string_lossy().into_owned();
-        let temp_str = temp_dir.to_string_lossy().into_owned();
+        let shared_dir_str = shared_dir.to_string_lossy().into_owned();
 
         // ① 损坏锁文件必须被拒绝且绝不被盲删。
         let corrupt_dir = root.join("corrupt").join("skylight");
@@ -1288,14 +1380,14 @@ mod tests {
             lock_file: corrupt_lock.clone(),
             instance: "corrupt".to_string(),
         };
-        let corrupt_err = ensure_host_with_paths(&corrupt_paths, &[])
+        let corrupt_err = ensure_host_with_runtime(&corrupt_paths, Some(stub_runtime.clone()), &[])
             .err()
             .expect("corrupt lock must be rejected");
         assert!(corrupt_err.contains("lock-file-unreadable"), "{corrupt_err}");
         assert!(corrupt_lock.exists(), "损坏的 host.lock.json 不得被盲删");
 
-        // ② 模拟 MCP 带自定义 USERPROFILE 但共享 LOCALAPPDATA 先启动真实 Host，
-        //    桌面用自己的 USERPROFILE + 共享 LOCALAPPDATA 调 ensure_host_with_paths 必须附着到同一 Host。
+        // ② 模拟 MCP 带自定义 USERPROFILE 但共享 LOCALAPPDATA 先启动 Host（含死锁接管与 state=starting 过渡），
+        //    桌面用自己的 USERPROFILE + 共享 LOCALAPPDATA 调 ensure_host_with_runtime 必须附着到同一 Host。
         let mcp_paths = HostPaths {
             directory: shared_dir.clone(),
             pipe: pipe_path_for(&mcp_home_str, ""),
@@ -1310,20 +1402,7 @@ mod tests {
         };
         assert_ne!(mcp_paths.pipe, desktop_paths.pipe, "前置：两端默认管道不同");
 
-        let mcp_env: Vec<(&str, Option<&str>)> = vec![
-            ("USERPROFILE", Some(mcp_home_str.as_str())),
-            ("HOME", Some(mcp_home_str.as_str())),
-            ("LOCALAPPDATA", Some(local_str.as_str())),
-            ("XDG_STATE_HOME", Some(local_str.as_str())),
-            ("TEMP", Some(temp_str.as_str())),
-            ("TMP", Some(temp_str.as_str())),
-            ("TMPDIR", Some(temp_str.as_str())),
-            ("SKYLIGHT_HOME", None),
-            ("IO_WORKBENCH_HOME", None),
-            ("SKYLIGHT_INSTANCE", None),
-            ("IO_WORKBENCH_SHELL_SPAWN", Some("never")),
-        ];
-        // 先放一个死 PID 的遗留锁，顺带验证 ③ 死锁接管后冷启成功。
+        // 先放一个死 PID 的遗留锁与残留发现文件，验证 ③ 死锁接管后冷启成功。
         fs::write(
             &mcp_paths.lock_file,
             format!(
@@ -1333,31 +1412,93 @@ mod tests {
             ),
         )
         .expect("write stale lock");
+        let mcp_env: Vec<(&str, Option<&str>)> = vec![
+            ("STUB_PIPE", Some(mcp_paths.pipe.as_str())),
+            ("STUB_DIR", Some(shared_dir_str.as_str())),
+            ("STUB_STARTING_MS", Some("250")),
+            ("STUB_PROTOCOL", Some("3")),
+            ("STUB_MODEL", Some("1")),
+        ];
 
-        let mut spawned = ensure_host_with_paths(&mcp_paths, &mcp_env)
-            .expect("MCP 端应接管死锁并冷启真实 Host");
+        let mut spawned = ensure_host_with_runtime(&mcp_paths, Some(stub_runtime.clone()), &mcp_env)
+            .expect("MCP 端应接管死锁并经 state=starting 冷启 Host");
         let host_pid = spawned.discovery.pid;
         assert!(spawned.owned, "首次冷启应为 owned=true");
         assert_eq!(health_pid(&spawned.discovery).expect("health"), host_pid);
 
-        // 桌面端不传启动 env、以不同 USERPROFILE 附着：必须通过 host.lock.json 附着到同一个存活 Host。
-        let attached = ensure_host_with_paths(&desktop_paths, &[])
+        // 桌面端以不同 USERPROFILE + 共享 host.lock.json 附着：必须经 lock.pipe 附着同一存活 Host，不重复拉起。
+        let attached = ensure_host_with_runtime(&desktop_paths, None, &[])
             .expect("桌面应附着到 MCP 已启动的存活 Host，而非报 host/already-running");
         assert!(!attached.owned, "附着到已有 Host 应为 owned=false");
         assert_eq!(attached.discovery.pid, host_pid, "附着 pid 必须与存活 Host 一致");
         assert_eq!(attached.discovery.url, spawned.discovery.url);
 
-        // 协议错配（evaluate_hello_answer）：返回确切 host/protocol-mismatch，不外包 host/already-running。
-        let mismatch_json = host_source::parse_json(&format!(
-            r#"{{"v":1,"op":"hello","ok":true,"pid":{host_pid},"state":"running","protocol":2,"devSessionModelVersion":{DEV_SESSION_MODEL_VERSION}}}"#
-        ))
-        .expect("json");
-        match evaluate_hello_answer(mismatch_json, &desktop_paths.pipe, &desktop_paths, None) {
-            Probe::Rejected(reason) => {
-                assert!(reason.starts_with("host/protocol-mismatch:"), "{reason}");
-            }
-            _ => panic!("协议不符必须返回 Probe::Rejected"),
+        // ④ 附着遇到 state=starting（Host 刚绑上管道尚未写完 discovery）：probe_existing 必须等待并附着成功。
+        let starting_dir = root.join("starting").join("skylight");
+        fs::create_dir_all(&starting_dir).expect("starting dir");
+        let starting_paths = HostPaths {
+            directory: starting_dir.clone(),
+            pipe: pipe_path_for(&starting_dir.to_string_lossy(), "startwait"),
+            lock_file: starting_dir.join("host.lock.json"),
+            instance: "startwait".to_string(),
+        };
+        let mut starting_child = Command::new(&stub_runtime.program)
+            .args(&stub_runtime.args)
+            .current_dir(&stub_runtime.cwd)
+            .env("STUB_PIPE", &starting_paths.pipe)
+            .env("STUB_DIR", starting_dir.to_string_lossy().as_ref())
+            .env("STUB_STARTING_MS", "350")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn starting stub");
+        let wait_pipe_deadline = Instant::now() + Duration::from_secs(5);
+        while !pipe_exists(&starting_paths.pipe) && Instant::now() < wait_pipe_deadline {
+            thread::sleep(Duration::from_millis(20));
         }
+        assert!(pipe_exists(&starting_paths.pipe), "starting 桩管道应已就绪");
+        let attached_after_starting = ensure_host_with_runtime(&starting_paths, None, &[])
+            .expect("probe_existing 遇到 state=starting 应等待并附着，而非报 hello 形状无效");
+        assert!(!attached_after_starting.owned);
+        assert_eq!(attached_after_starting.discovery.pid, starting_child.id());
+        let _ = starting_child.kill();
+        let _ = starting_child.wait();
+
+        // ⑤ 真实管道协议错配：返回确切 host/protocol-mismatch，不外包 host/already-running、不删锁、不重复拉起。
+        let mismatch_dir = root.join("mismatch").join("skylight");
+        fs::create_dir_all(&mismatch_dir).expect("mismatch dir");
+        let mismatch_paths = HostPaths {
+            directory: mismatch_dir.clone(),
+            pipe: pipe_path_for(&mismatch_dir.to_string_lossy(), "protobad"),
+            lock_file: mismatch_dir.join("host.lock.json"),
+            instance: "protobad".to_string(),
+        };
+        let mut mismatch_child = Command::new(&stub_runtime.program)
+            .args(&stub_runtime.args)
+            .current_dir(&stub_runtime.cwd)
+            .env("STUB_PIPE", &mismatch_paths.pipe)
+            .env("STUB_DIR", mismatch_dir.to_string_lossy().as_ref())
+            .env("STUB_STARTING_MS", "0")
+            .env("STUB_PROTOCOL", "2")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mismatch stub");
+        let mismatch_deadline = Instant::now() + Duration::from_secs(5);
+        while (!pipe_exists(&mismatch_paths.pipe) || !mismatch_paths.lock_file.exists())
+            && Instant::now() < mismatch_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mismatch_err = ensure_host_with_runtime(&mismatch_paths, None, &[])
+            .err()
+            .expect("协议不符必须被拒绝");
+        assert!(mismatch_err.starts_with("host/protocol-mismatch:"), "{mismatch_err}");
+        assert!(mismatch_paths.lock_file.exists(), "协议不符不得删除 host.lock.json");
+        let _ = mismatch_child.kill();
+        let _ = mismatch_child.wait();
 
         // 清理测试子进程与临时目录。
         if let Some(mut child) = spawned._child.take() {
