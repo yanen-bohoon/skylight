@@ -1054,6 +1054,13 @@ export class SerialPortTransport extends SerialTransport {
         // failure): drop the held port and restore wrappers before notifying so
         // the old handle is really released and collectable once close returns.
         this.#releaseInternallyClosedPort(port, state);
+      } else {
+        // An explicit or takeover close confirms release before the outer
+        // close continuation runs. Retire the stream now so a listener that
+        // synchronously reopens another transport cannot receive the old
+        // stream from its factory and reach binding.open.
+        this.#detachPortListeners(port, state);
+        this.#markPortRetired(port);
       }
       this.#notifyCloseListeners();
     };
@@ -1965,6 +1972,10 @@ export class SerialPortTransport extends SerialTransport {
     }
     if (connection !== null) connection.port = null;
     if (state !== null) state.port = null;
+    if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
+  }
+
+  #markPortRetired(port) {
     if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
   }
 

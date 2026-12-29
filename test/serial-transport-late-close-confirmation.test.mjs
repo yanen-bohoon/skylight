@@ -1319,3 +1319,229 @@ test('item 283 third review P2: microtask reopen retires A before B so A cannot 
     });
   }
 });
+
+test('item 289: synchronous cross-transport reopen from onClose rejects the old stream before binding.open and isolates the next connection from a late old read', async (t) => {
+  for (const deliveryPath of ['explicit-close', 'takeover-read-close']) {
+    await t.test(deliveryPath, async () => {
+      let lockOwner = null;
+      let connSeq = 0;
+      const connections = [];
+      const streams = [];
+
+      const binding = {
+        async open() {
+          if (lockOwner !== null) {
+            throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+          }
+          connSeq += 1;
+          const connId = connSeq;
+          lockOwner = connId;
+          const fd = 400 + connId;
+          let isOpen = true;
+          let closeDeferred = null;
+          let closeCalls = 0;
+          const reads = [];
+          const conn = {
+            id: connId,
+            fd,
+            reads,
+            get isOpen() {
+              return isOpen;
+            },
+            get closeDeferred() {
+              return closeDeferred;
+            },
+            get closeCalls() {
+              return closeCalls;
+            },
+            releaseNativeHandle() {
+              isOpen = false;
+              if (lockOwner === connId) lockOwner = null;
+            },
+          };
+          connections.push(conn);
+          return {
+            fd,
+            get isOpen() {
+              return isOpen;
+            },
+            async set() {},
+            async flush() {
+              return true;
+            },
+            close() {
+              closeCalls += 1;
+              closeDeferred = Promise.withResolvers();
+              return closeDeferred.promise.then(() => {
+                isOpen = false;
+                if (lockOwner === connId) lockOwner = null;
+              });
+            },
+            write() {
+              return Promise.resolve();
+            },
+            read() {
+              const deferred = Promise.withResolvers();
+              reads.push(deferred);
+              return deferred.promise;
+            },
+          };
+        },
+      };
+
+      const portFactory = (options) => {
+        const stream = new SerialPort({ ...options, binding });
+        streams.push(stream);
+        return stream;
+      };
+
+      const pathName = `MOCK-289-SYNC-REOPEN-${deliveryPath}`;
+      const transport = new SerialPortTransport({
+        path: pathName,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      const closeNotifications = [];
+      let reuseTransport = null;
+      let reuseOpenPromise = null;
+      let reuseOpenOutcome = null;
+      let observedDuringNotify = null;
+      transport.onClose(() => {
+        const closeState = transport.getCloseState();
+        closeNotifications.push(closeState);
+        // Re-enter another transport's open synchronously from inside onClose;
+        // its factory hands back the just-closed stream instance itself.
+        reuseTransport = new SerialPortTransport({
+          path: `${pathName}-OTHER`,
+          closeTimeoutMs: 300,
+          nativePurge: () => false,
+          portFactory: () => streams[0],
+        });
+        reuseOpenPromise = reuseTransport.open().then(
+          () => {
+            reuseOpenOutcome = { opened: true };
+          },
+          (error) => {
+            reuseOpenOutcome = { opened: false, error };
+          },
+        );
+        observedDuringNotify = {
+          isOpen: transport.isOpen,
+          closeState,
+          streamListeners: {
+            data: streams[0].listenerCount('data'),
+            error: streams[0].listenerCount('error'),
+          },
+          connectionCount: connections.length,
+        };
+      });
+
+      await transport.open();
+      await waitFor(
+        () => connections.length === 1 && connections[0].reads.length >= 1,
+        { label: 'A pending binding read' },
+      );
+      const connA = connections[0];
+      const streamA = streams[0];
+      const pendingARead = connA.reads[0];
+
+      let closeA;
+      if (deliveryPath === 'explicit-close') {
+        closeA = transport.close();
+        await waitFor(() => connA.closeDeferred !== null, { label: 'A pending binding close' });
+      } else {
+        pendingARead.reject(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+        await waitFor(
+          () => transport.getCloseState().status === 'close-pending' && connA.closeDeferred !== null,
+          { label: 'A close-pending' },
+        );
+        closeA = transport.close();
+      }
+
+      // Before the driver confirms release the old path stays mutually
+      // exclusive and no reuse transport has been created yet.
+      const rival = new SerialPortTransport({
+        path: pathName,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      await assert.rejects(
+        () => rival.open(),
+        (error) => error.code === 'session/close-timeout' && error.name === 'SerialPortClosePendingError',
+        'unconfirmed close must keep the same-path gate closed',
+      );
+      assert.equal(connections.length, 1, 'unconfirmed gate must reject before binding.open');
+      assert.equal(reuseTransport, null, 'rival open must not notify onClose');
+
+      connA.closeDeferred.resolve();
+      await waitFor(() => reuseOpenOutcome !== null, { label: 'sync onClose reopen settled' });
+      await closeA;
+
+      assert.equal(observedDuringNotify?.isOpen, false, 'onClose must observe the released handle');
+      assert.equal(observedDuringNotify?.closeState?.status, 'released');
+      assert.equal(observedDuringNotify?.closeState?.released, true);
+      assert.equal(observedDuringNotify?.connectionCount, 1, 'retirement must happen before onClose notification');
+      assert.deepEqual(
+        observedDuringNotify?.streamListeners,
+        { data: 0, error: 1 },
+        'old stream data/error listeners must be retired before onClose notification',
+      );
+      assert.equal(reuseOpenOutcome.opened, false, 'sync onClose reuse of A stream must be rejected');
+      assert.equal(reuseOpenOutcome.error.code, 'session/port-reused');
+      assert.equal(reuseOpenOutcome.error.name, 'SerialPortReuseError');
+      assert.equal(reuseOpenOutcome.error.details?.cause, 'DetachedPortReused');
+      assert.equal(reuseTransport.isOpen, false);
+      assert.equal(connections.length, 1, 'rejected reuse must not reach binding.open');
+      assert.equal(lockOwner, null, 'A must release the driver lock');
+      assert.equal(closeNotifications.length, 1, 'A close must notify exactly once');
+      assert.equal(streamA.listenerCount('data'), 0);
+      assert.equal(streamA.listenerCount('close'), 0);
+      assert.equal(streamA.listenerCount('error'), 1);
+
+      // A fresh stream still opens normally on another instance after the
+      // rejected reuse.
+      const nextTransport = new SerialPortTransport({
+        path: `${pathName}-NEXT`,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      const nextNotifications = [];
+      nextTransport.onClose(() => nextNotifications.push(nextTransport.getCloseState()));
+      await nextTransport.open();
+      await waitFor(
+        () => connections.length === 2 && connections[1].reads.length >= 1,
+        { label: 'C pending binding read' },
+      );
+      const connC = connections[1];
+      assert.equal(lockOwner, connC.id);
+      assert.equal(nextTransport.isOpen, true);
+      assert.equal(nextTransport.getCloseState().status, 'open');
+
+      if (deliveryPath === 'explicit-close') {
+        pendingARead.reject(Object.assign(new Error('late A read EIO'), { code: 'EIO', syscall: 'read' }));
+      }
+      await delay(40);
+
+      assert.equal(nextTransport.isOpen, true, 'late old A read must not close the fresh connection');
+      assert.equal(nextTransport.getCloseState().status, 'open');
+      assert.equal(connC.closeDeferred, null, 'fresh connection must not receive a close');
+      assert.equal(connC.closeCalls, 0, 'fresh connection must not call binding.close');
+      assert.equal(lockOwner, connC.id);
+      assert.equal(nextNotifications.length, 0, 'late old read must not notify close');
+      assert.equal(closeNotifications.length, 1, 'A close still notifies only once');
+
+      const closeNext = nextTransport.close();
+      await waitFor(() => connC.closeDeferred !== null, { label: 'C pending binding close' });
+      connC.closeDeferred.resolve();
+      await closeNext;
+      assert.equal(lockOwner, null);
+      assert.deepEqual(
+        [streams[1].listenerCount('data'), streams[1].listenerCount('close'), streams[1].listenerCount('error')],
+        [0, 0, 1],
+      );
+    });
+  }
+});
