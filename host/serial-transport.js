@@ -12,6 +12,10 @@ import { purgeNativeSerialInput } from './serial-native-close.js';
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
 // itself into the thing that delays the disconnect.
 const PURGE_TIMEOUT_MS = 300;
+// Independent bound on unconfirmed driver write callbacks tracked by a single
+// transport instance. Kept below the takeover ledger limit so a hanging driver
+// converges its oldest entries to unconfirmed before saturating upper layers.
+export const DEFAULT_MAX_PENDING_WRITES = 512;
 // Internal (non-enumerable) hand-off of real driver write completion to callers.
 // `write()` still returns as soon as the OS accepts the bytes; this symbol lets
 // observation code keep an accepted write unsettled until the driver callback
@@ -180,6 +184,7 @@ export class SerialPortTransport extends SerialTransport {
   #portListeners = [];
   #pendingWriteFailures = new Set();
   closeTimeoutMs;
+  maxPendingWrites;
 
   constructor({
     path,
@@ -197,6 +202,7 @@ export class SerialPortTransport extends SerialTransport {
     portFactory,
     nativePurge = purgeNativeSerialInput,
     closeTimeoutMs = 1800,
+    maxPendingWrites = DEFAULT_MAX_PENDING_WRITES,
   } = {}) {
     super();
     if (typeof path !== 'string' || path.length === 0) {
@@ -204,6 +210,9 @@ export class SerialPortTransport extends SerialTransport {
     }
     if (!Number.isFinite(closeTimeoutMs) || closeTimeoutMs <= 0) {
       throw new TypeError('SerialPortTransport closeTimeoutMs must be a positive number');
+    }
+    if (!Number.isSafeInteger(maxPendingWrites) || maxPendingWrites <= 0) {
+      throw new TypeError('SerialPortTransport maxPendingWrites must be a positive integer');
     }
     if (typeof nativePurge !== 'function') {
       throw new TypeError('SerialPortTransport nativePurge must be a function');
@@ -220,6 +229,7 @@ export class SerialPortTransport extends SerialTransport {
     this.portFactory = SerialPortFactory ?? portFactory ?? null;
     this.nativePurge = nativePurge;
     this.closeTimeoutMs = closeTimeoutMs;
+    this.maxPendingWrites = maxPendingWrites;
   }
 
   get isOpen() {
@@ -640,12 +650,14 @@ export class SerialPortTransport extends SerialTransport {
       completion.resolve(outcome);
       this.#pendingWriteFailures.delete(failPending);
     };
-    const failPending = (code, message) => {
+    const failPending = (code, message, details) => {
       if (writeDone) return;
       const error = Object.assign(new Error(message), { code });
+      if (details !== undefined) error.details = details;
       finishWrite({ ok: false, error });
     };
     const onWriteCallback = (error) => {
+      if (writeDone) return;
       if (error === null || error === undefined) {
         finishWrite({ ok: true, confirmed: true });
         return;
@@ -666,6 +678,7 @@ export class SerialPortTransport extends SerialTransport {
         result.then(
           () => finishWrite({ ok: true, confirmed: true }),
           (error) => {
+            if (writeDone) return;
             const normalized = toTransportError(error, 'session/write-failed');
             normalized.code = 'session/write-failed';
             finishWrite({ ok: false, error: normalized });
@@ -678,6 +691,7 @@ export class SerialPortTransport extends SerialTransport {
       failPending(normalized.code, normalized.message);
       throw normalized;
     }
+    this.#evictOverflowPendingWrites();
 
     const result = { bytesWritten: buffer.length };
     Object.defineProperty(result, SERIAL_WRITE_COMPLETION, {
@@ -687,6 +701,19 @@ export class SerialPortTransport extends SerialTransport {
       writable: false,
     });
     return result;
+  }
+
+  #evictOverflowPendingWrites() {
+    while (this.#pendingWriteFailures.size > this.maxPendingWrites) {
+      const oldest = this.#pendingWriteFailures.values().next().value;
+      if (oldest === undefined) break;
+      oldest(
+        'session/write-unconfirmed',
+        `Serial write confirmation tracking exceeded limit (${this.maxPendingWrites}); oldest pending write marked unconfirmed`,
+        { cause: 'PendingWriteOverflow' },
+      );
+      this.#pendingWriteFailures.delete(oldest);
+    }
   }
 
   #failPendingWrites() {
