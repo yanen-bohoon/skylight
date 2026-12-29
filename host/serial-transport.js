@@ -137,6 +137,7 @@ function createPortConnectionState(port, owner, path) {
     releaseConfirmed: false,
     unconfirmedClose: null,
     restoreBinding: null,
+    portListeners: [],
     // Bounded observation of a stream-initiated driver close: a driver that
     // never answers must not leave the session silently "connected" forever.
     closePendingTimer: null,
@@ -703,8 +704,6 @@ export class SerialPortTransport extends SerialTransport {
   #closePendingListeners = new Set();
   #closeFailedListeners = new Set();
   #closeState = null;
-  #portListeners = [];
-  #portListenersPort = null;
   #pendingWriteFailures = new Set();
   #driverWriteState = { inFlight: 0 };
   #connection = null;
@@ -1069,14 +1068,13 @@ export class SerialPortTransport extends SerialTransport {
     if (canAttachPortListeners) {
       port.on('error', onError);
       port.on('close', onClose);
-      this.#portListeners = [
+      state.portListeners = [
         ['error', onError],
         ['close', onClose],
       ];
-      this.#portListenersPort = port;
       if (attachDataBeforeOpen) {
         port.on('data', onData);
-        this.#portListeners.push(['data', onData]);
+        state.portListeners.push(['data', onData]);
       }
     }
 
@@ -1090,7 +1088,7 @@ export class SerialPortTransport extends SerialTransport {
       state.restoreBinding = installBindingFailureTracking(port, state);
       if (canAttachPortListeners && !attachDataBeforeOpen) {
         port.on('data', onData);
-        this.#portListeners.push(['data', onData]);
+        state.portListeners.push(['data', onData]);
       }
       await invokeCallbackMethod(port, 'set', [{ dtr: this.dtr, rts: this.rts }]);
     } catch (error) {
@@ -1104,7 +1102,7 @@ export class SerialPortTransport extends SerialTransport {
       if (openFailure !== null && typeof openFailure === 'object' && openFailure.details === undefined) {
         openFailure.details = { cause: 'PortOpenFailed' };
       }
-      this.#detachPortListeners(port);
+      this.#detachPortListeners(port, state);
       // Keep the real close result: a failed close leaves the handle held and
       // must be shared by every later close() rather than swallowed here.
       let closeError = null;
@@ -1175,7 +1173,7 @@ export class SerialPortTransport extends SerialTransport {
         // the caller was waiting inside the pre-close flush). Never resurrect
         // the held handle or rethrow the old close error after this point.
         this.#confirmReleasedHandle(port, state);
-        this.#detachPortListeners(port);
+        this.#detachPortListeners(port, state);
         return;
       }
 
@@ -1191,7 +1189,7 @@ export class SerialPortTransport extends SerialTransport {
         } catch (error) {
           if (state !== null && isReleaseConfirmed(state)) {
             this.#confirmReleasedHandle(port, state);
-            this.#detachPortListeners(port);
+            this.#detachPortListeners(port, state);
             return;
           }
           if (this.#port === port) {
@@ -1252,7 +1250,7 @@ export class SerialPortTransport extends SerialTransport {
           throw effectiveError;
         }
       } finally {
-        this.#detachPortListeners(port);
+        this.#detachPortListeners(port, state);
       }
       if (this.#port === port) {
         this.#port = null;
@@ -1291,6 +1289,10 @@ export class SerialPortTransport extends SerialTransport {
     // new connection) before an outer close finishes. Only the attempt that
     // still owns the port may update the global close metadata.
     if (this.#port !== port) return;
+    // Retire the old connection before clearing #port so a queued reopen can
+    // never reuse a stream that still carries this connection's listeners or
+    // pending driver promises.
+    this.#detachPortListeners(port, state);
     this.#setCloseState({
       status: 'released',
       pending: false,
@@ -1361,6 +1363,7 @@ export class SerialPortTransport extends SerialTransport {
           // the port. Only the attempt that still owns the port updates the
           // current connection's close metadata.
           if (this.#port === port) {
+            this.#detachPortListeners(port, state);
             onHandleReleased();
             this.#setCloseState({
               status: 'released',
@@ -1497,6 +1500,7 @@ export class SerialPortTransport extends SerialTransport {
           // the port. Only the attempt that still owns the port updates the
           // current connection's close metadata.
           if (this.#port === port) {
+            this.#detachPortListeners(port, state);
             onHandleReleased();
             this.#setCloseState({
               status: 'released',
@@ -1941,32 +1945,38 @@ export class SerialPortTransport extends SerialTransport {
     this.#closeRun = null;
     this.#closeError = null;
     this.#driverWriteState = { inFlight: 0 };
-    if (this.#portListenersPort === port) {
+    const listenerOwner = connection !== null && connection.port === port
+      ? connection
+      : (state !== null && state.port === port ? state : null);
+    if (listenerOwner !== null) {
       if (typeof port.off === 'function') {
-        for (const [event, listener] of this.#portListeners) {
+        for (const [event, listener] of listenerOwner.portListeners) {
           if (event !== 'error') port.off(event, listener);
         }
       } else if (typeof port.removeListener === 'function') {
-        for (const [event, listener] of this.#portListeners) {
+        for (const [event, listener] of listenerOwner.portListeners) {
           if (event !== 'error') port.removeListener(event, listener);
         }
       }
       // Drop transport- and state-held listener/port references so the closed
       // resources become collectable; the port-side error listener stays behind to
       // forward a late independent driver error until a new connection replaces it.
-      this.#portListeners = [];
-      this.#portListenersPort = null;
+      listenerOwner.portListeners = [];
     }
     if (connection !== null) connection.port = null;
     if (state !== null) state.port = null;
     if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
   }
 
-  #detachPortListeners(port) {
+  #detachPortListeners(port, state = null) {
     if (port === null) return;
-    const connection = this.#connection !== null && this.#connection.port === port
+    const current = this.#connection !== null && this.#connection.port === port
       ? this.#connection
       : null;
+    // A stale outer close can finish after a newer connection B replaced
+    // #connection. Use the passed state to still retire A's own listeners and
+    // binding wrappers without touching B.
+    const connection = current ?? (state !== null && state.port === port ? state : null);
     if (connection !== null) {
       this.#clearClosePendingWatchdog(connection);
       connection.detached = true;
@@ -1976,22 +1986,17 @@ export class SerialPortTransport extends SerialTransport {
       connection.streamWriteRecords.length = 0;
       if (this.#connection === connection) this.#connection = null;
     }
-    // A stale close attempt must not remove or clear the listener list that
-    // now belongs to a newer connection on this transport.
-    if (this.#portListenersPort !== port) return;
-    const hadListeners = this.#portListeners.length > 0;
+    const listeners = connection !== null ? connection.portListeners : [];
+    if (connection !== null) connection.portListeners = [];
+    if (listeners.length === 0) return;
     const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
     if (typeof port.off === 'function') {
-      for (const [event, listener] of this.#portListeners) port.off(event, listener);
+      for (const [event, listener] of listeners) port.off(event, listener);
     } else if (typeof port.removeListener === 'function') {
-      for (const [event, listener] of this.#portListeners) port.removeListener(event, listener);
+      for (const [event, listener] of listeners) port.removeListener(event, listener);
     }
-    this.#portListeners = [];
-    this.#portListenersPort = null;
-    if (hadListeners && (typeof port === 'object' || typeof port === 'function')) {
-      detachedPorts.add(port);
-    }
-    if (hadListeners && canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
+    if (typeof port === 'object' || typeof port === 'function') detachedPorts.add(port);
+    if (canRemove && typeof port.on === 'function' && !detachedErrorPorts.has(port)) {
       detachedErrorPorts.add(port);
       port.on('error', ignoreDetachedPortError);
     }
