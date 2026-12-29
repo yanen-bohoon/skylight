@@ -134,26 +134,66 @@ function readStatusDocument(statusPath) {
     text = readFileSync(statusPath, 'utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      return { exists: false, readable: true, operationId: null, digest: null, text: null };
+      return { exists: false, readable: true, operationId: null, digest: null, status: null, text: null };
     }
-    return { exists: true, readable: false, operationId: null, digest: null, text: null };
+    return { exists: true, readable: false, operationId: null, digest: null, status: null, text: null };
   }
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { exists: true, readable: false, operationId: null, digest: null, text };
+    return { exists: true, readable: false, operationId: null, digest: statusDigest(text), status: null, text };
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { exists: true, readable: false, operationId: null, digest: null, text };
+    return { exists: true, readable: false, operationId: null, digest: statusDigest(text), status: null, text };
   }
   return {
     exists: true,
     readable: true,
     operationId: typeof parsed.operationId === 'string' ? parsed.operationId : null,
     digest: statusDigest(text),
+    status: typeof parsed.status === 'string' ? parsed.status : null,
     text,
   };
+}
+
+function baselineFromStatusDocument(document) {
+  if (document === null || typeof document !== 'object') return null;
+  return {
+    exists: document.exists === true,
+    readable: document.readable === true,
+    operationId: typeof document.operationId === 'string' ? document.operationId : null,
+    digest: typeof document.digest === 'string' ? document.digest : null,
+    status: typeof document.status === 'string' ? document.status : null,
+  };
+}
+
+function canRepairStatusDocument(current, { baseline, baselineCaptured, expectedDigest }) {
+  if (!current.readable) return false;
+  if (!current.exists) return true;
+  if (expectedDigest !== null && current.digest !== null && current.digest === expectedDigest) {
+    return true;
+  }
+  if (baselineCaptured && baseline !== null) {
+    if (!baseline.exists) return false;
+    if (baseline.readable
+      && baseline.digest !== null
+      && current.digest !== null
+      && current.digest === baseline.digest) {
+      return true;
+    }
+  }
+  // 兼容首写因锁忙未取得基线时的旧 ready 文档；已有基线但摘要变化视为后继。
+  const legacyReady = current.status === 'ready' && current.operationId === null;
+  if (legacyReady) {
+    if (!baselineCaptured) return true;
+    return baseline !== null
+      && baseline.exists
+      && baseline.readable
+      && baseline.digest !== null
+      && current.digest === baseline.digest;
+  }
+  return false;
 }
 
 function statusText(result, operationId) {
@@ -165,6 +205,13 @@ function statusText(result, operationId) {
 }
 
 function writeStatus(updateRoot, result, options = {}) {
+  const outcome = {
+    written: false,
+    digest: null,
+    attemptedDigest: null,
+    baseline: null,
+    errorCode: null,
+  };
   try {
     mkdirSync(updateRoot, { recursive: true });
     const statusPath = path.join(updateRoot, STATUS_FILE_NAME);
@@ -178,13 +225,16 @@ function writeStatus(updateRoot, result, options = {}) {
       ? options.expectedDigest
       : null;
     const repairInitialWrite = options?.repairInitialWrite === true;
+    const baseline = options?.baseline !== null && typeof options?.baseline === 'object'
+      ? options.baseline
+      : null;
+    const baselineCaptured = baseline !== null && typeof baseline.exists === 'boolean';
     if (onlyIfOperation !== null) {
-      if (operationId === null || operationId !== onlyIfOperation) {
-        return { written: false, digest: null };
-      }
+      if (operationId === null || operationId !== onlyIfOperation) return outcome;
       atomicWriteSequence += 1;
       const temp = `${statusPath}.supplement-${process.pid}-${Date.now()}-${atomicWriteSequence}`;
       const text = statusText(result, operationId);
+      outcome.attemptedDigest = statusDigest(text);
       let committed = false;
       try {
         writeFileSync(temp, text);
@@ -193,13 +243,12 @@ function writeStatus(updateRoot, result, options = {}) {
           if (!current.readable) return;
           let allow = false;
           if (current.operationId === onlyIfOperation) {
-            // 同一 operationId 还须匹配本操作首次落盘的文档摘要，防止后继复用 UUID 后被旧补写覆盖。
-            allow = expectedDigest === null || current.digest === expectedDigest;
+            // 同 UUID 始终要求摘要匹配，首次写失败后的修复也不得放行任意同 operationId 文档。
+            allow = expectedDigest !== null
+              && current.digest !== null
+              && current.digest === expectedDigest;
           } else if (repairInitialWrite) {
-            // 首次终态写失败后的修复写入：仅当磁盘没有不同非空 operationId 时允许；
-            // 已有不同非空 operationId（后继操作）或不可解析文档一律跳过。
-            const hasDifferentOperation = typeof current.operationId === 'string' && current.operationId !== '';
-            allow = !hasDifferentOperation;
+            allow = canRepairStatusDocument(current, { baseline, baselineCaptured, expectedDigest });
           }
           if (!allow) return;
           renameSync(temp, statusPath);
@@ -210,18 +259,26 @@ function writeStatus(updateRoot, result, options = {}) {
           try { unlinkSync(temp); } catch { /* ignore */ }
         }
       }
-      return committed
-        ? { written: true, digest: statusDigest(text) }
-        : { written: false, digest: null };
+      if (committed) {
+        outcome.written = true;
+        outcome.digest = outcome.attemptedDigest;
+      }
+      return outcome;
     }
     const text = statusText(result, operationId);
+    outcome.attemptedDigest = statusDigest(text);
     withUpdateActivityLock(statusLockPathsOf(updateRoot), () => {
+      const baselineDocument = readStatusDocument(statusPath);
+      outcome.baseline = baselineFromStatusDocument(baselineDocument);
       writeFileAtomic(statusPath, text);
     });
-    return { written: true, digest: statusDigest(text) };
-  } catch {
+    outcome.written = true;
+    outcome.digest = outcome.attemptedDigest;
+    return outcome;
+  } catch (error) {
+    outcome.errorCode = error?.code ?? 'status-write-failed';
     // 状态报告是诊断信息，写失败不得变成执行更新的理由。
-    return { written: false, digest: null };
+    return outcome;
   }
 }
 
@@ -1763,9 +1820,15 @@ export async function applyStagedUpdate({
   let finalResult = null;
   let initialStatusDigest = null;
   let initialStatusWriteFailed = false;
+  let initialStatusBaseline = null;
+  let attemptedStatusDigest = null;
+  let lastStatusOutcome = null;
   const finish = (result) => {
     finalResult = result;
     const statusWrite = writeStatus(updateRoot, result, { operationId });
+    lastStatusOutcome = statusWrite;
+    initialStatusBaseline = statusWrite.baseline ?? null;
+    attemptedStatusDigest = typeof statusWrite.attemptedDigest === 'string' ? statusWrite.attemptedDigest : null;
     initialStatusDigest = statusWrite.written === true ? statusWrite.digest : null;
     initialStatusWriteFailed = statusWrite.written !== true;
     return result;
@@ -2213,19 +2276,26 @@ export async function applyStagedUpdate({
       leaseHeld = false;
       if (finalResult !== null) {
         Object.assign(finalResult, leaseReleaseDiagnostics(leaseRelease));
-        writeStatus(updateRoot, finalResult, {
+        lastStatusOutcome = writeStatus(updateRoot, finalResult, {
           operationId,
           onlyIfOperation: operationId,
-          expectedDigest: initialStatusWriteFailed ? null : initialStatusDigest,
+          expectedDigest: initialStatusWriteFailed ? attemptedStatusDigest : initialStatusDigest,
+          baseline: initialStatusBaseline,
           repairInitialWrite: initialStatusWriteFailed,
         });
       }
     } else if (initialStatusWriteFailed && finalResult !== null) {
-      writeStatus(updateRoot, finalResult, {
+      lastStatusOutcome = writeStatus(updateRoot, finalResult, {
         operationId,
         onlyIfOperation: operationId,
+        expectedDigest: attemptedStatusDigest,
+        baseline: initialStatusBaseline,
         repairInitialWrite: true,
       });
+    }
+    if (finalResult !== null && lastStatusOutcome !== null && lastStatusOutcome.written !== true) {
+      finalResult.statusPersisted = false;
+      finalResult.statusWriteError = lastStatusOutcome.errorCode ?? 'status-write-failed';
     }
     if (extractDir !== null) {
       try {

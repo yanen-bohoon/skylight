@@ -2323,6 +2323,9 @@ export function getUpdateActivityLeasePendingSnapshot(ownerOrOptions = null) {
 /**
  * 尝试取得更新安装租约：已有租约返回 update-in-progress；旧硬件操作未结算返回 host-operation-in-progress。
  * 每次签发全新 ownerId（绝不复用调用方传入 record 中的旧 ownerId）。
+ * 合同：record.target 可省略以兼容仅作占用门禁的调用方，但无 target 租约保持 Host 阻塞，
+ * 且任何提供 record.target 的恢复/接管入口都会以 update-lease-invalid/target-mismatch 拒绝覆盖它；
+ * 需要崩溃后可恢复的安装/回滚操作必须提供规范化的 installDir target。
  */
 export function acquireUpdateActivityLease(paths, record = {}) {
   return withUpdateActivityLock(paths, (lock) => {
@@ -2550,16 +2553,25 @@ export function takeoverUpdateActivityLease(paths, record = {}, options = {}) {
         return { ok: false, reason: 'update-lease-changed' };
       }
     }
-    const recordTarget = typeof record?.target === 'string' && record.target.trim() !== ''
+    const recordHasTarget = record !== null
+      && typeof record === 'object'
+      && Object.prototype.hasOwnProperty.call(record, 'target');
+    const recordTarget = recordHasTarget
+      && typeof record.target === 'string'
+      && normalizeLeaseTarget(record.target) !== ''
       ? record.target
       : null;
-    if (recordTarget !== null
-      && existing.active
-      && existing.record !== null
-      && typeof existing.record.target === 'string'
-      && existing.record.target.trim() !== ''
-      && !leaseTargetsMatch(existing.record.target, recordTarget, matchesTarget)) {
-      return { ok: false, reason: 'update-lease-target-mismatch' };
+    if (recordHasTarget && existing.active && existing.record !== null) {
+      // 目标相关接管必须 fail-closed：磁盘旧租约缺失/空白/非字符串 target 视为未验证身份，
+      // 不得因为字段不可比较而跳过跨目标守卫进入 handoff 覆盖写入。
+      const existingTargetValid = typeof existing.record.target === 'string'
+        && normalizeLeaseTarget(existing.record.target) !== '';
+      if (!existingTargetValid) {
+        return { ok: false, reason: 'update-lease-invalid' };
+      }
+      if (recordTarget === null || !leaseTargetsMatch(existing.record.target, recordTarget, matchesTarget)) {
+        return { ok: false, reason: 'update-lease-target-mismatch' };
+      }
     }
     if (verifyLocked !== null && verifyLocked(lock) !== true) {
       return { ok: false, reason: options?.verifyFailureReason ?? 'update-transaction-changed' };
