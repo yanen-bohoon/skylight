@@ -6278,6 +6278,7 @@ fn send_error_label(code: &str) -> &'static str {
         "serialLog/non-ascii" => "ASCII 模式只能发送 7 位 ASCII 字符。",
         "serialLog/empty-payload" => "没有可发送的内容。",
         "serialLog/write-unavailable" => "当前版本不支持发送。",
+        "device/busy" => "更新进行中，硬件操作已延后。",
         _ => "发送失败",
     }
 }
@@ -9342,6 +9343,12 @@ pub(crate) fn submit_new_session(s: &mut State) {
     if s.host_mode && !crate::startup::can_operate(s) {
         s.new_session_error = Some(crate::SessionError::message(
             crate::startup::RESTORING_TEXT,
+        ));
+        return;
+    }
+    if s.host_mode && crate::update::hardware_update_block_reason(s).is_some() {
+        s.new_session_error = Some(crate::SessionError::message(
+            crate::update::UPDATE_IN_PROGRESS_MESSAGE,
         ));
         return;
     }
