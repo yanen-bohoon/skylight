@@ -34,9 +34,9 @@ import {
   rpcRequest,
   toolArgumentProblem,
 } from '../host/mcp-face.js';
-import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
+import { probeHostHealth, resolveHostDirectory, resolveLockPaths, resolveUserHome } from '../app/announce.mjs';
 import { findDiscoveryForPid, readDiscovery, waitForHost } from '../app/launch.mjs';
-import { acquireInstance, buildHostSpawn, helloOnPipe } from '../app/lock.mjs';
+import { acquireInstance, buildHostSpawn, helloOnPipe, probeInstance } from '../app/lock.mjs';
 
 /** `/health` 的等待上限：与 `app/announce.mjs` 的探活同一个口径（1.5s）。 */
 const HEALTH_TIMEOUT_MS = 1500;
@@ -248,8 +248,16 @@ const linkOf = ({ url, token, pid, protocol, devSessionModelVersion }) => (
  *   pid?: number,             注册记录里的 pid（默认 process.pid）
  * }} [options]
  */
+/** 测试并行隔离：`SKYLIGHT_INSTANCE`（与 Host `--instance` / Rune 同口径）；生产为空。 */
+function instanceFromEnv(env) {
+  const raw = typeof env?.SKYLIGHT_INSTANCE === 'string' ? env.SKYLIGHT_INSTANCE.trim() : '';
+  if (raw === '') return '';
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(raw) || raw === '.' || raw === '..') return '';
+  return raw;
+}
+
 export function createHostLink({
-  directory = resolveHostDirectory(),
+  directory,
   pipe,
   lockFile,
   hello = helloOnPipe,
@@ -273,7 +281,10 @@ export function createHostLink({
   pid = process.pid,
   initialLink = null,
 } = {}) {
-  const paths = resolveLockPaths({ directory });
+  const resolvedHome = resolveUserHome({ env });
+  const resolvedDirectory = directory ?? resolveHostDirectory({ env, home: resolvedHome });
+  const resolvedInstance = instanceFromEnv(env);
+  const paths = resolveLockPaths({ directory: resolvedDirectory, env, home: resolvedHome, instance: resolvedInstance });
   const pipePath = pipe ?? paths.pipe;
   const lockPath = lockFile ?? paths.lockFile;
 
@@ -715,19 +726,40 @@ export function createHostLink({
     : outcome.result?.ok === false && outcome.result?.error?.code === 'host/unauthorized');
 
   /**
-   * 只读发现：管道 hello（L1）→ 发现文件（L5）→ 就绪三证（L4）。
-   * 任何一步不成立都返回 null——对调用方只有“能连”与“连不上”两种答案，细节写 stderr。
+   * 只读发现：管道 hello（L1，含同锁目录管道附着与协议/权限错配识别）→ 发现文件（L5）→ 就绪三证（L4）。
+   * 返回结构化结果：`{ kind: 'found', link }` / `{ kind: 'none' }` / `{ kind: 'rejected', error }`，
+   * 避免把协议不符或权限拒绝静默吞成"没找到"进而触发重复拉起或误报缺发现文件。
    */
-  async function discover() {
-    let answer;
+  async function discoverDetailed() {
+    let probed;
     try {
-      answer = await hello(pipePath);
+      probed = await probeInstance(optionsFor({
+        pipe: pipePath,
+        lockFile: lockPath,
+        hello,
+        readLock,
+        probeHealth,
+        retry: 0,
+      }));
     } catch (error) {
       warn(`[mcp] 管道 hello 失败：${errorMessage(error)}`);
-      return null;
+      return { kind: 'none' };
     }
+    if (probed.outcome === 'rejected') {
+      warn(`[mcp] 主机端点拒绝附着：${probed.code} ${probed.message}`);
+      return {
+        kind: 'rejected',
+        error: {
+          code: probed.code,
+          message: probed.message,
+          ...(probed.details === undefined ? {} : { details: probed.details }),
+        },
+      };
+    }
+    if (probed.outcome !== 'attach') return { kind: 'none' };
+    const answer = probed.hello;
     if (answer === null || answer === undefined || answer.state !== 'running' || !Number.isInteger(answer.pid)) {
-      return null;
+      return { kind: 'none' };
     }
     const discoveryFile = typeof answer.discoveryFile === 'string' && answer.discoveryFile !== ''
       ? answer.discoveryFile
@@ -735,10 +767,10 @@ export function createHostLink({
     let discovery = discoveryFile === undefined
       ? null
       : await readDiscovery(discoveryFile, optionsFor({ attempts: 1 }));
-    if (discovery === null) discovery = await findDiscoveryForPid(directory, answer.pid);
+    if (discovery === null) discovery = await findDiscoveryForPid(resolvedDirectory, answer.pid);
     if (discovery === null) {
       warn('[mcp] 主机在管道上，但没有可用的发现文件');
-      return null;
+      return { kind: 'none' };
     }
     const checked = await waitForHost(optionsFor({
       url: discovery.url,
@@ -749,7 +781,10 @@ export function createHostLink({
     }));
     if (checked.ok === false) {
       warn(`[mcp] 主机未通过就绪三证：${checked.error.code} ${checked.error.message}`);
-      return null;
+      if (checked.error.code === 'host/protocol-mismatch') {
+        return { kind: 'rejected', error: checked.error };
+      }
+      return { kind: 'none' };
     }
     const found = linkOf({
       url: discovery.url,
@@ -760,9 +795,21 @@ export function createHostLink({
     });
     if (found === null) {
       warn('[mcp] 主机 protocol/devSessionModelVersion 与代理不一致');
-      return null;
+      return {
+        kind: 'rejected',
+        error: {
+          code: 'host/protocol-mismatch',
+          message: '主机 protocol/devSessionModelVersion 与代理不一致',
+          details: { reason: 'protocol-mismatch' },
+        },
+      };
     }
-    return found;
+    return { kind: 'found', link: found };
+  }
+
+  async function discover() {
+    const result = await discoverDetailed();
+    return result.kind === 'found' ? result.link : null;
   }
 
   /** 一次启动尝试：`--shell=auto`；失败码按 §4.7 的错误映射表换面。 */
@@ -775,7 +822,7 @@ export function createHostLink({
         pipe: pipePath,
         lockFile: lockPath,
         shellMode: 'auto',
-        spawn: spawn ?? buildHostSpawn(),
+        spawn: spawn ?? buildHostSpawn({ env, instance: resolvedInstance }),
         hello,
         readLock,
         probeHealth,
@@ -793,6 +840,25 @@ export function createHostLink({
       );
     }
     if (acquired.ok === false) return launchFailure(acquired.error);
+    if (acquired.hello?.protocol !== undefined && acquired.hello.protocol !== PROTOCOL_VERSION) {
+      return launchFailure({
+        code: 'host/protocol-mismatch',
+        message: `主机 protocol 是 ${acquired.hello.protocol}，启动器要 ${PROTOCOL_VERSION}`,
+        details: { reason: 'protocol-mismatch', protocol: acquired.hello.protocol, expected: PROTOCOL_VERSION },
+      });
+    }
+    if (acquired.hello?.devSessionModelVersion !== undefined
+      && acquired.hello.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
+      return launchFailure({
+        code: 'host/protocol-mismatch',
+        message: `主机 devSessionModelVersion 是 ${acquired.hello.devSessionModelVersion}，启动器要 ${DEV_SESSION_MODEL_VERSION}`,
+        details: {
+          reason: 'dev-session-model-mismatch',
+          devSessionModelVersion: acquired.hello.devSessionModelVersion,
+          expected: DEV_SESSION_MODEL_VERSION,
+        },
+      });
+    }
     const discoveryFile = typeof acquired.hello?.discoveryFile === 'string' && acquired.hello.discoveryFile !== ''
       ? acquired.hello.discoveryFile
       : undefined;
@@ -800,7 +866,7 @@ export function createHostLink({
     if (discovery === null && discoveryFile !== undefined) {
       discovery = await readDiscovery(discoveryFile, optionsFor({ attempts: 2 }));
     }
-    if (discovery === null) discovery = await findDiscoveryForPid(directory, acquired.pid);
+    if (discovery === null) discovery = await findDiscoveryForPid(resolvedDirectory, acquired.pid);
     if (discovery === null) {
       return launchFailure({
         code: 'host/start-failed',
@@ -844,10 +910,16 @@ export function createHostLink({
   function launchFailure(error) {
     const mapped = mcpError(error);
     const source = typeof mapped.message === 'string' ? mapped.message : '未知原因';
-    const details = mapped.details === undefined ? {} : { details: mapped.details };
+    const baseDetails = mapped.details !== null && typeof mapped.details === 'object' ? mapped.details : undefined;
     if (mapped.code === 'host/not-running') {
-      return failure('host-not-running', `${LAUNCH_ATTEMPTED_MESSAGE}（${source}）`, details);
+      return failure('host-not-running', `${LAUNCH_ATTEMPTED_MESSAGE}（${source}）`, baseDetails === undefined ? {} : { details: baseDetails });
     }
+    if (mapped.code === 'host/protocol-mismatch') {
+      return failure('host-launch-failed', `${LAUNCH_FAILED_PREFIX}${source}`, {
+        details: { ...(baseDetails ?? {}), reason: baseDetails?.reason ?? 'protocol-mismatch', hostCode: 'host/protocol-mismatch' },
+      });
+    }
+    const details = baseDetails === undefined ? {} : { details: baseDetails };
     const code = typeof mapped.code === 'string' ? mapped.code : 'host-launch-failed';
     const message = code === 'host-launch-failed' ? `${LAUNCH_FAILED_PREFIX}${source}` : source;
     return failure(code, message, details);
@@ -865,12 +937,13 @@ export function createHostLink({
   async function ensureLink() {
     if (link !== null) return { ok: true, ...link };
     if (launchInFlight !== null) return launchInFlight;
-    const found = await discover();
-    if (found !== null) {
-      link = found;
+    const found = await discoverDetailed();
+    if (found.kind === 'found') {
+      link = found.link;
       connectedOnce = true;
-      return { ok: true, ...found };
+      return { ok: true, ...found.link };
     }
+    if (found.kind === 'rejected') return launchFailure(found.error);
     // 发现期间别的调用已经起了一次拉起：挂到同一次上，绝不再 spawn（并发共享一次拉起）。
     if (launchInFlight !== null) return launchInFlight;
     // 已经连上过或已经拉过一次：再失败只回 host-not-running，不再拉第二个进程。
