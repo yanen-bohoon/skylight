@@ -32,6 +32,133 @@ const ignoreDetachedPortError = () => {};
 const detachedPorts = new WeakSet();
 const detachedErrorPorts = new WeakSet();
 
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function errorMessageOf(error) {
+  if (isObjectLike(error) && typeof error.message === 'string') return error.message;
+  return String(error ?? '');
+}
+
+function createPortConnectionState(port, owner) {
+  return {
+    port,
+    // Weak on purpose: a driver callback that never settles must not keep a
+    // closed transport alive.
+    owner: new WeakRef(owner),
+    writeRejected: false,
+    readFailed: false,
+    writeFailureMessages: new Set(),
+    readFailureMessages: new Set(),
+    writeFailureErrors: new WeakSet(),
+    writeFailurePrimitiveErrors: new Set(),
+    reportedWriteErrors: new WeakSet(),
+    reportedPrimitiveWriteErrors: new Set(),
+    closing: false,
+    restoreBinding: null,
+  };
+}
+
+function noteWriteFailure(state, error) {
+  if (state === null || error === null || error === undefined) return;
+  state.writeRejected = true;
+  state.writeFailureMessages.add(errorMessageOf(error));
+  if (isObjectLike(error)) state.writeFailureErrors.add(error);
+  else state.writeFailurePrimitiveErrors.add(`${typeof error}:${String(error)}`);
+}
+
+function noteReadFailure(state, error) {
+  if (state === null || error === null || error === undefined) return;
+  if (isObjectLike(error) && error.canceled === true) return;
+  state.readFailed = true;
+  state.readFailureMessages.add(errorMessageOf(error));
+}
+
+function isWriteFailureArtifact(state, error) {
+  if (state === null) return false;
+  if (isObjectLike(error)) return state.writeFailureErrors.has(error);
+  return state.writeFailurePrimitiveErrors.has(`${typeof error}:${String(error)}`);
+}
+
+function claimWriteErrorNotification(state, error) {
+  if (state === null) return false;
+  if (isObjectLike(error)) {
+    if (state.reportedWriteErrors.has(error)) return false;
+    state.reportedWriteErrors.add(error);
+    return true;
+  }
+  const key = `${typeof error}:${String(error)}`;
+  if (state.reportedPrimitiveWriteErrors.has(key)) return false;
+  state.reportedPrimitiveWriteErrors.add(key);
+  return true;
+}
+
+function shouldForwardClose(state, disconnectError) {
+  if (state === null) return true;
+  if (state.closing) return true;
+  const disconnected = isObjectLike(disconnectError) && disconnectError.disconnected === true;
+  if (disconnected) {
+    const message = errorMessageOf(disconnectError);
+    // A read failure is an independent disconnect even when the stream was
+    // already destroyed by an earlier write rejection.
+    if (state.readFailed || state.readFailureMessages.has(message)) return true;
+    // Non-canceled write failures make SerialPortStream close the binding and
+    // emit close(DisconnectedError) with the write failure message; that close
+    // belongs to the write rejection and must not masquerade as a disconnect.
+    if (state.writeRejected && state.writeFailureMessages.has(message)) return false;
+    return true;
+  }
+  // Node's Writable autoDestroy close after a write rejection carries no
+  // DisconnectedError. Real driver closes arrive through SerialPortStream's
+  // close(), which passes its disconnectError argument.
+  if (state.writeRejected && state.port !== null && state.port.destroyed === true) return false;
+  return true;
+}
+
+// Observe binding read/write rejections before @serialport/stream turns them
+// into stream close events, so close classification can tell which failure
+// caused the disconnect.
+function installBindingFailureTracking(port, state) {
+  const binding = port !== null && typeof port === 'object' ? port.port : null;
+  if (binding === null || typeof binding !== 'object') return null;
+  const originalWrite = typeof binding.write === 'function' ? binding.write : null;
+  const originalRead = typeof binding.read === 'function' ? binding.read : null;
+  if (originalWrite === null && originalRead === null) return null;
+  let trackedWrite = null;
+  let trackedRead = null;
+  const restore = () => {
+    if (trackedWrite !== null && binding.write === trackedWrite) binding.write = originalWrite;
+    if (trackedRead !== null && binding.read === trackedRead) binding.read = originalRead;
+  };
+  try {
+    if (originalWrite !== null) {
+      trackedWrite = function trackedBindingWrite(...args) {
+        const result = originalWrite.apply(this, args);
+        if (result !== null && result !== undefined && typeof result.then === 'function') {
+          result.then(undefined, (error) => noteWriteFailure(state, error));
+        }
+        return result;
+      };
+      binding.write = trackedWrite;
+    }
+    if (originalRead !== null) {
+      trackedRead = function trackedBindingRead(...args) {
+        const result = originalRead.apply(this, args);
+        if (result !== null && result !== undefined && typeof result.then === 'function') {
+          result.then(undefined, (error) => noteReadFailure(state, error));
+        }
+        return result;
+      };
+      binding.read = trackedRead;
+    }
+  } catch {
+    restore();
+    return null;
+  }
+  return restore;
+}
+
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
   let value;
   if (error instanceof Error) {
@@ -210,11 +337,7 @@ export class SerialPortTransport extends SerialTransport {
   #portListeners = [];
   #pendingWriteFailures = new Set();
   #driverWriteState = { inFlight: 0 };
-  // Track write-rejection artifacts emitted by Node's Writable layer so one
-  // binding failure is reported once and never closes the session by itself.
-  #writeRejectedPorts = new WeakSet();
-  #reportedWriteErrors = new WeakSet();
-  #closingPorts = new WeakSet();
+  #connection = null;
   closeTimeoutMs;
   maxPendingWrites;
   maxInFlightWrites;
@@ -320,6 +443,8 @@ export class SerialPortTransport extends SerialTransport {
     }
     this.#port = port;
     this.#driverWriteState = { inFlight: 0 };
+    const state = createPortConnectionState(port, this);
+    this.#connection = state;
 
     const onData = (chunk) => {
       if (this.#port !== port) return;
@@ -327,16 +452,12 @@ export class SerialPortTransport extends SerialTransport {
     };
     const onError = (error) => {
       if (this.#port !== port) return;
-      if (error !== null && typeof error === 'object' && this.#reportedWriteErrors.has(error)) return;
+      if (isWriteFailureArtifact(state, error)) return;
       for (const listener of this.#errorListeners) listener(error);
     };
-    const onClose = () => {
+    const onClose = (disconnectError) => {
       if (this.#port !== port) return;
-      if (this.#writeRejectedPorts.has(port)
-        && port.destroyed === true
-        && !this.#closingPorts.has(port)) {
-        return;
-      }
+      if (!shouldForwardClose(state, disconnectError)) return;
       for (const listener of this.#closeListeners) listener();
     };
 
@@ -358,6 +479,7 @@ export class SerialPortTransport extends SerialTransport {
       await invokeCallbackMethod(port, 'open', []);
       // The driver accepted the open and handed us the handle before configure.
       this.#handleHeld = true;
+      state.restoreBinding = installBindingFailureTracking(port, state);
       await invokeCallbackMethod(port, 'set', [{ dtr: this.dtr, rts: this.rts }]);
     } catch (error) {
       openFailure = error;
@@ -383,6 +505,7 @@ export class SerialPortTransport extends SerialTransport {
         if (isPortAlreadyClosedError(closeError)) {
           if (this.#port === port) {
             this.#port = null;
+            if (this.#connection !== null && this.#connection.port === port) this.#connection = null;
             this.#handleHeld = false;
             this.#closeRun = null;
             this.#closeError = null;
@@ -409,7 +532,8 @@ export class SerialPortTransport extends SerialTransport {
     }
     const port = this.#port;
     if (port === null) return;
-    this.#closingPorts.add(port);
+    const state = this.#connection !== null && this.#connection.port === port ? this.#connection : null;
+    if (state !== null) state.closing = true;
     try {
       this.#failPendingWrites();
 
@@ -444,13 +568,14 @@ export class SerialPortTransport extends SerialTransport {
       }
       if (this.#port === port) {
         this.#port = null;
+        if (this.#connection === state) this.#connection = null;
         this.#handleHeld = false;
         this.#closeRun = null;
         this.#closeError = null;
         this.#driverWriteState = { inFlight: 0 };
       }
     } finally {
-      this.#closingPorts.delete(port);
+      if (state !== null) state.closing = false;
     }
   }
 
@@ -724,7 +849,8 @@ export class SerialPortTransport extends SerialTransport {
    */
   async write(data) {
     const port = this.#port;
-    if (port === null || port.isOpen !== true) {
+    const state = this.#connection;
+    if (port === null || state === null || state.port !== port || port.isOpen !== true) {
       throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
     }
 
@@ -734,7 +860,6 @@ export class SerialPortTransport extends SerialTransport {
     const buffer = toChunk(data);
     let completion = Promise.withResolvers();
     const completionPromise = completion.promise;
-    let owner = this;
     let writeDone = false;
     let errorNotified = false;
     let driverSettled = false;
@@ -746,21 +871,23 @@ export class SerialPortTransport extends SerialTransport {
     const notifyWriteError = (target, error) => {
       if (errorNotified || target === null) return;
       errorNotified = true;
+      const owner = target.owner.deref();
+      if (owner === null) return;
+      if (!claimWriteErrorNotification(target, error)) return;
       const normalized = toTransportError(error, 'session/write-failed');
       // 写回调的失败一律归到 write 这一族：底层驱动可能给 EPIPE/EIO 之类的杂码，
       // 会话层只认 `session/write-failed` 才不会把一次 TX 误判成掉线（见
       // SerialSession.#handleError）。真掉线仍由 close/error 事件单独报。
       normalized.code = 'session/write-failed';
-      for (const listener of target.#errorListeners) listener(normalized);
+      for (const listener of owner.#errorListeners) listener(normalized);
     };
     const finishWrite = (outcome) => {
       if (writeDone) return;
       writeDone = true;
-      const currentOwner = owner;
       const currentCompletion = completion;
-      owner = null;
       completion = null;
-      if (currentOwner !== null) currentOwner.#pendingWriteFailures.delete(failPending);
+      const owner = state.owner.deref();
+      if (owner !== null) owner.#pendingWriteFailures.delete(failPending);
       if (currentCompletion !== null) currentCompletion.resolve(outcome);
     };
     const failPending = (code, message, details) => {
@@ -771,9 +898,8 @@ export class SerialPortTransport extends SerialTransport {
     };
     const onWriteCallback = (error) => {
       releaseInFlight();
-      if (error !== null && error !== undefined) this.#markWriteRejection(port, error);
+      if (error !== null && error !== undefined) noteWriteFailure(state, error);
       if (writeDone) return;
-      const currentOwner = owner;
       if (error === null || error === undefined) {
         finishWrite({ ok: true, confirmed: true });
         return;
@@ -781,9 +907,10 @@ export class SerialPortTransport extends SerialTransport {
       const normalized = toTransportError(error, 'session/write-failed');
       normalized.code = 'session/write-failed';
       finishWrite({ ok: false, error: normalized });
-      notifyWriteError(currentOwner, error);
+      notifyWriteError(state, error);
     };
-    this.#pendingWriteFailures.add(failPending);
+    const activeOwner = state.owner.deref();
+    if (activeOwner !== null) activeOwner.#pendingWriteFailures.add(failPending);
     driverWriteState.inFlight += 1;
     try {
       // Acknowledge once the OS accepts the bytes. Waiting for serialport's
@@ -799,18 +926,18 @@ export class SerialPortTransport extends SerialTransport {
           },
           (error) => {
             releaseInFlight();
-            this.#markWriteRejection(port, error);
+            noteWriteFailure(state, error);
             if (writeDone) return;
-            const currentOwner = owner;
             const normalized = toTransportError(error, 'session/write-failed');
             normalized.code = 'session/write-failed';
             finishWrite({ ok: false, error: normalized });
-            notifyWriteError(currentOwner, error);
+            notifyWriteError(state, error);
           },
         );
       }
     } catch (error) {
       releaseInFlight();
+      noteWriteFailure(state, error);
       const normalized = toTransportError(error, 'session/write-failed');
       failPending(normalized.code, normalized.message);
       throw normalized;
@@ -846,15 +973,13 @@ export class SerialPortTransport extends SerialTransport {
     }
   }
 
-  #markWriteRejection(port, error) {
-    if (port !== null && typeof port === 'object') this.#writeRejectedPorts.add(port);
-    if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
-      this.#reportedWriteErrors.add(error);
-    }
-  }
-
   #detachPortListeners(port) {
     if (port === null) return;
+    if (this.#connection !== null && this.#connection.port === port) {
+      const restore = this.#connection.restoreBinding;
+      this.#connection.restoreBinding = null;
+      if (typeof restore === 'function') restore();
+    }
     const hadListeners = this.#portListeners.length > 0;
     const canRemove = typeof port.off === 'function' || typeof port.removeListener === 'function';
     if (typeof port.off === 'function') {
