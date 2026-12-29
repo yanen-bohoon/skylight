@@ -110,6 +110,13 @@ function redactPathsDeep(value, paths, seen = new WeakSet()) {
   return out;
 }
 
+function replyTextOf(reply) {
+  return [
+    typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
+    typeof reply?.value?.output === 'string' ? reply.value.output : '',
+  ].filter((part) => part !== '').join('\n');
+}
+
 function adapterOutputFields(adapterOutput, { replyText = '' } = {}) {
   if (adapterOutput === null || typeof adapterOutput !== 'object') {
     return replyText === '' ? {} : { stdout: replyText, stderr: '' };
@@ -1063,6 +1070,31 @@ export function createOpenOcdFlashBackend({
     };
   }
 
+  function authorizationFailureDenied(error, action) {
+    const stage = STAGE_BY_ACTION[action] ?? 'preflight';
+    const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
+    const errorDetails = error?.details !== null && typeof error?.details === 'object' ? error.details : {};
+    return flashBackendNotExecuted(
+      code,
+      error instanceof Error ? error.message : String(error),
+      {
+        ...errorDetails,
+        reason: error?.details?.reason ?? 'authorization-revoked',
+        action,
+        backend: backendId,
+        transport,
+        stage,
+      },
+      {
+        backend: backendId,
+        transport,
+        profile: requestedProfile,
+        action,
+        stage,
+      },
+    );
+  }
+
   async function runAuthorized({ request, context, action, requestPayload = {}, launch }) {
     const beforeHardware = context?.beforeHardware;
     const stage = STAGE_BY_ACTION[action] ?? 'preflight';
@@ -1090,6 +1122,7 @@ export function createOpenOcdFlashBackend({
     let launchPromise = null;
     let launched = false;
     let live;
+    let authorizationError = null;
     try {
       live = await beforeHardware({
         action,
@@ -1111,16 +1144,18 @@ export function createOpenOcdFlashBackend({
         },
       });
     } catch (error) {
-      const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
-      return {
-        denied: makeDenied(
-          code,
-          error instanceof Error ? error.message : String(error),
-          { reason: error?.details?.reason ?? 'authorization-revoked' },
-        ),
-      };
+      authorizationError = error;
     }
     if (!launched || launchPromise === null) {
+      if (authorizationError !== null) {
+        return {
+          denied: makeDenied(
+            authorizationError?.code === 'device/busy' ? 'device/busy' : 'session/scope-required',
+            authorizationError instanceof Error ? authorizationError.message : String(authorizationError),
+            { reason: authorizationError?.details?.reason ?? 'authorization-revoked' },
+          ),
+        };
+      }
       if (live?.ok !== true && live?.reason === 'firmware-mismatch') {
         return {
           denied: makeDenied(
@@ -1154,6 +1189,10 @@ export function createOpenOcdFlashBackend({
       launchResult = await launchPromise;
     } catch (error) {
       launchResult = { launchThrew: error instanceof Error ? error.message : String(error) };
+    }
+    // finalSubmit 已调用即已进入提交点；授权回调随后抛错不能抹掉已发生的执行事实。
+    if (authorizationError !== null) {
+      return { result: launchResult, authorizationError };
     }
     return { result: launchResult };
   }
@@ -1190,6 +1229,7 @@ export function createOpenOcdFlashBackend({
       stage,
     };
     const processesStarted = launchError !== null ? 0 : 1;
+    const openAttempted = raw.adapterCreated === true || raw.openReply !== undefined || raw.openError !== undefined;
     return {
       ok: false,
       error: { code, message, details },
@@ -1210,6 +1250,7 @@ export function createOpenOcdFlashBackend({
         verification: 'skipped',
         device: 'unverified',
       }),
+      executionPhase: openAttempted ? 'open-only' : 'pre-submit',
       ...adapterOutputFields(adapterOutput),
       stage,
       retry: { auto: false },
@@ -1252,6 +1293,7 @@ export function createOpenOcdFlashBackend({
         verification: 'skipped',
         device: isSwd ? 'unverified' : 'online',
       }),
+      executionPhase: 'open-only',
       ...adapterOutputFields(adapterOutput),
       stage,
       retry: { auto: false },
@@ -1288,6 +1330,7 @@ export function createOpenOcdFlashBackend({
         verification: 'skipped',
         device: openValue === null ? 'unverified' : 'online',
       }),
+      executionPhase: openValue === null ? 'pre-submit' : 'open-only',
       ...adapterOutputFields(adapterOutput),
       cancelled: true,
       stage,
@@ -1295,11 +1338,25 @@ export function createOpenOcdFlashBackend({
     };
   }
 
-  function postSubmitExceptionBody({ action, plan = null, fingerprint = null, openValue = null, adapterOutput = null, error = null, verifyRequested = true }) {
+  function postSubmitExceptionBody({
+    action,
+    plan = null,
+    fingerprint = null,
+    openValue = null,
+    adapterOutput = null,
+    error = null,
+    verifyRequested = true,
+    verification: verificationOverride = undefined,
+    replyText = '',
+    executionPhase = 'committed',
+    authorizationError = false,
+  }) {
     const stage = STAGE_BY_ACTION[action] ?? 'write';
     const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
     const probeSerial = serialFromOpen(openValue);
-    const verification = verifyRequested ? 'unknown' : 'skipped';
+    const verification = typeof verificationOverride === 'string'
+      ? verificationOverride
+      : (verifyRequested ? 'unknown' : 'skipped');
     return {
       ok: false,
       error: {
@@ -1308,11 +1365,13 @@ export function createOpenOcdFlashBackend({
         details: {
           reason: 'post-submit-exception',
           submitted: true,
+          ...(authorizationError ? { authorizationError: true } : {}),
           cause: error instanceof Error ? error.message : String(error),
           backend: backendId,
           transport,
           action,
           stage,
+          executionPhase,
         },
       },
       backend: backendId,
@@ -1335,13 +1394,66 @@ export function createOpenOcdFlashBackend({
         verification,
         device: 'online',
       }),
+      executionPhase,
+      ...adapterOutputFields(adapterOutput, { replyText }),
+      stage,
+      retry: { auto: false },
+    };
+  }
+
+  function phaseUnknownBody({
+    action,
+    plan = null,
+    fingerprint = null,
+    openValue = null,
+    adapterOutput = null,
+    error = null,
+    verifyRequested = true,
+  }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'write';
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    const verification = verifyRequested ? 'unknown' : 'skipped';
+    return {
+      ok: false,
+      error: {
+        code: 'device/outcome-unknown',
+        message: `OpenOCD ${action} 提交阶段无法确认，设备可能已执行，结果未知，禁止自动重试`,
+        details: {
+          reason: 'execution-phase-unknown',
+          phaseUnknown: true,
+          submitted: null,
+          cause: error instanceof Error ? error.message : String(error),
+          backend: backendId,
+          transport,
+          action,
+          stage,
+          executionPhase: 'phase-unknown',
+        },
+      },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      executed: true,
+      submitted: null,
+      processesStarted: 1,
+      exitCode: null,
+      verification,
+      device: 'online',
+      outcome: 'unknown',
+      executionPhase: 'phase-unknown',
       ...adapterOutputFields(adapterOutput),
       stage,
       retry: { auto: false },
     };
   }
 
-  function commandFailureBody({ reply, action, plan = null, fingerprint = null, verification = 'skipped', adapterOutput = null, replyText = '', deviceId = null, probeSerial = null }) {
+  function commandFailureBody({ reply, action, plan = null, fingerprint = null, verification = 'skipped', adapterOutput = null, replyText = '', deviceId = null, probeSerial = null, executionPhase = 'committed' }) {
     const stage = STAGE_BY_ACTION[action] ?? 'write';
     const code = typeof reply?.error?.code === 'string' ? reply.error.code : 'device/outcome-unknown';
     const message = typeof reply?.error?.message === 'string' && reply.error.message !== ''
@@ -1376,6 +1488,7 @@ export function createOpenOcdFlashBackend({
         verification,
         device: 'online',
       }),
+      executionPhase,
       ...adapterOutputFields(adapterOutput, { replyText }),
       stage,
       retry: { auto: false },
@@ -1453,11 +1566,16 @@ export function createOpenOcdFlashBackend({
     };
   }
 
-  async function probeAction({ request, context, startedAt, binding }) {
+  async function probeAction({ request, context, startedAt, binding, trace }) {
     const opened = newOpenedSession();
+    trace.session = opened;
+    trace.verifyRequested = false;
     const launch = async () => {
+      trace.openAttempted = true;
       const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      if (raw?.adapterCreated === true) trace.adapterCreated = true;
       opened.adapter = raw.adapter ?? null;
+      if (opened.adapter !== null) trace.adapterCreated = true;
       return raw;
     };
     const auth = await runAuthorized({ request, context, action: 'probe', launch });
@@ -1465,11 +1583,22 @@ export function createOpenOcdFlashBackend({
       if (opened.adapter !== null) {
         const closed = await closeOpened(opened);
         return applyCleanup(
-          { ...auth.denied, processesStarted: 1, ...adapterOutputFields(closed.output) },
+          { ...auth.denied, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
           cleanupSummaryOf(closed.closeReply),
         );
       }
       return auth.denied;
+    }
+    if (auth.authorizationError !== undefined) {
+      const denied = authorizationFailureDenied(auth.authorizationError, 'probe');
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...denied, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return denied;
     }
     const raw = auth.result ?? { ok: false, launchError: 'launch-unavailable' };
     if (raw.ok !== true) {
@@ -1516,6 +1645,7 @@ export function createOpenOcdFlashBackend({
           adapterOutput: closed.output,
           error,
           verifyRequested: false,
+          executionPhase: 'open-only',
         }),
         cleanupSummaryOf(closed.closeReply),
       );
@@ -1535,6 +1665,7 @@ export function createOpenOcdFlashBackend({
         replyText,
         deviceId: open?.deviceId ?? null,
         probeSerial: serialFromOpen(open),
+        executionPhase: 'open-only',
       });
       return applyCleanup(body, cleanup);
     }
@@ -1571,6 +1702,7 @@ export function createOpenOcdFlashBackend({
       verification: 'skipped',
       device: 'online',
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
+      executionPhase: 'open-only',
       durationMs: now() - startedAt,
       ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
@@ -1578,7 +1710,8 @@ export function createOpenOcdFlashBackend({
     return applyCleanup(body, cleanup);
   }
 
-  async function flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding }) {
+  async function flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding, trace }) {
+    trace.verifyRequested = request.verify !== false;
     const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem, profileContext });
     if (!loaded.ok) {
       return flashBackendNotExecuted(loaded.code, loaded.message, loaded.details, {
@@ -1601,6 +1734,8 @@ export function createOpenOcdFlashBackend({
     if (request.sourceElfSha256 !== null && imageBinding.ok !== true) {
       return bindingRequiredFailure({ binding: imageBinding, action: 'flash', plan, fingerprint, request });
     }
+    trace.plan = plan;
+    trace.fingerprint = fingerprint;
     const sourceCheck = async () => {
       const fresh = await readFirmwareBytes(activeFileSystem, request.firmwarePath);
       if (!fresh.ok) return { ok: false, reason: 'firmware-missing' };
@@ -1639,6 +1774,7 @@ export function createOpenOcdFlashBackend({
       );
     }
     if (Array.isArray(redactionPaths)) redactionPaths.push(snapshotPath);
+    trace.snapshotPath = snapshotPath;
 
     async function finishFlash(body, cleanup) {
       let snapshotRemoved = false;
@@ -1662,9 +1798,13 @@ export function createOpenOcdFlashBackend({
     }
 
     const opened = newOpenedSession();
+    trace.session = opened;
     const openLaunch = async () => {
+      trace.openAttempted = true;
       const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      if (raw?.adapterCreated === true) trace.adapterCreated = true;
       opened.adapter = raw.adapter ?? null;
+      if (opened.adapter !== null) trace.adapterCreated = true;
       return raw;
     };
     const openAuth = await runAuthorized({
@@ -1679,11 +1819,22 @@ export function createOpenOcdFlashBackend({
       if (opened.adapter !== null) {
         const closed = await closeOpened(opened);
         return finishFlash(
-          { ...body, processesStarted: 1, ...adapterOutputFields(closed.output) },
+          { ...body, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
           cleanupSummaryOf(closed.closeReply),
         );
       }
       return finishFlash(body, null);
+    }
+    if (openAuth.authorizationError !== undefined) {
+      const denied = { ...authorizationFailureDenied(openAuth.authorizationError, 'flash'), ...plan, plan, fingerprint };
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return finishFlash(
+          { ...denied, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return finishFlash(denied, null);
     }
     const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
     if (raw.ok !== true) {
@@ -1702,6 +1853,7 @@ export function createOpenOcdFlashBackend({
       return finishFlash(body, cleanup);
     }
     const openValue = raw.openValue;
+    trace.openValue = openValue ?? null;
     const operationId = raw.operationId;
     if (cancellationRequested(context)) {
       const closed = await closeOpened(opened);
@@ -1723,6 +1875,7 @@ export function createOpenOcdFlashBackend({
         return Promise.resolve({ kind: 'cancelled-pre-submit' });
       }
       committed = true;
+      trace.committed = true;
       return submitAdapterCommand({
         adapter: opened.adapter,
         operationId,
@@ -1748,8 +1901,69 @@ export function createOpenOcdFlashBackend({
     if (commitAuth.denied !== undefined) {
       const closed = await closeOpened(opened);
       return finishFlash(
-        { ...commitAuth.denied, processesStarted: 1, ...plan, plan, fingerprint, ...adapterOutputFields(closed.output) },
+        {
+          ...commitAuth.denied,
+          processesStarted: 1,
+          executionPhase: 'open-only',
+          ...plan,
+          plan,
+          fingerprint,
+          ...adapterOutputFields(closed.output),
+        },
         cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (commitAuth.authorizationError !== undefined) {
+      const authError = commitAuth.authorizationError;
+      const envelope = commitAuth.result ?? null;
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      if (committed !== true) {
+        if (envelope?.kind === 'cancelled-pre-submit' || cancellationRequested(context)) {
+          return finishFlash(
+            cancelledPreSubmitBody({
+              action: 'flash',
+              plan,
+              fingerprint,
+              openValue,
+              adapterOutput: closed.output,
+              reason: 'cancelled-before-submit',
+            }),
+            cleanup,
+          );
+        }
+        return finishFlash(
+          phaseUnknownBody({
+            action: 'flash',
+            plan,
+            fingerprint,
+            openValue,
+            adapterOutput: closed.output,
+            error: authError,
+            verifyRequested: request.verify !== false,
+          }),
+          cleanup,
+        );
+      }
+      const reply = envelope !== null && envelope.kind === 'reply' ? envelope.reply : null;
+      const verification = reply !== null && reply.ok === true
+        ? verificationFromLogs({ request, validated, adapterOutput: closed.output, replyValue: reply.value })
+        : (request.verify === false ? 'skipped' : 'unknown');
+      return finishFlash(
+        postSubmitExceptionBody({
+          action: 'flash',
+          plan,
+          fingerprint,
+          openValue,
+          adapterOutput: closed.output,
+          error: authError,
+          verifyRequested: request.verify !== false,
+          verification,
+          replyText: replyTextOf(reply),
+          executionPhase: 'committed',
+          authorizationError: true,
+        }),
+        cleanup,
       );
     }
     const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
@@ -1839,6 +2053,7 @@ export function createOpenOcdFlashBackend({
       device: 'online',
       processesStarted: 1,
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification, device: 'online' }),
+      executionPhase: 'committed',
       durationMs: now() - startedAt,
       ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
@@ -1846,7 +2061,8 @@ export function createOpenOcdFlashBackend({
     return finishFlash(body, cleanup);
   }
 
-  async function eraseAction({ request, context, startedAt, binding }) {
+  async function eraseAction({ request, context, startedAt, binding, trace }) {
+    trace.verifyRequested = false;
     if (request.offset === null || request.size === null) {
       return flashBackendNotExecuted(
         'flash/invalid-plan',
@@ -1901,10 +2117,15 @@ export function createOpenOcdFlashBackend({
       chip: request.expectedChip === null ? null : normalizeChipName(request.expectedChip),
       expectedChip: request.expectedChip,
     };
+    trace.plan = plan;
     const opened = newOpenedSession();
+    trace.session = opened;
     const openLaunch = async () => {
+      trace.openAttempted = true;
       const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      if (raw?.adapterCreated === true) trace.adapterCreated = true;
       opened.adapter = raw.adapter ?? null;
+      if (opened.adapter !== null) trace.adapterCreated = true;
       return raw;
     };
     const openAuth = await runAuthorized({
@@ -1918,11 +2139,22 @@ export function createOpenOcdFlashBackend({
       if (opened.adapter !== null) {
         const closed = await closeOpened(opened);
         return applyCleanup(
-          { ...openAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+          { ...openAuth.denied, processesStarted: 1, executionPhase: 'open-only', plan, ...adapterOutputFields(closed.output) },
           cleanupSummaryOf(closed.closeReply),
         );
       }
       return { ...openAuth.denied, plan };
+    }
+    if (openAuth.authorizationError !== undefined) {
+      const denied = { ...authorizationFailureDenied(openAuth.authorizationError, 'erase'), plan };
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...denied, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return denied;
     }
     const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
     if (raw.ok !== true) {
@@ -1940,6 +2172,7 @@ export function createOpenOcdFlashBackend({
       return applyCleanup(body, cleanup);
     }
     const openValue = raw.openValue;
+    trace.openValue = openValue ?? null;
     const operationId = raw.operationId;
     if (cancellationRequested(context)) {
       const closed = await closeOpened(opened);
@@ -1954,10 +2187,13 @@ export function createOpenOcdFlashBackend({
         cleanupSummaryOf(closed.closeReply),
       );
     }
+    let committed = false;
     const launchErase = () => {
       if (cancellationRequested(context)) {
         return Promise.resolve({ kind: 'cancelled-pre-submit' });
       }
+      committed = true;
+      trace.committed = true;
       return submitAdapterCommand({
         adapter: opened.adapter,
         operationId,
@@ -1982,8 +2218,53 @@ export function createOpenOcdFlashBackend({
     if (commitAuth.denied !== undefined) {
       const closed = await closeOpened(opened);
       return applyCleanup(
-        { ...commitAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+        { ...commitAuth.denied, processesStarted: 1, executionPhase: 'open-only', plan, ...adapterOutputFields(closed.output) },
         cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (commitAuth.authorizationError !== undefined) {
+      const authError = commitAuth.authorizationError;
+      const launchedEnvelope = commitAuth.result ?? null;
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      if (committed !== true) {
+        if (launchedEnvelope?.kind === 'cancelled-pre-submit' || cancellationRequested(context)) {
+          return applyCleanup(
+            cancelledPreSubmitBody({
+              action: 'erase',
+              plan,
+              openValue,
+              adapterOutput: closed.output,
+              reason: 'cancelled-before-submit',
+            }),
+            cleanup,
+          );
+        }
+        return applyCleanup(
+          phaseUnknownBody({
+            action: 'erase',
+            plan,
+            openValue,
+            adapterOutput: closed.output,
+            error: authError,
+            verifyRequested: false,
+          }),
+          cleanup,
+        );
+      }
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action: 'erase',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          error: authError,
+          verifyRequested: false,
+          replyText: replyTextOf(launchedEnvelope?.kind === 'reply' ? launchedEnvelope.reply : null),
+          executionPhase: 'committed',
+          authorizationError: true,
+        }),
+        cleanup,
       );
     }
     const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
@@ -2017,10 +2298,7 @@ export function createOpenOcdFlashBackend({
     const reply = envelope.reply;
     const closed = await closeOpened(opened);
     const cleanup = cleanupSummaryOf(closed.closeReply);
-    const replyText = [
-      typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
-      typeof reply?.value?.output === 'string' ? reply.value.output : '',
-    ].filter((part) => part !== '').join('\n');
+    const replyText = replyTextOf(reply);
     const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
     const probeSerial = serialFromOpen(openValue);
     if (reply === null || typeof reply !== 'object' || reply.ok !== true) {
@@ -2055,6 +2333,7 @@ export function createOpenOcdFlashBackend({
       device: 'online',
       processesStarted: 1,
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
+      executionPhase: 'committed',
       durationMs: now() - startedAt,
       ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
@@ -2062,17 +2341,23 @@ export function createOpenOcdFlashBackend({
     return applyCleanup(body, cleanup);
   }
 
-  async function resetAction({ request, context, startedAt, binding }) {
+  async function resetAction({ request, context, startedAt, binding, trace }) {
+    trace.verifyRequested = false;
     const plan = {
       backend: backendId,
       transport,
       profile: requestedProfile,
       resetType: request.resetType,
     };
+    trace.plan = plan;
     const opened = newOpenedSession();
+    trace.session = opened;
     const openLaunch = async () => {
+      trace.openAttempted = true;
       const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      if (raw?.adapterCreated === true) trace.adapterCreated = true;
       opened.adapter = raw.adapter ?? null;
+      if (opened.adapter !== null) trace.adapterCreated = true;
       return raw;
     };
     const openAuth = await runAuthorized({
@@ -2086,11 +2371,22 @@ export function createOpenOcdFlashBackend({
       if (opened.adapter !== null) {
         const closed = await closeOpened(opened);
         return applyCleanup(
-          { ...openAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+          { ...openAuth.denied, processesStarted: 1, executionPhase: 'open-only', plan, ...adapterOutputFields(closed.output) },
           cleanupSummaryOf(closed.closeReply),
         );
       }
       return { ...openAuth.denied, plan };
+    }
+    if (openAuth.authorizationError !== undefined) {
+      const denied = { ...authorizationFailureDenied(openAuth.authorizationError, 'reset'), plan };
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...denied, processesStarted: 1, executionPhase: 'open-only', ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return denied;
     }
     const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
     if (raw.ok !== true) {
@@ -2108,6 +2404,7 @@ export function createOpenOcdFlashBackend({
       return applyCleanup(body, cleanup);
     }
     const openValue = raw.openValue;
+    trace.openValue = openValue ?? null;
     const operationId = raw.operationId;
     if (cancellationRequested(context)) {
       const closed = await closeOpened(opened);
@@ -2122,10 +2419,13 @@ export function createOpenOcdFlashBackend({
         cleanupSummaryOf(closed.closeReply),
       );
     }
+    let committed = false;
     const launchReset = () => {
       if (cancellationRequested(context)) {
         return Promise.resolve({ kind: 'cancelled-pre-submit' });
       }
+      committed = true;
+      trace.committed = true;
       return submitAdapterCommand({
         adapter: opened.adapter,
         operationId,
@@ -2145,8 +2445,53 @@ export function createOpenOcdFlashBackend({
     if (commitAuth.denied !== undefined) {
       const closed = await closeOpened(opened);
       return applyCleanup(
-        { ...commitAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+        { ...commitAuth.denied, processesStarted: 1, executionPhase: 'open-only', plan, ...adapterOutputFields(closed.output) },
         cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (commitAuth.authorizationError !== undefined) {
+      const authError = commitAuth.authorizationError;
+      const launchedEnvelope = commitAuth.result ?? null;
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      if (committed !== true) {
+        if (launchedEnvelope?.kind === 'cancelled-pre-submit' || cancellationRequested(context)) {
+          return applyCleanup(
+            cancelledPreSubmitBody({
+              action: 'reset',
+              plan,
+              openValue,
+              adapterOutput: closed.output,
+              reason: 'cancelled-before-submit',
+            }),
+            cleanup,
+          );
+        }
+        return applyCleanup(
+          phaseUnknownBody({
+            action: 'reset',
+            plan,
+            openValue,
+            adapterOutput: closed.output,
+            error: authError,
+            verifyRequested: false,
+          }),
+          cleanup,
+        );
+      }
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action: 'reset',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          error: authError,
+          verifyRequested: false,
+          replyText: replyTextOf(launchedEnvelope?.kind === 'reply' ? launchedEnvelope.reply : null),
+          executionPhase: 'committed',
+          authorizationError: true,
+        }),
+        cleanup,
       );
     }
     const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
@@ -2180,10 +2525,7 @@ export function createOpenOcdFlashBackend({
     const reply = envelope.reply;
     const closed = await closeOpened(opened);
     const cleanup = cleanupSummaryOf(closed.closeReply);
-    const replyText = [
-      typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
-      typeof reply?.value?.output === 'string' ? reply.value.output : '',
-    ].filter((part) => part !== '').join('\n');
+    const replyText = replyTextOf(reply);
     const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
     const probeSerial = serialFromOpen(openValue);
     if (reply === null || typeof reply !== 'object' || reply.ok !== true) {
@@ -2220,11 +2562,92 @@ export function createOpenOcdFlashBackend({
       device: 'online',
       processesStarted: 1,
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
+      executionPhase: 'committed',
       durationMs: now() - startedAt,
       ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
     };
     return applyCleanup(body, cleanup);
+  }
+
+  async function unexpectedFailureBody({ error, action, trace }) {
+    const closed = trace.session === null ? null : await closeOpened(trace.session);
+    let snapshotRemoved = null;
+    if (typeof trace.snapshotPath === 'string' && trace.snapshotPath !== '') {
+      try {
+        await unlink(trace.snapshotPath);
+        snapshotRemoved = true;
+      } catch {
+        snapshotRemoved = false;
+      }
+    }
+    let cleanup = closed !== null ? cleanupSummaryOf(closed.closeReply) : null;
+    if (cleanup !== null && snapshotRemoved !== null) {
+      cleanup = { ...cleanup, snapshotRemoved };
+      if (!snapshotRemoved) {
+        cleanup.ok = false;
+        if (typeof cleanup.reason !== 'string' || cleanup.reason === '') cleanup.reason = 'snapshot-cleanup-failed';
+      }
+    }
+    const adapterOutput = closed?.output ?? null;
+    const basePlan = trace.plan;
+    if (trace.committed) {
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action,
+          plan: basePlan,
+          fingerprint: trace.fingerprint,
+          openValue: trace.openValue,
+          adapterOutput,
+          error,
+          verifyRequested: trace.verifyRequested,
+        }),
+        cleanup ?? cleanupSummaryOf(null, { noAdapter: true }),
+      );
+    }
+    if (trace.adapterCreated) {
+      const stage = STAGE_BY_ACTION[action] ?? 'preflight';
+      return applyCleanup(
+        {
+          ok: false,
+          error: {
+            code: 'flash/write-failed',
+            message: error instanceof Error ? error.message : String(error),
+            details: { reason: 'backend-threw', backend: backendId, transport, action, stage },
+          },
+          backend: backendId,
+          transport,
+          profile: requestedProfile,
+          action,
+          ...(basePlan === null ? {} : { ...basePlan, plan: basePlan }),
+          ...(trace.fingerprint === null ? {} : { fingerprint: trace.fingerprint }),
+          executed: false,
+          processesStarted: 1,
+          exitCode: null,
+          verification: 'skipped',
+          device: 'unverified',
+          outcome: 'not-executed',
+          executionPhase: 'open-only',
+          ...adapterOutputFields(adapterOutput),
+          stage,
+          retry: { auto: false },
+        },
+        cleanup ?? cleanupSummaryOf(null, { noAdapter: true }),
+      );
+    }
+    return flashBackendNotExecuted(
+      'flash/write-failed',
+      error instanceof Error ? error.message : String(error),
+      { reason: 'backend-threw', backend: backendId, transport, action, executionPhase: 'pre-submit' },
+      {
+        backend: backendId,
+        transport,
+        profile: requestedProfile,
+        action,
+        ...(basePlan === null ? {} : { ...basePlan, plan: basePlan }),
+        ...(trace.fingerprint === null ? {} : { fingerprint: trace.fingerprint }),
+      },
+    );
   }
 
   async function execute(rawRequest = {}, context = {}) {
@@ -2279,18 +2702,29 @@ export function createOpenOcdFlashBackend({
     }
     const startedAt = now();
     const activeFileSystem = context.fileSystem ?? resolvedFileSystem;
+    const trace = {
+      openAttempted: false,
+      adapterCreated: false,
+      committed: false,
+      session: null,
+      openValue: null,
+      plan: null,
+      fingerprint: null,
+      snapshotPath: null,
+      verifyRequested: request.verify !== false,
+    };
     let result;
     try {
       if (action === 'plan') {
         result = await planAction({ request, action, activeFileSystem, context });
       } else if (action === 'probe') {
-        result = await probeAction({ request, context, startedAt, binding });
+        result = await probeAction({ request, context, startedAt, binding, trace });
       } else if (action === 'flash') {
-        result = await flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding });
+        result = await flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding, trace });
       } else if (action === 'erase') {
-        result = await eraseAction({ request, context, startedAt, binding });
+        result = await eraseAction({ request, context, startedAt, binding, trace });
       } else if (action === 'reset') {
-        result = await resetAction({ request, context, startedAt, binding });
+        result = await resetAction({ request, context, startedAt, binding, trace });
       } else {
         result = flashBackendNotExecuted(
           'flash/unsupported',
@@ -2299,11 +2733,7 @@ export function createOpenOcdFlashBackend({
         );
       }
     } catch (error) {
-      result = flashBackendNotExecuted(
-        'flash/write-failed',
-        error instanceof Error ? error.message : String(error),
-        { reason: 'backend-threw', backend: backendId, transport, action },
-      );
+      result = await unexpectedFailureBody({ error, action, trace });
     }
     return finishResult(result, action, redactionPaths);
   }
