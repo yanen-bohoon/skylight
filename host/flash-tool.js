@@ -928,8 +928,10 @@ function createProbeLineParser(fields) {
       const combinedValue = (flashToken1Overflow || flashToken2Overflow)
         ? null
         : normalizeProbeFlashSize(`${flashToken1} ${flashToken2}`);
+      // 单位后可跟句末/分隔标点（如 `8 MB.`、`8 MiB,`、`8 MB;`），但不得吞掉
+      // 未知单位或字母数字后缀（如 `8 MX`、`8 MBX`、`8 MiB2`）。
       const token2IsUnit = !flashToken2Overflow
-        && /^(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)$/i.test(flashToken2);
+        && /^(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)[.,;:!?)\]}\x22\x27\x60]*$/i.test(flashToken2);
       if (combinedValue !== null && token2IsUnit) {
         finalValue = combinedValue;
       } else {

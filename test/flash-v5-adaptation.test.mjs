@@ -1567,6 +1567,92 @@ test('P3-1 长前导空白容量行：容量语法与普通路径一致并可写
   }
 });
 
+test('P2 容量单位尾随标点：合法标点保留容量证据并可写，非法单位拒绝', async () => {
+  const mac = 'cc:68:c7:8d:b4:0c';
+  const validCases = [
+    { capacityLine: 'Detected flash size: 8 MB.', flashSize: '8MB', bytes: 8 * 1024 * 1024 },
+    { capacityLine: 'Detected flash size: 8 MiB,', flashSize: '8MiB', bytes: 8 * 1024 * 1024 },
+    { capacityLine: 'Detected flash size: 8 MB;', flashSize: '8MB', bytes: 8 * 1024 * 1024 },
+    { capacityLine: 'Detected flash size: 8.5 MB.', flashSize: '8.5MB', bytes: 8.5 * 1024 * 1024 },
+    { capacityLine: 'Detected flash size: 8MB.', flashSize: '8MB', bytes: 8 * 1024 * 1024 },
+  ];
+  for (const item of validCases) {
+    const output = V5_FLASH_ID_OUTPUT.replace('Detected flash size: 8MB', item.capacityLine);
+    const chunks = streamOutputChunks(output);
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args, options }) => {
+        if (args.includes('flash-id')) {
+          for (const chunk of chunks) options.onStdout(chunk);
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${item.capacityLine}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.mac, mac, item.capacityLine);
+    assert.equal(probed.flashSize, item.flashSize, item.capacityLine);
+    assert.equal(probed.flashSizeBytes, item.bytes, item.capacityLine);
+    assert.equal(probed.identityVerified, true, item.capacityLine);
+    assert.equal(probed.capacityVerified, true, item.capacityLine);
+    assert.equal(probed.usableForWrite, true, item.capacityLine);
+
+    calls.length = 0;
+    const flashed = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(flashed.ok, true, `${item.capacityLine}: ${JSON.stringify(flashed)}`);
+    assert.equal(flashed.executed, true, item.capacityLine);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id', 'write-flash'], item.capacityLine);
+  }
+
+  const invalidCases = [
+    'Detected flash size: 8 MX',
+    'Detected flash size: 8 MBX',
+    'Detected flash size: 8 MiB2',
+  ];
+  for (const capacityLine of invalidCases) {
+    const output = V5_FLASH_ID_OUTPUT.replace('Detected flash size: 8MB', capacityLine);
+    const { tool, calls } = createTool({
+      version: '5.7.0',
+      runner: async ({ args }) => {
+        if (args.includes('flash-id')) return { exitCode: 0, stdout: output, stderr: '' };
+        return undefined;
+      },
+    });
+    const probed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(probed.ok, true, `${capacityLine}: ${JSON.stringify(probed)}`);
+    assert.equal(probed.flashSize, '8', capacityLine);
+    assert.equal(probed.flashSizeBytes, null, capacityLine);
+    assert.equal(probed.identityVerified, true, capacityLine);
+    assert.equal(probed.capacityVerified, false, capacityLine);
+    assert.equal(probed.usableForWrite, false, capacityLine);
+
+    calls.length = 0;
+    const blocked = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: FLASH_SCOPE });
+    assert.equal(blocked.ok, false, `${capacityLine}: ${JSON.stringify(blocked)}`);
+    assert.equal(blocked.error.code, 'flash/capacity-unknown', capacityLine);
+    assert.equal(blocked.executed, false, capacityLine);
+    assert.equal(calls.some((entry) => entry.args.includes('write-flash')), false, capacityLine);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'], capacityLine);
+  }
+});
+
 test('P3-2 v4 身份冲突早返回保留 timedOut/partial/exitCode 与 usableForWrite', async () => {
   const macA = 'cc:68:c7:8d:b4:0c';
   const macB = 'aa:bb:cc:dd:ee:ff';
