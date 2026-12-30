@@ -1788,15 +1788,17 @@ function createB7StylePackage(root, name, { version, sourceHead, exeBytes = null
   return pkg;
 }
 
-function buildSignedRelease(t, keys, {
+function stageSignedReleaseFixture(t, keys, {
   workspace,
   channel,
   version,
   packageVersion = '0.6.0',
   sourceHead = SOURCE_SHA_V2,
   exeBytes = null,
+  releasePrefix,
+  notesCommit,
 }) {
-  const releaseRoot = path.join(workspace, `release-${channel}`);
+  const releaseRoot = path.join(workspace, `${releasePrefix}-${channel}`);
   mkdirSync(releaseRoot, { recursive: true });
   const pkgRoot = createB7StylePackage(releaseRoot, `pkg-${channel}-${version}`, {
     version: packageVersion,
@@ -1833,18 +1835,33 @@ function buildSignedRelease(t, keys, {
       channel,
       version,
       sourceSha: sourceHead,
-      commits: ['test: signed release e2e'],
+      commits: [notesCommit],
       previousSha: null,
     }),
     packageVersion,
   });
-  const assetsDir = path.join(releaseRoot, 'assets');
+  return {
+    pkgRoot,
+    bundleDir,
+    assetsDir: path.join(releaseRoot, 'assets'),
+    metadata,
+    signingKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  };
+}
+
+function buildSignedRelease(t, keys, options) {
+  const { pkgRoot, bundleDir, assetsDir, metadata, signingKey, publicKey } = stageSignedReleaseFixture(t, keys, {
+    ...options,
+    releasePrefix: 'release',
+    notesCommit: 'test: signed release e2e',
+  });
   const artifacts = createSignedReleaseArtifacts({
     metadata,
     bundleDir,
     outDir: assetsDir,
-    signingKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
-    publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    signingKey,
+    publicKey,
   });
   return { pkgRoot, bundleDir, assetsDir, metadata, artifacts };
 }
@@ -1857,63 +1874,18 @@ function releaseFeedRoutes(assetsDir, basePath = '/feed', channel = 'stable') {
   return routes;
 }
 
-function buildRehearsalSignedRelease(t, keys, {
-  workspace,
-  channel,
-  version,
-  packageVersion = '0.6.0',
-  sourceHead = SOURCE_SHA_V2,
-  exeBytes = null,
-}) {
-  const releaseRoot = path.join(workspace, `rehearsal-release-${channel}`);
-  mkdirSync(releaseRoot, { recursive: true });
-  const pkgRoot = createB7StylePackage(releaseRoot, `pkg-${channel}-${version}`, {
-    version: packageVersion,
-    sourceHead,
-    exeBytes,
+function buildRehearsalSignedRelease(t, keys, options) {
+  const { pkgRoot, bundleDir, assetsDir, metadata, signingKey, publicKey } = stageSignedReleaseFixture(t, keys, {
+    ...options,
+    releasePrefix: 'rehearsal-release',
+    notesCommit: 'test: sign-without-publish rehearsal',
   });
-  const packageResult = {
-    ok: true,
-    branch: 'main',
-    workflow: 'main-push-ci.yml',
-    headSha: sourceHead,
-    validatedSourceHead: sourceHead,
-    sourceDirty: false,
-    packageRoot: pkgRoot,
-    validation: { status: 0, output: 'release package ok' },
-  };
-  const nightlyMatch = /^(.+)-nightly\.(\d{8})$/.exec(version);
-  const tag = channel === 'nightly'
-    ? `nightly-${nightlyMatch[2]}-${sourceHead}`
-    : `v${version}`;
-  const releaseName = channel === 'nightly' ? `Skylight Nightly ${version}` : `Skylight ${version}`;
-  const prerelease = channel === 'nightly';
-  const bundleDir = path.join(releaseRoot, 'bundle');
-  const metadata = stageReleaseBundle({
-    packageResult,
-    outDir: bundleDir,
-    version,
-    sourceSha: sourceHead,
-    channel,
-    tag,
-    releaseName,
-    prerelease,
-    notes: buildReleaseNotes({
-      channel,
-      version,
-      sourceSha: sourceHead,
-      commits: ['test: sign-without-publish rehearsal'],
-      previousSha: null,
-    }),
-    packageVersion,
-  });
-  const assetsDir = path.join(releaseRoot, 'assets');
   const result = signReleaseWithoutPublish({
     metadata,
     bundleDir,
     outDir: assetsDir,
-    signingKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
-    publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+    signingKey,
+    publicKey,
   });
   return { pkgRoot, bundleDir, assetsDir, metadata, result };
 }
