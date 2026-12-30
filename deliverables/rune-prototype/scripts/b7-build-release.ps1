@@ -122,6 +122,33 @@ $exeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $payload $exeN
 foreach ($dir in @('app', 'host', 'mcp')) {
   Copy-Item -LiteralPath (Join-Path $repo $dir) -Destination (Join-Path $payload $dir) -Recurse -Force
 }
+
+# Built-in update config is read-only for the client. Default stays empty placeholders;
+# build-time env injection requires both HTTPS feed and trusted public key together.
+$builtinConfigPath = Join-Path $payload 'app\update\builtin-config.json'
+$buildUpdateFeed = [string]$env:SKYLIGHT_BUILD_UPDATE_FEED_URL
+$buildUpdateKey = [string]$env:SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY
+if (-not [string]::IsNullOrWhiteSpace($buildUpdateFeed) -or -not [string]::IsNullOrWhiteSpace($buildUpdateKey)) {
+  if ([string]::IsNullOrWhiteSpace($buildUpdateFeed) -or [string]::IsNullOrWhiteSpace($buildUpdateKey)) {
+    throw 'SKYLIGHT_BUILD_UPDATE_FEED_URL and SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY must be set together'
+  }
+  $buildUpdateFeed = $buildUpdateFeed.Trim()
+  if (-not $buildUpdateFeed.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw 'SKYLIGHT_BUILD_UPDATE_FEED_URL must use https://'
+  }
+  $builtinUpdate = [ordered]@{
+    schemaVersion = 1
+    feedUrl = $buildUpdateFeed
+    publicKey = $buildUpdateKey.Trim()
+  }
+} else {
+  $builtinUpdate = [ordered]@{
+    schemaVersion = 1
+    feedUrl = ''
+    publicKey = ''
+  }
+}
+[IO.File]::WriteAllText($builtinConfigPath, ($builtinUpdate | ConvertTo-Json -Depth 3), $utf8)
 $cliDir = Join-Path $payload 'scripts'
 New-Item -ItemType Directory -Path $cliDir -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'scripts\serial-cli.mjs') -Destination (Join-Path $cliDir 'serial-cli.mjs')

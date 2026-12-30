@@ -50,6 +50,14 @@ import {
 } from '../app/update/contract.mjs';
 import { extractZip } from '../app/update/archive.mjs';
 import {
+  BUILTIN_UPDATE_CONFIG_ENV,
+  PRODUCTION_UPDATE_CONFIG,
+  PRODUCTION_UPDATE_FEED_URL,
+  PRODUCTION_UPDATE_PUBLIC_KEY,
+  loadBuiltinUpdateConfig,
+  parseStrictJson,
+} from '../app/update/builtin-config.mjs';
+import {
   applyStagedUpdate,
   canonicalizeTargetPath,
   checkForUpdate,
@@ -1146,6 +1154,483 @@ test('update config: default channel stable, nightly opt-in, and env/key parsing
     () => loadUpdateConfig({ env }),
     (error) => error instanceof UpdateError && error.code === 'channel-invalid',
   );
+});
+
+// ────────────────────────────── built-in update config (read-only) ──────────────────────────────
+
+function fakeRouteFetch(routes, requests = null) {
+  return async (url) => {
+    const textUrl = String(url);
+    if (requests !== null) requests.push(textUrl);
+    const pathname = new URL(textUrl).pathname;
+    const body = routes[pathname];
+    if (body === undefined || body === null) {
+      return {
+        ok: false,
+        status: 404,
+        headers: { get: () => null },
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(body.length) : null) },
+      arrayBuffer: async () => body,
+    };
+  };
+}
+
+test('update builtin config: production placeholders stay empty, read-only and fail closed when missing', async (t) => {
+  const keys = testKeys();
+  const keyPem = publicKeyPem(keys);
+  const root = tempDir(t, 'update-builtin-defaults-');
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+
+  assert.equal(PRODUCTION_UPDATE_FEED_URL, '');
+  assert.equal(PRODUCTION_UPDATE_PUBLIC_KEY, '');
+  assert.deepEqual(PRODUCTION_UPDATE_CONFIG, { feedUrl: '', publicKey: '' });
+  assert.equal(Object.isFrozen(PRODUCTION_UPDATE_CONFIG), true);
+
+  const placeholderRaw = readFileSync(path.join(ROOT, 'app', 'update', 'builtin-config.json'), 'utf8');
+  const placeholderParsed = parseStrictJson(placeholderRaw, { label: '内置更新配置' });
+  assert.deepEqual(placeholderParsed, { schemaVersion: 1, feedUrl: '', publicKey: '' });
+  assert.equal(placeholderRaw.includes('PRIVATE KEY'), false, '仓库默认值不得包含任何私钥材料');
+  assert.equal(placeholderRaw.includes('https://'), false, '仓库默认值不得内置生产 feed URL');
+
+  const defaults = loadBuiltinUpdateConfig({ env: {} });
+  assert.deepEqual({ ...defaults }, { feedUrl: '', publicKey: '', channel: 'stable' });
+  assert.equal(Object.isFrozen(defaults), true);
+  assert.deepEqual({ ...loadBuiltinUpdateConfig({ env: {}, path: path.join(root, 'missing-builtin.json') }) }, {
+    feedUrl: '',
+    publicKey: '',
+    channel: 'stable',
+  });
+
+  const cleanStorage = path.join(root, 'clean-storage');
+  const cleanConfig = loadUpdateConfig({ env: { SKYLIGHT_HOME: cleanStorage } });
+  assert.equal(cleanConfig.feedUrl, '');
+  assert.equal(cleanConfig.publicKey, '');
+  assert.equal(cleanConfig.channel, 'stable');
+  assert.equal(cleanConfig.testMode, false);
+  assert.equal(Object.isFrozen(cleanConfig), true);
+  const missingKey = await checkForUpdate({ config: cleanConfig, installDir });
+  assert.equal(missingKey.ok, true);
+  assert.equal(missingKey.status, 'unavailable');
+  assert.equal(missingKey.reason, 'trusted-public-key-missing');
+
+  const keyOnlyPath = path.join(root, 'key-only.json');
+  writeFileSync(keyOnlyPath, JSON.stringify({ schemaVersion: 1, feedUrl: '', publicKey: keyPem }), 'utf8');
+  const keyOnlyConfig = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: path.join(root, 'key-only-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: keyOnlyPath },
+  });
+  const missingFeed = await checkForUpdate({ config: keyOnlyConfig, installDir });
+  assert.equal(missingFeed.status, 'unavailable');
+  assert.equal(missingFeed.reason, 'feed-url-missing');
+
+  const feedOnlyPath = path.join(root, 'feed-only.json');
+  writeFileSync(
+    feedOnlyPath,
+    JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: '' }),
+    'utf8',
+  );
+  const feedOnlyConfig = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: path.join(root, 'feed-only-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: feedOnlyPath },
+  });
+  const missingKeyFromBuiltin = await checkForUpdate({ config: feedOnlyConfig, installDir });
+  assert.equal(missingKeyFromBuiltin.status, 'unavailable');
+  assert.equal(missingKeyFromBuiltin.reason, 'trusted-public-key-missing');
+
+  const insecurePath = path.join(root, 'insecure-feed.json');
+  writeFileSync(
+    insecurePath,
+    JSON.stringify({ schemaVersion: 1, feedUrl: 'http://updates.example.invalid/feed', publicKey: keyPem }),
+    'utf8',
+  );
+  const insecureConfig = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: path.join(root, 'insecure-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: insecurePath },
+  });
+  let fetchCalls = 0;
+  const insecure = await checkForUpdate({
+    config: insecureConfig,
+    installDir,
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('must not fetch insecure feed');
+    },
+  });
+  assert.equal(insecure.status, 'unavailable');
+  assert.equal(insecure.reason, 'feed-url-insecure');
+  assert.equal(fetchCalls, 0, '非 HTTPS feed 必须在发起任何请求前 fail-closed');
+
+  const invalidBuiltinCases = [
+    ['not-json', '{not-json'],
+    ['non-object', '[]'],
+    ['non-string-feed', JSON.stringify({ schemaVersion: 1, feedUrl: 123, publicKey: keyPem })],
+    ['non-string-key', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: 456 })],
+    ['test-mode', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, testMode: true })],
+    ['schema-version', JSON.stringify({ schemaVersion: 2, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+  ];
+  for (const [label, text] of invalidBuiltinCases) {
+    const invalidPath = path.join(root, `invalid-builtin-${label}.json`);
+    writeFileSync(invalidPath, text, 'utf8');
+    assert.throws(
+      () => loadBuiltinUpdateConfig({ env: {}, path: invalidPath }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+      `内置配置 ${label} 必须 fail-closed`,
+    );
+  }
+});
+
+test('update config priority: runtime env > runtime JSON > read-only builtin build injection', (t) => {
+  const keysBuiltin = testKeys();
+  const keysFile = testKeys();
+  const keysEnv = testKeys();
+  const root = tempDir(t, 'update-builtin-priority-');
+  const storageRoot = path.join(root, 'storage');
+  const builtinPath = path.join(root, 'builtin-config.json');
+  writeFileSync(builtinPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: 'https://builtin.example.invalid/feed',
+    publicKey: publicKeyPem(keysBuiltin),
+    channel: 'stable',
+  }), 'utf8');
+  const envBase = { SKYLIGHT_HOME: storageRoot, [BUILTIN_UPDATE_CONFIG_ENV]: builtinPath };
+
+  const builtinOnly = loadUpdateConfig({ env: envBase });
+  assert.equal(builtinOnly.feedUrl, 'https://builtin.example.invalid/feed');
+  assert.equal(builtinOnly.publicKey, publicKeyPem(keysBuiltin).trim());
+  assert.equal(builtinOnly.channel, 'stable');
+
+  const viaExplicitPath = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: storageRoot },
+    builtinConfigPath: builtinPath,
+  });
+  assert.equal(viaExplicitPath.feedUrl, 'https://builtin.example.invalid/feed');
+  assert.equal(viaExplicitPath.publicKey, publicKeyPem(keysBuiltin).trim());
+
+  const injected = {
+    feedUrl: 'https://injected.example.invalid/feed',
+    publicKey: publicKeyPem(keysEnv),
+    channel: 'nightly',
+  };
+  const viaInjected = loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot }, builtinConfig: injected });
+  assert.equal(viaInjected.feedUrl, 'https://injected.example.invalid/feed');
+  assert.equal(viaInjected.publicKey, publicKeyPem(keysEnv).trim());
+  assert.equal(viaInjected.channel, 'nightly');
+  injected.feedUrl = 'https://mutated.example.invalid/feed';
+  assert.equal(viaInjected.feedUrl, 'https://injected.example.invalid/feed', '注入后不得被调用方后续修改');
+
+  write(storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: 'https://file.example.invalid/feed',
+    publicKey: publicKeyPem(keysFile),
+    channel: 'nightly',
+  }));
+  const fileWins = loadUpdateConfig({ env: envBase });
+  assert.equal(fileWins.feedUrl, 'https://file.example.invalid/feed');
+  assert.equal(fileWins.publicKey, publicKeyPem(keysFile).trim());
+  assert.equal(fileWins.channel, 'nightly');
+
+  // 逐字段回退：运行配置只覆盖提供值的字段，其余回退到只读内置配置。
+  write(storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: 'https://file-only-feed.example.invalid/feed',
+  }));
+  const perField = loadUpdateConfig({ env: envBase });
+  assert.equal(perField.feedUrl, 'https://file-only-feed.example.invalid/feed');
+  assert.equal(perField.publicKey, publicKeyPem(keysBuiltin).trim());
+  assert.equal(perField.channel, 'stable');
+
+  const envWins = loadUpdateConfig({
+    env: {
+      ...envBase,
+      SKYLIGHT_UPDATE_FEED_URL: 'https://env.example.invalid/feed',
+      SKYLIGHT_UPDATE_PUBLIC_KEY: publicKeyPem(keysEnv),
+      SKYLIGHT_UPDATE_CHANNEL: 'nightly',
+    },
+  });
+  assert.equal(envWins.feedUrl, 'https://env.example.invalid/feed');
+  assert.equal(envWins.publicKey, publicKeyPem(keysEnv).trim());
+  assert.equal(envWins.channel, 'nightly');
+
+  write(storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: 'https://file.example.invalid/feed',
+    publicKey: publicKeyPem(keysFile),
+    channel: 'stable',
+  }));
+  const envChannelOnly = loadUpdateConfig({
+    env: { ...envBase, SKYLIGHT_UPDATE_CHANNEL: 'nightly' },
+  });
+  assert.equal(envChannelOnly.feedUrl, 'https://file.example.invalid/feed');
+  assert.equal(envChannelOnly.publicKey, publicKeyPem(keysFile).trim());
+  assert.equal(envChannelOnly.channel, 'nightly');
+});
+
+test('update config: duplicate keys in runtime and builtin JSON are rejected fail-closed', (t) => {
+  const keys = testKeys();
+  const keyPem = publicKeyPem(keys);
+  const root = tempDir(t, 'update-config-duplicates-');
+  const storageRoot = path.join(root, 'storage');
+  const configPath = path.join(storageRoot, 'update', 'config.json');
+  const builtinPath = path.join(root, 'builtin-config.json');
+
+  write(root, 'storage/update/config.json', `{"feedUrl":"https://one.example.invalid/feed","feedUrl":"https://two.example.invalid/feed","publicKey":${JSON.stringify(keyPem)}}`);
+  assert.throws(
+    () => loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot } }),
+    (error) => error instanceof UpdateError
+      && error.code === 'invalid-update-config'
+      && /重复键/.test(error.message)
+      && error.details === null,
+  );
+  assert.throws(
+    () => loadUpdateConfig({
+      env: {
+        SKYLIGHT_HOME: storageRoot,
+        SKYLIGHT_UPDATE_FEED_URL: 'https://env.example.invalid/feed',
+        SKYLIGHT_UPDATE_PUBLIC_KEY: keyPem,
+      },
+    }),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
+    '环境变量覆盖不得掩盖运行配置中的重复键',
+  );
+
+  writeFileSync(configPath, `{"feedUrl":"https://one.example.invalid/feed","publicKey":${JSON.stringify(keyPem)},"publicKey":${JSON.stringify(keyPem)}}`, 'utf8');
+  assert.throws(
+    () => loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot } }),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
+  );
+
+  writeFileSync(configPath, JSON.stringify({ feedUrl: 'https://file.example.invalid/feed', publicKey: keyPem }), 'utf8');
+  writeFileSync(builtinPath, `{"feedUrl":"https://a.example.invalid/feed","feedUrl":"https://b.example.invalid/feed","publicKey":${JSON.stringify(keyPem)}}`, 'utf8');
+  const beforeBuiltin = readFileSync(builtinPath, 'utf8');
+  const beforeRuntime = readFileSync(configPath, 'utf8');
+  assert.throws(
+    () => loadUpdateConfig({
+      env: { SKYLIGHT_HOME: storageRoot, SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+    }),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
+    '内置配置重复键必须 fail-closed，不得被运行配置覆盖',
+  );
+  assert.equal(readFileSync(builtinPath, 'utf8'), beforeBuiltin, '内置配置只读，不得被改写');
+  assert.equal(readFileSync(configPath, 'utf8'), beforeRuntime, '读取失败不得改写运行配置');
+
+  assert.throws(
+    () => parseStrictJson('{"outer":{"feedUrl":"a","feedUrl":"b"}}'),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
+  );
+  assert.throws(
+    () => parseStrictJson('{"feedUrl":1,"\\u0066eedUrl":2}'),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
+    '转义后等价的键也必须按重复键拒绝',
+  );
+  assert.deepEqual(parseStrictJson('{"feedUrl":"https://same.example.invalid/feed","publicKey":"same"}'), {
+    feedUrl: 'https://same.example.invalid/feed',
+    publicKey: 'same',
+  });
+
+  const runtimeInvalidCases = [
+    ['test-mode', JSON.stringify({ feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, testMode: true })],
+    ['non-string-feed', JSON.stringify({ feedUrl: 123, publicKey: keyPem })],
+    ['non-string-channel', JSON.stringify({ feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, channel: 7 })],
+    ['schema-version', JSON.stringify({ schemaVersion: 2, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+  ];
+  for (const [label, text] of runtimeInvalidCases) {
+    writeFileSync(configPath, text, 'utf8');
+    assert.throws(
+      () => loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot } }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+      `运行配置 ${label} 必须 fail-closed`,
+    );
+  }
+});
+
+test('update builtin config: stable/nightly channels stay isolated for an HTTPS placeholder feed', async (t) => {
+  const keys = testKeys();
+  const root = tempDir(t, 'update-builtin-channels-');
+  const builtinPath = path.join(root, 'builtin-config.json');
+  writeFileSync(builtinPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: 'https://updates.example.invalid/feed',
+    publicKey: publicKeyPem(keys),
+  }), 'utf8');
+
+  const stableInstall = path.join(root, 'install-stable');
+  const nightlyInstall = path.join(root, 'install-nightly');
+  writeInstalledVersion(stableInstall, '0.5.0');
+  writeInstalledVersion(nightlyInstall, '0.5.0');
+  const stablePkg = createPackage(root, 'pkg-stable', { version: '0.6.0', sourceHead: SOURCE_SHA_V2 });
+  const nightlyPkg = createPackage(root, 'pkg-nightly', { version: '0.6.0', sourceHead: SOURCE_SHA_V2 });
+  const stableFixture = createReleaseFixture({
+    keys,
+    packageDir: stablePkg,
+    version: '0.6.0',
+    sourceSha: SOURCE_SHA_V2,
+    channel: 'stable',
+  });
+  const nightlyFixture = createReleaseFixture({
+    keys,
+    packageDir: nightlyPkg,
+    version: '0.6.0-nightly.20261230',
+    sourceSha: SOURCE_SHA_V2,
+    channel: 'nightly',
+  });
+  const routes = {
+    ...feedRoutes(stableFixture, '/feed', 'stable'),
+    ...feedRoutes(nightlyFixture, '/feed', 'nightly'),
+  };
+
+  const stableConfig = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: path.join(root, 'storage-stable'), SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+  });
+  assert.equal(stableConfig.testMode, false);
+  assert.equal(stableConfig.channel, 'stable');
+  const stableRequests = [];
+  const stableResult = await checkForUpdate({
+    config: stableConfig,
+    installDir: stableInstall,
+    fetchImpl: fakeRouteFetch(routes, stableRequests),
+  });
+  assert.equal(stableResult.ok, true, JSON.stringify(stableResult));
+  assert.equal(stableResult.status, 'ready', JSON.stringify(stableResult));
+  assert.equal(stableResult.version, '0.6.0');
+  assert.equal(stableResult.channel, 'stable');
+  assert.ok(stableRequests.length >= 3);
+  assert.equal(
+    stableRequests.every((url) => url.startsWith('https://updates.example.invalid/feed/stable/')),
+    true,
+    `stable 通道只能访问 stable URL：${stableRequests.join(', ')}`,
+  );
+  assert.equal(stableRequests.some((url) => url.includes('/nightly/')), false);
+
+  const nightlyConfig = loadUpdateConfig({
+    env: {
+      SKYLIGHT_HOME: path.join(root, 'storage-nightly'),
+      SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath,
+      SKYLIGHT_UPDATE_CHANNEL: 'nightly',
+    },
+  });
+  const nightlyRequests = [];
+  const nightlyResult = await checkForUpdate({
+    config: nightlyConfig,
+    installDir: nightlyInstall,
+    fetchImpl: fakeRouteFetch(routes, nightlyRequests),
+  });
+  assert.equal(nightlyResult.ok, true, JSON.stringify(nightlyResult));
+  assert.equal(nightlyResult.status, 'ready', JSON.stringify(nightlyResult));
+  assert.equal(nightlyResult.version, '0.6.0-nightly.20261230');
+  assert.equal(nightlyResult.channel, 'nightly');
+  assert.ok(nightlyRequests.length >= 3);
+  assert.equal(
+    nightlyRequests.every((url) => url.startsWith('https://updates.example.invalid/feed/nightly/')),
+    true,
+    `nightly 通道只能访问 nightly URL：${nightlyRequests.join(', ')}`,
+  );
+  assert.equal(nightlyRequests.some((url) => url.includes('/stable/')), false);
+
+  // 默认 stable 请求源误投 nightly 清单时必须拒绝（反之亦然），不得暂存或执行。
+  const wrongChannelInstall = path.join(root, 'install-wrong-channel');
+  writeInstalledVersion(wrongChannelInstall, '0.5.0');
+  const crossRoutes = {
+    ...feedRoutes(nightlyFixture, '/feed', 'stable'),
+  };
+  const wrongChannelRequests = [];
+  const crossStable = await checkForUpdate({
+    config: loadUpdateConfig({
+      env: { SKYLIGHT_HOME: path.join(root, 'storage-cross-stable'), SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+    }),
+    installDir: wrongChannelInstall,
+    fetchImpl: fakeRouteFetch(crossRoutes, wrongChannelRequests),
+  });
+  assert.equal(crossStable.ok, false);
+  assert.equal(crossStable.status, 'rejected');
+  assert.equal(crossStable.reason, 'channel-mismatch');
+  assert.equal(wrongChannelRequests.some((url) => url.endsWith('.zip')), false, '通道不匹配不得下载附件');
+  assert.equal(existsSync(path.join(root, 'storage-cross-stable', 'update', 'staged.json')), false);
+
+  const crossNightlyRequests = [];
+  const crossNightly = await checkForUpdate({
+    config: loadUpdateConfig({
+      env: {
+        SKYLIGHT_HOME: path.join(root, 'storage-cross-nightly'),
+        SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath,
+        SKYLIGHT_UPDATE_CHANNEL: 'nightly',
+      },
+    }),
+    installDir: wrongChannelInstall,
+    fetchImpl: fakeRouteFetch({ ...feedRoutes(stableFixture, '/feed', 'nightly') }, crossNightlyRequests),
+  });
+  assert.equal(crossNightly.ok, false);
+  assert.equal(crossNightly.status, 'rejected');
+  assert.equal(crossNightly.reason, 'channel-mismatch');
+  assert.equal(crossNightlyRequests.some((url) => url.endsWith('.zip')), false);
+});
+
+test('update builtin config: staged downgrade against a newer managed install is refused without executing scripts', async (t) => {
+  const keys = testKeys();
+  const root = tempDir(t, 'update-builtin-downgrade-');
+  const storageRoot = path.join(root, 'storage');
+  const builtinPath = path.join(root, 'builtin-config.json');
+  writeFileSync(builtinPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: 'https://updates.example.invalid/feed',
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  }), 'utf8');
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+  const pkg = createPackage(root, 'pkg-0.6.0', { version: '0.6.0', sourceHead: SOURCE_SHA_V2 });
+  const fixture = createReleaseFixture({
+    keys,
+    packageDir: pkg,
+    version: '0.6.0',
+    sourceSha: SOURCE_SHA_V2,
+    channel: 'stable',
+  });
+  const config = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: storageRoot, SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+  });
+  const staged = await checkForUpdate({
+    config,
+    installDir,
+    fetchImpl: fakeRouteFetch(feedRoutes(fixture, '/feed', 'stable')),
+  });
+  assert.equal(staged.status, 'ready', JSON.stringify(staged));
+  assert.equal(staged.version, '0.6.0');
+
+  const newerManagedTarget = path.join(root, 'managed-0.7.0');
+  writeManagedTarget(newerManagedTarget, { installId: '1'.repeat(32), version: '0.7.0' });
+  const calls = [];
+  const result = await applyStagedUpdate({
+    config,
+    installDir: newerManagedTarget,
+    idle: true,
+    platform: 'win32',
+    runPowerShell: (args) => {
+      calls.push(args);
+      return { status: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    },
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.reason, 'downgrade-refused');
+  assert.equal(result.currentVersion, '0.7.0');
+  assert.equal(result.version, '0.6.0');
+  assert.equal(result.executed, false);
+  assert.equal(calls.length, 0, '降级拒绝不得执行 install/rollback 脚本');
+});
+
+test('packaging: b7 release script injects built-in update config read-only with empty defaults', () => {
+  const script = readFileSync(
+    path.join(ROOT, 'deliverables', 'rune-prototype', 'scripts', 'b7-build-release.ps1'),
+    'utf8',
+  );
+  assert.match(script, /SKYLIGHT_BUILD_UPDATE_FEED_URL/);
+  assert.match(script, /SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY/);
+  assert.match(script, /app\\update\\builtin-config\.json/);
+  assert.match(script, /must use https:\/\//);
+  assert.match(script, /feedUrl = ''/);
+  assert.match(script, /publicKey = ''/);
+  assert.match(script, /must be set together/);
 });
 
 // ────────────────────────────── isolated rehearsal (Windows PowerShell scripts) ──────────────────────────────

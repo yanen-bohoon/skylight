@@ -35,6 +35,7 @@ import {
   withUpdateActivityLock,
 } from '../../host/update-activity-lease.js';
 import { extractZip, findPackageRoot } from './archive.mjs';
+import { loadBuiltinUpdateConfig, parseStrictJson } from './builtin-config.mjs';
 import {
   DEFAULT_CHANNEL,
   MAX_ASSET_BYTES,
@@ -345,10 +346,12 @@ function isDirectory(filePath) {
 }
 
 /**
- * 解析更新配置：`<storageRoot>/update/config.json`（或 `SKYLIGHT_UPDATE_CONFIG`）为底，
- * 环境变量 `SKYLIGHT_UPDATE_FEED_URL` / `SKYLIGHT_UPDATE_PUBLIC_KEY` /
- * `SKYLIGHT_UPDATE_CHANNEL` 覆盖；`SKYLIGHT_UPDATE_TEST_MODE=1` 仅允许本机回环 HTTP
- * 假发布源，配置文件自身不能开启测试模式。
+ * 解析更新配置（只读）：优先级为环境变量 `SKYLIGHT_UPDATE_FEED_URL` /
+ * `SKYLIGHT_UPDATE_PUBLIC_KEY` / `SKYLIGHT_UPDATE_CHANNEL` > 运行配置
+ * `<storageRoot>/update/config.json`（或 `SKYLIGHT_UPDATE_CONFIG`）> 构建注入的
+ * 只读内置配置（`app/update/builtin-config.json` / `SKYLIGHT_UPDATE_BUILTIN_CONFIG`，
+ * 生产默认仍为空占位）。配置 JSON 拒绝重复键与非字符串值；`SKYLIGHT_UPDATE_TEST_MODE=1`
+ * 仅允许本机回环 HTTP 假发布源，配置文件自身不能开启测试模式。
  */
 export function loadUpdateConfig({
   env = process.env,
@@ -356,6 +359,8 @@ export function loadUpdateConfig({
   home = os.homedir(),
   configPath = null,
   storageRoot = null,
+  builtinConfigPath = null,
+  builtinConfig = null,
 } = {}) {
   const root = storageRoot !== null && String(storageRoot).trim() !== ''
     ? path.resolve(String(storageRoot))
@@ -368,39 +373,60 @@ export function loadUpdateConfig({
 
   let fileConfig = {};
   if (existsSync(source)) {
+    let parsed;
     try {
-      const parsed = readJsonFile(source);
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        fail('invalid-update-config', '更新配置文件必须是 JSON 对象');
-      }
-      fileConfig = parsed;
+      parsed = parseStrictJson(readFileSync(source, 'utf8'), { label: '更新配置文件' });
     } catch (error) {
       if (error instanceof UpdateError) throw error;
       fail('invalid-update-config', `更新配置文件解析失败：${error.message}`);
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail('invalid-update-config', '更新配置文件必须是 JSON 对象');
+    }
+    if (parsed.testMode !== undefined) {
+      fail('invalid-update-config', '更新配置文件不得开启 testMode');
+    }
+    if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== 1) {
+      fail('invalid-update-config', `更新配置文件不支持的 schemaVersion：${parsed.schemaVersion}`);
+    }
+    for (const field of ['feedUrl', 'publicKey']) {
+      if (parsed[field] !== undefined && parsed[field] !== null && typeof parsed[field] !== 'string') {
+        fail('invalid-update-config', `${field} 必须是字符串`);
+      }
+    }
+    if (parsed.channel !== undefined && parsed.channel !== null && typeof parsed.channel !== 'string') {
+      fail('invalid-update-config', 'channel 必须是字符串');
+    }
+    fileConfig = parsed;
   }
 
-  const pick = (envValue, fileValue, fallback) => {
+  const builtin = loadBuiltinUpdateConfig({
+    env,
+    path: builtinConfigPath,
+    injected: builtinConfig,
+  });
+
+  const pick = (envValue, fileValue, builtinValue, fallback) => {
     if (typeof envValue === 'string' && envValue.trim() !== '') return envValue.trim();
-    if (fileValue !== undefined && fileValue !== null) return fileValue;
+    if (typeof fileValue === 'string' && fileValue.trim() !== '') return fileValue.trim();
+    if (typeof builtinValue === 'string' && builtinValue.trim() !== '') return builtinValue.trim();
     return fallback;
   };
-  const feedUrl = pick(env?.SKYLIGHT_UPDATE_FEED_URL, fileConfig.feedUrl, '');
-  const publicKey = pick(env?.SKYLIGHT_UPDATE_PUBLIC_KEY, fileConfig.publicKey, '');
-  if (typeof feedUrl !== 'string' || typeof publicKey !== 'string') {
-    fail('invalid-update-config', 'feedUrl/publicKey 必须是字符串');
-  }
-  const channel = resolveChannel(pick(env?.SKYLIGHT_UPDATE_CHANNEL, fileConfig.channel, DEFAULT_CHANNEL));
+  const feedUrl = pick(env?.SKYLIGHT_UPDATE_FEED_URL, fileConfig.feedUrl, builtin.feedUrl, '');
+  const publicKey = pick(env?.SKYLIGHT_UPDATE_PUBLIC_KEY, fileConfig.publicKey, builtin.publicKey, '');
+  const channel = resolveChannel(
+    pick(env?.SKYLIGHT_UPDATE_CHANNEL, fileConfig.channel, builtin.channel, DEFAULT_CHANNEL),
+  );
   const testMode = env?.SKYLIGHT_UPDATE_TEST_MODE === '1';
-  return {
+  return Object.freeze({
     storageRoot: root,
     updateRoot,
     configPath: source,
-    feedUrl: feedUrl.trim(),
-    publicKey: publicKey.trim(),
+    feedUrl,
+    publicKey,
     channel,
     testMode,
-  };
+  });
 }
 
 export function readInstalledVersion(installDir) {
