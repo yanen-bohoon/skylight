@@ -1405,8 +1405,20 @@ async function detectEsptoolCapabilities({ esptool, processRunner, cache, allowP
   return { ...esptool, ...capability, commands: esptoolCommandsForStyle(capability.commandStyle) };
 }
 
+function isUnsupportedEsptoolCommandDiagnostic(output) {
+  const text = String(output ?? '');
+  if (text === '') return false;
+  const command = '(?:flash-id|chip-id|write-flash|erase-flash|flash_id|chip_id|write_flash|erase_flash)';
+  const marker = '(?:invalid choice|unknown command|no such command|unknown subcommand|unrecognized subcommand|unrecognized arguments?|unknown (?:option|argument)|no such option)';
+  return new RegExp(`${marker}[^\\r\\n]{0,200}${command}`, 'i').test(text)
+    || new RegExp(`${command}[^\\r\\n]{0,120}${marker}`, 'i').test(text);
+}
+
 function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
   const cache = new Map();
+  // 同一 esptool 解析结果可能被一次操作内的多个子命令结果复用；首个观察结果已用于
+  // 失效/更新缓存后，后续同对象的输出不得再次反转结论。
+  const observed = new WeakSet();
   const resolver = async (options = undefined) => {
     const esptool = await resolveEsptoolSafe(resolveEsptool, options);
     if (esptool === null) return null;
@@ -1421,18 +1433,51 @@ function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
   };
   // 默认解析器不额外拉起 version/--help；从真实工具输出里的 esptool 版本横幅
   // 观察到 v5 后缓存升级，后续操作自动改用连字符命令与单连接 flash-id。
+  // 同一 command+args 背后的工具换版（v5↔v4/未知）或输出明确不支持所选子命令时，
+  // 只失效/更新缓存供下一次独立操作重新识别；当前操作结果与是否重试保持不变。
   resolver.observeOutput = (esptool, output) => {
     if (esptool === null || typeof esptool !== 'object') return;
-    if (esptool.commandStyle === 'v5') return;
-    if (esptool.autoDetect !== true && esptool.detectFromOutput !== true) return;
-    const parsed = parseEsptoolVersion(String(output ?? ''));
-    if (parsed === null || parsed.major < 5) return;
     const key = `${esptool.command}\0${Array.isArray(esptool.args) ? esptool.args.join('\0') : ''}`;
-    cache.set(key, {
-      commandStyle: 'v5',
-      version: parsed.version,
-      capabilitySource: 'output-probe',
-    });
+    const cached = cache instanceof Map ? cache.get(key) : undefined;
+    const autoObservable = esptool.autoDetect === true || esptool.detectFromOutput === true;
+    if (cached === undefined && !autoObservable) return;
+    if (observed.has(esptool)) return;
+    const text = String(output ?? '');
+    if (isUnsupportedEsptoolCommandDiagnostic(text)) {
+      cache.delete(key);
+      observed.add(esptool);
+      return;
+    }
+    const parsed = parseEsptoolVersion(text);
+    if (parsed === null) return;
+    const observedStyle = commandStyleFromVersion(parsed);
+    if (cached === undefined) {
+      // 尚未解析出能力的 detectFromOutput 路径保持既有单向升级：只在看到 v5 横幅后缓存。
+      if (observedStyle === 'v5') {
+        cache.set(key, {
+          commandStyle: 'v5',
+          version: parsed.version,
+          capabilitySource: 'output-probe',
+        });
+        observed.add(esptool);
+      }
+      return;
+    }
+    if (cached.commandStyle !== observedStyle) {
+      // 版本横幅与实际缓存能力冲突（v5↔v4）：更新为观察到的结论，避免后续继续用错子命令。
+      cache.set(key, {
+        commandStyle: observedStyle,
+        version: parsed.version,
+        capabilitySource: 'output-probe',
+      });
+      observed.add(esptool);
+      return;
+    }
+    // 同一命令风格内的版本号变化同步缓存元数据，避免继续报告旧版本。
+    if (typeof cached.version === 'string' && cached.version !== '' && cached.version !== parsed.version) {
+      cache.set(key, { ...cached, version: parsed.version });
+    }
+    observed.add(esptool);
   };
   return resolver;
 }
