@@ -23,6 +23,10 @@ export const DEFAULT_MAX_PENDING_WRITES = 512;
 // (aligned with the 1024 upper-layer operation ledger so 512-entry confirmation
 // overflow still triggers before tiny writes fill the driver queue without bound).
 export const DEFAULT_MAX_IN_FLIGHT_WRITES = 1024;
+// Bounded recent write-failure batches kept for late driver artifacts (duplicate
+// callbacks/error events and matching DisconnectedError closes). Older batches
+// retire by eviction, and all of them retire on a successful write.
+const MAX_TRACKED_WRITE_FAILURE_BATCHES = 32;
 // Internal (non-enumerable) hand-off of real driver write completion to callers.
 // `write()` still returns as soon as the OS accepts the bytes; this symbol lets
 // observation code keep an accepted write unsettled until the driver callback
@@ -112,10 +116,10 @@ function createPortConnectionState(port, owner, path) {
     owner: new WeakRef(owner),
     writeRejected: false,
     readFailed: false,
-    // Dedupe state for the current write failure batch only: one driver failure
-    // must not leave its message or error identities behind for the rest of the
-    // connection, where distinct failure texts would accumulate without bound.
-    writeFailure: null,
+    // Bounded recent write-failure batches: interleaved failed writes may each
+    // still produce late driver artifacts, while distinct failure texts must not
+    // accumulate for the whole connection lifetime.
+    writeFailures: [],
     streamWriteRecords: [],
     disconnectNotified: false,
     readDisconnectScheduled: false,
@@ -168,20 +172,32 @@ function cloneCloseState(state) {
 
 function noteWriteFailure(state, error, failureBatch = null) {
   if (state === null || error === null || error === undefined) return;
+  // A notified batch is settled: repeated late settlements of the same write
+  // must not keep adding distinct error texts to it.
+  if (isObjectLike(failureBatch) && failureBatch.notified === true) return;
   state.writeRejected = true;
-  let failure = state.writeFailure;
-  if (failure === null || failure.batch !== failureBatch) {
+  let failure = state.writeFailures.find((entry) => entry.batch === failureBatch);
+  if (failure === undefined) {
     failure = {
       batch: failureBatch,
       messages: new Set(),
       errors: new WeakSet(),
       primitiveKeys: new Set(),
     };
-    state.writeFailure = failure;
+    state.writeFailures.push(failure);
+    if (state.writeFailures.length > MAX_TRACKED_WRITE_FAILURE_BATCHES) {
+      state.writeFailures.splice(0, state.writeFailures.length - MAX_TRACKED_WRITE_FAILURE_BATCHES);
+    }
   }
   failure.messages.add(errorMessageOf(error));
   if (isObjectLike(error)) failure.errors.add(error);
   else failure.primitiveKeys.add(`${typeof error}:${String(error)}`);
+}
+
+function retireWriteFailures(state) {
+  if (state === null) return;
+  state.writeFailures.length = 0;
+  state.writeRejected = false;
 }
 
 function scheduleIndependentReadDisconnect(state) {
@@ -219,10 +235,12 @@ function noteReadFailure(state, error) {
 }
 
 function isWriteFailureArtifact(state, error) {
-  const failure = state?.writeFailure ?? null;
-  if (failure === null) return false;
-  if (isObjectLike(error)) return failure.errors.has(error);
-  return failure.primitiveKeys.has(`${typeof error}:${String(error)}`);
+  if (state === null) return false;
+  const objectLike = isObjectLike(error);
+  const key = objectLike ? null : `${typeof error}:${String(error)}`;
+  return state.writeFailures.some((failure) => (
+    objectLike ? failure.errors.has(error) : failure.primitiveKeys.has(key)
+  ));
 }
 
 function claimWriteErrorNotification(state, failureBatch = null) {
@@ -244,9 +262,12 @@ function shouldForwardClose(state, disconnectError) {
     if (state.readFailed) return true;
     // Non-canceled write failures make SerialPortStream close the binding and
     // emit close(DisconnectedError) with the write failure message; that close
-    // belongs to the current write failure batch and must not masquerade as a
-    // disconnect. Earlier failure texts are not retained past their batch.
-    if (state.writeRejected && state.writeFailure !== null && state.writeFailure.messages.has(message)) return false;
+    // belongs to an active write failure batch and must not masquerade as a
+    // disconnect. Retired or evicted batch texts no longer suppress a close.
+    if (state.writeRejected
+      && state.writeFailures.some((failure) => failure.messages.has(message))) {
+      return false;
+    }
     return true;
   }
   // Node's Writable autoDestroy close after a write rejection carries no
@@ -1868,17 +1889,16 @@ export class SerialPortTransport extends SerialTransport {
     const onWriteCallback = (error, failureBatch = null) => {
       const effectiveBatch = failureBatch ?? writeFailureBatch;
       releaseInFlight();
-      // A shared stream batch is already recorded by noteStreamWriteFailure;
-      // re-recording it here could let a stale queued batch overwrite a newer
-      // failure that arrived while earlier callbacks were settling.
-      if (error !== null && error !== undefined && failureBatch === null) {
-        noteWriteFailure(state, error, writeFailureBatch);
-      }
+      // Repeated settlements of the same write are ignored before any failure
+      // accounting, so a buggy driver cannot grow batch state after settlement.
       if (writeDone) return;
       if (error === null || error === undefined) {
+        retireWriteFailures(state);
         finishWrite({ ok: true, confirmed: true });
         return;
       }
+      // A shared stream batch is already recorded by noteStreamWriteFailure.
+      if (failureBatch === null) noteWriteFailure(state, error, writeFailureBatch);
       const normalized = toTransportError(error, 'session/write-failed');
       normalized.code = 'session/write-failed';
       finishWrite({ ok: false, error: normalized });
@@ -1897,12 +1917,14 @@ export class SerialPortTransport extends SerialTransport {
         result.then(
           () => {
             releaseInFlight();
+            if (writeDone) return;
+            retireWriteFailures(state);
             finishWrite({ ok: true, confirmed: true });
           },
           (error) => {
             releaseInFlight();
-            noteWriteFailure(state, error, writeFailureBatch);
             if (writeDone) return;
+            noteWriteFailure(state, error, writeFailureBatch);
             const normalized = toTransportError(error, 'session/write-failed');
             normalized.code = 'session/write-failed';
             finishWrite({ ok: false, error: normalized });
@@ -1912,7 +1934,7 @@ export class SerialPortTransport extends SerialTransport {
       }
     } catch (error) {
       releaseInFlight();
-      noteWriteFailure(state, error, writeFailureBatch);
+      if (!writeDone) noteWriteFailure(state, error, writeFailureBatch);
       const normalized = toTransportError(error, 'session/write-failed');
       failPending(normalized.code, normalized.message);
       throw normalized;

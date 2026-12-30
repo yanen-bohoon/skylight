@@ -890,11 +890,17 @@ port.isOpen = false;
 port.open = (callback) => { port.isOpen = true; callback(null); };
 port.set = (_options, callback) => callback(null);
 port.close = (callback) => { port.isOpen = false; callback(null); };
+function uniqueText(index) {
+  const bytes = Buffer.allocUnsafe(8192);
+  bytes.fill(120);
+  bytes.writeUInt32BE(index, 0);
+  return bytes.toString('latin1');
+}
 let sequence = 0;
 port.write = (_buffer, callback) => {
   const index = sequence;
   sequence += 1;
-  const text = 'err-' + index + '-' + 'x'.repeat(8192);
+  const text = uniqueText(index);
   if (index % 2 === 0) callback(new Error(text));
   else callback(text);
 };
@@ -933,5 +939,158 @@ await transport.close();
   assert.ok(
     parsed.heapDeltaBytes < 8 * 1024 * 1024,
     `4096 distinct error texts retained ${parsed.heapDeltaBytes} bytes while the connection stayed open`,
+  );
+});
+
+test('item 279: late duplicate errors from interleaved write failure batches stay suppressed', async () => {
+  for (const kind of ['object', 'primitive']) {
+    const { factory, ports, setWriteError } = createCallbackErrorPortFactory();
+    const transport = new SerialPortTransport({
+      path: 'FAKE279-LATE-' + kind,
+      nativePurge: () => false,
+      portFactory: factory,
+    });
+    const errors = [];
+    let closes = 0;
+    transport.onError((error) => errors.push(error.message));
+    transport.onClose(() => { closes += 1; });
+
+    await transport.open();
+    const a = kind === 'object' ? new Error('failure-a') : 'failure-a';
+    const b = kind === 'object' ? new Error('failure-b') : 'failure-b';
+    setWriteError(() => a);
+    await transport.write('one');
+    setWriteError(() => b);
+    await transport.write('two');
+    ports[0].emit('error', a);
+    ports[0].emit('close', Object.assign(new Error('failure-a'), { disconnected: true }));
+
+    assert.deepEqual(errors, ['failure-a', 'failure-b'], `late ${kind} error must not notify again`);
+    assert.equal(closes, 0, `close matching an earlier active ${kind} batch must stay suppressed`);
+    await transport.close();
+  }
+});
+
+test('item 279: late duplicate primitive error keeps an active SerialSession connected', async () => {
+  const { factory, ports, setWriteError } = createCallbackErrorPortFactory();
+  const transport = new SerialPortTransport({
+    path: 'FAKE279-SESSION-LATE',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  const session = new SerialSession({
+    id: 'item279-session-late',
+    path: 'FAKE279-SESSION-LATE',
+    baudRate: 115200,
+    transport,
+    reconnectDelaysMs: [5000],
+  });
+
+  await session.open();
+  setWriteError(() => 'shared-primitive-failure');
+  await session.write('one');
+  setWriteError(() => 'later-independent-failure');
+  await session.write('two');
+  ports[0].emit('error', 'shared-primitive-failure');
+  await drainTurns(3);
+
+  assert.equal(session.getState(), 'connected', 'late duplicate artifact must not trigger a disconnect');
+  await session.close().catch(() => {});
+});
+
+test('item 279: a successful write retires prior failure batches for late errors and close suppression', async () => {
+  const { factory, ports, setWriteError } = createCallbackErrorPortFactory();
+  const transport = new SerialPortTransport({
+    path: 'FAKE279-RETIRE-ON-SUCCESS',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  const errors = [];
+  let closes = 0;
+  transport.onError((error) => errors.push(error.message));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const stale = new Error('transient-write-error');
+  setWriteError(() => stale);
+  await transport.write('failed');
+  setWriteError(() => undefined);
+  await transport.write('recovered');
+
+  ports[0].emit('error', stale);
+  assert.deepEqual(errors, ['transient-write-error', 'transient-write-error']);
+  ports[0].emit('close', Object.assign(new Error('transient-write-error'), { disconnected: true }));
+  assert.equal(closes, 1, 'a retired failure text must not suppress a later real disconnect');
+  await transport.close().catch(() => {});
+});
+
+test('item 279: repeated settlements of one write stay bounded and notify once', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const transportUrl = pathToFileURL(path.join(repoRoot, 'host/serial-transport.js')).href;
+  const script = `
+import { EventEmitter } from 'node:events';
+import { SerialPortTransport } from ${JSON.stringify(transportUrl)};
+const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+const port = new EventEmitter();
+port.isOpen = false;
+port.open = (callback) => { port.isOpen = true; callback(null); };
+port.set = (_options, callback) => callback(null);
+port.close = (callback) => { port.isOpen = false; callback(null); };
+function uniqueText(index) {
+  const bytes = Buffer.allocUnsafe(8192);
+  bytes.fill(120);
+  bytes.writeUInt32BE(index, 0);
+  return bytes.toString('latin1');
+}
+let calls = 0;
+port.write = (_buffer, callback) => {
+  for (let i = 0; i < 4096; i += 1) {
+    callback(new Error(uniqueText(i)));
+    calls += 1;
+  }
+};
+const transport = new SerialPortTransport({
+  path: 'FAKE279-MULTI-CALLBACK-MEMORY',
+  nativePurge: () => false,
+  portFactory: () => port,
+});
+let notified = 0;
+transport.onError(() => { notified += 1; });
+async function collect() {
+  for (let i = 0; i < 12; i += 1) {
+    await nextTurn();
+    global.gc();
+  }
+}
+await transport.open();
+await collect();
+const before = process.memoryUsage().heapUsed;
+const result = await transport.write('one-failed-write');
+await collect();
+const after = process.memoryUsage().heapUsed;
+const outcome = await result[SERIAL_WRITE_COMPLETION];
+console.log(JSON.stringify({
+  calls,
+  notified,
+  heapDeltaBytes: after - before,
+  outcomeErrorCode: outcome.error?.code ?? null,
+}));
+await transport.close();
+`;
+  const child = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const parsed = JSON.parse(child.stdout.trim().split('\n').at(-1));
+  assert.equal(parsed.calls, 4096);
+  assert.equal(parsed.notified, 1);
+  assert.equal(parsed.outcomeErrorCode, 'session/write-failed');
+  assert.ok(
+    parsed.heapDeltaBytes < 8 * 1024 * 1024,
+    `repeated settlements retained ${parsed.heapDeltaBytes} bytes for one failed write`,
   );
 });
