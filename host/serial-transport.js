@@ -120,6 +120,7 @@ function createPortConnectionState(port, owner, path) {
     // still produce late driver artifacts, while distinct failure texts must not
     // accumulate for the whole connection lifetime.
     writeFailures: [],
+    writeFailureSequence: 0,
     streamWriteRecords: [],
     disconnectNotified: false,
     readDisconnectScheduled: false,
@@ -178,8 +179,10 @@ function noteWriteFailure(state, error, failureBatch = null) {
   state.writeRejected = true;
   let failure = state.writeFailures.find((entry) => entry.batch === failureBatch);
   if (failure === undefined) {
+    state.writeFailureSequence += 1;
     failure = {
       batch: failureBatch,
+      sequence: state.writeFailureSequence,
       messages: new Set(),
       errors: new WeakSet(),
       primitiveKeys: new Set(),
@@ -194,10 +197,21 @@ function noteWriteFailure(state, error, failureBatch = null) {
   else failure.primitiveKeys.add(`${typeof error}:${String(error)}`);
 }
 
-function retireWriteFailures(state) {
+function isActiveWriteState(state) {
+  return state !== null && !state.detached && !state.closing && !state.internallyClosed;
+}
+
+function retireWriteFailures(state, throughSequence) {
   if (state === null) return;
-  state.writeFailures.length = 0;
-  state.writeRejected = false;
+  let kept = 0;
+  for (const failure of state.writeFailures) {
+    if (failure.sequence > throughSequence) {
+      state.writeFailures[kept] = failure;
+      kept += 1;
+    }
+  }
+  state.writeFailures.length = kept;
+  state.writeRejected = state.writeFailures.length > 0;
 }
 
 function scheduleIndependentReadDisconnect(state) {
@@ -1850,13 +1864,18 @@ export class SerialPortTransport extends SerialTransport {
     let writeDone = false;
     let errorNotified = false;
     let driverSettled = false;
+    // Only batches already registered when this write was submitted can be
+    // retired by its success; a newer write may fail before this older
+    // callback settles and its failure evidence must survive.
+    const writeFailureBoundary = state.writeFailureSequence;
     // One independent write is its own failure batch unless a shared stream
     // batch already groups it with queued writes from the same driver failure.
     const writeFailureBatch = {};
     const releaseInFlight = () => {
-      if (driverSettled) return;
+      if (driverSettled) return false;
       driverSettled = true;
       if (driverWriteState.inFlight > 0) driverWriteState.inFlight -= 1;
+      return true;
     };
     const notifyWriteError = (target, error, failureBatch = null) => {
       if (errorNotified || target === null) return;
@@ -1888,17 +1907,23 @@ export class SerialPortTransport extends SerialTransport {
     };
     const onWriteCallback = (error, failureBatch = null) => {
       const effectiveBatch = failureBatch ?? writeFailureBatch;
-      releaseInFlight();
-      // Repeated settlements of the same write are ignored before any failure
-      // accounting, so a buggy driver cannot grow batch state after settlement.
-      if (writeDone) return;
+      const firstDriverSettlement = releaseInFlight();
       if (error === null || error === undefined) {
-        retireWriteFailures(state);
+        if (firstDriverSettlement && isActiveWriteState(state)) {
+          retireWriteFailures(state, writeFailureBoundary);
+        }
+        if (writeDone) return;
         finishWrite({ ok: true, confirmed: true });
         return;
       }
       // A shared stream batch is already recorded by noteStreamWriteFailure.
-      if (failureBatch === null) noteWriteFailure(state, error, writeFailureBatch);
+      // A write whose confirmation was already settled by overflow eviction
+      // still records its first real driver failure as bounded evidence; later
+      // duplicate settlements and inactive connections are ignored.
+      if (firstDriverSettlement && failureBatch === null && isActiveWriteState(state)) {
+        noteWriteFailure(state, error, writeFailureBatch);
+      }
+      if (writeDone) return;
       const normalized = toTransportError(error, 'session/write-failed');
       normalized.code = 'session/write-failed';
       finishWrite({ ok: false, error: normalized });
@@ -1916,15 +1941,19 @@ export class SerialPortTransport extends SerialTransport {
       if (result !== null && result !== undefined && typeof result.then === 'function') {
         result.then(
           () => {
-            releaseInFlight();
+            const firstDriverSettlement = releaseInFlight();
+            if (firstDriverSettlement && isActiveWriteState(state)) {
+              retireWriteFailures(state, writeFailureBoundary);
+            }
             if (writeDone) return;
-            retireWriteFailures(state);
             finishWrite({ ok: true, confirmed: true });
           },
           (error) => {
-            releaseInFlight();
+            const firstDriverSettlement = releaseInFlight();
+            if (firstDriverSettlement && isActiveWriteState(state)) {
+              noteWriteFailure(state, error, writeFailureBatch);
+            }
             if (writeDone) return;
-            noteWriteFailure(state, error, writeFailureBatch);
             const normalized = toTransportError(error, 'session/write-failed');
             normalized.code = 'session/write-failed';
             finishWrite({ ok: false, error: normalized });
@@ -1933,8 +1962,10 @@ export class SerialPortTransport extends SerialTransport {
         );
       }
     } catch (error) {
-      releaseInFlight();
-      if (!writeDone) noteWriteFailure(state, error, writeFailureBatch);
+      const firstDriverSettlement = releaseInFlight();
+      if (firstDriverSettlement && !writeDone && isActiveWriteState(state)) {
+        noteWriteFailure(state, error, writeFailureBatch);
+      }
       const normalized = toTransportError(error, 'session/write-failed');
       failPending(normalized.code, normalized.message);
       throw normalized;

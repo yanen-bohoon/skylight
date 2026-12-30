@@ -1094,3 +1094,243 @@ await transport.close();
     `repeated settlements retained ${parsed.heapDeltaBytes} bytes for one failed write`,
   );
 });
+
+function createQueuedWritePortFactory({ promise = false } = {}) {
+  const ports = [];
+  const pending = [];
+  const factory = () => {
+    const port = new EventEmitter();
+    port.isOpen = false;
+    port.open = (callback) => {
+      port.isOpen = true;
+      callback(null);
+    };
+    port.set = (_options, callback) => callback(null);
+    port.close = (callback) => {
+      port.isOpen = false;
+      callback(null);
+    };
+    port.write = (_buffer, callback) => {
+      if (promise) {
+        const deferred = Promise.withResolvers();
+        pending.push({
+          resolve: () => deferred.resolve(),
+          reject: (error) => deferred.reject(error),
+          callback: null,
+        });
+        return deferred.promise;
+      }
+      pending.push({ resolve: null, reject: null, callback });
+      return true;
+    };
+    ports.push(port);
+    return port;
+  };
+  return { factory, ports, pending };
+}
+
+test('item 279: older write success does not retire a newer ordered failure batch', async () => {
+  for (const promise of [false, true]) {
+    for (const kind of ['object', 'primitive']) {
+      for (const event of ['error', 'close']) {
+        const { factory, ports, pending } = createQueuedWritePortFactory({ promise });
+        const transport = new SerialPortTransport({
+          path: 'FAKE279-OUT-OF-ORDER',
+          nativePurge: () => false,
+          portFactory: factory,
+        });
+        const errors = [];
+        let closes = 0;
+        transport.onError((error) => errors.push(error.message));
+        transport.onClose(() => { closes += 1; });
+
+        await transport.open();
+        const oldResult = await transport.write('old');
+        const oldControl = pending[0];
+        const newResult = await transport.write('new');
+        const newControl = pending[1];
+        const failure = kind === 'object'
+          ? Object.assign(new Error('new-failure'), { code: 'EIO' })
+          : 'new-failure';
+        if (promise) newControl.reject(failure);
+        else newControl.callback(failure);
+        await drainTurns(2);
+        if (promise) oldControl.resolve();
+        else oldControl.callback(null);
+        await drainTurns(2);
+
+        assert.deepEqual(await oldResult[SERIAL_WRITE_COMPLETION], { ok: true, confirmed: true });
+        assert.equal((await newResult[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-failed');
+        assert.equal(errors.length, 1, `newer failure must notify once (${promise ? 'promise' : 'callback'}/${kind})`);
+        assert.equal(closes, 0);
+
+        if (event === 'error') {
+          ports[0].emit('error', failure);
+          assert.equal(errors.length, 1, `late ${kind} error must stay suppressed after older success`);
+        } else {
+          ports[0].emit('close', Object.assign(new Error('new-failure'), { disconnected: true }));
+          assert.equal(closes, 0, `matching close must stay suppressed after older ${kind} failure`);
+        }
+        await transport.close().catch(() => {});
+      }
+    }
+  }
+});
+
+function createStreamSyncThrowPortFactory(failure) {
+  const ports = [];
+  const writes = [];
+  const factory = (options) => {
+    const binding = {
+      isOpen: true,
+      async close() { this.isOpen = false; },
+      async set() {},
+      async flush() {},
+      read() { return new Promise(() => {}); },
+      write() {
+        const deferred = Promise.withResolvers();
+        writes.push(deferred);
+        if (writes.length === 2) throw failure;
+        return deferred.promise;
+      },
+    };
+    const port = new SerialPort({
+      ...options,
+      binding: { async open() { return binding; } },
+    });
+    ports.push(port);
+    return port;
+  };
+  return { factory, ports, writes };
+}
+
+test('item 279: older stream write success does not retire a shared newer failure batch', async () => {
+  for (const kind of ['object', 'primitive']) {
+    for (const queued of [2, 4]) {
+      for (const event of ['error', 'close']) {
+        const failure = kind === 'object'
+          ? Object.assign(new Error('new-failure'), { code: 'EIO' })
+          : 'new-failure';
+        const { factory, ports, writes } = createStreamSyncThrowPortFactory(failure);
+        const transport = new SerialPortTransport({
+          path: 'FAKE279-STREAM-ORDER',
+          nativePurge: () => false,
+          portFactory: factory,
+        });
+        const errors = [];
+        let closes = 0;
+        transport.onError((error) => errors.push(error.message));
+        transport.onClose(() => { closes += 1; });
+
+        await transport.open();
+        const results = [];
+        for (let i = 0; i < queued; i += 1) results.push(await transport.write(`w${i}`));
+        writes[0].resolve();
+        await drainTurns(6);
+
+        assert.deepEqual(await results[0][SERIAL_WRITE_COMPLETION], { ok: true, confirmed: true });
+        for (const result of results.slice(1)) {
+          assert.equal((await result[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-failed');
+        }
+        assert.equal(errors.length, 1, `shared failure batch must notify once (${kind}/${queued})`);
+        assert.equal(closes, 0);
+
+        if (event === 'error') {
+          const replay = kind === 'object'
+            ? failure
+            : 'new-failure';
+          ports[0].emit('error', replay);
+          assert.equal(errors.length, 1, `late ${kind} stream artifact must stay suppressed`);
+        } else {
+          ports[0].emit('close', Object.assign(new Error('new-failure'), { disconnected: true }));
+          assert.equal(closes, 0, `matching stream close must stay suppressed (${kind}/${queued})`);
+        }
+        await transport.close().catch(() => {});
+      }
+    }
+  }
+});
+
+test('item 279: first driver failure after confirmation overflow still records bounded dedupe evidence', async () => {
+  const configurations = [
+    { maxPendingWrites: 1, writes: 2 },
+    { maxPendingWrites: undefined, writes: 513 },
+  ];
+  for (const config of configurations) {
+    for (const promise of [false, true]) {
+      for (const kind of ['object', 'primitive']) {
+        const { factory, ports, pending } = createQueuedWritePortFactory({ promise });
+        const transport = new SerialPortTransport({
+          path: 'FAKE279-OVERFLOW',
+          nativePurge: () => false,
+          portFactory: factory,
+          ...(config.maxPendingWrites === undefined ? {} : { maxPendingWrites: config.maxPendingWrites }),
+        });
+        const errors = [];
+        let closes = 0;
+        transport.onError((error) => errors.push(error.message));
+        transport.onClose(() => { closes += 1; });
+
+        await transport.open();
+        let firstResult = null;
+        for (let i = 0; i < config.writes; i += 1) {
+          const result = await transport.write(`w${i}`);
+          if (i === 0) firstResult = result;
+        }
+        const evictedOutcome = await firstResult[SERIAL_WRITE_COMPLETION];
+        assert.equal(evictedOutcome.error?.code, 'session/write-unconfirmed');
+        assert.equal(errors.length, 0);
+        assert.equal(closes, 0);
+
+        const failure = kind === 'object'
+          ? Object.assign(new Error('overflow-failure'), { code: 'EIO' })
+          : 'overflow-failure';
+        if (promise) pending[0].reject(failure);
+        else pending[0].callback(failure);
+        await drainTurns(2);
+
+        assert.equal(errors.length, 0, 'late first driver failure must not re-notify a settled write');
+        assert.equal(closes, 0);
+        assert.equal((await firstResult[SERIAL_WRITE_COMPLETION]).error?.code, 'session/write-unconfirmed');
+
+        ports[0].emit('error', failure);
+        assert.equal(errors.length, 0, `replayed ${kind} error after overflow must stay suppressed`);
+        ports[0].emit('close', Object.assign(new Error('overflow-failure'), { disconnected: true }));
+        assert.equal(closes, 0, `matching close after overflow must stay suppressed (${kind})`);
+        await transport.close().catch(() => {});
+      }
+    }
+  }
+});
+
+test('item 279: late driver failure on a closed connection does not suppress the next connection', async () => {
+  const { factory, ports, pending } = createQueuedWritePortFactory();
+  const transport = new SerialPortTransport({
+    path: 'FAKE279-CLOSED-CONNECTION',
+    nativePurge: () => false,
+    portFactory: factory,
+    maxPendingWrites: 1,
+  });
+  const errors = [];
+  let closes = 0;
+  transport.onError((error) => errors.push(error.message ?? error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  await transport.write('old');
+  await transport.write('evicts-old');
+  const oldControl = pending[0];
+  await transport.close().catch(() => {});
+
+  oldControl.callback('late-old-failure');
+  await drainTurns(2);
+  assert.equal(errors.length, 0);
+  assert.equal(closes, 0);
+
+  await transport.open();
+  ports[1].emit('error', 'late-old-failure');
+  assert.deepEqual(errors, ['late-old-failure'], 'old connection failure evidence must not leak into the new connection');
+  ports[1].emit('close', Object.assign(new Error('late-old-failure'), { disconnected: true }));
+  assert.equal(closes, 1);
+  await transport.close().catch(() => {});
+});
