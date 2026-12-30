@@ -1165,13 +1165,23 @@ export class SerialPortTransport extends SerialTransport {
   async close() {
     // A close requested while open() is still negotiating must wait for that
     // attempt to settle; otherwise a late open completion could leave a new OS
-    // handle behind a close that already reported success.
-    if (this.#openAttempt !== null) {
+    // handle behind a close that already reported success. Pin the attempt and
+    // port this call owns so a newer connection opened from onClose while we
+    // wait is never mistaken for the old target.
+    const pendingOpen = this.#openAttempt;
+    const requestedPort = this.#port;
+    if (pendingOpen !== null) {
       try {
-        await this.#openAttempt;
+        await pendingOpen;
       } catch {
         // open() failures are reported by open(); close handles the real handle state.
       }
+    }
+    if (pendingOpen !== null && this.#port !== null && this.#port !== requestedPort) {
+      // While waiting, a newer connection replaced the port (for example it
+      // was opened synchronously from onClose). This close owns only the
+      // port/attempt it observed at call time.
+      return;
     }
     const port = this.#port;
     if (port === null) {
