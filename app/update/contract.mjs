@@ -287,12 +287,18 @@ export function compareSemver(left, right) {
 
 export function parseVersionFile(text) {
   const result = {};
+  const seen = new Set();
   for (const line of String(text ?? '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed === '' || trimmed.startsWith('#')) continue;
     const separator = trimmed.indexOf('=');
     if (separator <= 0) continue;
-    result[trimmed.slice(0, separator).trim()] = trimmed.slice(separator + 1).trim();
+    const key = trimmed.slice(0, separator).trim();
+    if (seen.has(key)) {
+      fail('package-version-invalid', `VERSION 字段重复：${key}`, { field: key });
+    }
+    seen.add(key);
+    result[key] = trimmed.slice(separator + 1).trim();
   }
   return result;
 }
