@@ -981,7 +981,7 @@ test('选中同 run 较早 attempt 后仍执行摘要与包内容校验，非法
   assert.equal(downloadCount, 1);
 });
 
-test('当前 attempt 与同 run 均无可用发布产物时明确要求重跑 rune-windows-release job', (t) => {
+test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job', (t) => {
   const source = createGitRepo(t);
   const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
   assert.throws(
@@ -1015,7 +1015,7 @@ test('当前 attempt 与同 run 均无可用发布产物时明确要求重跑 ru
   );
 });
 
-test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：明确缺件（含真实 gh 措辞）仍归类 RELEASE_JOB_ARTIFACT_MISSING 并保留诊断与候选', (t) => {
+test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：明确缺件仍归类 RELEASE_JOB_ARTIFACT_MISSING 并保留退出码与原始诊断（旧红新绿）', (t) => {
   const artifactsMissing = [
     'no artifact matches any of the names or patterns provided',
     'no valid artifacts found to download',
