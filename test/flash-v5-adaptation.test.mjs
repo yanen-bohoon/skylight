@@ -1288,6 +1288,112 @@ test('能力识别：官方 dev/pre-release 版本写法在横幅、version 探�
   }
 });
 
+test('能力识别：本地版本标量合法分段识别为 v5，空分段不视为有效版本或横幅', async () => {
+  for (const [version, expected] of [
+    ['5.7.0', '5.7.0'],
+    ['5.0.0+foo', '5.0.0+foo'],
+    ['5.0.0+foo.bar', '5.0.0+foo.bar'],
+    ['5.0.0+build-1.2', '5.0.0+build-1.2'],
+    ['5.0.0.dev0+foo.bar', '5.0.0.dev0+foo.bar'],
+    ['5.0.0-rc1+build.1', '5.0.0-rc1+build.1'],
+    ['esptool v5.0.0+foo.bar', '5.0.0+foo.bar'],
+  ]) {
+    const explicit = createTool({ version });
+    const result = await explicit.tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(result.ok, true, `${version}: ${JSON.stringify(result)}`);
+    assert.equal(result.commandStyle, 'v5', version);
+    assert.equal(result.esptoolVersion, expected, version);
+    assert.deepEqual(subcommandsOf(explicit.calls), ['flash-id'], version);
+  }
+
+  const validBanner = '5.0.0+foo.bar';
+  const validChipIdOutput = V5_CHIP_ID_OUTPUT.replace('esptool v5.7.0', `esptool v${validBanner}`);
+  const validOutput = V5_FLASH_ID_OUTPUT.replace('esptool v5.7.0', `esptool v${validBanner}`);
+  const validDetect = createTool({
+    detectFromOutput: true,
+    runner: async ({ args }) => {
+      if (args.includes('chip_id')) return { exitCode: 0, stdout: validChipIdOutput, stderr: '' };
+      if (args.includes('flash_id')) return { exitCode: 0, stdout: validOutput, stderr: '' };
+      if (args.includes('flash-id')) return { exitCode: 0, stdout: validOutput, stderr: '' };
+      return undefined;
+    },
+  });
+  const validFirst = await validDetect.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(validFirst.ok, true, JSON.stringify(validFirst));
+  assert.deepEqual(subcommandsOf(validDetect.calls), ['chip_id', 'flash_id']);
+
+  validDetect.calls.length = 0;
+  const validSecond = await validDetect.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(validSecond.ok, true, JSON.stringify(validSecond));
+  assert.equal(validSecond.commandStyle, 'v5');
+  assert.equal(validSecond.esptoolVersion, validBanner);
+  assert.deepEqual(subcommandsOf(validDetect.calls), ['flash-id']);
+
+  for (const invalid of [
+    '5.0.0+.',
+    '5.0.0+foo..bar',
+    '5.0.0+.foo',
+    '5.0.0+foo.',
+    '5.0.0+foo...bar',
+    '5.0.0+foo-',
+    '5.0.0+foo--bar',
+    '5.0.0+-',
+    '5.0.0+-foo',
+    '5.0.0+foo.-bar',
+    '5.0.0+foo-.bar',
+  ]) {
+    for (const version of [invalid, `esptool v${invalid}`]) {
+      const explicit = createTool({ version });
+      const result = await explicit.tool.execute({
+        action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+      }, { scope: FLASH_SCOPE });
+      assert.equal(result.ok, true, `${version}: ${JSON.stringify(result)}`);
+      assert.equal(result.commandStyle, 'legacy', version);
+      assert.equal(result.esptoolVersion, undefined, version);
+      assert.deepEqual(subcommandsOf(explicit.calls), ['chip_id', 'flash_id'], version);
+    }
+
+    const invalidBanner = V5_CHIP_ID_OUTPUT.replace('esptool v5.7.0', `esptool v${invalid}`);
+    const invalidFlashIdOutput = V5_FLASH_ID_OUTPUT.replace('esptool v5.7.0', `esptool v${invalid}`);
+    const invalidDetect = createTool({
+      detectFromOutput: true,
+      runner: async ({ args }) => {
+        if (args.includes('chip_id')) {
+          return { exitCode: 0, stdout: invalidBanner, stderr: '' };
+        }
+        if (args.includes('flash_id')) {
+          return { exitCode: 0, stdout: invalidFlashIdOutput, stderr: '' };
+        }
+        if (args.includes('flash-id')) {
+          return { exitCode: 0, stdout: invalidFlashIdOutput, stderr: '' };
+        }
+        return undefined;
+      },
+    });
+    const first = await invalidDetect.tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(first.ok, true, `${invalid}: ${JSON.stringify(first)}`);
+    assert.deepEqual(subcommandsOf(invalidDetect.calls), ['chip_id', 'flash_id'], invalid);
+
+    invalidDetect.calls.length = 0;
+    const second = await invalidDetect.tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(second.ok, true, `${invalid}: ${JSON.stringify(second)}`);
+    assert.equal(second.commandStyle, 'legacy', invalid);
+    assert.equal(second.esptoolVersion, undefined, invalid);
+    assert.deepEqual(subcommandsOf(invalidDetect.calls), ['chip_id', 'flash_id'],
+      `${invalid} 横幅不得让下次 probe 改用 flash-id`);
+  }
+});
+
 test('能力缓存：timeout/aborted 等非能力失败不失效已确认 v5 缓存', async () => {
   const state = { failure: null };
   const baseRunner = versionedModeRunner(() => 'v5');
