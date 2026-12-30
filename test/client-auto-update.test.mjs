@@ -642,6 +642,39 @@ test('update contract: package VERSION rejects dirty/test packages and source or
     (error) => error instanceof UpdateError && error.code === 'package-release-dirty',
   );
 
+  // 合法 False 大小写变体仍兼容（PowerShell 输出 False；大小写不敏感比较）。
+  const powerShellLowerClean = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=false\n`;
+  assert.equal(validatePackageVersion({ versionText: powerShellLowerClean, manifest }).version, '0.6.0');
+  const powerShellMixedClean = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=fAlSe\n`;
+  assert.equal(validatePackageVersion({ versionText: powerShellMixedClean, manifest }).version, '0.6.0');
+  const powerShellUpperDirty = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=TRUE\n`;
+  assert.throws(
+    () => validatePackageVersion({ versionText: powerShellUpperDirty, manifest }),
+    (error) => error instanceof UpdateError && error.code === 'package-release-dirty',
+  );
+
+  // 重复字段必须拒绝（不能后写覆盖）：先脏后净与先净后脏两种顺序都失败关闭，
+  // 与发布端 fetch-release-package 的重复键拒绝语义保持一致。
+  const duplicateDirtyThenClean = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=True\nsourceDirty=False\n`;
+  assert.throws(
+    () => validatePackageVersion({ versionText: duplicateDirtyThenClean, manifest }),
+    (error) => error instanceof UpdateError && error.code === 'package-version-invalid',
+  );
+  const duplicateCleanThenDirty = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=False\nsourceDirty=True\n`;
+  assert.throws(
+    () => validatePackageVersion({ versionText: duplicateCleanThenDirty, manifest }),
+    (error) => error instanceof UpdateError && error.code === 'package-version-invalid',
+  );
+  assert.throws(
+    () => parseVersionFile(duplicateDirtyThenClean),
+    (error) => error instanceof UpdateError && error.code === 'package-version-invalid',
+  );
+  const duplicateVersion = `product=Skylight\nversion=0.6.0\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=false\n`;
+  assert.throws(
+    () => validatePackageVersion({ versionText: duplicateVersion, manifest }),
+    (error) => error instanceof UpdateError && error.code === 'package-version-invalid',
+  );
+
   const dirty = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=true\n`;
   assert.throws(
     () => validatePackageVersion({ versionText: dirty, manifest }),
