@@ -113,6 +113,7 @@ jobs:
           EXPECTED_TAG: ${{ needs.verify.outputs.tag }}
           EXPECTED_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
           EXPECTED_RUN_ATTEMPT: ${{ needs.verify.outputs.ci_run_attempt }}
+          MAX_SOURCE_AGE_SECONDS: '604800'
         run: |
           set -euo pipefail
           test -s scripts/ci/release-automation.mjs
@@ -125,6 +126,7 @@ jobs:
             --expected-run-id "$EXPECTED_RUN_ID" \
             --expected-run-attempt "$EXPECTED_RUN_ATTEMPT" \
             --expected-fingerprint "$EXPECTED_KEY_FINGERPRINT" \
+            --max-source-age-seconds "$MAX_SOURCE_AGE_SECONDS" \
             > "$RUNNER_TEMP/sign-only-result.json"
       - name: Upload signed release artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3

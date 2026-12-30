@@ -242,6 +242,8 @@ export function describeReleaseArtifactCandidates(artifacts, {
     const observedRunId = artifactRunId(artifact);
     const observedSha = artifactHeadSha(artifact);
     const expired = isArtifactExpired(artifact, nowMs);
+    const rawExpiresAt = artifact.expires_at ?? artifact.expiresAt ?? null;
+    const expiresAtValid = typeof rawExpiresAt === 'string' && Number.isFinite(Date.parse(rawExpiresAt));
     const reasons = [];
     if (observedRunId !== id) reasons.push(`属于其他 run ${observedRunId || '(缺失)'}`);
     if (observedSha !== sha) reasons.push(`headSha 不匹配 ${observedSha || '(缺失)'}`);
@@ -249,6 +251,7 @@ export function describeReleaseArtifactCandidates(artifacts, {
     else if (Number.isInteger(maxAttempt) && attempt > maxAttempt) {
       reasons.push(`attempt ${attempt} 超过当前 run.attempt ${maxAttempt}`);
     }
+    if (!expiresAtValid) reasons.push('缺少合法 expires_at');
     if (expired) reasons.push('已过期');
     const attemptInRange = attempt !== null && !(Number.isInteger(maxAttempt) && attempt > maxAttempt);
     const matchesRunSha = observedRunId === id && observedSha === sha && attemptInRange;
@@ -258,7 +261,7 @@ export function describeReleaseArtifactCandidates(artifacts, {
       runId: observedRunId || null,
       headSha: observedSha || null,
       expired,
-      expiresAt: artifact.expires_at ?? artifact.expiresAt ?? null,
+      expiresAt: expiresAtValid ? rawExpiresAt : null,
       matchesRunSha,
       eligible: reasons.length === 0,
       reasons,

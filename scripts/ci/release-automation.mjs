@@ -12,9 +12,10 @@
  * - 正式清单契约：release-manifest.json（schemaVersion=1, version, sourceSha,
  *   channel, notes, assets:[{name,sha256,signature}]），签名文件为
  *   release-manifest.json.sig（原始 64 字节 Ed25519 分离签名，对清单精确字节签名）；
- * - `sign-without-publish` 仅用于一次性测试密钥隔离演练：只对 `--bundle` 内已校验的
- *   暂存包生成签名清单/分离签名/SHA256SUMS 与压缩包，不查询也不写入 GitHub；
- *   测试密钥只经环境变量传入，不写入仓库、工作流变量或正式信任根。
+ * - `sign-without-publish` 是受保护环境中的生产签名入口：默认严格要求
+ *   expectedSha/channel/tag/runId/runAttempt/fingerprint、sourceCi 与未过期 verifiedAt；
+ *   仅显式 `--rehearsal` 允许一次性测试密钥演练省略来源绑定；两种模式都只在 `--bundle`
+ *   内签名并输出四件资产，不查询也不写入 GitHub；密钥只经环境变量传入。
  */
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -113,6 +114,23 @@ function requirePositiveSafeInt(value, label) {
     fail('INVALID_RUN', `${label} 必须是正整数：${value ?? ''}`, { label, value });
   }
   return number;
+}
+
+function requireRunId(value, label = 'runId') {
+  const runId = String(value ?? '').trim();
+  if (!/^[1-9]\d*$/.test(runId)) {
+    fail('INVALID_RUN', `${label} 必须为正整数数字字符串：${value ?? ''}`, { label, value });
+  }
+  return runId;
+}
+
+function resolveNowMs(now) {
+  const value = typeof now === 'function' ? now() : now;
+  const ms = value instanceof Date
+    ? value.getTime()
+    : (typeof value === 'number' ? value : Date.parse(String(value ?? '')));
+  if (!Number.isFinite(ms)) fail('INVALID_DATE', `now 非法：${String(value)}`);
+  return ms;
 }
 
 function canonicalJson(value) {
@@ -1443,7 +1461,7 @@ function buildSourceCiMetadata(packageResult) {
   const rawRunId = packageResult.runId ?? packageResult.databaseId;
   if (rawRunId === undefined || rawRunId === null || String(rawRunId).trim() === '') return null;
   const sourceCi = {
-    runId: String(rawRunId).trim(),
+    runId: requireRunId(rawRunId, 'packageResult.runId'),
     attempt: Number(packageResult.attempt),
     runAttempt: Number(packageResult.runAttempt ?? packageResult.attempt),
   };
@@ -1466,6 +1484,7 @@ export function stageReleaseBundle({
   prerelease,
   notes,
   packageVersion = null,
+  verifiedAt = null,
 }) {
   const targetSha = requireSha(sourceSha, 'sourceSha');
   const validated = assertValidatedPackage({ packageResult, sha: targetSha });
@@ -1481,6 +1500,12 @@ export function stageReleaseBundle({
     });
   }
   const releaseVersion = requireVersion(version, 'version');
+  const sourceCi = buildSourceCiMetadata(packageResult);
+  if (sourceCi !== null && sourceCi.expiresAt === undefined) {
+    fail('SOURCE_EXPIRY_MISSING', '上游 main-push-ci 产物缺少 expires_at/expiresAt，无法建立过期绑定，拒绝暂存', {
+      runId: sourceCi.runId,
+    });
+  }
   const resolvedOut = prepareEmptyDir(outDir, 'Release 暂存目录');
   const zipName = packageAssetName(releaseVersion);
   const zipPath = path.join(resolvedOut, zipName);
@@ -1500,11 +1525,11 @@ export function stageReleaseBundle({
     validationOk: true,
     packageAsset: { name: zipName, sha256: zipSha },
   };
-  const sourceCi = buildSourceCiMetadata(packageResult);
   if (sourceCi !== null) {
     metadata.sourceCi = sourceCi;
-    if (sourceCi.expiresAt !== undefined) metadata.expiresAt = sourceCi.expiresAt;
+    metadata.expiresAt = sourceCi.expiresAt;
   }
+  if (verifiedAt !== null && verifiedAt !== undefined) metadata.verifiedAt = String(verifiedAt).trim();
   validateReleaseMetadata(metadata);
   writeFileSync(path.join(resolvedOut, METADATA_NAME), `${JSON.stringify(metadata, null, 2)}\n`);
   return metadata;
@@ -1639,8 +1664,8 @@ export function validateReleaseMetadata(metadata) {
     if (sourceCi === null || typeof sourceCi !== 'object' || Array.isArray(sourceCi)) {
       violations.push('sourceCi 必须为对象');
     } else {
-      if (typeof sourceCi.runId !== 'string' || !/^\d+$/.test(sourceCi.runId)) {
-        violations.push('sourceCi.runId 必须为数字字符串');
+      if (typeof sourceCi.runId !== 'string' || !/^[1-9]\d*$/.test(sourceCi.runId)) {
+        violations.push('sourceCi.runId 必须为正整数数字字符串');
       }
       if (!Number.isSafeInteger(sourceCi.attempt) || sourceCi.attempt < 1) {
         violations.push('sourceCi.attempt 必须为正整数');
@@ -1652,14 +1677,20 @@ export function validateReleaseMetadata(metadata) {
         && sourceCi.attempt > sourceCi.runAttempt) {
         violations.push('sourceCi.attempt 不得超过 sourceCi.runAttempt');
       }
-      if (sourceCi.expiresAt !== undefined) {
-        if (typeof sourceCi.expiresAt !== 'string' || !Number.isFinite(Date.parse(sourceCi.expiresAt))) {
-          violations.push('sourceCi.expiresAt 必须为合法 ISO 时间');
-        }
+      const sourceCiExpiryValid = typeof sourceCi.expiresAt === 'string'
+        && Number.isFinite(Date.parse(sourceCi.expiresAt));
+      if (!sourceCiExpiryValid) {
+        violations.push('sourceCi.expiresAt 必须为合法 ISO 时间（上游 expires_at 不得缺失）');
+      }
+      const topExpiryValid = typeof metadata.expiresAt === 'string'
+        && Number.isFinite(Date.parse(metadata.expiresAt));
+      if (!topExpiryValid) {
+        violations.push('expiresAt 必须为合法 ISO 时间且与 sourceCi.expiresAt 同步');
+      } else if (sourceCiExpiryValid && metadata.expiresAt !== sourceCi.expiresAt) {
+        violations.push('metadata.expiresAt 必须与 sourceCi.expiresAt 完全一致');
       }
     }
-  }
-  if (metadata.expiresAt !== undefined) {
+  } else if (metadata.expiresAt !== undefined) {
     if (typeof metadata.expiresAt !== 'string' || !Number.isFinite(Date.parse(metadata.expiresAt))) {
       violations.push('expiresAt 必须为合法 ISO 时间');
     }
@@ -1794,7 +1825,6 @@ export function createSignedReleaseArtifacts({
 }) {
   const keys = requireSigningKeys({ signingKey, publicKey });
   validateReleaseMetadata(metadata);
-  const resolvedOut = prepareEmptyDir(outDir, 'Release 附件目录');
 
   const zipName = metadata.packageAsset.name;
   const sourceZip = path.join(path.resolve(bundleDir), zipName);
@@ -1810,6 +1840,7 @@ export function createSignedReleaseArtifacts({
     });
   }
 
+  const resolvedOut = prepareEmptyDir(outDir, 'Release 附件目录');
   copyFileSync(sourceZip, path.join(resolvedOut, zipName));
   const assetSignature = signBytesEd25519(zipBytes, keys.signingKeyObj);
   const manifest = buildReleaseManifest({
@@ -1869,15 +1900,17 @@ export function createSignedReleaseArtifacts({
   };
 }
 
-/* ── sign-without-publish（仅本地签名演练，不接触 GitHub） ───────────────── */
+/* ── sign-without-publish（严格生产签名 / 显式演练，不接触 GitHub） ──────── */
 
 /**
- * 显式 sign-without-publish 模式：
+ * sign-without-publish：
+ * - 默认严格生产模式：必须提供 expectedSha/channel/tag/runId/runAttempt/fingerprint，
+ *   metadata 必须携带 sourceCi、上下一过期的 expiresAt 与未过期的 verifiedAt；
+ * - 一次性测试密钥演练必须显式传入 rehearsal: true（CLI: --rehearsal），
+ *   演练模式才允许省略 expected 绑定与 sourceCi 过期字段；
  * - 复用 createSignedReleaseArtifacts 的完整校验与 Ed25519 签名链路；
  * - 不接收/不构造 runGh，不读取远端 Release/tag/CI，也不写入任何信任根；
- * - 可选来源绑定（expectedSha/channel/tag/runId/runAttempt/fingerprint）与过期校验，
- *   提供期望值时任一不匹配即 fail-closed，且在创建输出目录前拒绝；
- * - 输入密钥应由 RELEASE_SIGNING_KEY/RELEASE_PUBLIC_KEY 注入。
+ * - 任一校验失败均 fail-closed，且在创建输出目录前拒绝。
  */
 export function signReleaseWithoutPublish({
   metadata,
@@ -1885,6 +1918,7 @@ export function signReleaseWithoutPublish({
   outDir,
   signingKey,
   publicKey,
+  rehearsal = false,
   expectedSha = null,
   expectedChannel = null,
   expectedTag = null,
@@ -1903,6 +1937,19 @@ export function signReleaseWithoutPublish({
   const keys = requireSigningKeys({ signingKey, publicKey });
   validateReleaseMetadata(metadata);
   const actualFingerprint = publicKeyFingerprint(keys.publicKeyObj);
+  const requireProductionExpectation = (value, code, label) => {
+    if (value === null || value === undefined || String(value).trim() === '') {
+      fail(code, `生产签名必须提供 ${label}，拒绝签名`, { label });
+    }
+  };
+  if (!rehearsal) {
+    requireProductionExpectation(expectedSha, 'EXPECTED_SHA_MISSING', 'expectedSha（--expected-sha）');
+    requireProductionExpectation(expectedChannel, 'EXPECTED_CHANNEL_MISSING', 'expectedChannel（--expected-channel）');
+    requireProductionExpectation(expectedTag, 'EXPECTED_TAG_MISSING', 'expectedTag（--expected-tag）');
+    requireProductionExpectation(expectedRunId, 'EXPECTED_RUN_ID_MISSING', 'expectedRunId（--expected-run-id）');
+    requireProductionExpectation(expectedRunAttempt, 'EXPECTED_RUN_ATTEMPT_MISSING', 'expectedRunAttempt（--expected-run-attempt）');
+    requireProductionExpectation(expectedFingerprint, 'EXPECTED_FINGERPRINT_MISSING', 'expectedFingerprint（--expected-fingerprint）');
+  }
 
   if (expectedFingerprint !== null && expectedFingerprint !== undefined) {
     const expected = normalizeFingerprint(expectedFingerprint, 'expectedFingerprint');
@@ -1946,10 +1993,7 @@ export function signReleaseWithoutPublish({
   }
   const sourceCi = metadata.sourceCi ?? null;
   if (expectedRunId !== null && expectedRunId !== undefined) {
-    const expected = String(expectedRunId).trim();
-    if (!/^\d+$/.test(expected)) {
-      fail('INVALID_RUN', `expectedRunId 必须为数字字符串：${expectedRunId ?? ''}`, { expectedRunId });
-    }
+    const expected = requireRunId(expectedRunId, 'expectedRunId');
     if (sourceCi === null || sourceCi.runId !== expected) {
       fail('CI_RUN_MISMATCH', `metadata.sourceCi.runId=${sourceCi?.runId ?? '(缺失)'} 与期望 ${expected} 不一致，拒绝签名`, {
         expectedRunId: expected,
@@ -1967,11 +2011,7 @@ export function signReleaseWithoutPublish({
     }
   }
 
-  const nowValue = typeof now === 'function' ? now() : now;
-  const nowMs = nowValue instanceof Date
-    ? nowValue.getTime()
-    : (typeof nowValue === 'number' ? nowValue : Date.parse(String(nowValue ?? '')));
-  if (!Number.isFinite(nowMs)) fail('INVALID_DATE', `now 非法：${String(nowValue)}`);
+  const nowMs = resolveNowMs(now);
   let maxAgeMs = DEFAULT_SOURCE_MAX_AGE_MS;
   if (maxSourceAgeSeconds !== null && maxSourceAgeSeconds !== undefined) {
     const seconds = Number(maxSourceAgeSeconds);
@@ -1983,18 +2023,52 @@ export function signReleaseWithoutPublish({
       fail('SOURCE_BINDING_MISSING', '指定 maxSourceAgeSeconds 时 metadata.verifiedAt 不能缺失，拒绝签名');
     }
   }
-  const expiresAt = sourceCi?.expiresAt ?? metadata.expiresAt;
-  if (expiresAt !== undefined) {
-    const expiresMs = Date.parse(expiresAt);
+  if (sourceCi !== null) {
+    const nestedExpiresAt = sourceCi.expiresAt;
+    const topExpiresAt = metadata.expiresAt;
+    if (nestedExpiresAt === undefined || topExpiresAt === undefined) {
+      fail('SOURCE_EXPIRY_MISSING', 'metadata 必须同时提供 sourceCi.expiresAt 与顶层 expiresAt，拒绝签名', {
+        nestedExpiresAt: nestedExpiresAt ?? null,
+        topExpiresAt: topExpiresAt ?? null,
+      });
+    }
+    if (nestedExpiresAt !== topExpiresAt) {
+      fail('SOURCE_EXPIRY_MISMATCH', 'metadata.sourceCi.expiresAt 与顶层 expiresAt 不一致，拒绝签名', {
+        nestedExpiresAt,
+        topExpiresAt,
+      });
+    }
+    const expiresMs = Date.parse(nestedExpiresAt);
+    if (!Number.isFinite(expiresMs)) fail('INVALID_METADATA', `expiresAt 非法：${nestedExpiresAt}`);
     if (expiresMs <= nowMs) {
-      fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 已于 ${expiresAt} 过期，拒绝签名`, {
-        expiresAt,
+      fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 已于 ${nestedExpiresAt} 过期，拒绝签名`, {
+        expiresAt: nestedExpiresAt,
         now: new Date(nowMs).toISOString(),
       });
     }
+  } else if (metadata.expiresAt !== undefined) {
+    const expiresMs = Date.parse(metadata.expiresAt);
+    if (expiresMs <= nowMs) {
+      fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 已于 ${metadata.expiresAt} 过期，拒绝签名`, {
+        expiresAt: metadata.expiresAt,
+        now: new Date(nowMs).toISOString(),
+      });
+    }
+  } else if (!rehearsal) {
+    fail('SOURCE_EXPIRY_MISSING', '生产签名要求 metadata.sourceCi.expiresAt 与 expiresAt，拒绝签名');
+  }
+  if (!rehearsal && metadata.verifiedAt === undefined) {
+    fail('SOURCE_VERIFIED_AT_MISSING', '生产签名要求 metadata.verifiedAt（校验时间），拒绝签名');
   }
   if (metadata.verifiedAt !== undefined) {
     const verifiedMs = Date.parse(metadata.verifiedAt);
+    if (!Number.isFinite(verifiedMs)) fail('INVALID_METADATA', `verifiedAt 非法：${metadata.verifiedAt}`);
+    if (verifiedMs > nowMs) {
+      fail('SOURCE_BUNDLE_FUTURE', `metadata.verifiedAt=${metadata.verifiedAt} 位于未来时间，拒绝签名`, {
+        verifiedAt: metadata.verifiedAt,
+        now: new Date(nowMs).toISOString(),
+      });
+    }
     if (nowMs - verifiedMs > maxAgeMs) {
       fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 超过允许时限（${maxAgeMs}ms），拒绝签名`, {
         verifiedAt: metadata.verifiedAt,
@@ -2005,13 +2079,11 @@ export function signReleaseWithoutPublish({
   }
 
   const bundledMetadataPath = path.join(path.resolve(bundleDir), METADATA_NAME);
-  if (existsSync(bundledMetadataPath) && statSync(bundledMetadataPath).isFile()) {
-    const bundledMetadata = readJsonFile(bundledMetadataPath, METADATA_NAME);
-    if (canonicalJson(bundledMetadata) !== canonicalJson(metadata)) {
-      fail('METADATA_MISMATCH', `传入 metadata 与 bundle 内 ${METADATA_NAME} 不一致，拒绝签名`, {
-        metadataPath: bundledMetadataPath,
-      });
-    }
+  const bundledMetadata = readJsonFile(bundledMetadataPath, METADATA_NAME);
+  if (canonicalJson(bundledMetadata) !== canonicalJson(metadata)) {
+    fail('METADATA_MISMATCH', `传入 metadata 与 bundle 内 ${METADATA_NAME} 不一致，拒绝签名`, {
+      metadataPath: bundledMetadataPath,
+    });
   }
 
   const artifacts = createSignedReleaseArtifacts({
@@ -2029,7 +2101,7 @@ export function signReleaseWithoutPublish({
   return {
     ok: true,
     mode: 'sign-without-publish',
-    rehearsal: true,
+    rehearsal: Boolean(rehearsal),
     published: false,
     tag: metadata.tag,
     releaseName: metadata.releaseName,
@@ -2043,7 +2115,6 @@ export function signReleaseWithoutPublish({
     assets: artifacts.assets,
     artifactSha256,
     manifest: artifacts.manifest,
-    outDir: resolvedOut,
   };
 }
 
@@ -2084,6 +2155,7 @@ export function verifyRelease({
   if (outDir === null || String(outDir).trim() === '') {
     fail('INVALID_ARGUMENT', '必须提供 --out 暂存目录');
   }
+  const verifiedAt = new Date(resolveNowMs(now)).toISOString();
   const cwd = path.resolve(repoRoot);
   const gh = runGh ?? defaultRunGhFactory(ghCommand);
   const collect = collectCommits ?? defaultCollectCommits;
@@ -2103,7 +2175,7 @@ export function verifyRelease({
   };
 
   if (event === 'schedule') {
-    const day = requireDate(date ?? formatUtcDate(now()));
+    const day = requireDate(date ?? formatUtcDate(verifiedAt));
     const releases = listReleases({ repo: repository, runGh: gh, cwd });
     const plannedTag = nightlyTag(day, targetSha);
     const sameTagReleases = releases.filter((release) => release.tagName === plannedTag);
@@ -2245,6 +2317,7 @@ export function verifyRelease({
         prerelease: true,
         notes,
         packageVersion: validated.manifest.version,
+        verifiedAt,
       });
       if (plan.mode === 'resume_draft') {
         const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;
@@ -2353,6 +2426,7 @@ export function verifyRelease({
       prerelease: false,
       notes,
       packageVersion: validated.manifest.version,
+      verifiedAt,
     });
     if (plan.mode === 'resume_draft') {
       const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;
@@ -2641,6 +2715,7 @@ export function parseArgs(argv) {
     expectedRunAttempt: null,
     expectedFingerprint: null,
     maxSourceAgeSeconds: null,
+    rehearsal: false,
   };
   const take = (flag) => {
     if (args.length === 0) fail('INVALID_ARGUMENT', `${flag} 缺少参数值`);
@@ -2666,6 +2741,7 @@ export function parseArgs(argv) {
     } else if (arg === '--expected-fingerprint' || arg === '--expected-key-fingerprint') {
       options.expectedFingerprint = take(arg);
     } else if (arg === '--max-source-age-seconds') options.maxSourceAgeSeconds = take(arg);
+    else if (arg === '--rehearsal') options.rehearsal = true;
     else fail('INVALID_ARGUMENT', `未知参数：${arg}`);
   }
   return options;
@@ -2723,6 +2799,7 @@ function main() {
         outDir: options.out,
         signingKey: process.env.RELEASE_SIGNING_KEY,
         publicKey: process.env.RELEASE_PUBLIC_KEY,
+        rehearsal: options.rehearsal,
         expectedSha: options.expectedSha,
         expectedChannel: options.expectedChannel,
         expectedTag: options.expectedTag,

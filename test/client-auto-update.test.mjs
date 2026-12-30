@@ -1886,6 +1886,7 @@ function buildRehearsalSignedRelease(t, keys, options) {
     outDir: assetsDir,
     signingKey,
     publicKey,
+    rehearsal: true,
   });
   return { pkgRoot, bundleDir, assetsDir, metadata, result };
 }
