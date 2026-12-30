@@ -1571,6 +1571,164 @@ test('item 281 review P1: configure reconnecting window keeps the old transport 
   }
 });
 
+test('item 286: configure late close observed by direct open does not retain the released transport', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const transportUrl = pathToFileURL(path.join(repoRoot, 'host/serial-transport.js')).href;
+  const sessionUrl = pathToFileURL(path.join(repoRoot, 'host/serial-session.js')).href;
+  const serialPortUrl = pathToFileURL(path.join(repoRoot, 'node_modules/serialport/dist/index.js')).href;
+  const script = `
+import { SerialPort } from ${JSON.stringify(serialPortUrl)};
+import { SerialPortTransport } from ${JSON.stringify(transportUrl)};
+import { SerialSession } from ${JSON.stringify(sessionUrl)};
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitFor = async (predicate, label, timeoutMs = 2000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await delay(2);
+  }
+  throw new Error('waitFor timeout: ' + label);
+};
+let lockHeld = false;
+let closeGateOpen = false;
+const closeGates = [];
+let connSeq = 0;
+let currentRead = null;
+const metrics = { openAttempts: 0, openSuccesses: 0, closeCalls: 0, closeResolved: 0 };
+const portRefs = [];
+const transportRefs = [];
+const binding = {
+  async open() {
+    metrics.openAttempts += 1;
+    if (lockHeld) throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+    lockHeld = true;
+    metrics.openSuccesses += 1;
+    connSeq += 1;
+    const connId = connSeq;
+    let isOpen = true;
+    return {
+      get isOpen() { return isOpen; },
+      async set() {},
+      async flush() {},
+      async close() {
+        metrics.closeCalls += 1;
+        if (!closeGateOpen) {
+          const deferred = Promise.withResolvers();
+          closeGates.push(deferred);
+          await deferred.promise;
+        }
+        isOpen = false;
+        lockHeld = false;
+        metrics.closeResolved += 1;
+      },
+      write() { return Promise.resolve(); },
+      read(buffer, offset) {
+        const deferred = Promise.withResolvers();
+        currentRead = {
+          connId,
+          send(text) { deferred.resolve({ bytesRead: buffer.write(text, offset) }); },
+          reject(error) { deferred.reject(error); },
+        };
+        return deferred.promise;
+      },
+    };
+  },
+};
+const session = new SerialSession({
+  id: 'item286-repro',
+  path: 'COM12',
+  reconnectDelaysMs: [10],
+  absenceTimeoutMs: 0,
+  transportFactory() {
+    const transport = new SerialPortTransport({
+      path: 'COM12',
+      closeTimeoutMs: 60,
+      nativePurge: () => false,
+      portFactory: (openOptions) => {
+        const port = new SerialPort({ ...openOptions, binding });
+        portRefs.push(new WeakRef(port));
+        return port;
+      },
+    });
+    transportRefs.push(new WeakRef(transport));
+    return transport;
+  },
+  resolvePort: async () => ({ path: 'COM12' }),
+});
+const releaseClose = () => {
+  closeGateOpen = true;
+  for (const deferred of closeGates.splice(0)) deferred.resolve();
+};
+await session.open();
+await waitFor(() => currentRead !== null && currentRead.connId === connSeq, 'read1');
+const oldTransportRef = transportRefs[0];
+const oldPortRef = portRefs[0];
+const oldOpen = () => oldTransportRef.deref()?.isOpen;
+const oldPortOpen = () => oldPortRef.deref()?.isOpen;
+const configureOutcome = session.configure({ parity: 'even' }).then(
+  (value) => ({ ok: true, value }),
+  (error) => ({ ok: false, code: error?.code, cause: error?.details?.cause }),
+);
+await waitFor(() => session.getState() === 'reconnecting', 'reconnecting');
+const configured = await configureOutcome;
+const oldOpenAtTimeout = oldOpen();
+const lockHeldAtTimeout = lockHeld;
+releaseClose();
+await waitFor(() => oldOpen() === false, 'late close');
+const oldOpenAfterLateClose = oldOpen();
+const oldPortOpenAfterLateClose = oldPortOpen();
+const lockHeldAfterLateClose = lockHeld;
+await session.open();
+await waitFor(() => session.getState() === 'connected' && currentRead !== null && currentRead.connId === connSeq, 'read2');
+const stateAfterDirectOpen = session.getState();
+for (let i = 0; i < 30; i += 1) {
+  await nextTurn();
+  global.gc();
+}
+const oldTransportKeptAfterDirectOpen = oldTransportRef.deref() !== undefined;
+const oldPortKeptAfterDirectOpen = oldPortRef.deref() !== undefined;
+const release = session.getTransportReleaseState();
+console.log(JSON.stringify({
+  configured,
+  oldOpenAtTimeout,
+  lockHeldAtTimeout,
+  oldOpenAfterLateClose,
+  oldPortOpenAfterLateClose,
+  lockHeldAfterLateClose,
+  stateAfterDirectOpen,
+  oldTransportKeptAfterDirectOpen,
+  oldPortKeptAfterDirectOpen,
+  release: {
+    released: release.released,
+    pending: release.pending,
+    failed: release.failed,
+    retired: release.retired,
+  },
+}));
+await session.close();
+`;
+  const child = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const parsed = JSON.parse(child.stdout.trim().split('\n').at(-1));
+  assert.equal(parsed.configured.ok, false, 'configure must fail when the old handle does not release in time');
+  assert.equal(parsed.configured.code, 'session/close-timeout');
+  assert.equal(parsed.oldOpenAtTimeout, true, 'the old handle is still held when configure times out');
+  assert.equal(parsed.lockHeldAtTimeout, true);
+  assert.equal(parsed.oldOpenAfterLateClose, false, 'late driver close confirms the old handle released');
+  assert.equal(parsed.oldPortOpenAfterLateClose, false, 'the old port is released after the late close');
+  assert.equal(parsed.lockHeldAfterLateClose, false);
+  assert.equal(parsed.stateAfterDirectOpen, 'connected');
+  assert.equal(parsed.oldTransportKeptAfterDirectOpen, false, 'direct open must prune the released old Transport wrapper');
+  assert.equal(parsed.oldPortKeptAfterDirectOpen, false, 'the old port must stay collectable');
+  assert.deepEqual(parsed.release, { released: true, pending: false, failed: false, retired: 0 });
+});
+
 test('item 281 review P1: service.close during configure reconnecting cannot release the physical lock', async () => {
   const h = createServiceHarness({
     path: 'COM11',

@@ -507,6 +507,10 @@ export class SerialSession {
       }
       owned.push({ transport, entry });
     }
+    // Entries marked released above (for example a late driver-confirmed close
+    // observed by the open guard) must not keep their old Transport wrapper
+    // reachable until some later release-view read or close happens to prune.
+    this.#pruneRetiredTransports();
     const activeStates = ['connected', 'connecting', 'flashing', 'resuming'];
     const current = this.#transport;
     if (current !== null && current !== undefined && current.isOpen !== false) {
