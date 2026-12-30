@@ -246,13 +246,25 @@ export class LineAssembler {
       this.#bufferStartByte += rawLength;
       this.#appendSegments(lines, text, startByte, hostTime, weights);
     };
+    let remaining = tail;
+    let remainingWeights = tailWeights;
     if (pendingCrOverwrite) {
-      emitPendingBuffer();
+      // 上一块保留了 '#buffer'（不含末尾 CR）；CR 占用 1 个原始字节。
+      const afterCrByte = this.#bufferStartByte + sumRawWeights(this.#bufferWeights) + 1;
+      if (remaining.length > 0) {
+        // CR 之后还有未解码完的 UTF-8 尾字节：按裸 CR 覆盖处理，旧行丢弃，尾字节独立成行。
+        this.#buffer = '';
+        this.#bufferWeights = [];
+        this.#bufferStartByte = afterCrByte;
+        this.#drainWeighted(lines, remaining, remainingWeights, hostTime);
+        emitPendingBuffer();
+      } else {
+        emitPendingBuffer();
+        this.#bufferStartByte = afterCrByte;
+      }
       this.#scanIndex = 0;
       return lines;
     }
-    let remaining = tail;
-    let remainingWeights = tailWeights;
     if (skipLeadingLf) {
       if (remaining.startsWith('\n')) {
         remaining = remaining.slice(1);
@@ -303,9 +315,8 @@ export class LineAssembler {
       // 上一块保留了 '#buffer'（不含末尾 CR）；CR 占用 1 个原始字节。
       const afterCrByte = this.#bufferStartByte + sumRawWeights(this.#bufferWeights) + 1;
       if (incoming.startsWith('\n')) {
-        if (this.#buffer.length > 0) {
-          this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime, this.#bufferWeights);
-        }
+        // CRLF 成行：即使缓冲为空也必须交付空行，保持与整块输入一致。
+        this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime, this.#bufferWeights);
         const rest = incoming.slice(1);
         const restWeights = incomingWeights.slice(1);
         this.#buffer = '';
@@ -315,10 +326,11 @@ export class LineAssembler {
         if (rest.length > 0) this.#drainWeighted(lines, rest, restWeights, hostTime);
         return lines;
       }
-      // 裸 CR 覆盖：丢弃旧 #buffer，本块首字符从 CR 之后开始。
+      // 裸 CR 覆盖：丢弃旧 #buffer，本块首字符从 CR 之后开始；旧扫描位置必须复位。
       this.#buffer = '';
       this.#bufferWeights = [];
       this.#bufferStartByte = afterCrByte;
+      this.#scanIndex = 0;
       this.#drainWeighted(lines, incoming, incomingWeights, hostTime);
       return lines;
     }

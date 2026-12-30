@@ -1321,9 +1321,15 @@ test('SerialSession: reopening after a close timeout fails instead of reporting 
   assert.equal(transport.isOpen, true, 'the OS still holds the handle');
 
   // The panel used to show `connected` here while no port had been opened.
-  // Unified session preserves the failure as waiting-device instead of throwing.
-  await session.open();
-  assert.equal(states.at(-1), 'waiting-device', 'a held handle must not be reported as connected');
+  // A still-held transport must block reopen explicitly rather than silently
+  // dropping the old handle and reporting waiting-device.
+  await assert.rejects(
+    () => session.open(),
+    (error) => error.code === 'session/close-timeout' && error.details?.cause === 'SessionClosePending',
+    'a held handle must reject reopen instead of reporting connected',
+  );
+  assert.equal(session.getState(), 'error');
+  assert.equal(states.at(-1), 'error');
   assert.equal(HangingCloseSerialPort.instances.length, 1, 'no new port was opened');
 });
 
