@@ -70,6 +70,16 @@ import {
   updateActivityPaths,
   withUpdateActivityLock,
 } from '../host/update-activity-lease.js';
+import {
+  CHECKSUMS_NAME as RELEASE_CHECKSUMS_NAME,
+  MANIFEST_NAME as RELEASE_MANIFEST_NAME,
+  MANIFEST_SIGNATURE_NAME as RELEASE_MANIFEST_SIGNATURE_NAME,
+  allowedPublicAssets as releaseAllowedPublicAssets,
+  buildReleaseNotes,
+  createSignedReleaseArtifacts,
+  packageAssetName as releasePackageAssetName,
+  stageReleaseBundle,
+} from '../scripts/ci/release-automation.mjs';
 import { actionHarness } from './action-harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -622,6 +632,15 @@ test('update contract: package VERSION rejects dirty/test packages and source or
   assert.equal(parsed.version, '0.6.0');
   assert.equal(parsed.sourceDirty, 'false');
   assert.equal(validatePackageVersion({ versionText: good, manifest }).version, '0.6.0');
+
+  // b7-build-release.ps1 的 PowerShell 布尔插值为 False/True；干净包兼容大小写，脏包仍拒绝。
+  const powerShellClean = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=False\n`;
+  assert.equal(validatePackageVersion({ versionText: powerShellClean, manifest }).version, '0.6.0');
+  const powerShellDirty = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=True\n`;
+  assert.throws(
+    () => validatePackageVersion({ versionText: powerShellDirty, manifest }),
+    (error) => error instanceof UpdateError && error.code === 'package-release-dirty',
+  );
 
   const dirty = `product=Skylight\nversion=0.6.0\nsourceHead=${SOURCE_SHA_V2}\nsourceDirty=true\n`;
   assert.throws(
@@ -1700,6 +1719,279 @@ test('update contract (#63 alignment): release directory layout serves stable/ni
   assert.equal(nightlyCheck.status, 'ready');
   assert.equal(nightlyCheck.version, '0.6.0-nightly.20261229');
   assert.equal(nightlyCheck.asset.name, 'skylight-0.6.0-nightly.20261229-windows-x64.zip');
+});
+
+function createB7StylePackage(root, name, { version, sourceHead, exeBytes = null }) {
+  const pkg = path.join(root, name);
+  mkdirSync(path.join(pkg, 'payload'), { recursive: true });
+  for (const script of ['install.ps1', 'rollback.ps1', 'uninstall.ps1']) {
+    copyFileSync(path.join(SCRIPT_DIR, script), path.join(pkg, script));
+  }
+  const bytes = exeBytes ?? Buffer.from(`MZ-SKYLIGHT-${version}`);
+  writeFileSync(path.join(pkg, 'payload', EXE_NAME), bytes);
+  // 与 b7-build-release.ps1 的真实输出一致：PowerShell 布尔值插值为 "False"，不是小写 false。
+  const versionText = [
+    'product=Skylight',
+    `version=${version}`,
+    `sourceHead=${sourceHead}`,
+    'sourceDirty=False',
+    'builtAt=2026-12-30T00:00:00.000Z',
+    '',
+  ].join('\n');
+  writeFileSync(path.join(pkg, 'payload', 'VERSION'), versionText);
+  writeFileSync(path.join(pkg, 'package-manifest.json'), JSON.stringify({
+    product: 'Skylight',
+    version,
+    sourceHead,
+    sourceDirty: false,
+    files: [
+      { path: 'payload/VERSION', bytes: Buffer.byteLength(versionText), sha256: sha256Hex(Buffer.from(versionText)) },
+      { path: `payload/${EXE_NAME}`, bytes: bytes.length, sha256: sha256Hex(bytes) },
+    ],
+    fileCount: 2,
+    totalBytes: Buffer.byteLength(versionText) + bytes.length,
+  }, null, 2));
+  return pkg;
+}
+
+function buildSignedRelease(t, keys, {
+  workspace,
+  channel,
+  version,
+  packageVersion = '0.6.0',
+  sourceHead = SOURCE_SHA_V2,
+  exeBytes = null,
+}) {
+  const releaseRoot = path.join(workspace, `release-${channel}`);
+  mkdirSync(releaseRoot, { recursive: true });
+  const pkgRoot = createB7StylePackage(releaseRoot, `pkg-${channel}-${version}`, {
+    version: packageVersion,
+    sourceHead,
+    exeBytes,
+  });
+  const packageResult = {
+    ok: true,
+    branch: 'main',
+    workflow: 'main-push-ci.yml',
+    headSha: sourceHead,
+    validatedSourceHead: sourceHead,
+    sourceDirty: false,
+    packageRoot: pkgRoot,
+    validation: { status: 0, output: 'release package ok' },
+  };
+  const nightlyMatch = /^(.+)-nightly\.(\d{8})$/.exec(version);
+  const tag = channel === 'nightly'
+    ? `nightly-${nightlyMatch[2]}-${sourceHead}`
+    : `v${version}`;
+  const releaseName = channel === 'nightly' ? `Skylight Nightly ${version}` : `Skylight ${version}`;
+  const prerelease = channel === 'nightly';
+  const bundleDir = path.join(releaseRoot, 'bundle');
+  const metadata = stageReleaseBundle({
+    packageResult,
+    outDir: bundleDir,
+    version,
+    sourceSha: sourceHead,
+    channel,
+    tag,
+    releaseName,
+    prerelease,
+    notes: buildReleaseNotes({
+      channel,
+      version,
+      sourceSha: sourceHead,
+      commits: ['test: signed release e2e'],
+      previousSha: null,
+    }),
+    packageVersion,
+  });
+  const assetsDir = path.join(releaseRoot, 'assets');
+  const artifacts = createSignedReleaseArtifacts({
+    metadata,
+    bundleDir,
+    outDir: assetsDir,
+    signingKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  });
+  return { pkgRoot, bundleDir, assetsDir, metadata, artifacts };
+}
+
+function releaseFeedRoutes(assetsDir, basePath = '/feed', channel = 'stable') {
+  const routes = {};
+  for (const name of readdirSync(assetsDir)) {
+    routes[`${basePath}/${channel}/${name}`] = readFileSync(path.join(assetsDir, name));
+  }
+  return routes;
+}
+
+test('update e2e acceptance: release-automation signed stable/nightly artifacts are discovered and staged (real b7 VERSION casing)', async (t) => {
+  const keys = testKeys();
+  const root = tempDir(t, 'update-e2e-feed-');
+  const stable = buildSignedRelease(t, keys, {
+    workspace: root,
+    channel: 'stable',
+    version: '0.6.0',
+    packageVersion: '0.6.0',
+  });
+  const nightly = buildSignedRelease(t, keys, {
+    workspace: root,
+    channel: 'nightly',
+    version: '0.6.0-nightly.20261230',
+    packageVersion: '0.6.0',
+  });
+
+  // 发布端产物白名单、原始 64 字节分离签名与真实 PowerShell VERSION 大小写。
+  assert.deepEqual(readdirSync(stable.assetsDir).sort(), [...releaseAllowedPublicAssets('0.6.0')].sort());
+  assert.equal(
+    readFileSync(path.join(stable.assetsDir, RELEASE_MANIFEST_SIGNATURE_NAME)).length,
+    64,
+  );
+  assert.equal(readFileSync(path.join(stable.assetsDir, RELEASE_CHECKSUMS_NAME), 'utf8').trim().split('\n').length, 3);
+  assert.match(readFileSync(path.join(stable.pkgRoot, 'payload', 'VERSION'), 'utf8'), /^sourceDirty=False$/m);
+
+  const base = await startFeedServer(t, {
+    ...releaseFeedRoutes(stable.assetsDir, '/feed', 'stable'),
+    ...releaseFeedRoutes(nightly.assetsDir, '/feed', 'nightly'),
+  });
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+
+  const stableCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 'storage-stable'), {
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+    }),
+    installDir,
+  });
+  assert.equal(stableCheck.ok, true, JSON.stringify(stableCheck));
+  assert.equal(stableCheck.status, 'ready', JSON.stringify(stableCheck));
+  assert.equal(stableCheck.version, '0.6.0');
+  assert.equal(stableCheck.channel, 'stable');
+  assert.equal(stableCheck.asset.name, releasePackageAssetName('0.6.0'));
+  assert.equal(stableCheck.asset.sha256, stable.metadata.packageAsset.sha256);
+  const stableStaged = JSON.parse(readFileSync(path.join(root, 'storage-stable', 'update', 'staged.json'), 'utf8'));
+  assert.equal(stableStaged.version, '0.6.0');
+  assert.equal(stableStaged.channel, 'stable');
+
+  const nightlyCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 'storage-nightly'), {
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: 'nightly',
+    }),
+    installDir,
+  });
+  assert.equal(nightlyCheck.ok, true, JSON.stringify(nightlyCheck));
+  assert.equal(nightlyCheck.status, 'ready', JSON.stringify(nightlyCheck));
+  assert.equal(nightlyCheck.version, '0.6.0-nightly.20261230');
+  assert.equal(nightlyCheck.channel, 'nightly');
+  assert.equal(nightlyCheck.asset.name, releasePackageAssetName('0.6.0-nightly.20261230'));
+  assert.equal(nightlyCheck.asset.sha256, nightly.metadata.packageAsset.sha256);
+  const nightlyStaged = JSON.parse(readFileSync(path.join(root, 'storage-nightly', 'update', 'staged.json'), 'utf8'));
+  assert.equal(nightlyStaged.version, '0.6.0-nightly.20261230');
+  assert.equal(nightlyStaged.channel, 'nightly');
+
+  // 默认稳定通道拒绝同源 nightly 清单（显式 opt-in 才切换），避免误收夜间包。
+  const stableSeesNightlyOnly = await checkForUpdate({
+    config: directConfig(path.join(root, 'storage-mismatch'), {
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+    }),
+    installDir,
+    fetchImpl: async (url, init) => {
+      const rewritten = String(url).replace('/feed/stable/', '/feed/nightly/');
+      return fetch(rewritten, init);
+    },
+  });
+  assert.equal(stableSeesNightlyOnly.status, 'rejected');
+  assert.equal(stableSeesNightlyOnly.reason, 'channel-mismatch');
+});
+
+test('update e2e acceptance (Windows): release-automation signed stable/nightly artifacts apply in isolation and preserve user data', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  for (const spec of [
+    { channel: 'stable', version: '0.6.0', packageVersion: '0.6.0' },
+    { channel: 'nightly', version: '0.6.0-nightly.20261230', packageVersion: '0.6.0' },
+  ]) {
+    const workspace = path.join(tempDir(t, `update-e2e-apply-${spec.channel}-`), 'root');
+    mkdirSync(workspace, { recursive: true });
+    const release = buildSignedRelease(t, keys, {
+      workspace,
+      channel: spec.channel,
+      version: spec.version,
+      packageVersion: spec.packageVersion,
+      sourceHead: SOURCE_SHA_V2,
+      exeBytes: Buffer.from(`MZ-B7-${spec.channel}-${spec.version}`),
+    });
+    const storageRoot = path.join(workspace, 'storage');
+    const target = path.join(workspace, 'install', 'app');
+    const oldPkg = createPackage(workspace, 'pkg-v1', {
+      version: '0.5.0',
+      sourceHead: SHA,
+      exeBytes: Buffer.from('MZ-SKYLIGHT-V1-OLD'),
+      extra: { 'old-only.txt': 'old-version-file' },
+    });
+    installFixturePackage(oldPkg, target);
+    write(storageRoot, 'ssh/profiles.json', JSON.stringify({ version: 1, profiles: [{ id: `keep-${spec.channel}` }] }));
+    write(storageRoot, 'logs/serial-archive.ndjson', '{"round":"keep-history"}\n');
+    write(storageRoot, 'shell.layout', '{"sidebar_open":true}\n');
+
+    const base = await startFeedServer(t, releaseFeedRoutes(release.assetsDir, '/feed', spec.channel));
+    const configPath = path.join(storageRoot, 'update', 'config.json');
+    write(storageRoot, 'update/config.json', JSON.stringify({
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: spec.channel,
+    }));
+    const runnerEnv = {
+      SKYLIGHT_HOME: storageRoot,
+      SKYLIGHT_UPDATE_CONFIG: configPath,
+      SKYLIGHT_UPDATE_TEST_MODE: '1',
+    };
+
+    const check = await runRunnerAsync(
+      ['--mode', 'check', '--install-dir', target, '--channel', spec.channel],
+      runnerEnv,
+    );
+    assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+    assert.equal(check.json.ok, true, JSON.stringify(check.json));
+    assert.equal(check.json.status, 'ready', JSON.stringify(check.json));
+    assert.equal(check.json.version, spec.version);
+
+    const apply = await runRunnerAsync(
+      ['--mode', 'apply', '--install-dir', target, '--idle', '--channel', spec.channel],
+      runnerEnv,
+    );
+    assert.equal(apply.status, 0, `${apply.stdout}\n${apply.stderr}`);
+    assert.equal(apply.json.ok, true, JSON.stringify(apply.json));
+    assert.equal(apply.json.status, 'applied', JSON.stringify(apply.json));
+    assert.equal(apply.json.version, spec.version);
+    assert.equal(apply.json.channel, spec.channel);
+    assert.equal(apply.json.previousVersion, '0.5.0');
+
+    assert.equal(
+      readFileSync(path.join(target, 'VERSION'), 'utf8').includes(`version=${spec.packageVersion}`),
+      true,
+    );
+    assert.equal(
+      readFileSync(path.join(target, EXE_NAME), 'utf8'),
+      `MZ-B7-${spec.channel}-${spec.version}`,
+    );
+    assert.equal(existsSync(path.join(target, 'old-only.txt')), false);
+    const treeRelease = JSON.parse(readFileSync(path.join(target, 'update-release.json'), 'utf8'));
+    assert.equal(treeRelease.version, spec.version);
+    assert.equal(treeRelease.channel, spec.channel);
+    assert.equal(treeRelease.sourceSha, SOURCE_SHA_V2);
+
+    assert.equal(
+      readFileSync(path.join(storageRoot, 'ssh', 'profiles.json'), 'utf8'),
+      JSON.stringify({ version: 1, profiles: [{ id: `keep-${spec.channel}` }] }),
+    );
+    assert.equal(readFileSync(path.join(storageRoot, 'logs', 'serial-archive.ndjson'), 'utf8'), '{"round":"keep-history"}\n');
+    assert.equal(readFileSync(path.join(storageRoot, 'shell.layout'), 'utf8'), '{"sidebar_open":true}\n');
+    assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), false);
+  }
 });
 
 async function spawnLeaseHolder(t, storageRoot, record = {}) {

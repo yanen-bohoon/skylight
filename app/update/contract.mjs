@@ -318,7 +318,8 @@ export function packageVersionsForManifest(manifest) {
  * 锁定发布包 payload/VERSION 与已签名清单的一致性：
  * - stable: version 必须等于清单 version；nightly: 接受清单 version 或基础版本 X.Y.Z
  *   （item 259 nightly 产物 payload/VERSION/package-manifest 仍是 package.json 的 X.Y.Z）；
- * - sourceDirty 必须是 "false"（禁止测试/脏工作树包对外发版）；
+ * - sourceDirty 必须是 false（大小写不敏感：b7-build-release.ps1 在 PowerShell 中输出
+ *   `False`，fetch-release-package 也按大小写不敏感校验；true/缺失一律拒绝）；
  * - sourceHead 必须存在且等于清单 sourceSha。
  */
 export function validatePackageVersion({ versionText, manifest }) {
@@ -326,7 +327,7 @@ export function validatePackageVersion({ versionText, manifest }) {
   if (parsed.product !== undefined && parsed.product !== 'Skylight') {
     fail('package-version-mismatch', `发布包 product 非法：${parsed.product}`);
   }
-  if (parsed.sourceDirty !== 'false') {
+  if (String(parsed.sourceDirty ?? '').trim().toLowerCase() !== 'false') {
     fail('package-release-dirty', '发布包不是干净工作树正式包（sourceDirty 必须为 false）', {
       sourceDirty: parsed.sourceDirty ?? null,
     });
