@@ -13,6 +13,7 @@ import {
   fetchReleasePackage,
   normalizeSha,
   parseArgs,
+  parseRunArtifactsOutput,
   selectSuccessfulRun,
 } from '../scripts/ci/fetch-release-package.mjs';
 import { MIN_EXE_BYTES, sha256Of, validateReleasePackage } from '../scripts/ci/validate-release-package.mjs';
@@ -843,6 +844,35 @@ test('产物全部过期时拒绝下载并输出 run ID、尝试产物名、实�
   }
 });
 
+test('本 run 候选过期且混有其他 run 候选时 reason 仍归类 RELEASE_ARTIFACT_EXPIRED', (t) => {
+  const source = createGitRepo(t);
+  const outDir = path.join(tempDir(t, 'fetch-release-expired-mixed-'), 'download');
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      now: () => new Date('2026-12-30T12:00:00Z'),
+      runGh: fakeGh({
+        sha: source.sha,
+        artifacts: [
+          artifactEntry('skylight-windows-release-52228414005-1', source.sha, { expired: true }),
+          artifactEntry('skylight-windows-release-52228414005-1', source.sha, { runId: 99999999999 }),
+        ],
+      }),
+      runValidator: () => {
+        throw new Error('validator must not run when artifact is expired');
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING');
+      assert.equal(error.details.reason, 'RELEASE_ARTIFACT_EXPIRED');
+      assert.equal(error.details.candidates.length, 2);
+      return true;
+    },
+  );
+});
+
 test('run 没有任何发布产物时在下载前失败并列出空候选', (t) => {
   const source = createGitRepo(t);
   const outDir = path.join(tempDir(t, 'fetch-release-none-'), 'download');
@@ -927,6 +957,173 @@ test('拒绝其他 run、其他 SHA 或不匹配 runId 命名的产物', (t) => 
     assert.equal(observed.some((args) => args[0] === 'run' && args[1] === 'download'), false, entry.label);
     assert.equal(validatorCalled, false, entry.label);
   }
+});
+
+test('分页 --slurp 页对象数组展开后可选到后续页产物，混排畸形数组拒绝', (t) => {
+  const pages = [
+    {
+      total_count: 2,
+      artifacts: [
+        artifactEntry('skylight-windows-release-52228414005-1', SHA, { expired: true }),
+      ],
+    },
+    {
+      total_count: 2,
+      artifacts: [
+        artifactEntry('skylight-windows-release-52228414005-1', SHA),
+      ],
+    },
+  ];
+  assert.equal(parseRunArtifactsOutput(JSON.stringify(pages)).length, 2);
+  assert.throws(
+    () => parseRunArtifactsOutput(JSON.stringify([{ artifacts: [] }, { name: 'x' }])),
+    (error) => error.code === 'INVALID_GH_OUTPUT',
+  );
+
+  const source = createGitRepo(t);
+  const outDir = path.join(tempDir(t, 'fetch-release-pages-'), 'download');
+  const observed = [];
+  let validatorCalled = false;
+  const result = fetchReleasePackage({
+    repoRoot: source.repoRoot,
+    commit: source.sha,
+    outDir,
+    now: () => new Date('2026-12-30T12:00:00Z'),
+    runGh: (args) => {
+      observed.push(args);
+      if (args[0] === 'run' && args[1] === 'list') {
+        return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
+      }
+      if (args[0] === 'api') {
+        return JSON.stringify([
+          {
+            total_count: 2,
+            artifacts: [artifactEntry('skylight-windows-release-52228414005-1', source.sha, { expired: true })],
+          },
+          {
+            total_count: 2,
+            artifacts: [artifactEntry('skylight-windows-release-52228414005-1', source.sha)],
+          },
+        ]);
+      }
+      if (args[0] === 'run' && args[1] === 'download') {
+        writeArtifact(flagValue(args, '--dir'), { sha: source.sha });
+        return '';
+      }
+      throw new Error(`unexpected gh args: ${args.join(' ')}`);
+    },
+    runValidator: () => {
+      validatorCalled = true;
+      return { status: 0, stdout: 'release package ok', stderr: '' };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.attempt, 1);
+  assert.equal(result.artifactName, 'skylight-windows-release-52228414005-1');
+  assert.equal(validatorCalled, true);
+  const downloadArgs = observed.find((args) => args[0] === 'run' && args[1] === 'download');
+  assert.equal(flagValue(downloadArgs, '--name'), 'skylight-windows-release-52228414005-1');
+});
+
+test('产物列表失败归类 GH_ARTIFACT_LIST_FAILED 并保留 run 与原始诊断', (t) => {
+  const source = createGitRepo(t);
+  const outDir = path.join(tempDir(t, 'fetch-release-list-fail-'), 'download');
+  const observed = [];
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      runGh: (args) => {
+        observed.push(args);
+        if (args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
+        }
+        if (args[0] === 'api') {
+          throw new ReleasePackageError('GH_COMMAND_FAILED', 'gh api 失败 (exit 1)：HTTP 500', {
+            args,
+            exitStatus: 1,
+            stderr: 'HTTP 500: Internal Server Error',
+            stdout: '',
+          });
+        }
+        throw new Error(`unexpected gh args: ${args.join(' ')}`);
+      },
+      runValidator: () => {
+        throw new Error('validator must not run when artifact listing fails');
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'GH_ARTIFACT_LIST_FAILED');
+      assert.match(error.message, /52228414005/);
+      assert.match(error.message, /HTTP 500: Internal Server Error/);
+      assert.equal(error.details.runId, '52228414005');
+      assert.equal(error.details.attempt, 2);
+      assert.equal(error.details.exitStatus, 1);
+      assert.equal(error.details.stderr, 'HTTP 500: Internal Server Error');
+      assert.ok(Array.isArray(error.details.artifactListArgs));
+      return true;
+    },
+  );
+  assert.equal(observed.some((args) => args[0] === 'run' && args[1] === 'download'), false);
+});
+
+test('同一 attempt 多个候选拒绝歧义，超过 run.attempt 的产物被拒绝', (t) => {
+  const source = createGitRepo(t);
+  const duplicateOut = path.join(tempDir(t, 'fetch-release-duplicate-'), 'download');
+  const duplicateObserved = [];
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir: duplicateOut,
+      runGh: fakeGh({
+        sha: source.sha,
+        runs: [runEntry(source.sha, { attempt: 2 })],
+        artifacts: [
+          artifactEntry('skylight-windows-release-52228414005-2', source.sha, { id: 1 }),
+          artifactEntry('skylight-windows-release-52228414005-2', source.sha, { id: 2 }),
+        ],
+        observed: duplicateObserved,
+      }),
+      runValidator: () => {
+        throw new Error('validator must not run on ambiguous artifact');
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'AMBIGUOUS_RELEASE_ARTIFACT');
+      assert.equal(error.details.attempt, 2);
+      assert.equal(error.details.candidates.length, 2);
+      return true;
+    },
+  );
+  assert.equal(duplicateObserved.some((args) => args[0] === 'run' && args[1] === 'download'), false);
+
+  const futureOut = path.join(tempDir(t, 'fetch-release-future-attempt-'), 'download');
+  const futureObserved = [];
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir: futureOut,
+      runGh: fakeGh({
+        sha: source.sha,
+        runs: [runEntry(source.sha, { attempt: 2 })],
+        artifacts: [artifactEntry('skylight-windows-release-52228414005-3', source.sha)],
+        observed: futureObserved,
+      }),
+      runValidator: () => {
+        throw new Error('validator must not run on future attempt');
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING');
+      assert.match(error.details.candidates[0].reasons.join('；'), /attempt 3 超过当前 run\.attempt 2/);
+      assert.equal(error.details.candidates[0].eligible, false);
+      return true;
+    },
+  );
+  assert.equal(futureObserved.some((args) => args[0] === 'run' && args[1] === 'download'), false);
 });
 
 test('选中同 run 较早 attempt 后仍执行摘要与包内容校验，非法包内容被拒绝', (t) => {

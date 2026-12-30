@@ -170,13 +170,17 @@ export function parseRunArtifactsOutput(output) {
   }
   let artifacts;
   if (Array.isArray(parsed)) {
-    if (parsed.length === 0) artifacts = [];
-    else if (parsed.every((item) => item !== null && typeof item === 'object' && Array.isArray(item.artifacts))) {
-      artifacts = parsed.flatMap((page) => page.artifacts);
-    } else if (parsed.every((item) => item !== null && typeof item === 'object' && !Array.isArray(item))) {
-      artifacts = parsed;
+    if (parsed.length === 0) {
+      artifacts = [];
     } else {
-      fail('INVALID_GH_OUTPUT', 'gh api run artifacts 输出数组结构非法');
+      if (!parsed.every((item) => item !== null && typeof item === 'object' && !Array.isArray(item))) {
+        fail('INVALID_GH_OUTPUT', 'gh api run artifacts 输出数组结构非法');
+      }
+      const pageItems = parsed.filter((item) => Array.isArray(item.artifacts));
+      if (pageItems.length > 0 && pageItems.length !== parsed.length) {
+        fail('INVALID_GH_OUTPUT', 'gh api run artifacts 输出混排分页对象与产物对象');
+      }
+      artifacts = pageItems.length > 0 ? parsed.flatMap((page) => page.artifacts) : parsed;
     }
   } else if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.artifacts)) {
     artifacts = parsed.artifacts;
@@ -246,6 +250,8 @@ export function describeReleaseArtifactCandidates(artifacts, {
       reasons.push(`attempt ${attempt} 超过当前 run.attempt ${maxAttempt}`);
     }
     if (expired) reasons.push('已过期');
+    const attemptInRange = attempt !== null && !(Number.isInteger(maxAttempt) && attempt > maxAttempt);
+    const matchesRunSha = observedRunId === id && observedSha === sha && attemptInRange;
     candidates.push({
       name: artifact.name,
       attempt,
@@ -253,6 +259,7 @@ export function describeReleaseArtifactCandidates(artifacts, {
       headSha: observedSha || null,
       expired,
       expiresAt: artifact.expires_at ?? artifact.expiresAt ?? null,
+      matchesRunSha,
       eligible: reasons.length === 0,
       reasons,
       artifact,
@@ -275,6 +282,7 @@ function publicArtifactCandidates(candidates) {
     headSha: candidate.headSha,
     expired: candidate.expired,
     expiresAt: candidate.expiresAt,
+    matchesRunSha: candidate.matchesRunSha,
     eligible: candidate.eligible,
     reasons: [...candidate.reasons],
   }));
@@ -351,7 +359,8 @@ export function resolveReleaseArtifact(artifacts, {
   const eligible = candidates.filter((candidate) => candidate.eligible);
   if (eligible.length === 0) {
     const attemptedName = `${ARTIFACT_PREFIX}${runId}-${runAttempt}`;
-    const allExpired = candidates.length > 0 && candidates.every((candidate) => candidate.expired);
+    const runCandidates = candidates.filter((candidate) => candidate.matchesRunSha);
+    const allExpired = runCandidates.length > 0 && runCandidates.every((candidate) => candidate.expired);
     const reason = candidates.length === 0
       ? 'NO_RELEASE_ARTIFACT'
       : (allExpired ? 'RELEASE_ARTIFACT_EXPIRED' : 'NO_USABLE_RELEASE_ARTIFACT');
@@ -761,20 +770,25 @@ export function fetchReleasePackage({
       ? [ghFailure.stderr, ghFailure.stdout].filter(Boolean).join(' ')
       : errorText(error);
     if (isMissingArtifactError(detail)) {
+      const downloadCandidates = selection.candidates.map((candidate) => (
+        candidate.name === artifactName && candidate.eligible
+          ? { ...candidate, eligible: false, reasons: [...candidate.reasons, '下载失败'] }
+          : candidate
+      ));
       fail(
         'RELEASE_JOB_ARTIFACT_MISSING',
         missingArtifactMessage({
           run,
           attemptedName: artifactName,
           attempt: artifactAttempt,
-          candidates: selection.candidates,
+          candidates: downloadCandidates,
           detail,
         }),
         missingArtifactDetails({
           run,
           attemptedName: artifactName,
           attempt: artifactAttempt,
-          candidates: selection.candidates,
+          candidates: downloadCandidates,
           reason: 'DOWNLOAD_ARTIFACT_MISSING',
           extra: {
             exitStatus: ghFailure.exitStatus,
