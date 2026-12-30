@@ -1158,7 +1158,7 @@ export class SerialSession {
       return this;
     } catch (error) {
       if (closeGuard()) {
-        await this.#discardTransport(transport);
+        await this.#discardTransport(transport, attach);
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       this.#suspendedForFlash = false;

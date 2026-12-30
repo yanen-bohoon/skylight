@@ -1547,7 +1547,7 @@ test('item 289: synchronous cross-transport reopen from onClose rejects the old 
   }
 });
 
-function createOpenRaceHarness({ hangSetOnConnections = 1 } = {}) {
+function createOpenRaceHarness({ hangSetOnConnections = 1, hangSetConnections = null } = {}) {
   let lockOwner = null;
   let connSeq = 0;
   const connections = [];
@@ -1561,14 +1561,20 @@ function createOpenRaceHarness({ hangSetOnConnections = 1 } = {}) {
       const connId = connSeq;
       lockOwner = connId;
       const fd = 500 + connId;
-      const hangSet = connId <= hangSetOnConnections;
+      const hangSet = hangSetConnections !== null
+        ? hangSetConnections.includes(connId)
+        : connId <= hangSetOnConnections;
       const setDeferred = Promise.withResolvers();
+      const writes = [];
       let isOpen = true;
       let readDeferred = null;
+      let readBuffer = null;
+      let readOffset = 0;
       let closeDeferred = null;
       const conn = {
         id: connId,
         fd,
+        writes,
         get isOpen() {
           return isOpen;
         },
@@ -1583,6 +1589,10 @@ function createOpenRaceHarness({ hangSetOnConnections = 1 } = {}) {
         },
         rejectRead(error) {
           readDeferred.reject(error);
+        },
+        sendData(text) {
+          const bytesRead = readBuffer.write(text, readOffset);
+          readDeferred.resolve({ bytesRead });
         },
       };
       connections.push(conn);
@@ -1604,11 +1614,14 @@ function createOpenRaceHarness({ hangSetOnConnections = 1 } = {}) {
             if (lockOwner === connId) lockOwner = null;
           });
         },
-        write() {
+        write(buffer) {
+          writes.push(Buffer.from(buffer));
           return Promise.resolve();
         },
-        read() {
+        read(buffer, offset) {
           readDeferred = Promise.withResolvers();
+          readBuffer = buffer;
+          readOffset = offset;
           return readDeferred.promise;
         },
       };
@@ -2019,5 +2032,149 @@ test('item 289 second review P3: a stale close waiting on old open never closes 
         assert.equal(h.lockOwner, null);
       }
     });
+  }
+});
+
+test('item 289 third review P2: stale resumeAfterFlash A1 settle never detaches or closes reconnected fixed Transport B', async (t) => {
+  for (const trigger of ['abort', 'device-lost']) {
+    for (const lateSettle of ['resolve', 'reject']) {
+      await t.test(`${trigger}/${lateSettle}`, async () => {
+        for (let round = 0; round < 3; round += 1) {
+          const pathName = `MOCK-289-RESUME-CONFIGURE-${trigger}-${lateSettle}-${round}`;
+          const h = createOpenRaceHarness({ hangSetConnections: [2] });
+          const transport = new SerialPortTransport({
+            path: pathName,
+            closeTimeoutMs: 150,
+            nativePurge: () => false,
+            portFactory: h.portFactory,
+          });
+          const closeNotifications = [];
+          transport.onClose(() => closeNotifications.push(transport.getCloseState()));
+          const session = new SerialSession({
+            id: `item289-resume-${trigger}-${lateSettle}-${round}`,
+            path: pathName,
+            transport,
+            reconnectDelaysMs: [5, 5, 5],
+            absenceTimeoutMs: 0,
+            resolvePort: async () => ({ path: pathName }),
+          });
+
+          await session.open();
+          const connInitial = h.connections[0];
+          assert.equal(session.getState(), 'connected');
+          assert.equal(transport.isOpen, true);
+          const suspend = session.suspendForFlash();
+          await waitFor(
+            () => connInitial.closeDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} suspend close call` },
+          );
+          connInitial.closeDeferred.resolve();
+          await suspend;
+          assert.equal(session.getState(), 'flashing');
+
+          let resumeOutcome = null;
+          const resumePromise = session.resumeAfterFlash().then(
+            () => {
+              resumeOutcome = { status: 'resolved' };
+            },
+            (error) => {
+              resumeOutcome = { status: 'rejected', error };
+            },
+          );
+          await waitFor(
+            () => h.connections.length === 2 && h.connections[1].readDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} resume configure pending` },
+          );
+          const connA1 = h.connections[1];
+          const streamA1 = h.streams[1];
+          connA1.rejectRead(Object.assign(new Error('A1 unplug'), { code: 'EIO' }));
+          await waitFor(
+            () => connA1.closeDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} A1 driver close call` },
+          );
+          connA1.closeDeferred.resolve();
+          await waitFor(
+            () => transport.getCloseState().status === 'released',
+            { label: `${trigger}/${lateSettle} #${round} A1 release confirmed` },
+          );
+
+          if (trigger === 'abort') {
+            await session.abortFlashSuspension();
+          } else {
+            await session.noteDeviceLost('烧录期间设备离线');
+          }
+          await waitFor(
+            () => session.getState() === 'connected' && h.connections.length === 3
+              && h.connections[2].readDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} B connected`, timeoutMs: 1500 },
+          );
+          const connB = h.connections[2];
+          const streamB = h.streams[2];
+          assert.equal(transport.isOpen, true, 'B must be open before A1 settles');
+          assert.equal(transport.getCloseState().status, 'open');
+          assert.equal(h.lockOwner, connB.id);
+          assert.equal(connB.closeDeferred, null);
+
+          assert.equal((await session.write('B-PING')).bytesWritten, 6);
+          assert.deepEqual(connB.writes.map((chunk) => chunk.toString('utf8')), ['B-PING']);
+          connB.sendData('B-ALIVE\n');
+          await waitFor(
+            () => session.getSnapshot().lines.some((line) => line.text === 'B-ALIVE'),
+            { label: `${trigger}/${lateSettle} #${round} B data line`, timeoutMs: 500 },
+          );
+          const notificationsBeforeSettle = closeNotifications.length;
+
+          if (lateSettle === 'resolve') {
+            connA1.setDeferred.resolve();
+          } else {
+            connA1.setDeferred.reject(
+              Object.assign(new Error('late A1 configure failed'), { code: 'port/configure-failed' }),
+            );
+          }
+          await resumePromise;
+          await delay(15);
+
+          assert.equal(resumeOutcome.status, 'rejected', `${trigger}/${lateSettle} #${round}: resume must reject`);
+          assert.equal(resumeOutcome.error.code, 'session/closed');
+          assert.equal(session.getState(), 'connected', 'Session must stay connected to B');
+          assert.equal(transport.isOpen, true, 'Transport must still own B');
+          assert.equal(transport.getCloseState().status, 'open');
+          assert.equal(transport.getCloseState().released, false);
+          assert.equal(h.lockOwner, connB.id, 'B must keep the driver lock');
+          assert.equal(connB.closeDeferred, null, 'stale A1 must not close B');
+          assert.equal(closeNotifications.length, notificationsBeforeSettle, 'stale A1 must not notify close');
+          assert.ok(streamB.listenerCount('data') >= 1, 'B must keep its data listener');
+          assert.ok(streamB.listenerCount('close') >= 1, 'B must keep its close listener');
+          assert.equal((await session.write('B-AFTER')).bytesWritten, 7);
+          connB.sendData('B-STILL-ALIVE\n');
+          await waitFor(
+            () => session.getSnapshot().lines.some((line) => line.text === 'B-STILL-ALIVE'),
+            { label: `${trigger}/${lateSettle} #${round} B data after A1 settle`, timeoutMs: 500 },
+          );
+
+          const notificationsBeforeClose = closeNotifications.length;
+          const closeSession = session.close();
+          await waitFor(() => connB.closeDeferred !== null, { label: `${trigger}/${lateSettle} #${round} B close call` });
+          connB.closeDeferred.resolve();
+          await closeSession;
+          assert.equal(session.getState(), 'disconnected');
+          assert.equal(transport.isOpen, false);
+          assert.equal(transport.getCloseState().status, 'released');
+          assert.equal(h.lockOwner, null);
+          assert.equal(closeNotifications.length, notificationsBeforeClose + 1, 'B close must notify exactly once');
+          assert.equal(closeNotifications.at(-1).status, 'released');
+          assert.deepEqual(
+            [streamA1.listenerCount('data'), streamA1.listenerCount('close'), streamA1.listenerCount('error')],
+            [0, 0, 1],
+            'A1 stream must be fully retired',
+          );
+          assert.deepEqual(
+            [streamB.listenerCount('data'), streamB.listenerCount('close'), streamB.listenerCount('error')],
+            [0, 0, 1],
+            'B stream must be fully retired',
+          );
+        }
+      });
+    }
   }
 });
