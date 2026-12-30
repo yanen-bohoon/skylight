@@ -40,6 +40,7 @@ import {
   selectLatestNightlyRelease,
   serializeManifest,
   sha256Hex,
+  signReleaseWithoutPublish,
   stageReleaseBundle,
   validateReleaseManifest,
   verifyMainCiGreen,
@@ -1150,6 +1151,211 @@ test('签名清单可被 Node crypto Ed25519 验签：清单字段、资产签�
   const derManifest = readFileSync(path.join(derOut, MANIFEST_NAME));
   const derSig = readFileSync(path.join(derOut, MANIFEST_SIGNATURE_NAME));
   assert.equal(cryptoVerify(null, derManifest, publicKeyObj, derSig), true);
+});
+
+test('sign-without-publish 演练：stable/nightly 完整签名产物、无发布字段且不包含私钥材料', (t) => {
+  const keys = generateSigningKeys();
+  const publicKeyObj = createPublicKey(keys.publicKey);
+  const expectedFingerprint = sha256Hex(publicKeyObj.export({ format: 'der', type: 'spki' }));
+  const nightlyBundle = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+  });
+  const cases = [
+    { label: 'stable', bundle: makeBundle(t), version: VERSION, channel: 'stable', prerelease: false, tag: 'v0.5.0' },
+    {
+      label: 'nightly',
+      bundle: nightlyBundle,
+      version: NIGHTLY_VERSION,
+      channel: 'nightly',
+      prerelease: true,
+      tag: NIGHTLY_TAG,
+    },
+  ];
+  for (const entry of cases) {
+    const outDir = path.join(tempDir(t, `sign-only-${entry.label}-`), 'assets');
+    const result = signReleaseWithoutPublish({
+      metadata: entry.bundle.metadata,
+      bundleDir: entry.bundle.bundleDir,
+      outDir,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+    });
+    assert.equal(result.ok, true, entry.label);
+    assert.equal(result.mode, 'sign-without-publish', entry.label);
+    assert.equal(result.rehearsal, true, entry.label);
+    assert.equal(result.published, false, entry.label);
+    assert.equal(result.channel, entry.channel, entry.label);
+    assert.equal(result.version, entry.version, entry.label);
+    assert.equal(result.sourceSha, SHA, entry.label);
+    assert.equal(result.tag, entry.tag, entry.label);
+    assert.equal(result.prerelease, entry.prerelease, entry.label);
+    assert.equal(result.keyFingerprint, expectedFingerprint, entry.label);
+    assert.deepEqual([...result.assets].sort(), [...allowedPublicAssets(entry.version)].sort(), entry.label);
+    assert.deepEqual(readdirSync(outDir).sort(), [...allowedPublicAssets(entry.version)].sort(), entry.label);
+    assert.equal(existsSync(path.join(outDir, METADATA_NAME)), false, `${entry.label}: 演练输出不得混入 metadata.json`);
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes('PRIVATE KEY'), false, `${entry.label}: 结果不得包含私钥`);
+    assert.equal(serialized.includes(keys.signingKey), false, `${entry.label}: 结果不得回显私钥`);
+
+    const manifestBytes = readFileSync(path.join(outDir, MANIFEST_NAME));
+    const manifest = JSON.parse(manifestBytes.toString('utf8'));
+    assert.equal(manifest.channel, entry.channel, entry.label);
+    assert.equal(manifest.version, entry.version, entry.label);
+    assert.equal(manifest.sourceSha, SHA, entry.label);
+    const manifestSig = readFileSync(path.join(outDir, MANIFEST_SIGNATURE_NAME));
+    assert.equal(manifestSig.length, 64, entry.label);
+    assert.equal(cryptoVerify(null, manifestBytes, publicKeyObj, manifestSig), true, entry.label);
+    const zipName = packageAssetName(entry.version);
+    const zipBytes = readFileSync(path.join(outDir, zipName));
+    assert.equal(manifest.assets.length, 1, entry.label);
+    assert.equal(manifest.assets[0].name, zipName, entry.label);
+    assert.equal(manifest.assets[0].sha256, sha256Hex(zipBytes), entry.label);
+    assert.equal(manifest.assets[0].sha256, entry.bundle.metadata.packageAsset.sha256, entry.label);
+    assert.equal(
+      cryptoVerify(null, zipBytes, publicKeyObj, Buffer.from(manifest.assets[0].signature, 'base64')),
+      true,
+      entry.label,
+    );
+    const checksumLines = readFileSync(path.join(outDir, CHECKSUMS_NAME), 'utf8').trim().split('\n');
+    assert.equal(checksumLines.length, 3, entry.label);
+  }
+
+  const stable = cases[0];
+  const otherOut = path.join(tempDir(t, 'sign-only-other-key-'), 'assets');
+  const otherKeys = generateSigningKeys();
+  const otherResult = signReleaseWithoutPublish({
+    metadata: stable.bundle.metadata,
+    bundleDir: stable.bundle.bundleDir,
+    outDir: otherOut,
+    signingKey: otherKeys.signingKey,
+    publicKey: otherKeys.publicKey,
+  });
+  assert.notEqual(otherResult.keyFingerprint, expectedFingerprint);
+  const otherManifestSig = readFileSync(path.join(otherOut, MANIFEST_SIGNATURE_NAME));
+  assert.equal(cryptoVerify(null, readFileSync(path.join(otherOut, MANIFEST_NAME)), publicKeyObj, otherManifestSig), false);
+  assert.equal(
+    cryptoVerify(null, readFileSync(path.join(otherOut, MANIFEST_NAME)), createPublicKey(otherKeys.publicKey), otherManifestSig),
+    true,
+  );
+});
+
+test('CLI sign-without-publish：缺密钥/错配/篡改/非空输出目录 fail-closed，成功路径不调用 gh', (t) => {
+  const keys = generateSigningKeys();
+  const otherKeys = generateSigningKeys();
+  const stable = makeBundle(t);
+  const nightly = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+  });
+  const fakeGh = path.join(tempDir(t, 'sign-only-gh-'), 'gh-must-not-run');
+  for (const [entry, version] of [[stable, VERSION], [nightly, NIGHTLY_VERSION]]) {
+    const outDir = path.join(tempDir(t, 'sign-only-cli-'), 'assets');
+    const run = spawnSync(
+      process.execPath,
+      [SCRIPT, 'sign-without-publish', '--bundle', entry.bundleDir, '--out', outDir, '--gh', fakeGh],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          RELEASE_SIGNING_KEY: keys.signingKey,
+          RELEASE_PUBLIC_KEY: keys.publicKey,
+        },
+      },
+    );
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    const result = JSON.parse(run.stdout);
+    assert.equal(result.mode, 'sign-without-publish');
+    assert.equal(result.published, false);
+    assert.equal(result.version, version);
+    assert.deepEqual(readdirSync(outDir).sort(), [...allowedPublicAssets(version)].sort());
+  }
+
+  const missingOut = path.join(tempDir(t, 'sign-only-missing-key-'), 'assets');
+  const missing = spawnSync(
+    process.execPath,
+    [SCRIPT, 'sign-without-publish', '--bundle', stable.bundleDir, '--out', missingOut],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, RELEASE_SIGNING_KEY: '', RELEASE_PUBLIC_KEY: '' },
+    },
+  );
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /未配置可信 Ed25519 签名私钥|SIGNING_KEY_MISSING/);
+  assert.equal(existsSync(missingOut), false);
+
+  const mismatchOut = path.join(tempDir(t, 'sign-only-mismatch-'), 'assets');
+  const mismatch = spawnSync(
+    process.execPath,
+    [SCRIPT, 'sign-without-publish', '--bundle', stable.bundleDir, '--out', mismatchOut],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        RELEASE_SIGNING_KEY: keys.signingKey,
+        RELEASE_PUBLIC_KEY: otherKeys.publicKey,
+      },
+    },
+  );
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /签名私钥与公钥不匹配|SIGNING_KEY_MISMATCH/);
+  assert.equal(existsSync(mismatchOut), false);
+
+  const unvalidatedOut = path.join(tempDir(t, 'sign-only-unvalidated-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      metadata: { ...stable.metadata, validationOk: false },
+      bundleDir: stable.bundleDir,
+      outDir: unvalidatedOut,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+    }),
+    (error) => error.code === 'UNVALIDATED_PACKAGE',
+  );
+  assert.equal(existsSync(unvalidatedOut), false);
+
+  const nonEmptyOut = tempDir(t, 'sign-only-nonempty-');
+  write(nonEmptyOut, 'existing.txt', 'keep');
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      metadata: stable.metadata,
+      bundleDir: stable.bundleDir,
+      outDir: nonEmptyOut,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+    }),
+    (error) => error.code === 'OUT_DIR_NOT_EMPTY',
+  );
+  assert.equal(readFileSync(path.join(nonEmptyOut, 'existing.txt'), 'utf8'), 'keep');
+
+  const tampered = makeBundle(t);
+  const zipPath = path.join(tampered.bundleDir, packageAssetName(VERSION));
+  writeFileSync(zipPath, Buffer.concat([readFileSync(zipPath), Buffer.from('tamper')]));
+  const tamperedOut = path.join(tempDir(t, 'sign-only-tampered-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      metadata: tampered.metadata,
+      bundleDir: tampered.bundleDir,
+      outDir: tamperedOut,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+    }),
+    (error) => error.code === 'PACKAGE_ASSET_MISMATCH',
+  );
+  assert.deepEqual(readdirSync(tamperedOut), []);
 });
 
 test('ZIP 夹具：确定性目录归档保留 UTF-8 路径与文件内容', (t) => {

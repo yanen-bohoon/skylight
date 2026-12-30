@@ -11,7 +11,10 @@
  * - 可信 Ed25519 私钥/公钥缺一不可，清单与每个资产均签名，另生成 SHA256SUMS.txt；
  * - 正式清单契约：release-manifest.json（schemaVersion=1, version, sourceSha,
  *   channel, notes, assets:[{name,sha256,signature}]），签名文件为
- *   release-manifest.json.sig（原始 64 字节 Ed25519 分离签名，对清单精确字节签名）。
+ *   release-manifest.json.sig（原始 64 字节 Ed25519 分离签名，对清单精确字节签名）；
+ * - `sign-without-publish` 仅用于一次性测试密钥隔离演练：只对 `--bundle` 内已校验的
+ *   暂存包生成签名清单/分离签名/SHA256SUMS 与压缩包，不查询也不写入 GitHub；
+ *   测试密钥只经环境变量传入，不写入仓库、工作流变量或正式信任根。
  */
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -1769,6 +1772,55 @@ export function createSignedReleaseArtifacts({
   };
 }
 
+/* ── sign-without-publish（仅本地签名演练，不接触 GitHub） ───────────────── */
+
+/**
+ * 显式 sign-without-publish 演练模式：
+ * - 复用 createSignedReleaseArtifacts 的完整校验与 Ed25519 签名链路；
+ * - 不接收/不构造 runGh，不读取远端 Release/tag/CI，也不写入任何信任根；
+ * - 输入密钥应由一次性测试密钥经 RELEASE_SIGNING_KEY/RELEASE_PUBLIC_KEY 注入。
+ */
+export function signReleaseWithoutPublish({
+  metadata,
+  bundleDir,
+  outDir,
+  signingKey,
+  publicKey,
+}) {
+  if (bundleDir === null || bundleDir === undefined || String(bundleDir).trim() === '') {
+    fail('INVALID_ARGUMENT', '必须提供 --bundle 暂存包目录');
+  }
+  if (outDir === null || outDir === undefined || String(outDir).trim() === '') {
+    fail('INVALID_ARGUMENT', '必须提供 --out 输出目录');
+  }
+  const keys = requireSigningKeys({ signingKey, publicKey });
+  validateReleaseMetadata(metadata);
+  const artifacts = createSignedReleaseArtifacts({
+    metadata,
+    bundleDir,
+    outDir,
+    signingKey,
+    publicKey,
+  });
+  return {
+    ok: true,
+    mode: 'sign-without-publish',
+    rehearsal: true,
+    published: false,
+    tag: metadata.tag,
+    releaseName: metadata.releaseName,
+    channel: metadata.channel,
+    version: metadata.version,
+    sourceSha: metadata.sourceSha,
+    prerelease: metadata.prerelease,
+    keyFingerprint: sha256Hex(keys.publicKeyObj.export({ format: 'der', type: 'spki' })),
+    packageAsset: metadata.packageAsset,
+    assets: artifacts.assets,
+    manifest: artifacts.manifest,
+    outDir: path.resolve(outDir),
+  };
+}
+
 /* ── verify 主流程（PR/schedule/tag） ───────────────────────────────────── */
 
 export function verifyRelease({
@@ -2342,8 +2394,8 @@ export function publishRelease({
 export function parseArgs(argv) {
   const args = argv.slice();
   const command = args.shift();
-  if (!['verify', 'publish'].includes(command)) {
-    fail('INVALID_ARGUMENT', `需要子命令 verify|publish，实际：${command ?? ''}`);
+  if (!['verify', 'publish', 'sign-without-publish'].includes(command)) {
+    fail('INVALID_ARGUMENT', `需要子命令 verify|publish|sign-without-publish，实际：${command ?? ''}`);
   }
   const options = {
     command,
@@ -2407,6 +2459,22 @@ function main() {
         ghCommand: options.gh,
       });
       writeGithubOutput({ publish: result.publish ? 'true' : 'false', tag: result.tag ?? '' });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+    if (options.command === 'sign-without-publish') {
+      if (options.bundle === null || options.out === null) {
+        fail('INVALID_ARGUMENT', 'sign-without-publish 需要 --bundle、--out');
+      }
+      const metadataPath = path.join(path.resolve(options.bundle), METADATA_NAME);
+      const metadata = readJsonFile(metadataPath, METADATA_NAME);
+      const result = signReleaseWithoutPublish({
+        metadata,
+        bundleDir: options.bundle,
+        outDir: options.out,
+        signingKey: process.env.RELEASE_SIGNING_KEY,
+        publicKey: process.env.RELEASE_PUBLIC_KEY,
+      });
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }

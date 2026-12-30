@@ -78,6 +78,7 @@ import {
   buildReleaseNotes,
   createSignedReleaseArtifacts,
   packageAssetName as releasePackageAssetName,
+  signReleaseWithoutPublish,
   stageReleaseBundle,
 } from '../scripts/ci/release-automation.mjs';
 import { actionHarness } from './action-harness.mjs';
@@ -1856,6 +1857,67 @@ function releaseFeedRoutes(assetsDir, basePath = '/feed', channel = 'stable') {
   return routes;
 }
 
+function buildRehearsalSignedRelease(t, keys, {
+  workspace,
+  channel,
+  version,
+  packageVersion = '0.6.0',
+  sourceHead = SOURCE_SHA_V2,
+  exeBytes = null,
+}) {
+  const releaseRoot = path.join(workspace, `rehearsal-release-${channel}`);
+  mkdirSync(releaseRoot, { recursive: true });
+  const pkgRoot = createB7StylePackage(releaseRoot, `pkg-${channel}-${version}`, {
+    version: packageVersion,
+    sourceHead,
+    exeBytes,
+  });
+  const packageResult = {
+    ok: true,
+    branch: 'main',
+    workflow: 'main-push-ci.yml',
+    headSha: sourceHead,
+    validatedSourceHead: sourceHead,
+    sourceDirty: false,
+    packageRoot: pkgRoot,
+    validation: { status: 0, output: 'release package ok' },
+  };
+  const nightlyMatch = /^(.+)-nightly\.(\d{8})$/.exec(version);
+  const tag = channel === 'nightly'
+    ? `nightly-${nightlyMatch[2]}-${sourceHead}`
+    : `v${version}`;
+  const releaseName = channel === 'nightly' ? `Skylight Nightly ${version}` : `Skylight ${version}`;
+  const prerelease = channel === 'nightly';
+  const bundleDir = path.join(releaseRoot, 'bundle');
+  const metadata = stageReleaseBundle({
+    packageResult,
+    outDir: bundleDir,
+    version,
+    sourceSha: sourceHead,
+    channel,
+    tag,
+    releaseName,
+    prerelease,
+    notes: buildReleaseNotes({
+      channel,
+      version,
+      sourceSha: sourceHead,
+      commits: ['test: sign-without-publish rehearsal'],
+      previousSha: null,
+    }),
+    packageVersion,
+  });
+  const assetsDir = path.join(releaseRoot, 'assets');
+  const result = signReleaseWithoutPublish({
+    metadata,
+    bundleDir,
+    outDir: assetsDir,
+    signingKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }).toString(),
+  });
+  return { pkgRoot, bundleDir, assetsDir, metadata, result };
+}
+
 test('update e2e acceptance: release-automation signed stable/nightly artifacts are discovered and staged (real b7 VERSION casing)', async (t) => {
   const keys = testKeys();
   const root = tempDir(t, 'update-e2e-feed-');
@@ -2025,6 +2087,222 @@ test('update e2e acceptance (Windows): release-automation signed stable/nightly 
     assert.equal(readFileSync(path.join(storageRoot, 'shell.layout'), 'utf8'), '{"sidebar_open":true}\n');
     assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), false);
   }
+});
+
+test('update e2e acceptance (sign-without-publish): 受控本机源拒绝错误公钥/篡改/通道错配且不暂存', async (t) => {
+  const keys = testKeys();
+  const wrongKeys = testKeys();
+  const root = tempDir(t, 'update-rehearsal-feed-');
+  const stable = buildRehearsalSignedRelease(t, keys, {
+    workspace: root,
+    channel: 'stable',
+    version: '0.6.0',
+    packageVersion: '0.6.0',
+  });
+  const nightly = buildRehearsalSignedRelease(t, keys, {
+    workspace: root,
+    channel: 'nightly',
+    version: '0.6.0-nightly.20261230',
+    packageVersion: '0.6.0',
+  });
+  for (const [entry, version] of [[stable, '0.6.0'], [nightly, '0.6.0-nightly.20261230']]) {
+    assert.equal(entry.result.mode, 'sign-without-publish');
+    assert.equal(entry.result.published, false);
+    assert.equal(entry.result.rehearsal, true);
+    assert.equal(entry.result.version, version);
+    assert.deepEqual(readdirSync(entry.assetsDir).sort(), [...releaseAllowedPublicAssets(version)].sort());
+  }
+
+  const stableManifest = readFileSync(path.join(stable.assetsDir, RELEASE_MANIFEST_NAME));
+  const stableManifestSig = readFileSync(path.join(stable.assetsDir, RELEASE_MANIFEST_SIGNATURE_NAME));
+  const stableZipName = releasePackageAssetName('0.6.0');
+  const stableZip = readFileSync(path.join(stable.assetsDir, stableZipName));
+  const nightlyRoutes = releaseFeedRoutes(nightly.assetsDir, '/nightly-only', 'nightly');
+  const nightlyAsStableRoutes = {};
+  for (const [route, body] of Object.entries(nightlyRoutes)) {
+    nightlyAsStableRoutes[route.replace('/nightly-only/nightly/', '/nightly-only/stable/')] = body;
+  }
+  const base = await startFeedServer(t, {
+    ...releaseFeedRoutes(stable.assetsDir, '/feed', 'stable'),
+    ...releaseFeedRoutes(nightly.assetsDir, '/feed', 'nightly'),
+    '/tamper-manifest/stable/release-manifest.json': Buffer.concat([stableManifest, Buffer.from(' ')]),
+    '/tamper-manifest/stable/release-manifest.json.sig': stableManifestSig,
+    [`/tamper-manifest/stable/${stableZipName}`]: stableZip,
+    '/tamper-asset/stable/release-manifest.json': stableManifest,
+    '/tamper-asset/stable/release-manifest.json.sig': stableManifestSig,
+    [`/tamper-asset/stable/${stableZipName}`]: Buffer.concat([stableZip, Buffer.from('tamper')]),
+    ...nightlyAsStableRoutes,
+  });
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+
+  const stableCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 'storage-stable'), {
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+    }),
+    installDir,
+  });
+  assert.equal(stableCheck.ok, true, JSON.stringify(stableCheck));
+  assert.equal(stableCheck.status, 'ready', JSON.stringify(stableCheck));
+  assert.equal(stableCheck.version, '0.6.0');
+  const stableStaged = JSON.parse(readFileSync(path.join(root, 'storage-stable', 'update', 'staged.json'), 'utf8'));
+  assert.equal(stableStaged.channel, 'stable');
+  assert.equal(typeof stableStaged.keyFingerprint, 'string');
+
+  const nightlyCheck = await checkForUpdate({
+    config: directConfig(path.join(root, 'storage-nightly'), {
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(keys),
+      channel: 'nightly',
+    }),
+    installDir,
+  });
+  assert.equal(nightlyCheck.ok, true, JSON.stringify(nightlyCheck));
+  assert.equal(nightlyCheck.status, 'ready', JSON.stringify(nightlyCheck));
+  assert.equal(nightlyCheck.version, '0.6.0-nightly.20261230');
+  assert.equal(nightlyCheck.channel, 'nightly');
+
+  const rejectionCases = [
+    {
+      label: 'wrong-public-key',
+      storage: 'storage-wrong-key',
+      feedUrl: `${base}/feed`,
+      publicKey: publicKeyPem(wrongKeys),
+      channel: 'stable',
+      reason: 'manifest-signature-invalid',
+    },
+    {
+      label: 'tampered-manifest',
+      storage: 'storage-tamper-manifest',
+      feedUrl: `${base}/tamper-manifest`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+      reason: 'manifest-signature-invalid',
+    },
+    {
+      label: 'tampered-asset',
+      storage: 'storage-tamper-asset',
+      feedUrl: `${base}/tamper-asset`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+      reason: 'asset-sha256-mismatch',
+    },
+    {
+      label: 'stable-sees-nightly-only',
+      storage: 'storage-nightly-only',
+      feedUrl: `${base}/nightly-only`,
+      publicKey: publicKeyPem(keys),
+      channel: 'stable',
+      reason: 'channel-mismatch',
+    },
+  ];
+  for (const item of rejectionCases) {
+    const storageRoot = path.join(root, item.storage);
+    const result = await checkForUpdate({
+      config: directConfig(storageRoot, {
+        feedUrl: item.feedUrl,
+        publicKey: item.publicKey,
+        channel: item.channel,
+      }),
+      installDir,
+    });
+    assert.equal(result.ok, false, `${item.label}: ${JSON.stringify(result)}`);
+    assert.equal(result.status, 'rejected', item.label);
+    assert.equal(result.reason, item.reason, item.label);
+    assert.equal(result.executed, false, item.label);
+    assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), false, item.label);
+    const updateRoot = path.join(storageRoot, 'update');
+    if (existsSync(updateRoot)) {
+      assert.deepEqual(
+        readdirSync(updateRoot).filter((name) => name.startsWith('stage-')),
+        [],
+        `${item.label}: 拒绝时不得残留 stage 目录`,
+      );
+    }
+  }
+});
+
+test('update e2e acceptance (sign-without-publish Windows): 空闲门延后、装后失败回滚并保留用户数据', { skip: process.platform === 'win32' ? false : 'PowerShell install/rollback rehearsal is Windows-only' }, async (t) => {
+  const keys = testKeys();
+  const workspace = path.join(tempDir(t, 'update-rehearsal-win-'), 'root');
+  mkdirSync(workspace, { recursive: true });
+  const release = buildRehearsalSignedRelease(t, keys, {
+    workspace,
+    channel: 'stable',
+    version: '0.6.0',
+    packageVersion: '0.6.0',
+    sourceHead: SOURCE_SHA_V2,
+    exeBytes: Buffer.from('MZ-REHEARSAL-0.6.0'),
+  });
+  const storageRoot = path.join(workspace, 'storage');
+  const target = path.join(workspace, 'install', 'app');
+  const oldPkg = createPackage(workspace, 'pkg-v1', {
+    version: '0.5.0',
+    sourceHead: SHA,
+    exeBytes: Buffer.from('MZ-SKYLIGHT-V1-OLD'),
+    extra: { 'old-only.txt': 'old-version-file' },
+  });
+  installFixturePackage(oldPkg, target);
+  write(storageRoot, 'ssh/profiles.json', JSON.stringify({ version: 1, profiles: [{ id: 'keep-rehearsal' }] }));
+  write(storageRoot, 'logs/serial-archive.ndjson', '{"round":"keep-history"}\n');
+  write(storageRoot, 'shell.layout', '{"sidebar_open":true}\n');
+
+  const base = await startFeedServer(t, releaseFeedRoutes(release.assetsDir, '/feed', 'stable'));
+  const config = directConfig(storageRoot, {
+    feedUrl: `${base}/feed`,
+    publicKey: publicKeyPem(keys),
+    channel: 'stable',
+  });
+  const check = await checkForUpdate({ config, installDir: target });
+  assert.equal(check.ok, true, JSON.stringify(check));
+  assert.equal(check.status, 'ready', JSON.stringify(check));
+  assert.equal(check.version, '0.6.0');
+
+  const deferred = await applyStagedUpdate({ config, installDir: target, idle: false });
+  assert.equal(deferred.ok, true, JSON.stringify(deferred));
+  assert.equal(deferred.status, 'deferred');
+  assert.equal(deferred.reason, 'deferred-activity-busy');
+  assert.equal(deferred.executed, false);
+  assert.equal(readFileSync(path.join(target, 'VERSION'), 'utf8').includes('version=0.5.0'), true);
+  assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), true);
+
+  const rolledBack = await applyStagedUpdate({
+    config,
+    installDir: target,
+    idle: true,
+    hooks: {
+      afterInstall() {
+        throw new Error('injected post-install rehearsal failure');
+      },
+    },
+  });
+  assert.equal(rolledBack.ok, false, JSON.stringify(rolledBack));
+  assert.equal(rolledBack.status, 'rolled-back', JSON.stringify(rolledBack));
+  assert.equal(rolledBack.rollbackInvoked, true);
+  assert.equal(rolledBack.restored, true);
+  assert.equal(rolledBack.restoredVersion, '0.5.0');
+  assert.equal(readFileSync(path.join(target, 'VERSION'), 'utf8').includes('version=0.5.0'), true);
+  assert.equal(readFileSync(path.join(target, EXE_NAME), 'utf8'), 'MZ-SKYLIGHT-V1-OLD');
+  assert.equal(readFileSync(path.join(target, 'old-only.txt'), 'utf8'), 'old-version-file');
+  assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), false);
+  assert.equal(existsSync(path.join(storageRoot, 'update', 'update-transaction.json')), false);
+
+  const recheck = await checkForUpdate({ config, installDir: target });
+  assert.equal(recheck.ok, true, JSON.stringify(recheck));
+  assert.equal(recheck.status, 'ready', JSON.stringify(recheck));
+  const applied = await applyStagedUpdate({ config, installDir: target, idle: true });
+  assert.equal(applied.ok, true, JSON.stringify(applied));
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(applied.version, '0.6.0');
+  assert.equal(applied.previousVersion, '0.5.0');
+  assert.equal(readFileSync(path.join(target, 'VERSION'), 'utf8').includes('version=0.6.0'), true);
+  assert.equal(readFileSync(path.join(target, EXE_NAME), 'utf8'), 'MZ-REHEARSAL-0.6.0');
+  assert.equal(readFileSync(path.join(storageRoot, 'ssh', 'profiles.json'), 'utf8'), JSON.stringify({ version: 1, profiles: [{ id: 'keep-rehearsal' }] }));
+  assert.equal(readFileSync(path.join(storageRoot, 'logs', 'serial-archive.ndjson'), 'utf8'), '{"round":"keep-history"}\n');
+  assert.equal(readFileSync(path.join(storageRoot, 'shell.layout'), 'utf8'), '{"sidebar_open":true}\n');
+  assert.equal(existsSync(path.join(storageRoot, 'update', 'staged.json')), false);
 });
 
 async function spawnLeaseHolder(t, storageRoot, record = {}) {
