@@ -51,6 +51,7 @@ export const NIGHTLY_TAG_RE = /^nightly-(\d{8})-([0-9a-f]{40})$/;
 export const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
 export const DATE_RE = /^\d{8}$/;
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const DEFAULT_SOURCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const EXPECTED_MAIN_CI_JOBS = Object.freeze([
   'node-product-regression',
@@ -91,6 +92,46 @@ function requireVersion(value, label = 'version') {
   const version = String(value ?? '').trim();
   if (!VERSION_RE.test(version)) fail('INVALID_VERSION', `${label} 非法：${value ?? ''}`, { value });
   return version;
+}
+
+function normalizeFingerprint(value, label = 'expectedFingerprint') {
+  const fingerprint = String(value ?? '').trim().toLowerCase();
+  if (!SHA256_RE.test(fingerprint)) {
+    if (fingerprint === '') fail('EXPECTED_FINGERPRINT_MISSING', `${label} 不能为空（需要 SPKI SHA-256 公钥指纹）`, { label });
+    fail('INVALID_FINGERPRINT', `${label} 必须是 64 位十六进制 SPKI SHA-256 指纹：${value ?? ''}`, { label, value });
+  }
+  return fingerprint;
+}
+
+function requirePositiveSafeInt(value, label) {
+  const raw = String(value ?? '').trim();
+  if (!/^[1-9]\d*$/.test(raw)) {
+    fail('INVALID_RUN', `${label} 必须是正整数：${value ?? ''}`, { label, value });
+  }
+  const number = Number(raw);
+  if (!Number.isSafeInteger(number) || number < 1) {
+    fail('INVALID_RUN', `${label} 必须是正整数：${value ?? ''}`, { label, value });
+  }
+  return number;
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const entries = Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+  return `{${entries.join(',')}}`;
+}
+
+export function publicKeyFingerprint(publicKey) {
+  let keyObj = publicKey;
+  if (typeof publicKey === 'string' || Buffer.isBuffer(publicKey)) {
+    keyObj = parseKeyMaterial(String(publicKey), 'public');
+  }
+  if (keyObj === null || typeof keyObj !== 'object' || keyObj.type !== 'public'
+    || keyObj.asymmetricKeyType !== 'ed25519') {
+    fail('SIGNING_PUBLIC_KEY_INVALID', '签名公钥必须是 Ed25519 公钥对象');
+  }
+  return sha256Hex(keyObj.export({ format: 'der', type: 'spki' }));
 }
 
 export function sha256Hex(buffer) {
@@ -1397,6 +1438,22 @@ function prepareEmptyDir(dir, label = '输出目录') {
   return resolved;
 }
 
+function buildSourceCiMetadata(packageResult) {
+  if (packageResult === null || typeof packageResult !== 'object') return null;
+  const rawRunId = packageResult.runId ?? packageResult.databaseId;
+  if (rawRunId === undefined || rawRunId === null || String(rawRunId).trim() === '') return null;
+  const sourceCi = {
+    runId: String(rawRunId).trim(),
+    attempt: Number(packageResult.attempt),
+    runAttempt: Number(packageResult.runAttempt ?? packageResult.attempt),
+  };
+  const expiresAt = packageResult.expiresAt ?? packageResult.expires_at;
+  if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '') {
+    sourceCi.expiresAt = String(expiresAt).trim();
+  }
+  return sourceCi;
+}
+
 export function stageReleaseBundle({
   packageResult,
   packageManifest = null,
@@ -1443,6 +1500,11 @@ export function stageReleaseBundle({
     validationOk: true,
     packageAsset: { name: zipName, sha256: zipSha },
   };
+  const sourceCi = buildSourceCiMetadata(packageResult);
+  if (sourceCi !== null) {
+    metadata.sourceCi = sourceCi;
+    if (sourceCi.expiresAt !== undefined) metadata.expiresAt = sourceCi.expiresAt;
+  }
   validateReleaseMetadata(metadata);
   writeFileSync(path.join(resolvedOut, METADATA_NAME), `${JSON.stringify(metadata, null, 2)}\n`);
   return metadata;
@@ -1570,6 +1632,41 @@ export function validateReleaseMetadata(metadata) {
     }
     if (typeof metadata.packageAsset.sha256 !== 'string' || !SHA256_RE.test(metadata.packageAsset.sha256)) {
       violations.push('packageAsset.sha256 非法');
+    }
+  }
+  if (metadata.sourceCi !== undefined) {
+    const sourceCi = metadata.sourceCi;
+    if (sourceCi === null || typeof sourceCi !== 'object' || Array.isArray(sourceCi)) {
+      violations.push('sourceCi 必须为对象');
+    } else {
+      if (typeof sourceCi.runId !== 'string' || !/^\d+$/.test(sourceCi.runId)) {
+        violations.push('sourceCi.runId 必须为数字字符串');
+      }
+      if (!Number.isSafeInteger(sourceCi.attempt) || sourceCi.attempt < 1) {
+        violations.push('sourceCi.attempt 必须为正整数');
+      }
+      if (!Number.isSafeInteger(sourceCi.runAttempt) || sourceCi.runAttempt < 1) {
+        violations.push('sourceCi.runAttempt 必须为正整数');
+      }
+      if (Number.isSafeInteger(sourceCi.attempt) && Number.isSafeInteger(sourceCi.runAttempt)
+        && sourceCi.attempt > sourceCi.runAttempt) {
+        violations.push('sourceCi.attempt 不得超过 sourceCi.runAttempt');
+      }
+      if (sourceCi.expiresAt !== undefined) {
+        if (typeof sourceCi.expiresAt !== 'string' || !Number.isFinite(Date.parse(sourceCi.expiresAt))) {
+          violations.push('sourceCi.expiresAt 必须为合法 ISO 时间');
+        }
+      }
+    }
+  }
+  if (metadata.expiresAt !== undefined) {
+    if (typeof metadata.expiresAt !== 'string' || !Number.isFinite(Date.parse(metadata.expiresAt))) {
+      violations.push('expiresAt 必须为合法 ISO 时间');
+    }
+  }
+  if (metadata.verifiedAt !== undefined) {
+    if (typeof metadata.verifiedAt !== 'string' || !Number.isFinite(Date.parse(metadata.verifiedAt))) {
+      violations.push('verifiedAt 必须为合法 ISO 时间');
     }
   }
   if (violations.length === 0) {
@@ -1775,10 +1872,12 @@ export function createSignedReleaseArtifacts({
 /* ── sign-without-publish（仅本地签名演练，不接触 GitHub） ───────────────── */
 
 /**
- * 显式 sign-without-publish 演练模式：
+ * 显式 sign-without-publish 模式：
  * - 复用 createSignedReleaseArtifacts 的完整校验与 Ed25519 签名链路；
  * - 不接收/不构造 runGh，不读取远端 Release/tag/CI，也不写入任何信任根；
- * - 输入密钥应由一次性测试密钥经 RELEASE_SIGNING_KEY/RELEASE_PUBLIC_KEY 注入。
+ * - 可选来源绑定（expectedSha/channel/tag/runId/runAttempt/fingerprint）与过期校验，
+ *   提供期望值时任一不匹配即 fail-closed，且在创建输出目录前拒绝；
+ * - 输入密钥应由 RELEASE_SIGNING_KEY/RELEASE_PUBLIC_KEY 注入。
  */
 export function signReleaseWithoutPublish({
   metadata,
@@ -1786,6 +1885,14 @@ export function signReleaseWithoutPublish({
   outDir,
   signingKey,
   publicKey,
+  expectedSha = null,
+  expectedChannel = null,
+  expectedTag = null,
+  expectedRunId = null,
+  expectedRunAttempt = null,
+  expectedFingerprint = null,
+  maxSourceAgeSeconds = null,
+  now = () => new Date(),
 }) {
   if (bundleDir === null || bundleDir === undefined || String(bundleDir).trim() === '') {
     fail('INVALID_ARGUMENT', '必须提供 --bundle 暂存包目录');
@@ -1795,6 +1902,118 @@ export function signReleaseWithoutPublish({
   }
   const keys = requireSigningKeys({ signingKey, publicKey });
   validateReleaseMetadata(metadata);
+  const actualFingerprint = publicKeyFingerprint(keys.publicKeyObj);
+
+  if (expectedFingerprint !== null && expectedFingerprint !== undefined) {
+    const expected = normalizeFingerprint(expectedFingerprint, 'expectedFingerprint');
+    if (expected !== actualFingerprint) {
+      fail('FINGERPRINT_MISMATCH', `公钥指纹不匹配：期望 ${expected}，实际 ${actualFingerprint}`, {
+        expectedFingerprint: expected,
+        actualFingerprint,
+      });
+    }
+  }
+  if (expectedSha !== null && expectedSha !== undefined) {
+    const expected = requireSha(expectedSha, 'expectedSha');
+    if (metadata.sourceSha !== expected) {
+      fail('SOURCE_SHA_MISMATCH', `metadata.sourceSha=${metadata.sourceSha} 与期望 ${expected} 不一致，拒绝签名`, {
+        expectedSha: expected,
+        actualSha: metadata.sourceSha,
+      });
+    }
+  }
+  if (expectedChannel !== null && expectedChannel !== undefined) {
+    const expected = String(expectedChannel).trim();
+    if (!['stable', 'nightly'].includes(expected)) {
+      fail('INVALID_CHANNEL', `expectedChannel 必须为 stable|nightly：${expectedChannel ?? ''}`, { expectedChannel });
+    }
+    if (metadata.channel !== expected) {
+      fail('CHANNEL_MISMATCH', `metadata.channel=${metadata.channel} 与期望 ${expected} 不一致，拒绝签名`, {
+        expectedChannel: expected,
+        actualChannel: metadata.channel,
+      });
+    }
+  }
+  if (expectedTag !== null && expectedTag !== undefined) {
+    const expected = String(expectedTag).trim();
+    if (expected === '') fail('INVALID_TAG', 'expectedTag 不能为空', { expectedTag });
+    if (metadata.tag !== expected) {
+      fail('TAG_MISMATCH', `metadata.tag=${metadata.tag} 与期望 ${expected} 不一致，拒绝签名`, {
+        expectedTag: expected,
+        actualTag: metadata.tag,
+      });
+    }
+  }
+  const sourceCi = metadata.sourceCi ?? null;
+  if (expectedRunId !== null && expectedRunId !== undefined) {
+    const expected = String(expectedRunId).trim();
+    if (!/^\d+$/.test(expected)) {
+      fail('INVALID_RUN', `expectedRunId 必须为数字字符串：${expectedRunId ?? ''}`, { expectedRunId });
+    }
+    if (sourceCi === null || sourceCi.runId !== expected) {
+      fail('CI_RUN_MISMATCH', `metadata.sourceCi.runId=${sourceCi?.runId ?? '(缺失)'} 与期望 ${expected} 不一致，拒绝签名`, {
+        expectedRunId: expected,
+        actualRunId: sourceCi?.runId ?? null,
+      });
+    }
+  }
+  if (expectedRunAttempt !== null && expectedRunAttempt !== undefined) {
+    const expected = requirePositiveSafeInt(expectedRunAttempt, 'expectedRunAttempt');
+    if (sourceCi === null || sourceCi.runAttempt !== expected) {
+      fail('CI_ATTEMPT_MISMATCH', `metadata.sourceCi.runAttempt=${sourceCi?.runAttempt ?? '(缺失)'} 与期望 ${expected} 不一致，拒绝签名`, {
+        expectedRunAttempt: expected,
+        actualRunAttempt: sourceCi?.runAttempt ?? null,
+      });
+    }
+  }
+
+  const nowValue = typeof now === 'function' ? now() : now;
+  const nowMs = nowValue instanceof Date
+    ? nowValue.getTime()
+    : (typeof nowValue === 'number' ? nowValue : Date.parse(String(nowValue ?? '')));
+  if (!Number.isFinite(nowMs)) fail('INVALID_DATE', `now 非法：${String(nowValue)}`);
+  let maxAgeMs = DEFAULT_SOURCE_MAX_AGE_MS;
+  if (maxSourceAgeSeconds !== null && maxSourceAgeSeconds !== undefined) {
+    const seconds = Number(maxSourceAgeSeconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      fail('INVALID_ARGUMENT', `maxSourceAgeSeconds 必须为正数：${maxSourceAgeSeconds ?? ''}`, { maxSourceAgeSeconds });
+    }
+    maxAgeMs = seconds * 1000;
+    if (metadata.verifiedAt === undefined) {
+      fail('SOURCE_BINDING_MISSING', '指定 maxSourceAgeSeconds 时 metadata.verifiedAt 不能缺失，拒绝签名');
+    }
+  }
+  const expiresAt = sourceCi?.expiresAt ?? metadata.expiresAt;
+  if (expiresAt !== undefined) {
+    const expiresMs = Date.parse(expiresAt);
+    if (expiresMs <= nowMs) {
+      fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 已于 ${expiresAt} 过期，拒绝签名`, {
+        expiresAt,
+        now: new Date(nowMs).toISOString(),
+      });
+    }
+  }
+  if (metadata.verifiedAt !== undefined) {
+    const verifiedMs = Date.parse(metadata.verifiedAt);
+    if (nowMs - verifiedMs > maxAgeMs) {
+      fail('SOURCE_BUNDLE_EXPIRED', `已验证 bundle 超过允许时限（${maxAgeMs}ms），拒绝签名`, {
+        verifiedAt: metadata.verifiedAt,
+        now: new Date(nowMs).toISOString(),
+        maxAgeMs,
+      });
+    }
+  }
+
+  const bundledMetadataPath = path.join(path.resolve(bundleDir), METADATA_NAME);
+  if (existsSync(bundledMetadataPath) && statSync(bundledMetadataPath).isFile()) {
+    const bundledMetadata = readJsonFile(bundledMetadataPath, METADATA_NAME);
+    if (canonicalJson(bundledMetadata) !== canonicalJson(metadata)) {
+      fail('METADATA_MISMATCH', `传入 metadata 与 bundle 内 ${METADATA_NAME} 不一致，拒绝签名`, {
+        metadataPath: bundledMetadataPath,
+      });
+    }
+  }
+
   const artifacts = createSignedReleaseArtifacts({
     metadata,
     bundleDir,
@@ -1802,6 +2021,11 @@ export function signReleaseWithoutPublish({
     signingKey,
     publicKey,
   });
+  const resolvedOut = path.resolve(outDir);
+  const artifactSha256 = {};
+  for (const name of artifacts.assets) {
+    artifactSha256[name] = sha256File(path.join(resolvedOut, name));
+  }
   return {
     ok: true,
     mode: 'sign-without-publish',
@@ -1813,11 +2037,13 @@ export function signReleaseWithoutPublish({
     version: metadata.version,
     sourceSha: metadata.sourceSha,
     prerelease: metadata.prerelease,
-    keyFingerprint: sha256Hex(keys.publicKeyObj.export({ format: 'der', type: 'spki' })),
+    keyFingerprint: actualFingerprint,
+    sourceCi,
     packageAsset: metadata.packageAsset,
     assets: artifacts.assets,
+    artifactSha256,
     manifest: artifacts.manifest,
-    outDir: path.resolve(outDir),
+    outDir: resolvedOut,
   };
 }
 
@@ -2408,6 +2634,13 @@ export function parseArgs(argv) {
     bundle: null,
     gh: 'gh',
     date: null,
+    expectedSha: null,
+    expectedChannel: null,
+    expectedTag: null,
+    expectedRunId: null,
+    expectedRunAttempt: null,
+    expectedFingerprint: null,
+    maxSourceAgeSeconds: null,
   };
   const take = (flag) => {
     if (args.length === 0) fail('INVALID_ARGUMENT', `${flag} 缺少参数值`);
@@ -2424,6 +2657,15 @@ export function parseArgs(argv) {
     else if (arg === '--bundle') options.bundle = take(arg);
     else if (arg === '--gh') options.gh = take(arg);
     else if (arg === '--date') options.date = take(arg);
+    else if (arg === '--expected-sha') options.expectedSha = take(arg);
+    else if (arg === '--expected-channel') options.expectedChannel = take(arg);
+    else if (arg === '--expected-tag') options.expectedTag = take(arg);
+    else if (arg === '--expected-run-id' || arg === '--expected-ci-run-id') options.expectedRunId = take(arg);
+    else if (arg === '--expected-run-attempt' || arg === '--expected-ci-run-attempt') {
+      options.expectedRunAttempt = take(arg);
+    } else if (arg === '--expected-fingerprint' || arg === '--expected-key-fingerprint') {
+      options.expectedFingerprint = take(arg);
+    } else if (arg === '--max-source-age-seconds') options.maxSourceAgeSeconds = take(arg);
     else fail('INVALID_ARGUMENT', `未知参数：${arg}`);
   }
   return options;
@@ -2458,7 +2700,14 @@ function main() {
         date: options.date,
         ghCommand: options.gh,
       });
-      writeGithubOutput({ publish: result.publish ? 'true' : 'false', tag: result.tag ?? '' });
+      writeGithubOutput({
+        publish: result.publish ? 'true' : 'false',
+        tag: result.tag ?? '',
+        source_sha: result.sourceSha ?? '',
+        channel: result.channel ?? '',
+        ci_run_id: result.ci?.runId ?? '',
+        ci_run_attempt: result.ci?.attempt ?? '',
+      });
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }
@@ -2474,6 +2723,13 @@ function main() {
         outDir: options.out,
         signingKey: process.env.RELEASE_SIGNING_KEY,
         publicKey: process.env.RELEASE_PUBLIC_KEY,
+        expectedSha: options.expectedSha,
+        expectedChannel: options.expectedChannel,
+        expectedTag: options.expectedTag,
+        expectedRunId: options.expectedRunId,
+        expectedRunAttempt: options.expectedRunAttempt,
+        expectedFingerprint: options.expectedFingerprint,
+        maxSourceAgeSeconds: options.maxSourceAgeSeconds,
       });
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
@@ -2496,7 +2752,8 @@ function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`release-automation: ${message}`);
+    const code = typeof error?.code === 'string' && error.code !== '' ? ` [${error.code}]` : '';
+    console.error(`release-automation: ${message}${code}`);
     process.exit(1);
   }
 }

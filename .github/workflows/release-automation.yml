@@ -30,6 +30,10 @@ jobs:
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
       tag: ${{ steps.plan.outputs.tag }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      channel: ${{ steps.plan.outputs.channel }}
+      ci_run_id: ${{ steps.plan.outputs.ci_run_id }}
+      ci_run_attempt: ${{ steps.plan.outputs.ci_run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -77,14 +81,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  release:
+  sign-only:
     needs: verify
     if: needs.verify.outputs.publish == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
     runs-on: windows-latest
     timeout-minutes: 20
     environment: release
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -93,22 +97,46 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.x'
-      - name: Download verified release bundle
+      - name: Download verified release bundle from same run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: skylight-release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-bundle
-      - name: Publish GitHub Release
+      - name: Sign verified release bundle without publishing
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_REPO: ${{ github.repository }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+          EXPECTED_KEY_FINGERPRINT: ${{ vars.RELEASE_PUBLIC_KEY_FINGERPRINT }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_CHANNEL: ${{ needs.verify.outputs.channel }}
+          EXPECTED_TAG: ${{ needs.verify.outputs.tag }}
+          EXPECTED_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
+          EXPECTED_RUN_ATTEMPT: ${{ needs.verify.outputs.ci_run_attempt }}
         run: |
           set -euo pipefail
           test -s scripts/ci/release-automation.mjs
-          node scripts/ci/release-automation.mjs publish \
+          node scripts/ci/release-automation.mjs sign-without-publish \
             --bundle "$RUNNER_TEMP/release-bundle" \
             --out "$RUNNER_TEMP/release-assets" \
-            --repo "$RELEASE_REPO"
+            --expected-sha "$EXPECTED_SHA" \
+            --expected-channel "$EXPECTED_CHANNEL" \
+            --expected-tag "$EXPECTED_TAG" \
+            --expected-run-id "$EXPECTED_RUN_ID" \
+            --expected-run-attempt "$EXPECTED_RUN_ATTEMPT" \
+            --expected-fingerprint "$EXPECTED_KEY_FINGERPRINT" \
+            > "$RUNNER_TEMP/sign-only-result.json"
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: skylight-signed-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload sign-only key fingerprint and artifact SHA-256 report
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: skylight-sign-only-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sign-only-result.json
+          retention-days: 7
+          if-no-files-found: error

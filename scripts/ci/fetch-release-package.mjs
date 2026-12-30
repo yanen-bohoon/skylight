@@ -394,6 +394,7 @@ export function resolveReleaseArtifact(artifacts, {
     artifact: selected.artifact,
     artifactName: selected.name,
     attempt: selected.attempt,
+    expiresAt: selected.expiresAt ?? null,
     candidates,
   };
 }
@@ -878,6 +879,7 @@ export function fetchReleasePackage({
     attempt: artifactAttempt,
     runAttempt: run.attempt,
     artifactName,
+    expiresAt: selection.expiresAt ?? null,
     downloadRoot: resolvedOutDir,
     packageRoot,
     sourceHead: manifest.sourceHead,

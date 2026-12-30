@@ -83,7 +83,14 @@ function generateSigningKeys() {
   };
 }
 
-function makePackageFixture(t, { sha = SHA, version = VERSION } = {}) {
+function makePackageFixture(t, {
+  sha = SHA,
+  version = VERSION,
+  runId = '52228414005',
+  attempt = 1,
+  runAttempt = attempt,
+  expiresAt = undefined,
+} = {}) {
   const base = tempDir(t, 'release-automation-pkg-');
   const packageRoot = path.join(base, PACKAGE_NAME);
   write(packageRoot, 'package-manifest.json', JSON.stringify({
@@ -102,9 +109,10 @@ function makePackageFixture(t, { sha = SHA, version = VERSION } = {}) {
     branch: 'main',
     workflow: 'main-push-ci.yml',
     headSha: sha,
-    runId: '52228414005',
-    attempt: 1,
-    artifactName: 'skylight-windows-release-52228414005-1',
+    runId,
+    attempt,
+    runAttempt,
+    artifactName: `skylight-windows-release-${runId}-${attempt}`,
     packageRoot,
     sourceHead: sha,
     sourceDirty: false,
@@ -113,6 +121,7 @@ function makePackageFixture(t, { sha = SHA, version = VERSION } = {}) {
     totalBytes: 10,
     validation: { status: 0, output: 'release package ok' },
   };
+  if (expiresAt !== undefined) packageResult.expiresAt = expiresAt;
   return { packageRoot, packageResult };
 }
 
@@ -280,8 +289,19 @@ function makeBundle(t, {
   releaseName = `Skylight ${VERSION}`,
   prerelease = false,
   packageSha = sourceSha,
+  runId = '52228414005',
+  attempt = 1,
+  runAttempt = attempt,
+  expiresAt = undefined,
 } = {}) {
-  const fixture = makePackageFixture(t, { sha: packageSha, version: packageVersion });
+  const fixture = makePackageFixture(t, {
+    sha: packageSha,
+    version: packageVersion,
+    runId,
+    attempt,
+    runAttempt,
+    expiresAt,
+  });
   const bundleDir = path.join(tempDir(t, 'release-automation-bundle-'), 'bundle');
   const metadata = stageReleaseBundle({
     packageResult: fixture.packageResult,
@@ -395,26 +415,93 @@ test('PR 只验证不发布：verifyRelease(pull_request) 不调用 gh，workflo
   assert.doesNotMatch(verifyJob, /contents:\s*write/);
   assert.doesNotMatch(verifyJob, /actions:\s*write/);
   assert.doesNotMatch(verifyJob, /RELEASE_SIGNING_KEY/);
+  assert.doesNotMatch(verifyJob, /RELEASE_PUBLIC_KEY/);
   assert.match(verifyJob, /if:\s*steps\.plan\.outputs\.publish == 'true'/);
   assert.match(verifyJob, /node scripts\/ci\/release-automation\.mjs verify/);
 
-  const releaseJob = extractJob(source, 'release');
-  assert.match(releaseJob, /needs:\s*verify/);
-  assert.match(releaseJob, /if:\s*needs\.verify\.outputs\.publish == 'true'/);
-  assert.match(releaseJob, /github\.event_name == 'schedule'/);
-  assert.match(releaseJob, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
-  assert.doesNotMatch(releaseJob, /pull_request/);
-  assert.match(releaseJob, /environment:\s*release/);
-  assert.match(releaseJob, /permissions:\s*\n\s*contents:\s*write/);
-  assert.doesNotMatch(releaseJob, /actions:\s*write/);
-  assert.match(releaseJob, /RELEASE_SIGNING_KEY:\s*\$\{\{\s*secrets\.RELEASE_SIGNING_KEY\s*\}\}/);
-  assert.match(releaseJob, /RELEASE_PUBLIC_KEY:\s*\$\{\{\s*vars\.RELEASE_PUBLIC_KEY\s*\}\}/);
+  const signJob = extractJob(source, 'sign-only');
+  assert.match(signJob, /needs:\s*verify/);
+  assert.match(signJob, /if:\s*needs\.verify\.outputs\.publish == 'true'/);
+  assert.match(signJob, /github\.event_name == 'schedule'/);
+  assert.match(signJob, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.doesNotMatch(signJob, /pull_request/);
+  assert.match(signJob, /environment:\s*release/);
+  assert.match(signJob, /permissions:\s*\n\s*contents:\s*read/);
+  assert.doesNotMatch(signJob, /contents:\s*write/);
+  assert.doesNotMatch(signJob, /actions:\s*write/);
+  assert.match(signJob, /RELEASE_SIGNING_KEY:\s*\$\{\{\s*secrets\.RELEASE_SIGNING_KEY\s*\}\}/);
+  assert.match(signJob, /RELEASE_PUBLIC_KEY:\s*\$\{\{\s*vars\.RELEASE_PUBLIC_KEY\s*\}\}/);
+  assert.match(signJob, /EXPECTED_KEY_FINGERPRINT:\s*\$\{\{\s*vars\.RELEASE_PUBLIC_KEY_FINGERPRINT\s*\}\}/);
+  assert.match(signJob, /node scripts\/ci\/release-automation\.mjs sign-without-publish/);
+  assert.match(signJob, /--expected-sha/);
+  assert.match(signJob, /--expected-channel/);
+  assert.match(signJob, /--expected-tag/);
+  assert.match(signJob, /--expected-run-id/);
+  assert.match(signJob, /--expected-run-attempt/);
+  assert.match(signJob, /--expected-fingerprint/);
+  assert.doesNotMatch(signJob, /release-automation\.mjs publish/);
+  assert.doesNotMatch(signJob, /\bgh\s+(?:release|api)\b/);
+  assert.doesNotMatch(signJob, /GH_TOKEN/);
 
   for (const line of source.split(/\r?\n/).filter((item) => /^\s*-?\s*uses:/.test(item))) {
     assert.match(line, /@[0-9a-f]{40}\b/, `action 必须固定到 40 位提交：${line}`);
   }
   assert.equal(source.includes('--clobber'), false, 'workflow 不得覆盖已有附件');
   assert.equal(readFileSync(SCRIPT, 'utf8').includes('--clobber'), false, '发布脚本不得覆盖已有附件');
+});
+
+test('workflow 秘密作用域：仅 sign-only job 引用签名材料且挂 environment: release、权限仅 contents: read', () => {
+  const workflowDir = path.join(ROOT, '.github', 'workflows');
+  const workflowFiles = readdirSync(workflowDir).filter((file) => /\.ya?ml$/i.test(file)).sort();
+  assert.ok(workflowFiles.length >= 4, '必须扫描全部 workflow 文件');
+  const signingMaterialJobs = [];
+  const releaseEnvironmentJobs = [];
+  for (const file of workflowFiles) {
+    const source = readFileSync(path.join(workflowDir, file), 'utf8');
+    const jobNames = [...source.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((match) => match[1]);
+    for (const jobName of jobNames) {
+      const job = extractJob(source, jobName);
+      if (/RELEASE_SIGNING_KEY|RELEASE_PUBLIC_KEY|RELEASE_PUBLIC_KEY_FINGERPRINT/.test(job)) {
+        signingMaterialJobs.push(`${file}:${jobName}`);
+      }
+      if (/environment:\s*release\b/.test(job)) {
+        releaseEnvironmentJobs.push(`${file}:${jobName}`);
+      }
+    }
+  }
+  assert.deepEqual(signingMaterialJobs, ['release-automation.yml:sign-only']);
+  assert.deepEqual(releaseEnvironmentJobs, ['release-automation.yml:sign-only']);
+
+  const source = readFileSync(WORKFLOW, 'utf8');
+  const signJob = extractJob(source, 'sign-only');
+  assert.match(signJob, /needs:\s*verify/);
+  assert.match(signJob, /environment:\s*release/);
+  const permissionsMatch = /^ {4}permissions:\s*\n((?:^ {6}[^\n]+\n?)+)/m.exec(signJob);
+  assert.notEqual(permissionsMatch, null, 'sign-only 必须声明 permissions');
+  const permissionLines = permissionsMatch[1].trim().split(/\r?\n/).map((line) => line.trim());
+  assert.deepEqual(permissionLines, ['contents: read']);
+  assert.doesNotMatch(signJob, /contents:\s*write/);
+  assert.doesNotMatch(signJob, /actions:\s*write/);
+  assert.doesNotMatch(signJob, /actions:\s*read/);
+  assert.match(signJob, /skylight-release-bundle-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(signJob, /--expected-sha/);
+  assert.match(signJob, /--expected-channel/);
+  assert.match(signJob, /--expected-tag/);
+  assert.match(signJob, /--expected-run-id/);
+  assert.match(signJob, /--expected-run-attempt/);
+  assert.match(signJob, /--expected-fingerprint/);
+  assert.match(signJob, /sign-without-publish/);
+  assert.doesNotMatch(signJob, /release-automation\.mjs publish/);
+  assert.doesNotMatch(signJob, /\bgh\s+(?:release|api)\b/);
+  assert.doesNotMatch(signJob, /GH_TOKEN/);
+  assert.doesNotMatch(signJob, /actions\/github-script/);
+  const uploads = [...signJob.matchAll(/uses:\s*actions\/upload-artifact@/g)];
+  assert.equal(uploads.length, 2, '必须上传签名产物与 keyFingerprint/SHA-256 报告');
+  assert.match(signJob, /skylight-signed-release-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(signJob, /sign-only-result\.json/);
+  for (const line of source.split(/\r?\n/).filter((item) => /^\s*-?\s*uses:/.test(item))) {
+    assert.match(line, /@[0-9a-f]{40}\b/, `action 必须固定到 40 位提交：${line}`);
+  }
 });
 
 test('nightly 无变更跳过：最近 nightly 与 main 同 SHA 时不查 CI、不暂存、不发布', (t) => {
@@ -1356,6 +1443,179 @@ test('CLI sign-without-publish：缺密钥/错配/篡改/非空输出目录 fail
     (error) => error.code === 'PACKAGE_ASSET_MISMATCH',
   );
   assert.deepEqual(readdirSync(tamperedOut), []);
+});
+
+test('sign-without-publish 来源绑定：正例通过，错误 SHA/channel/tag/CI run/attempt/指纹/过期/篡改拒绝', (t) => {
+  const keys = generateSigningKeys();
+  const publicKeyObj = createPublicKey(keys.publicKey);
+  const fingerprint = sha256Hex(publicKeyObj.export({ format: 'der', type: 'spki' }));
+  const otherFingerprint = sha256Hex(createPublicKey(generateSigningKeys().publicKey).export({ format: 'der', type: 'spki' }));
+  const now = '2026-12-30T00:00:00Z';
+  const stable = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z' });
+  const baseOptions = {
+    metadata: stable.metadata,
+    bundleDir: stable.bundleDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedRunId: '52228414005',
+    expectedRunAttempt: 1,
+    expectedFingerprint: fingerprint,
+    now,
+  };
+
+  const outDir = path.join(tempDir(t, 'sign-binding-ok-'), 'assets');
+  const result = signReleaseWithoutPublish({ ...baseOptions, outDir });
+  assert.equal(result.ok, true);
+  assert.equal(result.published, false);
+  assert.equal(result.mode, 'sign-without-publish');
+  assert.equal(result.keyFingerprint, fingerprint);
+  assert.equal(result.sourceCi.runId, '52228414005');
+  assert.equal(result.sourceCi.attempt, 1);
+  assert.equal(result.sourceCi.runAttempt, 1);
+  assert.deepEqual(Object.keys(result.artifactSha256).sort(), [...allowedPublicAssets(VERSION)].sort());
+  for (const name of allowedPublicAssets(VERSION)) {
+    assert.equal(result.artifactSha256[name], sha256Hex(readFileSync(path.join(outDir, name))), `报告 SHA-256 必须覆盖 ${name}`);
+  }
+  assert.deepEqual(readdirSync(outDir).sort(), [...allowedPublicAssets(VERSION)].sort());
+  assert.equal(existsSync(path.join(outDir, METADATA_NAME)), false);
+
+  const nightly = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+  });
+  const nightlyOut = path.join(tempDir(t, 'sign-binding-nightly-'), 'assets');
+  const nightlyResult = signReleaseWithoutPublish({
+    ...baseOptions,
+    metadata: nightly.metadata,
+    bundleDir: nightly.bundleDir,
+    outDir: nightlyOut,
+    expectedChannel: 'nightly',
+    expectedTag: NIGHTLY_TAG,
+  });
+  assert.equal(nightlyResult.ok, true);
+  assert.equal(nightlyResult.channel, 'nightly');
+  assert.equal(nightlyResult.tag, NIGHTLY_TAG);
+  assert.equal(nightlyResult.keyFingerprint, fingerprint);
+
+  const expectRejected = (overrides, code, label) => {
+    const out = path.join(tempDir(t, `sign-binding-reject-${code.toLowerCase()}-`), 'assets');
+    assert.throws(
+      () => signReleaseWithoutPublish({ ...baseOptions, outDir: out, ...overrides }),
+      (error) => error.code === code,
+      label,
+    );
+    assert.equal(existsSync(out) ? readdirSync(out).length : 0, 0, `${label}: 拒绝时不得留下产物`);
+  };
+  expectRejected({ expectedSha: OTHER_SHA }, 'SOURCE_SHA_MISMATCH', '错误 sourceSha');
+  expectRejected({ expectedSha: 'short' }, 'INVALID_SHA', '非法 sourceSha 格式');
+  expectRejected({ expectedChannel: 'nightly' }, 'CHANNEL_MISMATCH', '错误 channel');
+  expectRejected({ expectedChannel: 'beta' }, 'INVALID_CHANNEL', '非法 channel');
+  expectRejected({ expectedTag: 'v0.5.1' }, 'TAG_MISMATCH', '错误 tag');
+  expectRejected({ expectedRunId: '52228414006' }, 'CI_RUN_MISMATCH', '错误 CI run');
+  expectRejected({ expectedRunAttempt: 2 }, 'CI_ATTEMPT_MISMATCH', '错误 CI attempt');
+  expectRejected({ expectedRunAttempt: 0 }, 'INVALID_RUN', '非法 CI attempt');
+  expectRejected({ expectedFingerprint: otherFingerprint }, 'FINGERPRINT_MISMATCH', '错误公钥指纹');
+  expectRejected({ expectedFingerprint: 'not-a-fingerprint' }, 'INVALID_FINGERPRINT', '非法公钥指纹格式');
+  expectRejected({ expectedFingerprint: '' }, 'EXPECTED_FINGERPRINT_MISSING', '缺失公钥指纹');
+  const noCiMetadata = { ...stable.metadata };
+  delete noCiMetadata.sourceCi;
+  expectRejected({ metadata: noCiMetadata }, 'CI_RUN_MISMATCH', 'metadata 缺少 sourceCi');
+  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z' });
+  expectRejected({ metadata: expired.metadata, bundleDir: expired.bundleDir }, 'SOURCE_BUNDLE_EXPIRED', '过期 bundle');
+  expectRejected(
+    { metadata: { ...stable.metadata, verifiedAt: '2026-12-29T00:00:00Z' }, maxSourceAgeSeconds: 3600 },
+    'SOURCE_BUNDLE_EXPIRED',
+    'verifiedAt 超过最大时限',
+  );
+  expectRejected({ maxSourceAgeSeconds: 3600 }, 'SOURCE_BINDING_MISSING', '缺 verifiedAt 却要求时限');
+  const tamperedZip = makeBundle(t);
+  const tamperedZipPath = path.join(tamperedZip.bundleDir, packageAssetName(VERSION));
+  writeFileSync(tamperedZipPath, Buffer.concat([readFileSync(tamperedZipPath), Buffer.from('tamper')]));
+  expectRejected({ metadata: tamperedZip.metadata, bundleDir: tamperedZip.bundleDir }, 'PACKAGE_ASSET_MISMATCH', '篡改 zip');
+  const tamperedMetadata = makeBundle(t);
+  writeFileSync(
+    path.join(tamperedMetadata.bundleDir, METADATA_NAME),
+    JSON.stringify({ ...tamperedMetadata.metadata, tag: 'v0.5.1' }, null, 2),
+  );
+  expectRejected(
+    { metadata: tamperedMetadata.metadata, bundleDir: tamperedMetadata.bundleDir },
+    'METADATA_MISMATCH',
+    '篡改 metadata.json',
+  );
+});
+
+test('CLI sign-without-publish 来源绑定：--expected-* 正例输出 keyFingerprint 与四件 SHA-256，错误/过期/篡改拒绝', (t) => {
+  const keys = generateSigningKeys();
+  const fingerprint = sha256Hex(createPublicKey(keys.publicKey).export({ format: 'der', type: 'spki' }));
+  const otherFingerprint = sha256Hex(createPublicKey(generateSigningKeys().publicKey).export({ format: 'der', type: 'spki' }));
+  const stable = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z' });
+  const baseEnv = {
+    ...process.env,
+    RELEASE_SIGNING_KEY: keys.signingKey,
+    RELEASE_PUBLIC_KEY: keys.publicKey,
+  };
+  const baseArgs = (bundleDir, outDir, overrides = []) => [
+    SCRIPT,
+    'sign-without-publish',
+    '--bundle', bundleDir,
+    '--out', outDir,
+    '--expected-sha', SHA,
+    '--expected-channel', 'stable',
+    '--expected-tag', 'v0.5.0',
+    '--expected-run-id', '52228414005',
+    '--expected-run-attempt', '1',
+    '--expected-fingerprint', fingerprint,
+    ...overrides,
+  ];
+
+  const outDir = path.join(tempDir(t, 'sign-binding-cli-ok-'), 'assets');
+  const positive = spawnSync(process.execPath, baseArgs(stable.bundleDir, outDir), {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: baseEnv,
+  });
+  assert.equal(positive.status, 0, `${positive.stdout}\n${positive.stderr}`);
+  const result = JSON.parse(positive.stdout);
+  assert.equal(result.ok, true);
+  assert.equal(result.published, false);
+  assert.equal(result.keyFingerprint, fingerprint);
+  assert.equal(result.sourceCi.runId, '52228414005');
+  assert.deepEqual(Object.keys(result.artifactSha256).sort(), [...allowedPublicAssets(VERSION)].sort());
+  for (const name of allowedPublicAssets(VERSION)) {
+    assert.equal(result.artifactSha256[name], sha256Hex(readFileSync(path.join(outDir, name))), name);
+  }
+  assert.deepEqual(readdirSync(outDir).sort(), [...allowedPublicAssets(VERSION)].sort());
+  assert.equal(positive.stdout.includes(keys.signingKey), false);
+
+  const expectCliRejected = (bundleDir, code, overrides, label) => {
+    const out = path.join(tempDir(t, `sign-binding-cli-reject-${code.toLowerCase()}-`), 'assets');
+    const run = spawnSync(process.execPath, baseArgs(bundleDir, out, overrides), {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: baseEnv,
+    });
+    assert.equal(run.status, 1, `${label}: ${run.stderr}`);
+    assert.match(run.stderr, new RegExp(code), label);
+    assert.equal(existsSync(out) ? readdirSync(out).length : 0, 0, `${label}: 拒绝时不得留下产物`);
+  };
+  expectCliRejected(stable.bundleDir, 'SOURCE_SHA_MISMATCH', ['--expected-sha', OTHER_SHA], '错误 sha');
+  expectCliRejected(stable.bundleDir, 'CHANNEL_MISMATCH', ['--expected-channel', 'nightly'], '错误 channel');
+  expectCliRejected(stable.bundleDir, 'FINGERPRINT_MISMATCH', ['--expected-fingerprint', otherFingerprint], '错误指纹');
+  expectCliRejected(stable.bundleDir, 'EXPECTED_FINGERPRINT_MISSING', ['--expected-fingerprint', ''], '空指纹');
+  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z' });
+  expectCliRejected(expired.bundleDir, 'SOURCE_BUNDLE_EXPIRED', [], '过期 bundle');
+  const tampered = makeBundle(t);
+  const zipPath = path.join(tampered.bundleDir, packageAssetName(VERSION));
+  writeFileSync(zipPath, Buffer.concat([readFileSync(zipPath), Buffer.from('tamper')]));
+  expectCliRejected(tampered.bundleDir, 'PACKAGE_ASSET_MISMATCH', [], '篡改 zip');
 });
 
 test('ZIP 夹具：确定性目录归档保留 UTF-8 路径与文件内容', (t) => {
