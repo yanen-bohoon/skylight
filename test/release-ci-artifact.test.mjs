@@ -277,12 +277,19 @@ function runEntry(sha, overrides = {}) {
 }
 
 const DEFAULT_RUN_ID = 52228414005;
+// 固定且相对夹具有效的时间：晚于 created_at（2026-12-30T08:25:05Z）且早于默认 expires_at。
+const FIXTURE_NOW = '2026-12-30T12:00:00Z';
+const FIXTURE_ARTIFACT_EXPIRES_AT = '2027-01-06T08:24:59Z';
+
+function fixedNow() {
+  return FIXTURE_NOW;
+}
 
 function artifactEntry(name, sha = SHA, overrides = {}) {
   const {
     runId = DEFAULT_RUN_ID,
     expired = false,
-    expiresAt = '2027-01-06T08:24:59Z',
+    expiresAt = FIXTURE_ARTIFACT_EXPIRES_AT,
     ...rest
   } = overrides;
   return {
@@ -404,6 +411,7 @@ test('继承的 GIT_DIR 指向另一仓库时仍从目标仓库完整导出并�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: fakeGh({ sha: source.sha, observed: [] }),
       runValidator: (args) => {
         assert.equal(flagValue(args, '--expected-head'), source.sha);
@@ -510,6 +518,7 @@ test('下载→核 headSha/attempt→拒绝脏包→按下载目录解析包根�
     repoRoot: source.repoRoot,
     commit: sourceSha,
     outDir,
+    now: fixedNow,
     runGh: fakeGh({ sha: sourceSha, observed }),
     runValidator: (args) => {
       validationCalls.push(args);
@@ -574,6 +583,7 @@ test('当前树与目标 SHA 不一致时仍按目标提交源码树校验通过
     repoRoot: source.repoRoot,
     commit: targetSha,
     outDir,
+    now: fixedNow,
     runGh: fakeGh({ sha: targetSha, observed: [] }),
     runValidator: (args) => {
       validatedRepo = path.resolve(flagValue(args, '--repo'));
@@ -627,6 +637,7 @@ test('三处 sourceDirty 任一为真都拒绝下载包，不进入校验', (t) 
         repoRoot: source.repoRoot,
         commit: source.sha,
         outDir,
+        now: fixedNow,
         runGh: fakeGh({ sha: source.sha, artifact: entry.artifact, observed }),
         runValidator: () => {
           validatorCalled = true;
@@ -652,6 +663,7 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: fakeGh({ sha: source.sha, artifact: { buildSourceHead: 'c'.repeat(40) }, observed: [] }),
       runValidator: () => ({ status: 0, stdout: '', stderr: '' }),
     }),
@@ -668,6 +680,7 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
       repoRoot: validationSource.repoRoot,
       commit: validationSource.sha,
       outDir: path.join(tempDir(t, 'fetch-release-badvalidate-'), 'download'),
+      now: fixedNow,
       runGh: fakeGh({ sha: validationSource.sha, observed: [] }),
       runValidator: () => ({ status: 1, stdout: '', stderr: '- payload/明窗.exe: 缺失' }),
     }),
@@ -688,6 +701,7 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
       repoRoot: nonEmptySource.repoRoot,
       commit: nonEmptySource.sha,
       outDir: nonEmptyOut,
+      now: fixedNow,
       runGh: fakeGh({ sha: nonEmptySource.sha, observed: [] }),
       runValidator: () => ({ status: 0, stdout: '', stderr: '' }),
     }),
@@ -717,7 +731,7 @@ test('attempt 2 仅残留 attempt 1 有效产物时选择 attempt 1，保留产�
     repoRoot: source.repoRoot,
     commit: source.sha,
     outDir,
-    now: () => new Date('2026-12-30T12:00:00Z'),
+    now: fixedNow,
     runGh: fakeGh({
       sha: source.sha,
       runs: [runEntry(source.sha, { attempt: 2 })],
@@ -769,7 +783,7 @@ test('同一 run 的 attempt 1 与 attempt 2 都有产物时按最高可用 atte
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
-      now: () => new Date('2026-12-30T12:00:00Z'),
+      now: fixedNow,
       runGh: fakeGh({
         sha: source.sha,
         runs: [runEntry(source.sha, { attempt: 2 })],
@@ -811,7 +825,7 @@ test('产物全部过期时拒绝下载并输出 run ID、尝试产物名、实�
         repoRoot: source.repoRoot,
         commit: source.sha,
         outDir,
-        now: () => new Date('2026-12-30T12:00:00Z'),
+        now: fixedNow,
         runGh: fakeGh({
           sha: source.sha,
           artifacts: [entry.entry(source.sha)],
@@ -852,7 +866,7 @@ test('本 run 候选过期且混有其他 run 候选时 reason 仍归类 RELEASE
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
-      now: () => new Date('2026-12-30T12:00:00Z'),
+      now: fixedNow,
       runGh: fakeGh({
         sha: source.sha,
         artifacts: [
@@ -873,6 +887,43 @@ test('本 run 候选过期且混有其他 run 候选时 reason 仍归类 RELEASE
   );
 });
 
+test('默认夹具产物在 expires_at 边界前有效，到达与超过 expires_at 均判过期', (t) => {
+  const cases = [
+    { label: '到期前 1 秒', now: '2027-01-06T08:24:58Z', expired: false },
+    { label: '到达到期时刻', now: '2027-01-06T08:24:59Z', expired: true },
+    { label: '到期后 1 秒', now: '2027-01-06T08:25:00Z', expired: true },
+    { label: '远期时间 2030', now: '2030-01-01T00:00:00Z', expired: true },
+  ];
+  for (const entry of cases) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-expiry-boundary-'), 'download');
+    let validatorCalled = false;
+    const run = () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      now: () => entry.now,
+      runGh: fakeGh({ sha: source.sha, observed: [] }),
+      runValidator: () => {
+        validatorCalled = true;
+        return { status: 0, stdout: 'release package ok', stderr: '' };
+      },
+    });
+    if (entry.expired) {
+      assert.throws(run, (error) => {
+        assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING', entry.label);
+        assert.equal(error.details.reason, 'RELEASE_ARTIFACT_EXPIRED', entry.label);
+        return true;
+      }, entry.label);
+      assert.equal(validatorCalled, false, entry.label);
+    } else {
+      const result = run();
+      assert.equal(result.ok, true, entry.label);
+      assert.equal(validatorCalled, true, entry.label);
+    }
+  }
+});
+
 test('run 没有任何发布产物时在下载前失败并列出空候选', (t) => {
   const source = createGitRepo(t);
   const outDir = path.join(tempDir(t, 'fetch-release-none-'), 'download');
@@ -883,6 +934,7 @@ test('run 没有任何发布产物时在下载前失败并列出空候选', (t) 
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: fakeGh({ sha: source.sha, artifacts: [], observed }),
       runValidator: () => {
         validatorCalled = true;
@@ -933,6 +985,7 @@ test('拒绝其他 run、其他 SHA 或不匹配 runId 命名的产物', (t) => 
         repoRoot: source.repoRoot,
         commit: source.sha,
         outDir,
+        now: fixedNow,
         runGh: fakeGh({
           sha: source.sha,
           runs: [runEntry(source.sha, { attempt: 2 })],
@@ -988,7 +1041,7 @@ test('分页 --slurp 页对象数组展开后可选到后续页产物，混排�
     repoRoot: source.repoRoot,
     commit: source.sha,
     outDir,
-    now: () => new Date('2026-12-30T12:00:00Z'),
+    now: fixedNow,
     runGh: (args) => {
       observed.push(args);
       if (args[0] === 'run' && args[1] === 'list') {
@@ -1034,6 +1087,7 @@ test('产物列表失败归类 GH_ARTIFACT_LIST_FAILED 并保留 run 与原始�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: (args) => {
         observed.push(args);
         if (args[0] === 'run' && args[1] === 'list') {
@@ -1077,6 +1131,7 @@ test('同一 attempt 多个候选拒绝歧义，超过 run.attempt 的产物被�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir: duplicateOut,
+      now: fixedNow,
       runGh: fakeGh({
         sha: source.sha,
         runs: [runEntry(source.sha, { attempt: 2 })],
@@ -1106,6 +1161,7 @@ test('同一 attempt 多个候选拒绝歧义，超过 run.attempt 的产物被�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir: futureOut,
+      now: fixedNow,
       runGh: fakeGh({
         sha: source.sha,
         runs: [runEntry(source.sha, { attempt: 2 })],
@@ -1151,6 +1207,7 @@ test('选中同 run 较早 attempt 后仍执行摘要与包内容校验，非法
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh,
       runValidator: (args) => {
         const buildResult = JSON.parse(readFileSync(flagValue(args, '--from-build-json'), 'utf8'));
@@ -1186,6 +1243,7 @@ test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release j
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: (args) => {
         if (args[0] === 'run' && args[1] === 'list') {
           return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
@@ -1228,6 +1286,7 @@ test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：明确缺件仍归类
         repoRoot: source.repoRoot,
         commit: source.sha,
         outDir,
+        now: fixedNow,
         runGh: (args) => {
           if (args[0] === 'run' && args[1] === 'list') {
             return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
@@ -1279,6 +1338,7 @@ test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：权限/鉴权/run 不
         repoRoot: source.repoRoot,
         commit: source.sha,
         outDir,
+        now: fixedNow,
         runGh: (args) => {
           if (args[0] === 'run' && args[1] === 'list') {
             return JSON.stringify([runEntry(source.sha)]);
@@ -1322,6 +1382,7 @@ test('git worktree add 因 post-checkout 钩子失败时清理 worktree 登记�
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
+      now: fixedNow,
       runGh: fakeGh({ sha: source.sha, observed: [] }),
       runValidator: () => {
         validatorCalled = true;
