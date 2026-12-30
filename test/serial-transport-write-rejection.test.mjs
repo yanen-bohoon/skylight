@@ -779,3 +779,159 @@ console.log(JSON.stringify({ kept, released }));
   assert.equal(parsed.kept, 0, `closed transports retained old ports: ${parsed.kept}/16`);
   assert.equal(parsed.released, 0, 'old ports must stay collectable after transports release');
 });
+
+function createCallbackErrorPortFactory() {
+  const ports = [];
+  let writeError = null;
+  const factory = () => {
+    const port = new EventEmitter();
+    port.isOpen = false;
+    port.open = (callback) => {
+      port.isOpen = true;
+      callback(null);
+    };
+    port.set = (_options, callback) => callback(null);
+    port.close = (callback) => {
+      port.isOpen = false;
+      callback(null);
+    };
+    port.write = (_buffer, callback) => {
+      const error = typeof writeError === 'function' ? writeError() : writeError;
+      callback(error === undefined ? null : error);
+    };
+    ports.push(port);
+    return port;
+  };
+  return {
+    factory,
+    ports,
+    setWriteError(next) { writeError = next; },
+  };
+}
+
+test('item 279: 4096 distinct write failures stay scoped to the current failure batch', async () => {
+  const { factory, ports, setWriteError } = createCallbackErrorPortFactory();
+  const transport = new SerialPortTransport({
+    path: 'FAKE279-SCOPE',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  let notifications = 0;
+  let closes = 0;
+  let firstMessage = null;
+  transport.onError((error) => {
+    notifications += 1;
+    if (firstMessage === null) firstMessage = error.message;
+  });
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  let index = 0;
+  setWriteError(() => new Error('distinct write failure ' + index++));
+  for (let i = 0; i < 4096; i += 1) await transport.write('x');
+  assert.equal(notifications, 4096);
+  assert.equal(firstMessage, 'distinct write failure 0');
+  assert.equal(closes, 0);
+
+  ports[0].emit('close', Object.assign(new Error('distinct write failure 4095'), { disconnected: true }));
+  assert.equal(closes, 0, 'the current failure batch close must stay suppressed');
+  ports[0].emit('close', Object.assign(new Error(firstMessage), { disconnected: true }));
+  assert.equal(closes, 1, 'earlier failure texts must not stay retained for the connection lifetime');
+
+  await transport.close().catch(() => {});
+});
+
+test('item 279: direct callback failures reusing one Error instance or primitive text notify each independent failure', async () => {
+  const { factory, setWriteError } = createCallbackErrorPortFactory();
+  const transport = new SerialPortTransport({
+    path: 'FAKE279-DIRECT-REUSE',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error.message));
+
+  await transport.open();
+  const shared = new Error('reused direct failure');
+  setWriteError(() => shared);
+  await transport.write('first');
+  await transport.write('second');
+  setWriteError(() => 'reused primitive failure');
+  await transport.write('third');
+  await transport.write('fourth');
+  await transport.close();
+
+  await transport.open();
+  setWriteError(() => shared);
+  await transport.write('reopened-error');
+  setWriteError(() => 'reused primitive failure');
+  await transport.write('reopened-primitive');
+
+  assert.deepEqual(errors, [
+    'reused direct failure',
+    'reused direct failure',
+    'reused primitive failure',
+    'reused primitive failure',
+    'reused direct failure',
+    'reused primitive failure',
+  ]);
+  await transport.close();
+});
+
+test('item 279: 4096 distinct write error texts stay bounded in memory while the connection lives', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const transportUrl = pathToFileURL(path.join(repoRoot, 'host/serial-transport.js')).href;
+  const script = `
+import { EventEmitter } from 'node:events';
+import { SerialPortTransport } from ${JSON.stringify(transportUrl)};
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+const port = new EventEmitter();
+port.isOpen = false;
+port.open = (callback) => { port.isOpen = true; callback(null); };
+port.set = (_options, callback) => callback(null);
+port.close = (callback) => { port.isOpen = false; callback(null); };
+let sequence = 0;
+port.write = (_buffer, callback) => {
+  const index = sequence;
+  sequence += 1;
+  const text = 'err-' + index + '-' + 'x'.repeat(8192);
+  if (index % 2 === 0) callback(new Error(text));
+  else callback(text);
+};
+const transport = new SerialPortTransport({
+  path: 'FAKE279-MEMORY',
+  nativePurge: () => false,
+  portFactory: () => port,
+});
+let notified = 0;
+transport.onError(() => { notified += 1; });
+async function collect() {
+  for (let i = 0; i < 8; i += 1) {
+    await nextTurn();
+    global.gc();
+  }
+}
+await transport.open();
+for (let i = 0; i < 32; i += 1) await transport.write('warmup');
+await collect();
+const before = process.memoryUsage().heapUsed;
+for (let i = 0; i < 4096; i += 1) await transport.write('payload');
+await collect();
+const after = process.memoryUsage().heapUsed;
+console.log(JSON.stringify({ notified, heapDeltaBytes: after - before }));
+await transport.close();
+`;
+  const child = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const parsed = JSON.parse(child.stdout.trim().split('\n').at(-1));
+  assert.equal(parsed.notified, 32 + 4096);
+  assert.ok(
+    parsed.heapDeltaBytes < 8 * 1024 * 1024,
+    `4096 distinct error texts retained ${parsed.heapDeltaBytes} bytes while the connection stayed open`,
+  );
+});
