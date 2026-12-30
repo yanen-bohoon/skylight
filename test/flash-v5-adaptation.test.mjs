@@ -1164,6 +1164,186 @@ test('能力缓存：version 失败后 --help 确认 v5，后续同风格横幅�
   assert.equal(calls.length, 0);
 });
 
+test('能力识别：官方 dev/pre-release 版本写法在横幅、version 探测与显式配置下均识别为 v5', async () => {
+  const devVersion = '5.0.dev0';
+  const devBanner = `esptool v${devVersion}`;
+  const devFlashIdOutput = V5_FLASH_ID_OUTPUT.replace('esptool v5.7.0', devBanner);
+  const devChipIdOutput = V5_CHIP_ID_OUTPUT.replace('esptool v5.7.0', devBanner);
+
+  const detect = createTool({
+    detectFromOutput: true,
+    runner: async ({ args }) => {
+      if (args.includes('chip_id')) return { exitCode: 0, stdout: devChipIdOutput, stderr: '' };
+      if (args.includes('flash_id')) return { exitCode: 0, stdout: devFlashIdOutput, stderr: '' };
+      if (args.includes('flash-id')) return { exitCode: 0, stdout: devFlashIdOutput, stderr: '' };
+      return undefined;
+    },
+  });
+  const detected = await detect.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(detected.ok, true, JSON.stringify(detected));
+  assert.deepEqual(subcommandsOf(detect.calls), ['chip_id', 'flash_id']);
+
+  detect.calls.length = 0;
+  const upgraded = await detect.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
+  assert.equal(upgraded.commandStyle, 'v5');
+  assert.equal(upgraded.esptoolVersion, devVersion);
+  assert.deepEqual(subcommandsOf(detect.calls), ['flash-id']);
+
+  detect.calls.length = 0;
+  const detectPlan = await detect.tool.execute({
+    action: 'plan',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(detectPlan.ok, true, JSON.stringify(detectPlan));
+  assert.equal(detectPlan.command.args.includes('write-flash'), true);
+  assert.equal(detectPlan.command.args.includes('write_flash'), false);
+  assert.equal(detect.calls.length, 0);
+
+  const autoState = { failure: null };
+  const auto = createTool({
+    autoDetect: true,
+    runner: async ({ args }) => {
+      if (args.includes('version')) return { exitCode: 0, stdout: `${devBanner}\n${devVersion}\n`, stderr: '' };
+      if (args.includes('flash-id') && autoState.failure !== null) return autoState.failure;
+      if (args.includes('flash-id')) return { exitCode: 0, stdout: devFlashIdOutput, stderr: '' };
+      return undefined;
+    },
+  });
+  const probed = await auto.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(probed.commandStyle, 'v5');
+  assert.equal(probed.esptoolVersion, devVersion);
+  assert.deepEqual(subcommandsOf(auto.calls), ['version', 'flash-id']);
+
+  auto.calls.length = 0;
+  const autoReused = await auto.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(autoReused.ok, true, JSON.stringify(autoReused));
+  assert.equal(autoReused.commandStyle, 'v5');
+  assert.deepEqual(subcommandsOf(auto.calls), ['flash-id'],
+    'dev 版本确认后的 v5 能力应缓存复用，不在普通失败后反复重探');
+
+  autoState.failure = {
+    exitCode: 1,
+    stdout: devFlashIdOutput,
+    stderr: 'A fatal error occurred: Failed to connect\n',
+  };
+  auto.calls.length = 0;
+  const portFailed = await auto.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(portFailed.ok, false);
+  assert.deepEqual(subcommandsOf(auto.calls), ['flash-id']);
+
+  auto.calls.length = 0;
+  const planAfterPortFailure = await auto.tool.execute({
+    action: 'plan',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(planAfterPortFailure.ok, true, JSON.stringify(planAfterPortFailure));
+  assert.equal(planAfterPortFailure.command.args.includes('write-flash'), true,
+    'dev 版本横幅确认的普通串口失败不得清空 v5 缓存');
+  assert.equal(auto.calls.length, 0);
+
+  autoState.failure = null;
+  auto.calls.length = 0;
+  const autoRecovered = await auto.tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(autoRecovered.ok, true, JSON.stringify(autoRecovered));
+  assert.equal(autoRecovered.commandStyle, 'v5');
+  assert.deepEqual(subcommandsOf(auto.calls), ['flash-id'],
+    '普通失败后继续复用 dev 版本 v5 缓存，不重跑 version/--help/flash-id 探测链');
+
+  for (const [version, expected] of [
+    ['5.0.dev0', '5.0.dev0'],
+    ['5.0.0.dev0', '5.0.0.dev0'],
+    ['5.0rc1', '5.0rc1'],
+    ['5.0.0.post1', '5.0.0.post1'],
+    ['v5.0.dev0', '5.0.dev0'],
+    ['esptool v5.0.dev0', '5.0.dev0'],
+  ]) {
+    const explicit = createTool({ version });
+    const result = await explicit.tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(result.ok, true, `${version}: ${JSON.stringify(result)}`);
+    assert.equal(result.commandStyle, 'v5', version);
+    assert.equal(result.esptoolVersion, expected, version);
+    assert.deepEqual(subcommandsOf(explicit.calls), ['flash-id'], version);
+  }
+});
+
+test('能力缓存：timeout/aborted 等非能力失败不失效已确认 v5 缓存', async () => {
+  const state = { failure: null };
+  const baseRunner = versionedModeRunner(() => 'v5');
+  const { tool, calls } = createTool({
+    autoDetect: true,
+    runner: async (context) => {
+      if (context.args.includes('flash-id') && state.failure !== null) return state.failure;
+      return await baseRunner(context);
+    },
+  });
+  const initial = await tool.execute({
+    action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(initial.ok, true, JSON.stringify(initial));
+  assert.equal(initial.commandStyle, 'v5');
+
+  for (const failure of [
+    { exitCode: null, stdout: 'Connecting...\n', stderr: 'timed out\n', timedOut: true },
+    { exitCode: 1, stdout: 'Connecting...\n', stderr: 'timed out\n', timedOut: true },
+    { exitCode: 2, stdout: '', stderr: "unknown command: 'flash-id'\n", timedOut: true },
+    { exitCode: null, stdout: 'Connecting...\n', stderr: 'aborted\n', aborted: true },
+    { exitCode: 1, stdout: '', stderr: 'aborted\n', aborted: true },
+  ]) {
+    state.failure = failure;
+    calls.length = 0;
+    const failed = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(subcommandsOf(calls), ['flash-id']);
+
+    calls.length = 0;
+    const planned = await tool.execute({
+      action: 'plan',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:\\firmware.bin',
+      offset: '0x10000',
+      portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(planned.ok, true, JSON.stringify(planned));
+    assert.equal(planned.command.args.includes('write-flash'), true,
+      'timeout/aborted 后已确认的 v5 缓存不得降级为 legacy');
+    assert.equal(calls.length, 0);
+
+    state.failure = null;
+    calls.length = 0;
+    const reused = await tool.execute({
+      action: 'probe', devSessionId: 'session-1', portPath: 'COM7',
+    }, { scope: FLASH_SCOPE });
+    assert.equal(reused.ok, true, JSON.stringify(reused));
+    assert.equal(reused.commandStyle, 'v5');
+    assert.deepEqual(subcommandsOf(calls), ['flash-id'],
+      'timeout/aborted 后下一次操作继续复用 v5 缓存，不重跑 version/--help');
+  }
+});
+
 test('v5 flash：单次 flash-id 探测后 write-flash，保留写前容量/写后校验与失败结局证据', async () => {
   const { tool, calls } = createTool({ version: '5.7.0' });
 

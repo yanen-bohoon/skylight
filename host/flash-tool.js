@@ -1225,12 +1225,14 @@ function normalizeCommandStyle(value) {
   return null;
 }
 
-const ESPTOOL_BANNER_LINE = /^[ \t]*esptool(?:\.py)?\s+v?(\d+)\.(\d+)(?:\.(\d+))?[ \t]*$/i;
-const ESPTOOL_PLAIN_VERSION = /^v?(\d+)\.(\d+)(?:\.(\d+))?$/i;
+const ESPTOOL_VERSION_TOKEN = 'v?(\\d+\\.\\d+(?:\\.\\d+)?(?:[.-]?(?:dev|a|b|rc|post)\\d+)*(?:\\+[0-9A-Za-z.-]+)?)';
+const ESPTOOL_BANNER_LINE = new RegExp(`^[ \\t]*esptool(?:\\.py)?\\s+${ESPTOOL_VERSION_TOKEN}[ \\t]*$`, 'i');
+const ESPTOOL_PLAIN_VERSION = new RegExp(`^${ESPTOOL_VERSION_TOKEN}$`, 'i');
 
 function versionFromEsptoolMatch(match) {
-  const version = match[3] === undefined ? `${match[1]}.${match[2]}` : `${match[1]}.${match[2]}.${match[3]}`;
-  const major = Number.parseInt(match[1], 10);
+  const version = match[1];
+  const majorMatch = /^(\d+)\./.exec(version);
+  const major = Number.parseInt(majorMatch?.[1] ?? '', 10);
   return Number.isFinite(major) ? { version, major } : null;
 }
 
@@ -1460,9 +1462,15 @@ function isEsptoolOptionDiagnostic(output) {
     || /\boption\b[^\r\n]{0,80}(?:not recognized|not supported)/i.test(text);
 }
 
+function isNonCapabilityFailure(context) {
+  return context !== null && typeof context === 'object'
+    && (context.timedOut === true || context.aborted === true);
+}
+
 function observationFailed(context) {
   if (context === null || context === undefined || typeof context !== 'object') return false;
-  if (context.timedOut === true || context.aborted === true) return true;
+  // timeout/aborted 属于端子进程生命周期失败，不构成工具换版的证据。
+  if (isNonCapabilityFailure(context)) return false;
   const exitCode = context.exitCode;
   if (exitCode === null || exitCode === undefined || exitCode === '') return false;
   const numeric = typeof exitCode === 'number' ? exitCode : Number(exitCode);
@@ -1535,7 +1543,7 @@ function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
         return;
       }
       // 横幅与缓存同风格：只有明确不支持所选子命令的诊断才失效缓存。
-      if (isUnsupportedEsptoolCommandDiagnostic(text, subcommand)) {
+      if (!isNonCapabilityFailure(context) && isUnsupportedEsptoolCommandDiagnostic(text, subcommand)) {
         cache.delete(key);
         observedNewStyle.add(esptool);
         return;
@@ -1546,7 +1554,7 @@ function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
       return;
     }
     // 无独立版本横幅：先看子命令选择类诊断，再看非零失败；选项错误不作失效依据。
-    if (cached === undefined) return;
+    if (cached === undefined || isNonCapabilityFailure(context)) return;
     if (isUnsupportedEsptoolCommandDiagnostic(text, subcommand)) {
       cache.delete(key);
       observedNewStyle.add(esptool);
