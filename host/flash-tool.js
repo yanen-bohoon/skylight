@@ -1225,16 +1225,45 @@ function normalizeCommandStyle(value) {
   return null;
 }
 
+const ESPTOOL_BANNER_LINE = /^[ \t]*esptool(?:\.py)?\s+v?(\d+)\.(\d+)(?:\.(\d+))?[ \t]*$/i;
+const ESPTOOL_PLAIN_VERSION = /^v?(\d+)\.(\d+)(?:\.(\d+))?$/i;
+
+function versionFromEsptoolMatch(match) {
+  const version = match[3] === undefined ? `${match[1]}.${match[2]}` : `${match[1]}.${match[2]}.${match[3]}`;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? { version, major } : null;
+}
+
+function parseEsptoolVersionBanners(value) {
+  if (typeof value !== 'string') return { banners: [], conflict: false };
+  const banners = [];
+  for (const line of value.split(/\r?\n/)) {
+    const match = ESPTOOL_BANNER_LINE.exec(line);
+    if (match === null) continue;
+    const parsed = versionFromEsptoolMatch(match);
+    if (parsed === null) continue;
+    banners.push({ ...parsed, commandStyle: commandStyleFromVersion(parsed) });
+  }
+  if (banners.length === 0) return { banners, conflict: false };
+  const first = banners[0];
+  const conflict = banners.some((banner) => banner.version !== first.version
+    || banner.commandStyle !== first.commandStyle);
+  return { banners, conflict };
+}
+
 function parseEsptoolVersion(value) {
   if (typeof value !== 'string') return null;
   const text = value.trim();
   if (text === '') return null;
-  const match = /esptool(?:\.py)?\s+v?(\d+)\.(\d+)(?:\.(\d+))?/i.exec(text)
-    ?? /^v?(\d+)\.(\d+)(?:\.(\d+))?$/i.exec(text);
-  if (match === null) return null;
-  const version = match[3] === undefined ? `${match[1]}.${match[2]}` : `${match[1]}.${match[2]}.${match[3]}`;
-  const major = Number.parseInt(match[1], 10);
-  return Number.isFinite(major) ? { version, major } : null;
+  const banners = parseEsptoolVersionBanners(text);
+  if (banners.conflict) return null;
+  if (banners.banners.length > 0) {
+    const { version, major } = banners.banners[0];
+    return { version, major };
+  }
+  const plain = ESPTOOL_PLAIN_VERSION.exec(text);
+  if (plain === null) return null;
+  return versionFromEsptoolMatch(plain);
 }
 
 function commandStyleFromVersion(parsed) {
@@ -1405,20 +1434,46 @@ async function detectEsptoolCapabilities({ esptool, processRunner, cache, allowP
   return { ...esptool, ...capability, commands: esptoolCommandsForStyle(capability.commandStyle) };
 }
 
-function isUnsupportedEsptoolCommandDiagnostic(output) {
+function escapeRegExpLiteral(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isUnsupportedEsptoolCommandDiagnostic(output, subcommand = null) {
   const text = String(output ?? '');
   if (text === '') return false;
-  const command = '(?:flash-id|chip-id|write-flash|erase-flash|flash_id|chip_id|write_flash|erase_flash)';
-  const marker = '(?:invalid choice|unknown command|no such command|unknown subcommand|unrecognized subcommand|unrecognized arguments?|unknown (?:option|argument)|no such option)';
-  return new RegExp(`${marker}[^\\r\\n]{0,200}${command}`, 'i').test(text)
-    || new RegExp(`${command}[^\\r\\n]{0,120}${marker}`, 'i').test(text);
+  const invoked = typeof subcommand === 'string' && subcommand.trim() !== '' ? subcommand.trim() : null;
+  const commandPattern = invoked !== null
+    ? escapeRegExpLiteral(invoked)
+    : '(?:flash-id|chip-id|write-flash|erase-flash|flash_id|chip_id|write_flash|erase_flash)';
+  const command = `\\b${commandPattern}(?![\\w-])`;
+  const selectionMarker = '(?:invalid choice|unknown (?:command|subcommand)|no such (?:command|subcommand)|unsupported (?:command|subcommand)|unrecognized subcommand|command not found|not a valid (?:command|subcommand))';
+  if (new RegExp(`${selectionMarker}[^\\r\\n]{0,120}${command}`, 'i').test(text)) return true;
+  if (new RegExp(`${command}[^\\r\\n]{0,80}(?:is\\s+)?not (?:a\\s+)?supported`, 'i').test(text)) return true;
+  if (new RegExp(`${command}[^\\r\\n]{0,80}(?:command\\s+)?not found`, 'i').test(text)) return true;
+  return false;
+}
+
+function isEsptoolOptionDiagnostic(output) {
+  const text = String(output ?? '');
+  if (text === '') return false;
+  return /\b(?:no such option|unknown option|invalid option|unrecognized arguments?)\b/i.test(text)
+    || /\boption\b[^\r\n]{0,80}(?:not recognized|not supported)/i.test(text);
+}
+
+function observationFailed(context) {
+  if (context === null || context === undefined || typeof context !== 'object') return false;
+  if (context.timedOut === true || context.aborted === true) return true;
+  const exitCode = context.exitCode;
+  if (exitCode === null || exitCode === undefined || exitCode === '') return false;
+  const numeric = typeof exitCode === 'number' ? exitCode : Number(exitCode);
+  return Number.isFinite(numeric) && numeric !== 0;
 }
 
 function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
   const cache = new Map();
-  // 同一 esptool 解析结果可能被一次操作内的多个子命令结果复用；首个观察结果已用于
-  // 失效/更新缓存后，后续同对象的输出不得再次反转结论。
-  const observed = new WeakSet();
+  // 同一次操作内一旦从子命令输出观察到与本次调用风格不同的新版横幅，后续同对象的
+  // 旧风格输出不得把已更新的缓存翻回去；同风格观察不屏蔽后续子命令的独立新版横幅。
+  const observedNewStyle = new WeakSet();
   const resolver = async (options = undefined) => {
     const esptool = await resolveEsptoolSafe(resolveEsptool, options);
     if (esptool === null) return null;
@@ -1435,59 +1490,89 @@ function createEsptoolCapabilityResolver({ resolveEsptool, processRunner }) {
   // 观察到 v5 后缓存升级，后续操作自动改用连字符命令与单连接 flash-id。
   // 同一 command+args 背后的工具换版（v5↔v4/未知）或输出明确不支持所选子命令时，
   // 只失效/更新缓存供下一次独立操作重新识别；当前操作结果与是否重试保持不变。
-  resolver.observeOutput = (esptool, output) => {
+  resolver.observeOutput = (esptool, output, context = undefined) => {
     if (esptool === null || typeof esptool !== 'object') return;
     const key = `${esptool.command}\0${Array.isArray(esptool.args) ? esptool.args.join('\0') : ''}`;
     const cached = cache instanceof Map ? cache.get(key) : undefined;
     const autoObservable = esptool.autoDetect === true || esptool.detectFromOutput === true;
     if (cached === undefined && !autoObservable) return;
-    if (observed.has(esptool)) return;
+    if (observedNewStyle.has(esptool)) return;
     const text = String(output ?? '');
-    if (isUnsupportedEsptoolCommandDiagnostic(text)) {
+    const subcommand = typeof context?.subcommand === 'string' ? context.subcommand : null;
+    const usedStyle = esptool.commandStyle === 'v5' || esptool.commandStyle === 'legacy'
+      ? esptool.commandStyle
+      : null;
+    const { banners, conflict } = parseEsptoolVersionBanners(text);
+    if (conflict) {
+      // 同一输出出现互相冲突的独立横幅，无法确认版本：失效缓存等下个独立操作重识。
       cache.delete(key);
-      observed.add(esptool);
+      observedNewStyle.add(esptool);
       return;
     }
-    const parsed = parseEsptoolVersion(text);
-    if (parsed === null) return;
-    const observedStyle = commandStyleFromVersion(parsed);
-    if (cached === undefined) {
-      // 尚未解析出能力的 detectFromOutput 路径保持既有单向升级：只在看到 v5 横幅后缓存。
-      if (observedStyle === 'v5') {
+    const banner = banners.length > 0 ? banners[0] : null;
+    if (banner !== null) {
+      if (cached === undefined) {
+        // detectFromOutput 尚无缓存：仍只在看到 v5 横幅后单向升级。
+        if (banner.commandStyle === 'v5') {
+          cache.set(key, {
+            commandStyle: 'v5',
+            version: banner.version,
+            capabilitySource: 'output-probe',
+          });
+          if (usedStyle !== banner.commandStyle) observedNewStyle.add(esptool);
+        }
+        return;
+      }
+      if (usedStyle === null && cached.commandStyle !== banner.commandStyle) return;
+      if (cached.commandStyle !== banner.commandStyle) {
+        // 独立横幅与缓存能力冲突（v5↔v4）：先按横幅更新缓存；当前操作仍按原命令结果返回。
         cache.set(key, {
-          commandStyle: 'v5',
-          version: parsed.version,
+          commandStyle: banner.commandStyle,
+          version: banner.version,
           capabilitySource: 'output-probe',
         });
-        observed.add(esptool);
+        if (usedStyle !== null && banner.commandStyle !== usedStyle) observedNewStyle.add(esptool);
+        return;
+      }
+      // 横幅与缓存同风格：只有明确不支持所选子命令的诊断才失效缓存。
+      if (isUnsupportedEsptoolCommandDiagnostic(text, subcommand)) {
+        cache.delete(key);
+        observedNewStyle.add(esptool);
+        return;
+      }
+      if (cached.version !== banner.version) {
+        cache.set(key, { ...cached, version: banner.version });
       }
       return;
     }
-    if (cached.commandStyle !== observedStyle) {
-      // 版本横幅与实际缓存能力冲突（v5↔v4）：更新为观察到的结论，避免后续继续用错子命令。
-      cache.set(key, {
-        commandStyle: observedStyle,
-        version: parsed.version,
-        capabilitySource: 'output-probe',
-      });
-      observed.add(esptool);
+    // 无独立版本横幅：先看子命令选择类诊断，再看非零失败；选项错误不作失效依据。
+    if (cached === undefined) return;
+    if (isUnsupportedEsptoolCommandDiagnostic(text, subcommand)) {
+      cache.delete(key);
+      observedNewStyle.add(esptool);
       return;
     }
-    // 同一命令风格内的版本号变化同步缓存元数据，避免继续报告旧版本。
-    if (typeof cached.version === 'string' && cached.version !== '' && cached.version !== parsed.version) {
-      cache.set(key, { ...cached, version: parsed.version });
+    if (isEsptoolOptionDiagnostic(text)) return;
+    if (observationFailed(context)) {
+      // 无正向版本横幅确认的非零失败（如工具换为未知后端）不得继续粘住旧能力。
+      cache.delete(key);
+      observedNewStyle.add(esptool);
     }
-    observed.add(esptool);
   };
   return resolver;
 }
 
-function observeEsptoolResult(resolveEsptool, esptool, result) {
+function observeEsptoolResult(resolveEsptool, esptool, result, subcommand = null) {
   if (typeof resolveEsptool?.observeOutput !== 'function') return;
   const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
   const stderr = typeof result?.stderr === 'string' ? result.stderr : '';
   try {
-    resolveEsptool.observeOutput(esptool, `${stdout}\n${stderr}`);
+    resolveEsptool.observeOutput(esptool, `${stdout}\n${stderr}`, {
+      subcommand: typeof subcommand === 'string' ? subcommand : null,
+      exitCode: result?.exitCode ?? result?.code ?? null,
+      timedOut: result?.timedOut === true,
+      aborted: result?.aborted === true,
+    });
   } catch {
     // 能力观察永远不能改变命令结果。
   }
@@ -2572,7 +2657,7 @@ async function runProbe({
   const probeResult = await runProbeWithTool({
     args, processRunner, esptool, commands, signal, output, beforeRun, beforeHardware,
     hardwareCheck, submitOptions, probeCapacity, expectedChip, port, probeMeta,
-    onOutput: (result) => observeEsptoolResult(resolveEsptool, esptool, result),
+    onOutput: (result, subcommand) => observeEsptoolResult(resolveEsptool, esptool, result, subcommand),
   });
   const elapsed = clock() - probeStartedAt;
   return {
@@ -2627,7 +2712,7 @@ async function runProbeWithTool({
     const result = submitted.result;
     probeMeta.commands.push(subcommand);
     if (result?.notStarted !== true) probeMeta.processes += 1;
-    if (typeof onOutput === 'function') onOutput(result);
+    if (typeof onOutput === 'function') onOutput(result, subcommand);
     if (output !== null && result.stdoutStreamed === false && result.stdout !== '') output(result.stdout);
     if (output !== null && result.stderrStreamed === false && result.stderr !== '') output(result.stderr);
     // runner 没走回调、只回静态 stdout/stderr 时，把（有界的）返回串补进扫描器；与回填同口径。
@@ -3502,7 +3587,12 @@ async function performFlashAction({
             throw submitted.thrown;
           } else {
             result = submitted.result;
-            observeEsptoolResult(resolveEsptool, esptool, result);
+            observeEsptoolResult(
+              resolveEsptool,
+              esptool,
+              result,
+              action === 'flash' ? esptoolCommands.writeFlash : esptoolCommands.eraseFlash,
+            );
           }
         } catch (error) {
           if (error?.authorizationDenied === true) throw error;
