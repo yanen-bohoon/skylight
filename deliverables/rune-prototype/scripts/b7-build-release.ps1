@@ -33,6 +33,9 @@ $appDir = Join-Path $repo 'deliverables\rune-prototype\app'
 $expectedNodeSha = '3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5'
 $expectedLicenseSha = '8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c'
 
+# Formal release builds forbid build-time update config injection (fail fast before build).
+& (Join-Path $scriptDir 'b7-update-config.ps1')
+
 function Get-GitSourceState {
   param([string]$RepoRoot)
   $savedErrorAction = $ErrorActionPreference
@@ -123,31 +126,9 @@ foreach ($dir in @('app', 'host', 'mcp')) {
   Copy-Item -LiteralPath (Join-Path $repo $dir) -Destination (Join-Path $payload $dir) -Recurse -Force
 }
 
-# Built-in update config is read-only for the client. With no build-time injection the
-# copied repo placeholder must stay byte-identical (validate-release-package compares
-# payload/app against the repo). Build-time env injection requires both HTTPS feed and
-# trusted public key together.
-$builtinConfigPath = Join-Path $payload 'app\update\builtin-config.json'
-$buildUpdateFeed = [string]$env:SKYLIGHT_BUILD_UPDATE_FEED_URL
-$buildUpdateKey = [string]$env:SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY
-if (-not [string]::IsNullOrWhiteSpace($buildUpdateFeed) -or -not [string]::IsNullOrWhiteSpace($buildUpdateKey)) {
-  if ([string]::IsNullOrWhiteSpace($buildUpdateFeed) -or [string]::IsNullOrWhiteSpace($buildUpdateKey)) {
-    throw 'SKYLIGHT_BUILD_UPDATE_FEED_URL and SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY must be set together'
-  }
-  $buildUpdateFeed = $buildUpdateFeed.Trim()
-  if (-not $buildUpdateFeed.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw 'SKYLIGHT_BUILD_UPDATE_FEED_URL must use https://'
-  }
-  $builtinUpdate = [ordered]@{
-    schemaVersion = 1
-    feedUrl = $buildUpdateFeed
-    publicKey = $buildUpdateKey.Trim()
-  }
-  [IO.File]::WriteAllText($builtinConfigPath, ($builtinUpdate | ConvertTo-Json -Depth 3), $utf8)
-}
-if (-not (Test-Path -LiteralPath $builtinConfigPath -PathType Leaf)) {
-  throw 'built-in update config placeholder missing from payload'
-}
+# Built-in update config stays the reviewed repo placeholder; the formal release chain
+# forbids injection and verifies the copied file exists unchanged.
+& (Join-Path $scriptDir 'b7-update-config.ps1') -PayloadRoot $payload
 $cliDir = Join-Path $payload 'scripts'
 New-Item -ItemType Directory -Path $cliDir -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'scripts\serial-cli.mjs') -Destination (Join-Path $cliDir 'serial-cli.mjs')

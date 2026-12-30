@@ -5,6 +5,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import {
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -50,7 +51,6 @@ import {
 } from '../app/update/contract.mjs';
 import { extractZip } from '../app/update/archive.mjs';
 import {
-  BUILTIN_UPDATE_CONFIG_ENV,
   PRODUCTION_UPDATE_CONFIG,
   PRODUCTION_UPDATE_FEED_URL,
   PRODUCTION_UPDATE_PUBLIC_KEY,
@@ -89,6 +89,7 @@ import {
   signReleaseWithoutPublish,
   stageReleaseBundle,
 } from '../scripts/ci/release-automation.mjs';
+import { MIN_EXE_BYTES, sha256Of, validateReleasePackage } from '../scripts/ci/validate-release-package.mjs';
 import { actionHarness } from './action-harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1158,6 +1159,12 @@ test('update config: default channel stable, nightly opt-in, and env/key parsing
 
 // ────────────────────────────── built-in update config (read-only) ──────────────────────────────
 
+const B7_SCRIPT_DIR = path.join(ROOT, 'deliverables', 'rune-prototype', 'scripts');
+const B7_UPDATE_CONFIG_SCRIPT = path.join(B7_SCRIPT_DIR, 'b7-update-config.ps1');
+const B7_BUILD_SCRIPT = path.join(B7_SCRIPT_DIR, 'b7-build-release.ps1');
+// 凭据 URL 夹具按片段拼接，避免在源码里出现完整凭据 URL 字面量。
+const CREDENTIAL_FEED_FIXTURE = 'https://' + 'u' + ':' + 'p' + '@' + 'updates.example.invalid/feed';
+
 function fakeRouteFetch(routes, requests = null) {
   return async (url) => {
     const textUrl = String(url);
@@ -1181,6 +1188,143 @@ function fakeRouteFetch(routes, requests = null) {
   };
 }
 
+function cleanBuildEnv(extra = {}) {
+  const env = { ...process.env };
+  delete env.SKYLIGHT_BUILD_UPDATE_FEED_URL;
+  delete env.SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY;
+  return { ...env, ...extra };
+}
+
+function listReleaseFixtureFiles(root, base = root, out = []) {
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = path.join(root, entry.name);
+    const relative = path.relative(base, full).split(path.sep).join('/');
+    if (entry.isDirectory()) listReleaseFixtureFiles(full, base, out);
+    else out.push(relative);
+  }
+  return out.sort();
+}
+
+function fakePeBuffer() {
+  const buffer = Buffer.alloc(MIN_EXE_BYTES);
+  buffer.write('MZ', 0, 'ascii');
+  buffer.writeUInt32LE(0x80, 0x3c);
+  buffer.write('PE\0\0', 0x80, 'ascii');
+  buffer.writeUInt16LE(0x8664, 0x80 + 4);
+  buffer.writeUInt16LE(0x20b, 0x80 + 24);
+  buffer.writeUInt16LE(2, 0x80 + 24 + 68);
+  return buffer;
+}
+
+/** 用真实仓库树构造最小可校验正式包夹具，联测 validate-release-package 与 parser。 */
+function buildReleaseValidatorFixture(t) {
+  const dir = tempDir(t, 'update-builtin-validator-');
+  const packageRoot = path.join(dir, 'pkg');
+  const payload = path.join(packageRoot, 'payload');
+  const repoPkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
+  mkdirSync(payload, { recursive: true });
+  cpSync(path.join(ROOT, 'app'), path.join(payload, 'app'), { recursive: true });
+  cpSync(path.join(ROOT, 'host'), path.join(payload, 'host'), { recursive: true });
+  cpSync(path.join(ROOT, 'mcp'), path.join(payload, 'mcp'), { recursive: true });
+  mkdirSync(path.join(payload, 'scripts'), { recursive: true });
+  copyFileSync(path.join(ROOT, 'scripts', 'serial-cli.mjs'), path.join(payload, 'scripts', 'serial-cli.mjs'));
+  mkdirSync(path.join(payload, 'icon'), { recursive: true });
+  copyFileSync(path.join(ROOT, 'build', 'icon.ico'), path.join(payload, 'icon', 'icon.ico'));
+  copyFileSync(path.join(ROOT, 'icon.svg'), path.join(payload, 'icon', 'icon.svg'));
+  for (const installer of ['install.ps1', 'uninstall.ps1', 'rollback.ps1']) {
+    copyFileSync(
+      path.join(ROOT, 'deliverables', 'rune-prototype', 'scripts', 'b7-package', installer),
+      path.join(packageRoot, installer),
+    );
+  }
+  writeFileSync(path.join(payload, EXE_NAME), fakePeBuffer());
+  const nodeBytes = Buffer.from('FAKE-NODE-RUNTIME');
+  const licenseBytes = Buffer.from('FAKE-NODE-LICENSE');
+  mkdirSync(path.join(payload, 'runtime'), { recursive: true });
+  writeFileSync(path.join(payload, 'runtime', 'node.exe'), nodeBytes);
+  writeFileSync(path.join(payload, 'runtime', 'LICENSE'), licenseBytes);
+  writeFileSync(path.join(payload, 'package.json'), JSON.stringify({
+    name: repoPkg.name,
+    version: repoPkg.version,
+    private: true,
+    productName: repoPkg.productName,
+    type: 'module',
+    main: 'app/main.mjs',
+    dependencies: repoPkg.dependencies,
+  }, null, 2));
+  const nodeSha = sha256Of(nodeBytes);
+  const licenseSha = sha256Of(licenseBytes);
+  const sourceHead = 'a'.repeat(40);
+  writeFileSync(path.join(payload, 'VERSION'), [
+    'product=Skylight',
+    `version=${repoPkg.version}`,
+    `sourceHead=${sourceHead}`,
+    'sourceDirty=false',
+    'nodeVersion=v24.15.0',
+    `nodeExeSha256=${nodeSha}`,
+    `nodeLicenseSha256=${licenseSha}`,
+    '',
+  ].join('\n'));
+  for (const [name] of Object.entries(repoPkg.dependencies)) {
+    const lockedVersion = lock.packages?.[`node_modules/${name}`]?.version;
+    assert.equal(typeof lockedVersion, 'string', `package-lock 缺少生产依赖 ${name}`);
+    write(payload, `node_modules/${name}/package.json`, JSON.stringify({ name, version: lockedVersion }));
+  }
+  for (const relative of [
+    'node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node',
+    'node_modules/@serialport/bindings-cpp/prebuilds/win32-x64/@serialport+bindings-cpp.node',
+    'node_modules/cpu-features/build/Release/cpufeatures.node',
+    'node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.node',
+  ]) {
+    write(payload, relative, 'native');
+  }
+  for (let index = 0; index < 4; index += 1) {
+    write(payload, `node_modules/extra-${index}/index.js`, `export default ${index};\n`);
+  }
+  const files = listReleaseFixtureFiles(packageRoot);
+  const entries = files.map((relative) => {
+    const bytes = readFileSync(path.join(packageRoot, relative));
+    return { path: relative, bytes: bytes.length, sha256: sha256Of(bytes) };
+  });
+  const exe = entries.find((entry) => entry.path === `payload/${EXE_NAME}`);
+  const manifest = {
+    product: 'Skylight',
+    version: repoPkg.version,
+    packageName: `明窗 ${repoPkg.version} 正式包`,
+    builtAt: '2026-12-30T00:00:00.000Z',
+    sourceHead,
+    sourceDirty: false,
+    nodeVersion: 'v24.15.0',
+    nodeExeSha256: nodeSha,
+    nodeLicenseSha256: licenseSha,
+    exeName: EXE_NAME,
+    exeSha256: exe?.sha256 ?? null,
+    files: entries,
+    fileCount: entries.length,
+    totalBytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+  };
+  writeFileSync(path.join(packageRoot, 'package-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  return { packageRoot, manifest, nodeSha, licenseSha, sourceHead, repoPkg };
+}
+
+function validateFixture(fixture) {
+  return validateReleasePackage(fixture.packageRoot, {
+    repoRoot: ROOT,
+    expectedVersion: fixture.repoPkg.version,
+    expectedHead: fixture.sourceHead,
+    expectedNodeSha256: fixture.nodeSha,
+    expectedLicenseSha256: fixture.licenseSha,
+    buildResult: {
+      ok: true,
+      fileCount: fixture.manifest.fileCount,
+      totalBytes: fixture.manifest.totalBytes,
+      exeSha256: fixture.manifest.exeSha256,
+      sourceHead: fixture.sourceHead,
+    },
+  });
+}
+
 test('update builtin config: production placeholders stay empty, read-only and fail closed when missing', async (t) => {
   const keys = testKeys();
   const keyPem = publicKeyPem(keys);
@@ -1190,7 +1334,7 @@ test('update builtin config: production placeholders stay empty, read-only and f
 
   assert.equal(PRODUCTION_UPDATE_FEED_URL, '');
   assert.equal(PRODUCTION_UPDATE_PUBLIC_KEY, '');
-  assert.deepEqual(PRODUCTION_UPDATE_CONFIG, { feedUrl: '', publicKey: '' });
+  assert.deepEqual(PRODUCTION_UPDATE_CONFIG, { schemaVersion: 1, feedUrl: '', publicKey: '' });
   assert.equal(Object.isFrozen(PRODUCTION_UPDATE_CONFIG), true);
 
   const placeholderRaw = readFileSync(path.join(ROOT, 'app', 'update', 'builtin-config.json'), 'utf8');
@@ -1199,10 +1343,10 @@ test('update builtin config: production placeholders stay empty, read-only and f
   assert.equal(placeholderRaw.includes('PRIVATE KEY'), false, '仓库默认值不得包含任何私钥材料');
   assert.equal(placeholderRaw.includes('https://'), false, '仓库默认值不得内置生产 feed URL');
 
-  const defaults = loadBuiltinUpdateConfig({ env: {} });
+  const defaults = loadBuiltinUpdateConfig({});
   assert.deepEqual({ ...defaults }, { feedUrl: '', publicKey: '', channel: 'stable' });
   assert.equal(Object.isFrozen(defaults), true);
-  assert.deepEqual({ ...loadBuiltinUpdateConfig({ env: {}, path: path.join(root, 'missing-builtin.json') }) }, {
+  assert.deepEqual({ ...loadBuiltinUpdateConfig({ path: path.join(root, 'missing-builtin.json') }) }, {
     feedUrl: '',
     publicKey: '',
     channel: 'stable',
@@ -1223,7 +1367,8 @@ test('update builtin config: production placeholders stay empty, read-only and f
   const keyOnlyPath = path.join(root, 'key-only.json');
   writeFileSync(keyOnlyPath, JSON.stringify({ schemaVersion: 1, feedUrl: '', publicKey: keyPem }), 'utf8');
   const keyOnlyConfig = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: path.join(root, 'key-only-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: keyOnlyPath },
+    env: { SKYLIGHT_HOME: path.join(root, 'key-only-storage') },
+    builtinConfigPath: keyOnlyPath,
   });
   const missingFeed = await checkForUpdate({ config: keyOnlyConfig, installDir });
   assert.equal(missingFeed.status, 'unavailable');
@@ -1236,11 +1381,31 @@ test('update builtin config: production placeholders stay empty, read-only and f
     'utf8',
   );
   const feedOnlyConfig = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: path.join(root, 'feed-only-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: feedOnlyPath },
+    env: { SKYLIGHT_HOME: path.join(root, 'feed-only-storage') },
+    builtinConfigPath: feedOnlyPath,
   });
   const missingKeyFromBuiltin = await checkForUpdate({ config: feedOnlyConfig, installDir });
   assert.equal(missingKeyFromBuiltin.status, 'unavailable');
   assert.equal(missingKeyFromBuiltin.reason, 'trusted-public-key-missing');
+
+  // 运行配置 HTTP feed 仍在 check 阶段 fail-closed；内置配置中的非 HTTPS feed 在读取时直接拒绝。
+  write(root, 'runtime-insecure-storage/update/config.json', JSON.stringify({
+    feedUrl: 'http://updates.example.invalid/feed',
+    publicKey: keyPem,
+  }));
+  const insecureRuntimeConfig = loadUpdateConfig({ env: { SKYLIGHT_HOME: path.join(root, 'runtime-insecure-storage') } });
+  let fetchCalls = 0;
+  const insecureRuntime = await checkForUpdate({
+    config: insecureRuntimeConfig,
+    installDir,
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('must not fetch insecure feed');
+    },
+  });
+  assert.equal(insecureRuntime.status, 'unavailable');
+  assert.equal(insecureRuntime.reason, 'feed-url-insecure');
+  assert.equal(fetchCalls, 0, '非 HTTPS feed 必须在发起任何请求前 fail-closed');
 
   const insecurePath = path.join(root, 'insecure-feed.json');
   writeFileSync(
@@ -1248,46 +1413,44 @@ test('update builtin config: production placeholders stay empty, read-only and f
     JSON.stringify({ schemaVersion: 1, feedUrl: 'http://updates.example.invalid/feed', publicKey: keyPem }),
     'utf8',
   );
-  const insecureConfig = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: path.join(root, 'insecure-storage'), [BUILTIN_UPDATE_CONFIG_ENV]: insecurePath },
-  });
-  let fetchCalls = 0;
-  const insecure = await checkForUpdate({
-    config: insecureConfig,
-    installDir,
-    fetchImpl: async () => {
-      fetchCalls += 1;
-      throw new Error('must not fetch insecure feed');
-    },
-  });
-  assert.equal(insecure.status, 'unavailable');
-  assert.equal(insecure.reason, 'feed-url-insecure');
-  assert.equal(fetchCalls, 0, '非 HTTPS feed 必须在发起任何请求前 fail-closed');
+  assert.throws(
+    () => loadUpdateConfig({
+      env: { SKYLIGHT_HOME: path.join(root, 'insecure-storage') },
+      builtinConfigPath: insecurePath,
+    }),
+    (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+  );
 
   const invalidBuiltinCases = [
     ['not-json', '{not-json'],
     ['non-object', '[]'],
+    ['missing-schema', JSON.stringify({ feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+    ['schema-version', JSON.stringify({ schemaVersion: 2, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+    ['unknown-field', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, extra: true })],
+    ['test-mode', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, testMode: true })],
     ['non-string-feed', JSON.stringify({ schemaVersion: 1, feedUrl: 123, publicKey: keyPem })],
     ['non-string-key', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: 456 })],
-    ['test-mode', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem, testMode: true })],
-    ['schema-version', JSON.stringify({ schemaVersion: 2, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+    ['feed-no-host', JSON.stringify({ schemaVersion: 1, feedUrl: 'https:///feed', publicKey: keyPem })],
+    ['feed-credentials', JSON.stringify({ schemaVersion: 1, feedUrl: CREDENTIAL_FEED_FIXTURE, publicKey: keyPem })],
+    ['feed-http', JSON.stringify({ schemaVersion: 1, feedUrl: 'http://updates.example.invalid/feed', publicKey: keyPem })],
+    ['key-invalid', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: 'not-a-public-key' })],
   ];
   for (const [label, text] of invalidBuiltinCases) {
     const invalidPath = path.join(root, `invalid-builtin-${label}.json`);
     writeFileSync(invalidPath, text, 'utf8');
     assert.throws(
-      () => loadBuiltinUpdateConfig({ env: {}, path: invalidPath }),
+      () => loadBuiltinUpdateConfig({ path: invalidPath }),
       (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
       `内置配置 ${label} 必须 fail-closed`,
     );
   }
 });
 
-test('update config priority: runtime env > runtime JSON > read-only builtin build injection', (t) => {
+test('update config boundary: non-empty builtin trust root is immutable; runtime env/file only fill empty placeholder', (t) => {
   const keysBuiltin = testKeys();
   const keysFile = testKeys();
   const keysEnv = testKeys();
-  const root = tempDir(t, 'update-builtin-priority-');
+  const root = tempDir(t, 'update-builtin-boundary-');
   const storageRoot = path.join(root, 'storage');
   const builtinPath = path.join(root, 'builtin-config.json');
   writeFileSync(builtinPath, JSON.stringify({
@@ -1296,74 +1459,86 @@ test('update config priority: runtime env > runtime JSON > read-only builtin bui
     publicKey: publicKeyPem(keysBuiltin),
     channel: 'stable',
   }), 'utf8');
-  const envBase = { SKYLIGHT_HOME: storageRoot, [BUILTIN_UPDATE_CONFIG_ENV]: builtinPath };
+  const envBase = { SKYLIGHT_HOME: storageRoot };
 
-  const builtinOnly = loadUpdateConfig({ env: envBase });
+  const builtinOnly = loadUpdateConfig({ env: envBase, builtinConfigPath: builtinPath });
   assert.equal(builtinOnly.feedUrl, 'https://builtin.example.invalid/feed');
   assert.equal(builtinOnly.publicKey, publicKeyPem(keysBuiltin).trim());
   assert.equal(builtinOnly.channel, 'stable');
 
-  const viaExplicitPath = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: storageRoot },
-    builtinConfigPath: builtinPath,
-  });
-  assert.equal(viaExplicitPath.feedUrl, 'https://builtin.example.invalid/feed');
-  assert.equal(viaExplicitPath.publicKey, publicKeyPem(keysBuiltin).trim());
-
   const injected = {
+    schemaVersion: 1,
     feedUrl: 'https://injected.example.invalid/feed',
     publicKey: publicKeyPem(keysEnv),
     channel: 'nightly',
   };
-  const viaInjected = loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot }, builtinConfig: injected });
+  const viaInjected = loadUpdateConfig({ env: envBase, builtinConfig: injected });
   assert.equal(viaInjected.feedUrl, 'https://injected.example.invalid/feed');
   assert.equal(viaInjected.publicKey, publicKeyPem(keysEnv).trim());
   assert.equal(viaInjected.channel, 'nightly');
   injected.feedUrl = 'https://mutated.example.invalid/feed';
   assert.equal(viaInjected.feedUrl, 'https://injected.example.invalid/feed', '注入后不得被调用方后续修改');
 
+  // 内置信任根非空时，运行配置与 SKYLIGHT_UPDATE_* 只能影响通道，不能替换 feed/publicKey。
   write(storageRoot, 'update/config.json', JSON.stringify({
     feedUrl: 'https://file.example.invalid/feed',
     publicKey: publicKeyPem(keysFile),
     channel: 'nightly',
   }));
-  const fileWins = loadUpdateConfig({ env: envBase });
-  assert.equal(fileWins.feedUrl, 'https://file.example.invalid/feed');
-  assert.equal(fileWins.publicKey, publicKeyPem(keysFile).trim());
-  assert.equal(fileWins.channel, 'nightly');
-
-  // 逐字段回退：运行配置只覆盖提供值的字段，其余回退到只读内置配置。
-  write(storageRoot, 'update/config.json', JSON.stringify({
-    feedUrl: 'https://file-only-feed.example.invalid/feed',
-  }));
-  const perField = loadUpdateConfig({ env: envBase });
-  assert.equal(perField.feedUrl, 'https://file-only-feed.example.invalid/feed');
-  assert.equal(perField.publicKey, publicKeyPem(keysBuiltin).trim());
-  assert.equal(perField.channel, 'stable');
-
-  const envWins = loadUpdateConfig({
+  const locked = loadUpdateConfig({
     env: {
       ...envBase,
       SKYLIGHT_UPDATE_FEED_URL: 'https://env.example.invalid/feed',
       SKYLIGHT_UPDATE_PUBLIC_KEY: publicKeyPem(keysEnv),
-      SKYLIGHT_UPDATE_CHANNEL: 'nightly',
     },
+    builtinConfigPath: builtinPath,
   });
-  assert.equal(envWins.feedUrl, 'https://env.example.invalid/feed');
-  assert.equal(envWins.publicKey, publicKeyPem(keysEnv).trim());
-  assert.equal(envWins.channel, 'nightly');
+  assert.equal(locked.feedUrl, 'https://builtin.example.invalid/feed');
+  assert.equal(locked.publicKey, publicKeyPem(keysBuiltin).trim());
+  assert.equal(locked.channel, 'nightly', '通道仍可由运行配置选择');
+  const lockedEnvChannel = loadUpdateConfig({
+    env: { ...envBase, SKYLIGHT_UPDATE_CHANNEL: 'stable' },
+    builtinConfigPath: builtinPath,
+  });
+  assert.equal(lockedEnvChannel.channel, 'stable');
 
+  // 内置仅配置一项时同样锁定整组信任根：运行期不得补齐缺失的另一项。
+  const partialPath = path.join(root, 'partial-builtin.json');
+  writeFileSync(partialPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: 'https://builtin.example.invalid/feed',
+    publicKey: '',
+  }), 'utf8');
+  const partial = loadUpdateConfig({
+    env: { ...envBase, SKYLIGHT_UPDATE_PUBLIC_KEY: publicKeyPem(keysEnv) },
+    builtinConfigPath: partialPath,
+  });
+  assert.equal(partial.publicKey, '');
+  assert.equal(partial.feedUrl, 'https://builtin.example.invalid/feed');
+
+  // 内置占位为空时保留开发/演练回退：环境变量 > 运行配置 JSON > 空占位。
+  const missingBuiltin = path.join(root, 'missing-builtin.json');
   write(storageRoot, 'update/config.json', JSON.stringify({
     feedUrl: 'https://file.example.invalid/feed',
     publicKey: publicKeyPem(keysFile),
-    channel: 'stable',
+    channel: 'nightly',
   }));
-  const envChannelOnly = loadUpdateConfig({
-    env: { ...envBase, SKYLIGHT_UPDATE_CHANNEL: 'nightly' },
+  const runtimeFile = loadUpdateConfig({ env: envBase, builtinConfigPath: missingBuiltin });
+  assert.equal(runtimeFile.feedUrl, 'https://file.example.invalid/feed');
+  assert.equal(runtimeFile.publicKey, publicKeyPem(keysFile).trim());
+  assert.equal(runtimeFile.channel, 'nightly');
+  const runtimeEnv = loadUpdateConfig({
+    env: {
+      ...envBase,
+      SKYLIGHT_UPDATE_FEED_URL: 'https://env.example.invalid/feed',
+      SKYLIGHT_UPDATE_PUBLIC_KEY: publicKeyPem(keysEnv),
+      SKYLIGHT_UPDATE_CHANNEL: 'stable',
+    },
+    builtinConfigPath: missingBuiltin,
   });
-  assert.equal(envChannelOnly.feedUrl, 'https://file.example.invalid/feed');
-  assert.equal(envChannelOnly.publicKey, publicKeyPem(keysFile).trim());
-  assert.equal(envChannelOnly.channel, 'nightly');
+  assert.equal(runtimeEnv.feedUrl, 'https://env.example.invalid/feed');
+  assert.equal(runtimeEnv.publicKey, publicKeyPem(keysEnv).trim());
+  assert.equal(runtimeEnv.channel, 'stable');
 });
 
 test('update config: duplicate keys in runtime and builtin JSON are rejected fail-closed', (t) => {
@@ -1405,9 +1580,7 @@ test('update config: duplicate keys in runtime and builtin JSON are rejected fai
   const beforeBuiltin = readFileSync(builtinPath, 'utf8');
   const beforeRuntime = readFileSync(configPath, 'utf8');
   assert.throws(
-    () => loadUpdateConfig({
-      env: { SKYLIGHT_HOME: storageRoot, SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
-    }),
+    () => loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot }, builtinConfigPath: builtinPath }),
     (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /重复键/.test(error.message),
     '内置配置重复键必须 fail-closed，不得被运行配置覆盖',
   );
@@ -1480,7 +1653,8 @@ test('update builtin config: stable/nightly channels stay isolated for an HTTPS 
   };
 
   const stableConfig = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: path.join(root, 'storage-stable'), SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+    env: { SKYLIGHT_HOME: path.join(root, 'storage-stable') },
+    builtinConfigPath: builtinPath,
   });
   assert.equal(stableConfig.testMode, false);
   assert.equal(stableConfig.channel, 'stable');
@@ -1505,9 +1679,9 @@ test('update builtin config: stable/nightly channels stay isolated for an HTTPS 
   const nightlyConfig = loadUpdateConfig({
     env: {
       SKYLIGHT_HOME: path.join(root, 'storage-nightly'),
-      SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath,
       SKYLIGHT_UPDATE_CHANNEL: 'nightly',
     },
+    builtinConfigPath: builtinPath,
   });
   const nightlyRequests = [];
   const nightlyResult = await checkForUpdate({
@@ -1536,7 +1710,8 @@ test('update builtin config: stable/nightly channels stay isolated for an HTTPS 
   const wrongChannelRequests = [];
   const crossStable = await checkForUpdate({
     config: loadUpdateConfig({
-      env: { SKYLIGHT_HOME: path.join(root, 'storage-cross-stable'), SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+      env: { SKYLIGHT_HOME: path.join(root, 'storage-cross-stable') },
+      builtinConfigPath: builtinPath,
     }),
     installDir: wrongChannelInstall,
     fetchImpl: fakeRouteFetch(crossRoutes, wrongChannelRequests),
@@ -1552,9 +1727,9 @@ test('update builtin config: stable/nightly channels stay isolated for an HTTPS 
     config: loadUpdateConfig({
       env: {
         SKYLIGHT_HOME: path.join(root, 'storage-cross-nightly'),
-        SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath,
         SKYLIGHT_UPDATE_CHANNEL: 'nightly',
       },
+      builtinConfigPath: builtinPath,
     }),
     installDir: wrongChannelInstall,
     fetchImpl: fakeRouteFetch({ ...feedRoutes(stableFixture, '/feed', 'nightly') }, crossNightlyRequests),
@@ -1587,7 +1762,8 @@ test('update builtin config: staged downgrade against a newer managed install is
     channel: 'stable',
   });
   const config = loadUpdateConfig({
-    env: { SKYLIGHT_HOME: storageRoot, SKYLIGHT_UPDATE_BUILTIN_CONFIG: builtinPath },
+    env: { SKYLIGHT_HOME: storageRoot },
+    builtinConfigPath: builtinPath,
   });
   const staged = await checkForUpdate({
     config,
@@ -1619,19 +1795,78 @@ test('update builtin config: staged downgrade against a newer managed install is
   assert.equal(calls.length, 0, '降级拒绝不得执行 install/rollback 脚本');
 });
 
-test('packaging: b7 release script injects built-in update config read-only with empty defaults', () => {
-  const script = readFileSync(
-    path.join(ROOT, 'deliverables', 'rune-prototype', 'scripts', 'b7-build-release.ps1'),
+test('packaging: b7 formal release forbids built-in update config injection and matches parser/validator', { skip: process.platform === 'win32' ? false : 'PowerShell packaging regression is Windows-only' }, (t) => {
+  const powershell = findPowerShell();
+  assert.ok(powershell !== null, 'PowerShell is required');
+  const keys = testKeys();
+  const repoPlaceholderPath = path.join(ROOT, 'app', 'update', 'builtin-config.json');
+  const repoPlaceholder = readFileSync(repoPlaceholderPath);
+  const validFeed = 'https://updates.example.invalid/feed';
+  const keyPem = publicKeyPem(keys);
+  const cases = [
+    ['none', {}, true],
+    ['feed-only', { SKYLIGHT_BUILD_UPDATE_FEED_URL: validFeed }, false],
+    ['key-only', { SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: keyPem }, false],
+    ['both', { SKYLIGHT_BUILD_UPDATE_FEED_URL: validFeed, SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: keyPem }, false],
+    ['invalid-no-host', { SKYLIGHT_BUILD_UPDATE_FEED_URL: 'https://', SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: keyPem }, false],
+    ['invalid-credentials', { SKYLIGHT_BUILD_UPDATE_FEED_URL: CREDENTIAL_FEED_FIXTURE, SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: keyPem }, false],
+    ['invalid-key', { SKYLIGHT_BUILD_UPDATE_FEED_URL: validFeed, SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: 'not-a-public-key' }, false],
+  ];
+  for (const [label, envExtra, expectOk] of cases) {
+    const payloadRoot = path.join(tempDir(t, `b7-update-${label}-`), 'payload');
+    mkdirSync(path.join(payloadRoot, 'app', 'update'), { recursive: true });
+    copyFileSync(repoPlaceholderPath, path.join(payloadRoot, 'app', 'update', 'builtin-config.json'));
+    const result = spawnSync(
+      powershell,
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', B7_UPDATE_CONFIG_SCRIPT, '-PayloadRoot', payloadRoot],
+      { encoding: 'utf8', windowsHide: true, env: cleanBuildEnv(envExtra) },
+    );
+    const output = `${result.stdout}\n${result.stderr}`;
+    const payloadConfig = path.join(payloadRoot, 'app', 'update', 'builtin-config.json');
+    if (expectOk) {
+      assert.equal(result.status, 0, output);
+      assert.equal(readFileSync(payloadConfig).equals(repoPlaceholder), true, '默认路径必须逐字节保留仓库占位');
+      const parsed = loadBuiltinUpdateConfig({ path: payloadConfig });
+      assert.deepEqual({ ...parsed }, { feedUrl: '', publicKey: '', channel: 'stable' });
+      const fixture = buildReleaseValidatorFixture(t);
+      const validation = validateFixture(fixture);
+      assert.equal(validation.ok, true, validation.violations.join('\n'));
+    } else {
+      assert.notEqual(result.status, 0, `${label} 必须 fail-fast`);
+      assert.match(output, /build-time update config injection is forbidden in formal release builds/, `${label} 缺少 fail-fast 说明`);
+      assert.equal(readFileSync(payloadConfig).equals(repoPlaceholder), true, `${label} 不得改写占位文件`);
+    }
+  }
+
+  // b7-build-release.ps1 本体也在构建前执行同一 fail-fast 检查。
+  const b7 = spawnSync(
+    powershell,
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', B7_BUILD_SCRIPT, '-OutRoot', tempDir(t, 'b7-inject-out-'), '-SkipBuild'],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: cleanBuildEnv({
+        SKYLIGHT_BUILD_UPDATE_FEED_URL: validFeed,
+        SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY: keyPem,
+      }),
+    },
+  );
+  assert.notEqual(b7.status, 0, 'b7 正式构建必须拒绝注入');
+  assert.match(`${b7.stdout}\n${b7.stderr}`, /build-time update config injection is forbidden in formal release builds/);
+
+  // 证明正式链禁止注入的原因：注入后的 payload 会被 validator 逐字节拒绝。
+  const injectedFixture = buildReleaseValidatorFixture(t);
+  writeFileSync(
+    path.join(injectedFixture.packageRoot, 'payload', 'app', 'update', 'builtin-config.json'),
+    `${JSON.stringify({ schemaVersion: 1, feedUrl: validFeed, publicKey: keyPem }, null, 2)}\n`,
     'utf8',
   );
-  assert.match(script, /SKYLIGHT_BUILD_UPDATE_FEED_URL/);
-  assert.match(script, /SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY/);
-  assert.match(script, /app\\update\\builtin-config\.json/);
-  assert.match(script, /must use https:\/\//);
-  assert.match(script, /must be set together/);
-  assert.match(script, /built-in update config placeholder missing from payload/);
-  assert.doesNotMatch(script, /feedUrl = ''/, '默认不得重写仓库空占位文件，否则会破坏 payload/app 与仓库逐字节一致性');
-  assert.doesNotMatch(script, /publicKey = ''/);
+  const rejected = validateFixture(injectedFixture);
+  assert.equal(rejected.ok, false);
+  assert.ok(
+    rejected.violations.some((line) => line.includes('payload/app/update/builtin-config.json: 内容与仓库不一致')),
+    rejected.violations.join('\n'),
+  );
 });
 
 // ────────────────────────────── isolated rehearsal (Windows PowerShell scripts) ──────────────────────────────

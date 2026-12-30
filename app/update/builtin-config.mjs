@@ -2,26 +2,33 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_CHANNEL, UpdateError, resolveChannel } from './contract.mjs';
+import {
+  DEFAULT_CHANNEL,
+  UpdateError,
+  assertFeedUrlAllowed,
+  parseTrustedPublicKey,
+  resolveChannel,
+} from './contract.mjs';
 
 /**
  * 内置更新配置（只读）：
  *
  * - 生产公钥与 HTTPS feed 目前为空占位，真实值不得写入仓库或产物默认值；
- * - 打包时可通过 `SKYLIGHT_BUILD_UPDATE_FEED_URL` /
- *   `SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY`（或环境变量 `SKYLIGHT_UPDATE_BUILTIN_CONFIG`
- *   指向的构建/测试 JSON）只读注入到随包 `app/update/builtin-config.json`；
- * - 运行期优先级：`SKYLIGHT_UPDATE_*` 环境变量 > 运行配置 JSON > 内置构建配置 > 空占位；
- * - 任何非法结构、重复键或非字符串值都 fail-closed，不静默回退到空值。
+ * - 正式发布链禁止构建期注入：随包 `app/update/builtin-config.json` 必须是仓库审阅过的
+ *   只读文件（逐字节一致），生产值只能经审阅提交或显式测试注入对象提供；
+ * - 内置配置必须显式 `schemaVersion: 1`，非空 feed 必须是带主机、无凭据的 HTTPS URL，
+ *   非空公钥必须是合法 Ed25519 公钥；
+ * - 运行期边界：内置配置一旦非空即锁定为信任根，运行配置/环境变量只在占位为空时
+ *   作为开发/演练回退；任何非法结构、重复键或非字符串值都 fail-closed。
  */
 
 export const PRODUCTION_UPDATE_FEED_URL = '';
 export const PRODUCTION_UPDATE_PUBLIC_KEY = '';
 export const PRODUCTION_UPDATE_CONFIG = Object.freeze({
+  schemaVersion: 1,
   feedUrl: PRODUCTION_UPDATE_FEED_URL,
   publicKey: PRODUCTION_UPDATE_PUBLIC_KEY,
 });
-export const BUILTIN_UPDATE_CONFIG_ENV = 'SKYLIGHT_UPDATE_BUILTIN_CONFIG';
 export const BUILTIN_UPDATE_CONFIG_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'builtin-config.json',
@@ -165,14 +172,45 @@ export function normalizeBuiltinUpdateConfig(raw, { label = '内置更新配置'
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw configError(`${label}必须是 JSON 对象`);
   }
-  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
-    throw configError(`${label}不支持的 schemaVersion：${raw.schemaVersion}`);
+  if (raw.schemaVersion !== 1) {
+    throw configError(`${label}必须显式 schemaVersion: 1`);
   }
   if (raw.testMode !== undefined) {
     throw configError(`${label}不得开启 testMode（仅运行环境允许显式测试模式）`);
   }
+  const allowedKeys = new Set(['schemaVersion', 'feedUrl', 'publicKey', 'channel']);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) throw configError(`${label}包含不支持的字段：${key}`);
+  }
   const feedUrl = normalizeField(raw.feedUrl, 'feedUrl', label);
   const publicKey = normalizeField(raw.publicKey, 'publicKey', label);
+  if (feedUrl !== '') {
+    if (!/^https:\/\/[^/?#\s]/i.test(feedUrl)) {
+      throw configError(`${label}字段 feedUrl 必须是带主机的 HTTPS URL`);
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(feedUrl);
+    } catch (error) {
+      throw configError(`${label}字段 feedUrl 非法：${error.message}`);
+    }
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname === ''
+      || parsedUrl.username !== '' || parsedUrl.password !== '') {
+      throw configError(`${label}字段 feedUrl 必须是带主机且不含凭据的 HTTPS URL`);
+    }
+    try {
+      assertFeedUrlAllowed(parsedUrl, { testMode: false });
+    } catch (error) {
+      throw configError(`${label}字段 feedUrl 非法：${error.message}`);
+    }
+  }
+  if (publicKey !== '') {
+    try {
+      parseTrustedPublicKey(publicKey);
+    } catch (error) {
+      throw configError(`${label}字段 publicKey 非法：${error.message}`);
+    }
+  }
   let channel = DEFAULT_CHANNEL;
   if (raw.channel !== undefined && raw.channel !== null) {
     if (typeof raw.channel !== 'string') throw configError(`${label}字段 channel 必须是字符串`);
@@ -195,25 +233,20 @@ function readBuiltinFile(filePath, label) {
 /**
  * 读取内置更新配置（只读）。
  *
- * 注入优先级：显式 `injected` 对象 > `path`/`SKYLIGHT_UPDATE_BUILTIN_CONFIG`
- * 指向的 JSON > 随包 `app/update/builtin-config.json` > 空占位。
- * 环境变量只用于定位构建/测试用的内置配置文件，不直接承载生产密钥。
+ * 显式 `injected` 对象（构建/测试注入）> `path` 指定的 JSON > 随包
+ * `app/update/builtin-config.json` > 空占位。不读取环境变量路径，避免本地环境
+ * 变量替换未来生产信任根。
  */
 export function loadBuiltinUpdateConfig({
-  env = process.env,
   path: configPath = null,
   injected = null,
 } = {}) {
   if (injected !== null && injected !== undefined) {
     return normalizeBuiltinUpdateConfig(injected, { label: '注入的内置更新配置' });
   }
-  const envPath = env && typeof env[BUILTIN_UPDATE_CONFIG_ENV] === 'string'
-    ? env[BUILTIN_UPDATE_CONFIG_ENV].trim()
-    : '';
-  const explicitPath = typeof configPath === 'string' && configPath.trim() !== ''
+  const source = typeof configPath === 'string' && configPath.trim() !== ''
     ? configPath.trim()
-    : null;
-  const source = explicitPath ?? (envPath !== '' ? envPath : BUILTIN_UPDATE_CONFIG_PATH);
+    : BUILTIN_UPDATE_CONFIG_PATH;
   if (!existsSync(source)) {
     return normalizeBuiltinUpdateConfig(PRODUCTION_UPDATE_CONFIG, { label: '生产内置更新配置' });
   }

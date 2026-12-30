@@ -346,12 +346,13 @@ function isDirectory(filePath) {
 }
 
 /**
- * 解析更新配置（只读）：优先级为环境变量 `SKYLIGHT_UPDATE_FEED_URL` /
- * `SKYLIGHT_UPDATE_PUBLIC_KEY` / `SKYLIGHT_UPDATE_CHANNEL` > 运行配置
- * `<storageRoot>/update/config.json`（或 `SKYLIGHT_UPDATE_CONFIG`）> 构建注入的
- * 只读内置配置（`app/update/builtin-config.json` / `SKYLIGHT_UPDATE_BUILTIN_CONFIG`，
- * 生产默认仍为空占位）。配置 JSON 拒绝重复键与非字符串值；`SKYLIGHT_UPDATE_TEST_MODE=1`
- * 仅允许本机回环 HTTP 假发布源，配置文件自身不能开启测试模式。
+ * 解析更新配置（只读）：内置配置（`app/update/builtin-config.json` 或显式注入）一旦
+ * 填有 feed/publicKey 即锁定为不可被运行期覆盖的信任根；占位为空时按开发/演练回退到
+ * 运行配置 `<storageRoot>/update/config.json`（或 `SKYLIGHT_UPDATE_CONFIG`），再由环境
+ * 变量 `SKYLIGHT_UPDATE_FEED_URL` / `SKYLIGHT_UPDATE_PUBLIC_KEY` 覆盖。通道优先级为
+ * 环境变量 `SKYLIGHT_UPDATE_CHANNEL` > 运行配置 > 内置配置 > `stable`。配置 JSON 拒绝
+ * 重复键与非字符串值；`SKYLIGHT_UPDATE_TEST_MODE=1` 仅允许本机回环 HTTP 假发布源，
+ * 配置文件自身不能开启测试模式。
  */
 export function loadUpdateConfig({
   env = process.env,
@@ -401,21 +402,24 @@ export function loadUpdateConfig({
   }
 
   const builtin = loadBuiltinUpdateConfig({
-    env,
     path: builtinConfigPath,
     injected: builtinConfig,
   });
 
-  const pick = (envValue, fileValue, builtinValue, fallback) => {
+  const pick = (envValue, fileValue, fallback) => {
     if (typeof envValue === 'string' && envValue.trim() !== '') return envValue.trim();
     if (typeof fileValue === 'string' && fileValue.trim() !== '') return fileValue.trim();
-    if (typeof builtinValue === 'string' && builtinValue.trim() !== '') return builtinValue.trim();
     return fallback;
   };
-  const feedUrl = pick(env?.SKYLIGHT_UPDATE_FEED_URL, fileConfig.feedUrl, builtin.feedUrl, '');
-  const publicKey = pick(env?.SKYLIGHT_UPDATE_PUBLIC_KEY, fileConfig.publicKey, builtin.publicKey, '');
+  const builtinTrustRoot = builtin.feedUrl !== '' || builtin.publicKey !== '';
+  const feedUrl = builtinTrustRoot
+    ? builtin.feedUrl
+    : pick(env?.SKYLIGHT_UPDATE_FEED_URL, fileConfig.feedUrl, '');
+  const publicKey = builtinTrustRoot
+    ? builtin.publicKey
+    : pick(env?.SKYLIGHT_UPDATE_PUBLIC_KEY, fileConfig.publicKey, '');
   const channel = resolveChannel(
-    pick(env?.SKYLIGHT_UPDATE_CHANNEL, fileConfig.channel, builtin.channel, DEFAULT_CHANNEL),
+    pick(env?.SKYLIGHT_UPDATE_CHANNEL, fileConfig.channel, builtin.channel),
   );
   const testMode = env?.SKYLIGHT_UPDATE_TEST_MODE === '1';
   return Object.freeze({
