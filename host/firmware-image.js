@@ -543,22 +543,54 @@ const GLOBAL_ESPTOOL_OPTIONS = new Set([
   '--trace', '--override-vddsdio', '--compat', '-p', '-b',
 ]);
 const SUBCOMMAND_OPTION_VALUES = new Set([
-  '--flash_mode', '--flash-size', '--flash_size', '--flash_freq', '--output', '--elf-sha256-offset',
+  '--flash_mode', '--flash-mode', '--flash-size', '--flash_size', '--flash_freq', '--flash-freq',
+  '--output', '--elf-sha256-offset',
   '--pad-to-size', '--pad-to', '--encrypt', '--encrypt-key-file', '--min-rev', '--secure-boot-key-file',
   '--flash-mmu-page-size', '--use-elffile-as-base', '--append-dio', '--dio', '--qio', '--dout', '--qout',
   '--spi-connection', '--verify', '--no-verify', '--force', '--compress', '--no-compress',
   '--input', '--secure-boot-key', '--chip-id', '--flash-size-detection',
 ]);
 const SUBCOMMAND_VALUED_OPTIONS = new Set([
-  '--flash_mode', '--flash-size', '--flash_size', '--flash_freq', '--output', '--elf-sha256-offset',
+  '--flash_mode', '--flash-mode', '--flash-size', '--flash_size', '--flash_freq', '--flash-freq',
+  '--output', '--elf-sha256-offset',
   '--pad-to-size', '--pad-to', '--encrypt-key-file', '--min-rev', '--secure-boot-key-file',
   '--flash-mmu-page-size', '--spi-connection', '--input', '--secure-boot-key',
 ]);
 
+/** esptool v5 废弃选项名 -> 新拼写；仅在已证实 v5 时改写发送给工具的 argv。 */
+const ESPTOOL_V5_OPTION_RENAMES = Object.freeze({
+  '--flash_mode': '--flash-mode',
+  '--flash_size': '--flash-size',
+  '--flash_freq': '--flash-freq',
+  '--use_segments': '--use-segments',
+  '--ignore_flash_encryption_efuse_setting': '--ignore-flash-enc-efuse',
+  '--fill-flash-size': '--pad-to-size',
+  '--no-diff-verify': '--trust-flash-content',
+});
+
+const ESPTOOL_FLASH_OPTION_CANONICAL = Object.freeze({
+  '--flash-mode': '--flash_mode',
+  '--flash-size': '--flash_size',
+  '--flash-freq': '--flash_freq',
+});
+
+export function adaptEsptoolSubcommandOptions(options, commandStyle) {
+  const list = Array.isArray(options) ? options : [];
+  if (commandStyle !== 'v5') return [...list];
+  return list.map((token) => {
+    if (typeof token !== 'string' || !token.startsWith('--')) return token;
+    const equal = token.indexOf('=');
+    const key = equal >= 0 ? token.slice(0, equal) : token;
+    const renamed = ESPTOOL_V5_OPTION_RENAMES[key];
+    if (renamed === undefined) return token;
+    return equal >= 0 ? `${renamed}${token.slice(equal)}` : renamed;
+  });
+}
+
 export function checkEsptoolArgvOrder(args, { requireSubcommand = true } = {}) {
   const list = Array.isArray(args) ? args : [];
   const subcommandIndex = list.findIndex((token) => typeof token === 'string'
-    && ['elf2image', 'write_flash', 'erase_flash', 'chip_id', 'flash_id'].includes(token));
+    && ['elf2image', 'write_flash', 'write-flash', 'erase_flash', 'erase-flash', 'chip_id', 'chip-id', 'flash_id', 'flash-id'].includes(token));
   const limit = subcommandIndex >= 0 ? subcommandIndex : list.length;
   for (let index = 0; index < limit; index += 1) {
     const token = list[index];
@@ -582,7 +614,11 @@ export function checkEsptoolArgvOrder(args, { requireSubcommand = true } = {}) {
 
 function parseFlashProjectArgs(text, { requireChip = true } = {}) {
   const tokens = text.split(/\s+/).filter(Boolean);
-  const withValue = new Set(['--flash_mode', '--flash_size', '--flash_freq', '--chip', '--before', '--after', '--port', '--baud', '--flash-spi-pins', '--elf-sha256-offset']);
+  const canonicalFlashKey = (token) => ESPTOOL_FLASH_OPTION_CANONICAL[token] ?? token;
+  const withValue = new Set([
+    '--flash_mode', '--flash-mode', '--flash_size', '--flash-size', '--flash_freq', '--flash-freq',
+    '--chip', '--before', '--after', '--port', '--baud', '--flash-spi-pins', '--elf-sha256-offset',
+  ]);
   const globalOptions = [];
   const elf2imageOptions = [];
   const flashFiles = [];
@@ -591,11 +627,12 @@ function parseFlashProjectArgs(text, { requireChip = true } = {}) {
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token.startsWith('--') && token.includes('=')) {
-      const [key, ...rest] = token.split('=');
+      const [rawKey, ...rest] = token.split('=');
+      const key = canonicalFlashKey(rawKey);
       (inElf2Image ? elf2imageOptions : globalOptions).push(key, rest.join('='));
       continue;
     }
-    if (token === 'write_flash') {
+    if (token === 'write_flash' || token === 'write-flash') {
       inWrite = true;
       inElf2Image = false;
       continue;
@@ -605,14 +642,14 @@ function parseFlashProjectArgs(text, { requireChip = true } = {}) {
       inWrite = false;
       continue;
     }
-    // IDF v5.4.2 主参数文件：`--chip` 与全局选项可在 `write_flash` 之前或之后出现，
+    // IDF v5.4.2 主参数文件：`--chip` 与全局选项可在 `write_flash`/`write-flash` 之前或之后出现，
     // 但子命令选项（--flash_mode/--elf-sha256-offset 等）不得出现在 `elf2image` 之前。
     if (withValue.has(token)) {
       const value = tokens[index + 1];
       if (typeof value !== 'string' || value === '') {
         return { ok: false, message: `${token} is missing its value` };
       }
-      globalOptions.push(token, value);
+      globalOptions.push(canonicalFlashKey(token), value);
       index += 1;
       continue;
     }
@@ -3581,12 +3618,18 @@ export async function convertElfImage({
   }
 
   const artifact = await pickArtifactPath({ fileSystem, config, firmwarePath: elfPath, now, nextArtifact });
-  // 阻断 3：按 esptool v4.8.1 位置规则，--chip 与全局选项在 elf2image 前，
+  // 阻断 3：按 esptool 位置规则，--chip 与全局选项在 elf2image 前，
   // --flash_mode/--flash_size/--flash_freq 与项目构建参数（如 --elf-sha256-offset）在 elf2image 后。
+  // 已证实为 esptool v5 时改用新选项拼写（--flash-mode/--flash-size/--flash-freq），
+  // 未验证或 v4 保持旧下划线拼写不变。
+  const commandStyle = esptool?.commandStyle === 'v5' ? 'v5' : 'legacy';
   const extraArgs = [
     '--chip', target.buildParams.chip,
     'elf2image',
-    ...dedupeSubcommandOptions(target.buildParams.elf2imageOptions ?? []),
+    ...adaptEsptoolSubcommandOptions(
+      dedupeSubcommandOptions(target.buildParams.elf2imageOptions ?? []),
+      commandStyle,
+    ),
     '--output', artifact.outputPath,
     elfPath,
   ];
