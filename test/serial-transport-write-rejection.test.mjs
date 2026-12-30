@@ -1334,3 +1334,148 @@ test('item 279: late driver failure on a closed connection does not suppress the
   assert.equal(closes, 1);
   await transport.close().catch(() => {});
 });
+
+function createControlledBindingPortFactory() {
+  const read = Promise.withResolvers();
+  const drain = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  let bindingWrites = 0;
+  let port = null;
+  const binding = {
+    isOpen: true,
+    async set() {},
+    async flush() {},
+    read() { return read.promise; },
+    write() {
+      bindingWrites += 1;
+      return write.promise;
+    },
+    close() {
+      closing.resolve();
+      return drain.promise;
+    },
+  };
+  const factory = (options) => {
+    port = new SerialPort({
+      ...options,
+      binding: { async open() { return binding; } },
+    });
+    return port;
+  };
+  return {
+    factory,
+    binding,
+    read,
+    drain,
+    write,
+    closing,
+    get port() { return port; },
+    get bindingWrites() { return bindingWrites; },
+  };
+}
+
+test('item 279: internal close reports a shared write failure once for 1, 4, and 513 queued writes', async () => {
+  for (const queued of [1, 4, 513]) {
+    for (const kind of ['object', 'text']) {
+      for (const order of ['close-first', 'write-first', 'write-later-turn']) {
+        const fixture = createControlledBindingPortFactory();
+        const transport = new SerialPortTransport({
+          path: 'FAKE279-INTERNAL-CLOSE',
+          nativePurge: () => false,
+          portFactory: fixture.factory,
+        });
+        const errors = [];
+        let closes = 0;
+        transport.onError((error) => errors.push(error?.message ?? String(error)));
+        transport.onClose(() => { closes += 1; });
+
+        await transport.open();
+        await drainTurns(2);
+        const results = [];
+        for (let i = 0; i < queued; i += 1) results.push(await transport.write('x'));
+        const failure = kind === 'object'
+          ? Object.assign(new Error('TX failed'), { code: 'EIO' })
+          : 'TX failed';
+        fixture.read.reject(new Error('RX failed'));
+        await fixture.closing.promise;
+        fixture.binding.isOpen = false;
+        if (order === 'write-first') {
+          fixture.write.reject(failure);
+          fixture.drain.resolve();
+        } else {
+          fixture.drain.resolve();
+          if (order === 'write-later-turn') await drainTurns(1);
+          fixture.write.reject(failure);
+        }
+        await drainTurns(4);
+
+        const outcomes = await Promise.all(results.map(async (result) => (
+          (await result[SERIAL_WRITE_COMPLETION]).error?.code
+        )));
+        assert.equal(fixture.bindingWrites, 1, 'queued writes must share one binding write');
+        assert.equal(closes, 1, 'internal close must notify once');
+        if (order === 'write-later-turn') {
+          assert.equal(errors.length, 0, `late failure after settle must not notify (${queued}/${kind})`);
+          assert.equal(outcomes.filter((code) => code === 'session/write-unconfirmed').length, queued);
+        } else {
+          assert.equal(errors.length, 1, `shared failure must notify once (${queued}/${kind}/${order})`);
+          const failed = queued > 512 ? 512 : queued;
+          assert.equal(outcomes.filter((code) => code === 'session/write-failed').length, failed);
+          assert.equal(outcomes.filter((code) => code === 'session/write-unconfirmed').length, queued - failed);
+        }
+
+        fixture.port.emit('error', failure);
+        assert.equal(errors.length, order === 'write-later-turn' ? 0 : 1, 'replayed write failure must stay suppressed');
+        fixture.port.emit('error', new Error('independent-error'));
+        assert.equal(errors.at(-1), 'independent-error', 'independent errors must still forward');
+        assert.equal(errors.length, order === 'write-later-turn' ? 1 : 2);
+        await transport.close().catch(() => {});
+      }
+    }
+  }
+});
+
+test('item 279: direct close race suppresses replay of the same write failure but forwards independent errors', async () => {
+  for (const promise of [false, true]) {
+    for (const kind of ['object', 'text']) {
+      const { factory, ports, pending } = createQueuedWritePortFactory({ promise });
+      const transport = new SerialPortTransport({
+        path: 'FAKE279-DIRECT-CLOSE-RACE',
+        nativePurge: () => false,
+        portFactory: factory,
+      });
+      const errors = [];
+      let closes = 0;
+      transport.onError((error) => errors.push(error?.message ?? String(error)));
+      transport.onClose(() => { closes += 1; });
+
+      await transport.open();
+      const result = await transport.write('one');
+      const control = pending[0];
+      const failure = kind === 'object' ? new Error('write EIO') : 'write EIO';
+      ports[0].isOpen = false;
+      const disconnect = () => {
+        ports[0].emit('close', Object.assign(new Error('independent read disconnect'), { disconnected: true }));
+      };
+      if (promise) {
+        control.reject(failure);
+        disconnect();
+      } else {
+        disconnect();
+        control.callback(failure);
+      }
+      await drainTurns(3);
+
+      assert.equal((await result[SERIAL_WRITE_COMPLETION]).error?.code, 'session/write-failed');
+      assert.equal(closes, 1);
+      assert.equal(errors.length, 1);
+      ports[0].emit('error', failure);
+      assert.equal(errors.length, 1, 'same write failure replay must stay suppressed after internal close');
+      ports[0].emit('error', new Error('independent-error'));
+      assert.equal(errors.length, 2);
+      assert.equal(errors[1], 'independent-error');
+      await transport.close().catch(() => {});
+    }
+  }
+});

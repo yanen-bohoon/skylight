@@ -23,9 +23,10 @@ export const DEFAULT_MAX_PENDING_WRITES = 512;
 // (aligned with the 1024 upper-layer operation ledger so 512-entry confirmation
 // overflow still triggers before tiny writes fill the driver queue without bound).
 export const DEFAULT_MAX_IN_FLIGHT_WRITES = 1024;
-// Bounded recent write-failure batches kept for late driver artifacts (duplicate
-// callbacks/error events and matching DisconnectedError closes). Older batches
-// retire by eviction, and all of them retire on a successful write.
+// FIFO bound on recent write-failure batches kept for late driver artifacts
+// (duplicate callbacks/error events and matching DisconnectedError closes).
+// Older batches retire by eviction; a successful write retires only batches
+// that were already registered when that write was submitted.
 const MAX_TRACKED_WRITE_FAILURE_BATCHES = 32;
 // Internal (non-enumerable) hand-off of real driver write completion to callers.
 // `write()` still returns as soon as the OS accepts the bytes; this symbol lets
@@ -179,6 +180,7 @@ function noteWriteFailure(state, error, failureBatch = null) {
   state.writeRejected = true;
   let failure = state.writeFailures.find((entry) => entry.batch === failureBatch);
   if (failure === undefined) {
+    if (isObjectLike(failureBatch) && failureBatch.recorded === true) return;
     state.writeFailureSequence += 1;
     failure = {
       batch: failureBatch,
@@ -187,6 +189,7 @@ function noteWriteFailure(state, error, failureBatch = null) {
       errors: new WeakSet(),
       primitiveKeys: new Set(),
     };
+    if (isObjectLike(failureBatch)) failureBatch.recorded = true;
     state.writeFailures.push(failure);
     if (state.writeFailures.length > MAX_TRACKED_WRITE_FAILURE_BATCHES) {
       state.writeFailures.splice(0, state.writeFailures.length - MAX_TRACKED_WRITE_FAILURE_BATCHES);
@@ -199,6 +202,11 @@ function noteWriteFailure(state, error, failureBatch = null) {
 
 function isActiveWriteState(state) {
   return state !== null && !state.detached && !state.closing && !state.internallyClosed;
+}
+
+function isWriteFailureEvidenceState(state) {
+  if (state === null || state.closing) return false;
+  return !state.detached || state.internallyClosed;
 }
 
 function retireWriteFailures(state, throughSequence) {
@@ -517,7 +525,9 @@ function installBindingFailureTracking(port, state) {
             if (index >= 0) state.streamWriteRecords.splice(index, 1);
             if (typeof record.callback !== 'function') return;
             if (record.error !== null && record.error !== undefined) record.callback(record.error, record.failure ?? null);
-            else record.callback(error);
+            else if (error !== null && error !== undefined && record.detachedFailureBatch !== null && record.detachedFailureBatch !== undefined) {
+              record.callback(error, record.detachedFailureBatch);
+            } else record.callback(error);
           };
           return originalPortWrite.call(this, data, wrapped);
         }
@@ -529,7 +539,9 @@ function installBindingFailureTracking(port, state) {
             if (index >= 0) state.streamWriteRecords.splice(index, 1);
             if (typeof record.callback !== 'function') return;
             if (record.error !== null && record.error !== undefined) record.callback(record.error, record.failure ?? null);
-            else record.callback(error);
+            else if (error !== null && error !== undefined && record.detachedFailureBatch !== null && record.detachedFailureBatch !== undefined) {
+              record.callback(error, record.detachedFailureBatch);
+            } else record.callback(error);
           };
           return originalPortWrite.call(this, data, encoding, wrapped);
         }
@@ -1916,12 +1928,15 @@ export class SerialPortTransport extends SerialTransport {
         finishWrite({ ok: true, confirmed: true });
         return;
       }
-      // A shared stream batch is already recorded by noteStreamWriteFailure.
-      // A write whose confirmation was already settled by overflow eviction
-      // still records its first real driver failure as bounded evidence; later
-      // duplicate settlements and inactive connections are ignored.
-      if (firstDriverSettlement && failureBatch === null && isActiveWriteState(state)) {
-        noteWriteFailure(state, error, writeFailureBatch);
+      // A write whose confirmation was already settled by overflow eviction or
+      // internal-close finalization still records its first real driver failure
+      // as bounded evidence; later duplicate settlements and explicitly closed
+      // or replaced connections are ignored. Shared stream batches are already
+      // recorded by noteStreamWriteFailure unless they were assigned at internal
+      // close, in which case this first detached callback records them.
+      if (firstDriverSettlement && isWriteFailureEvidenceState(state)) {
+        const evidenceBatch = failureBatch ?? writeFailureBatch;
+        if (evidenceBatch.recorded !== true) noteWriteFailure(state, error, evidenceBatch);
       }
       if (writeDone) return;
       const normalized = toTransportError(error, 'session/write-failed');
@@ -1950,7 +1965,7 @@ export class SerialPortTransport extends SerialTransport {
           },
           (error) => {
             const firstDriverSettlement = releaseInFlight();
-            if (firstDriverSettlement && isActiveWriteState(state)) {
+            if (firstDriverSettlement && isWriteFailureEvidenceState(state)) {
               noteWriteFailure(state, error, writeFailureBatch);
             }
             if (writeDone) return;
@@ -2036,6 +2051,15 @@ export class SerialPortTransport extends SerialTransport {
     if (connection !== null) {
       connection.detached = true;
       connection.internallyClosed = true;
+      // Records that will be settled by the same Writable error must share one
+      // failure batch even after this queue is dropped, so detached callbacks
+      // claim a single notification while still settling every completion.
+      let detachedFailureBatch = null;
+      for (const record of connection.streamWriteRecords) {
+        if (record.error !== null && record.error !== undefined) continue;
+        if (detachedFailureBatch === null) detachedFailureBatch = {};
+        record.detachedFailureBatch = detachedFailureBatch;
+      }
       const restore = connection.restoreBinding;
       connection.restoreBinding = null;
       if (typeof restore === 'function') restore();
