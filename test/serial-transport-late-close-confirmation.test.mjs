@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialPort } from 'serialport';
 import { SerialPortTransport } from '../host/serial-transport.js';
+import { SerialSession } from '../host/serial-session.js';
 
 const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
 
@@ -1317,5 +1318,863 @@ test('item 283 third review P2: microtask reopen retires A before B so A cannot 
       assert.equal(streamC.listenerCount('error'), 1);
       assert.equal(errorNotifications.length, 0, 'stale events must not surface as transport errors');
     });
+  }
+});
+
+test('item 289: synchronous cross-transport reopen from onClose rejects the old stream before binding.open and isolates the next connection from a late old read', async (t) => {
+  for (const deliveryPath of ['explicit-close', 'takeover-read-close']) {
+    await t.test(deliveryPath, async () => {
+      let lockOwner = null;
+      let connSeq = 0;
+      const connections = [];
+      const streams = [];
+
+      const binding = {
+        async open() {
+          if (lockOwner !== null) {
+            throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+          }
+          connSeq += 1;
+          const connId = connSeq;
+          lockOwner = connId;
+          const fd = 400 + connId;
+          let isOpen = true;
+          let closeDeferred = null;
+          let closeCalls = 0;
+          const reads = [];
+          const conn = {
+            id: connId,
+            fd,
+            reads,
+            get isOpen() {
+              return isOpen;
+            },
+            get closeDeferred() {
+              return closeDeferred;
+            },
+            get closeCalls() {
+              return closeCalls;
+            },
+            releaseNativeHandle() {
+              isOpen = false;
+              if (lockOwner === connId) lockOwner = null;
+            },
+          };
+          connections.push(conn);
+          return {
+            fd,
+            get isOpen() {
+              return isOpen;
+            },
+            async set() {},
+            async flush() {
+              return true;
+            },
+            close() {
+              closeCalls += 1;
+              closeDeferred = Promise.withResolvers();
+              return closeDeferred.promise.then(() => {
+                isOpen = false;
+                if (lockOwner === connId) lockOwner = null;
+              });
+            },
+            write() {
+              return Promise.resolve();
+            },
+            read() {
+              const deferred = Promise.withResolvers();
+              reads.push(deferred);
+              return deferred.promise;
+            },
+          };
+        },
+      };
+
+      const portFactory = (options) => {
+        const stream = new SerialPort({ ...options, binding });
+        streams.push(stream);
+        return stream;
+      };
+
+      const pathName = `MOCK-289-SYNC-REOPEN-${deliveryPath}`;
+      const transport = new SerialPortTransport({
+        path: pathName,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      const closeNotifications = [];
+      let reuseTransport = null;
+      let reuseOpenPromise = null;
+      let reuseOpenOutcome = null;
+      let observedDuringNotify = null;
+      transport.onClose(() => {
+        const closeState = transport.getCloseState();
+        closeNotifications.push(closeState);
+        // Re-enter another transport's open synchronously from inside onClose;
+        // its factory hands back the just-closed stream instance itself.
+        reuseTransport = new SerialPortTransport({
+          path: `${pathName}-OTHER`,
+          closeTimeoutMs: 300,
+          nativePurge: () => false,
+          portFactory: () => streams[0],
+        });
+        reuseOpenPromise = reuseTransport.open().then(
+          () => {
+            reuseOpenOutcome = { opened: true };
+          },
+          (error) => {
+            reuseOpenOutcome = { opened: false, error };
+          },
+        );
+        observedDuringNotify = {
+          isOpen: transport.isOpen,
+          closeState,
+          streamListeners: {
+            data: streams[0].listenerCount('data'),
+            error: streams[0].listenerCount('error'),
+          },
+          connectionCount: connections.length,
+        };
+      });
+
+      await transport.open();
+      await waitFor(
+        () => connections.length === 1 && connections[0].reads.length >= 1,
+        { label: 'A pending binding read' },
+      );
+      const connA = connections[0];
+      const streamA = streams[0];
+      const pendingARead = connA.reads[0];
+
+      let closeA;
+      if (deliveryPath === 'explicit-close') {
+        closeA = transport.close();
+        await waitFor(() => connA.closeDeferred !== null, { label: 'A pending binding close' });
+      } else {
+        pendingARead.reject(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+        await waitFor(
+          () => transport.getCloseState().status === 'close-pending' && connA.closeDeferred !== null,
+          { label: 'A close-pending' },
+        );
+        closeA = transport.close();
+      }
+
+      // Before the driver confirms release the old path stays mutually
+      // exclusive and no reuse transport has been created yet.
+      const rival = new SerialPortTransport({
+        path: pathName,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      await assert.rejects(
+        () => rival.open(),
+        (error) => error.code === 'session/close-timeout' && error.name === 'SerialPortClosePendingError',
+        'unconfirmed close must keep the same-path gate closed',
+      );
+      assert.equal(connections.length, 1, 'unconfirmed gate must reject before binding.open');
+      assert.equal(reuseTransport, null, 'rival open must not notify onClose');
+
+      connA.closeDeferred.resolve();
+      await waitFor(() => reuseOpenOutcome !== null, { label: 'sync onClose reopen settled' });
+      await closeA;
+
+      assert.equal(observedDuringNotify?.isOpen, false, 'onClose must observe the released handle');
+      assert.equal(observedDuringNotify?.closeState?.status, 'released');
+      assert.equal(observedDuringNotify?.closeState?.released, true);
+      assert.equal(observedDuringNotify?.connectionCount, 1, 'retirement must happen before onClose notification');
+      assert.deepEqual(
+        observedDuringNotify?.streamListeners,
+        { data: 0, error: 1 },
+        'old stream data/error listeners must be retired before onClose notification',
+      );
+      assert.equal(reuseOpenOutcome.opened, false, 'sync onClose reuse of A stream must be rejected');
+      assert.equal(reuseOpenOutcome.error.code, 'session/port-reused');
+      assert.equal(reuseOpenOutcome.error.name, 'SerialPortReuseError');
+      assert.equal(reuseOpenOutcome.error.details?.cause, 'DetachedPortReused');
+      assert.equal(reuseTransport.isOpen, false);
+      assert.equal(connections.length, 1, 'rejected reuse must not reach binding.open');
+      assert.equal(lockOwner, null, 'A must release the driver lock');
+      assert.equal(closeNotifications.length, 1, 'A close must notify exactly once');
+      assert.equal(streamA.listenerCount('data'), 0);
+      assert.equal(streamA.listenerCount('close'), 0);
+      assert.equal(streamA.listenerCount('error'), 1);
+
+      // A fresh stream still opens normally on another instance after the
+      // rejected reuse.
+      const nextTransport = new SerialPortTransport({
+        path: `${pathName}-NEXT`,
+        closeTimeoutMs: 300,
+        nativePurge: () => false,
+        portFactory,
+      });
+      const nextNotifications = [];
+      nextTransport.onClose(() => nextNotifications.push(nextTransport.getCloseState()));
+      await nextTransport.open();
+      await waitFor(
+        () => connections.length === 2 && connections[1].reads.length >= 1,
+        { label: 'C pending binding read' },
+      );
+      const connC = connections[1];
+      assert.equal(lockOwner, connC.id);
+      assert.equal(nextTransport.isOpen, true);
+      assert.equal(nextTransport.getCloseState().status, 'open');
+
+      if (deliveryPath === 'explicit-close') {
+        pendingARead.reject(Object.assign(new Error('late A read EIO'), { code: 'EIO', syscall: 'read' }));
+      }
+      await delay(40);
+
+      assert.equal(nextTransport.isOpen, true, 'late old A read must not close the fresh connection');
+      assert.equal(nextTransport.getCloseState().status, 'open');
+      assert.equal(connC.closeDeferred, null, 'fresh connection must not receive a close');
+      assert.equal(connC.closeCalls, 0, 'fresh connection must not call binding.close');
+      assert.equal(lockOwner, connC.id);
+      assert.equal(nextNotifications.length, 0, 'late old read must not notify close');
+      assert.equal(closeNotifications.length, 1, 'A close still notifies only once');
+
+      const closeNext = nextTransport.close();
+      await waitFor(() => connC.closeDeferred !== null, { label: 'C pending binding close' });
+      connC.closeDeferred.resolve();
+      await closeNext;
+      assert.equal(lockOwner, null);
+      assert.deepEqual(
+        [streams[1].listenerCount('data'), streams[1].listenerCount('close'), streams[1].listenerCount('error')],
+        [0, 0, 1],
+      );
+    });
+  }
+});
+
+function createOpenRaceHarness({ hangSetOnConnections = 1, hangSetConnections = null } = {}) {
+  let lockOwner = null;
+  let connSeq = 0;
+  const connections = [];
+  const streams = [];
+  const binding = {
+    async open() {
+      if (lockOwner !== null) {
+        throw Object.assign(new Error('Port is busy'), { code: 'EBUSY' });
+      }
+      connSeq += 1;
+      const connId = connSeq;
+      lockOwner = connId;
+      const fd = 500 + connId;
+      const hangSet = hangSetConnections !== null
+        ? hangSetConnections.includes(connId)
+        : connId <= hangSetOnConnections;
+      const setDeferred = Promise.withResolvers();
+      const writes = [];
+      let isOpen = true;
+      let readDeferred = null;
+      let readBuffer = null;
+      let readOffset = 0;
+      let closeDeferred = null;
+      const conn = {
+        id: connId,
+        fd,
+        writes,
+        get isOpen() {
+          return isOpen;
+        },
+        get setDeferred() {
+          return setDeferred;
+        },
+        get readDeferred() {
+          return readDeferred;
+        },
+        get closeDeferred() {
+          return closeDeferred;
+        },
+        rejectRead(error) {
+          readDeferred.reject(error);
+        },
+        sendData(text) {
+          const bytesRead = readBuffer.write(text, readOffset);
+          readDeferred.resolve({ bytesRead });
+        },
+      };
+      connections.push(conn);
+      return {
+        fd,
+        get isOpen() {
+          return isOpen;
+        },
+        set() {
+          return hangSet ? setDeferred.promise : Promise.resolve();
+        },
+        async flush() {
+          return true;
+        },
+        close() {
+          closeDeferred = Promise.withResolvers();
+          return closeDeferred.promise.then(() => {
+            isOpen = false;
+            if (lockOwner === connId) lockOwner = null;
+          });
+        },
+        write(buffer) {
+          writes.push(Buffer.from(buffer));
+          return Promise.resolve();
+        },
+        read(buffer, offset) {
+          readDeferred = Promise.withResolvers();
+          readBuffer = buffer;
+          readOffset = offset;
+          return readDeferred.promise;
+        },
+      };
+    },
+  };
+  const portFactory = (options) => {
+    const stream = new SerialPort({ ...options, binding });
+    streams.push(stream);
+    return stream;
+  };
+  return {
+    binding,
+    portFactory,
+    connections,
+    streams,
+    get lockOwner() {
+      return lockOwner;
+    },
+  };
+}
+
+test('item 289 review P2: confirmed close while open waits for set() rejects open, releases cleanly, and allows reopen', async (t) => {
+  for (const mode of ['subsequent-close', 'queued-close', 'reentrant-close']) {
+    await t.test(mode, async () => {
+      for (let round = 0; round < 3; round += 1) {
+        const pathName = `MOCK-289-OPEN-RACE-${mode}-${round}`;
+        const h = createOpenRaceHarness();
+        const transport = new SerialPortTransport({
+          path: pathName,
+          closeTimeoutMs: 200,
+          nativePurge: () => false,
+          portFactory: h.portFactory,
+        });
+        const closeNotifications = [];
+        let reentrantClose = null;
+        transport.onClose(() => {
+          closeNotifications.push(transport.getCloseState());
+          if (mode === 'reentrant-close') {
+            reentrantClose = transport.close();
+          }
+        });
+
+        let openOutcome = null;
+        const openPromise = transport.open().then(
+          () => {
+            openOutcome = { status: 'resolved' };
+          },
+          (error) => {
+            openOutcome = { status: 'rejected', error };
+          },
+        );
+        await waitFor(
+          () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+          { label: `${mode} #${round} binding read while set is pending` },
+        );
+        const connA = h.connections[0];
+        const streamA = h.streams[0];
+        let queuedClose = null;
+        if (mode === 'queued-close') {
+          queuedClose = transport.close();
+        }
+
+        connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+        await waitFor(() => connA.closeDeferred !== null, { label: `${mode} #${round} driver close call` });
+        connA.closeDeferred.resolve();
+        await waitFor(
+          () => transport.getCloseState().status === 'released',
+          { label: `${mode} #${round} driver-confirmed release` },
+        );
+        connA.setDeferred.resolve();
+        await openPromise;
+
+        assert.equal(openOutcome.status, 'rejected', `${mode} #${round}: open must not report success after close`);
+        assert.equal(openOutcome.error.code, 'port/open-failed');
+        assert.equal(openOutcome.error.name, 'SerialPortOpenClosedError');
+        assert.equal(openOutcome.error.details?.cause, 'PortClosedDuringOpen');
+        if (mode === 'queued-close') {
+          await queuedClose;
+        } else if (mode === 'reentrant-close') {
+          assert.notEqual(reentrantClose, null, 'reentrant close must be called from onClose');
+          await reentrantClose;
+        } else {
+          await transport.close();
+        }
+
+        assert.equal(h.lockOwner, null);
+        assert.equal(transport.isOpen, false);
+        assert.equal(transport.closeState.status, 'released');
+        assert.equal(transport.closeState.released, true);
+        assert.equal(transport.closeState.error, null);
+        assert.equal(closeNotifications.length, 1, `${mode} #${round}: close must notify exactly once`);
+        assert.equal(closeNotifications[0].status, 'released');
+        assert.equal(streamA.listenerCount('data'), 0);
+        assert.equal(streamA.listenerCount('close'), 0);
+        assert.equal(streamA.listenerCount('error'), 1);
+
+        // The same fixed transport must reopen cleanly after the confirmed close.
+        const reopen = transport.open();
+        await waitFor(
+          () => h.connections.length === 2 && h.connections[1].readDeferred !== null,
+          { label: `${mode} #${round} reopen read` },
+        );
+        await reopen;
+        assert.equal(transport.isOpen, true);
+        assert.equal(transport.closeState.status, 'open');
+        assert.equal(h.lockOwner, h.connections[1].id);
+        const closeB = transport.close();
+        await waitFor(() => h.connections[1].closeDeferred !== null, { label: `${mode} #${round} reopen close` });
+        h.connections[1].closeDeferred.resolve();
+        await closeB;
+        assert.equal(h.lockOwner, null);
+        assert.equal(transport.isOpen, false);
+      }
+    });
+  }
+});
+
+test('item 289 review P2: Session with a fixed Transport recovers automatically after confirmed close during open', async () => {
+  for (let round = 0; round < 3; round += 1) {
+    const pathName = `MOCK-289-FIXED-SESSION-${round}`;
+    const h = createOpenRaceHarness();
+    const transport = new SerialPortTransport({
+      path: pathName,
+      closeTimeoutMs: 200,
+      nativePurge: () => false,
+      portFactory: h.portFactory,
+    });
+    const session = new SerialSession({
+      id: `item289-fixed-${round}`,
+      path: pathName,
+      transport,
+      reconnectDelaysMs: [5, 5, 5],
+      absenceTimeoutMs: 0,
+      resolvePort: async () => ({ path: pathName }),
+    });
+
+    let openOutcome = null;
+    const openPromise = session.open().then(
+      () => {
+        openOutcome = { status: 'resolved' };
+      },
+      (error) => {
+        openOutcome = { status: 'rejected', error };
+      },
+    );
+    await waitFor(
+      () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+      { label: `session #${round} binding read while set is pending` },
+    );
+    const connA = h.connections[0];
+    connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+    await waitFor(() => connA.closeDeferred !== null, { label: `session #${round} driver close call` });
+    connA.closeDeferred.resolve();
+    await waitFor(
+      () => transport.getCloseState().status === 'released',
+      { label: `session #${round} driver-confirmed release` },
+    );
+    connA.setDeferred.resolve();
+    await openPromise;
+
+    assert.equal(openOutcome.status, 'rejected', `session #${round}: stale open must not report success`);
+    await waitFor(
+      () => session.getState() === 'connected' && h.connections.length === 2,
+      { label: `session #${round} automatic recovery`, timeoutMs: 1500 },
+    );
+    assert.equal(session.getState(), 'connected');
+    assert.equal(transport.isOpen, true);
+    assert.equal(transport.getCloseState().status, 'open');
+    assert.equal(h.lockOwner, h.connections[1].id);
+
+    const closeSession = session.close();
+    await waitFor(() => h.connections[1].closeDeferred !== null, { label: `session #${round} close` });
+    h.connections[1].closeDeferred.resolve();
+    await closeSession;
+    assert.equal(session.getState(), 'disconnected');
+    assert.equal(transport.isOpen, false);
+    assert.equal(h.lockOwner, null);
+  }
+});
+
+test('item 289 second review P2: fixed Transport Session keeps B open when late A configure finishes after reconnect', async () => {
+  for (let round = 0; round < 3; round += 1) {
+    const pathName = `MOCK-289-LATE-CONFIGURE-SESSION-${round}`;
+    const h = createOpenRaceHarness();
+    const transport = new SerialPortTransport({
+      path: pathName,
+      closeTimeoutMs: 200,
+      nativePurge: () => false,
+      portFactory: h.portFactory,
+    });
+    const closeNotifications = [];
+    transport.onClose(() => closeNotifications.push(transport.getCloseState()));
+    const session = new SerialSession({
+      id: `item289-late-configure-${round}`,
+      path: pathName,
+      transport,
+      reconnectDelaysMs: [8, 8, 8],
+      absenceTimeoutMs: 0,
+      resolvePort: async () => ({ path: pathName }),
+    });
+
+    let openOutcome = null;
+    const openPromise = session.open().then(
+      () => {
+        openOutcome = { status: 'resolved' };
+      },
+      (error) => {
+        openOutcome = { status: 'rejected', error };
+      },
+    );
+    await waitFor(
+      () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+      { label: `late-configure #${round} A binding read` },
+    );
+    const connA = h.connections[0];
+    connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+    await waitFor(() => connA.closeDeferred !== null, { label: `late-configure #${round} A close call` });
+    connA.closeDeferred.resolve();
+    await waitFor(
+      () => session.getState() === 'connected' && h.connections.length === 2
+        && h.connections[1].readDeferred !== null,
+      { label: `late-configure #${round} B connected before A configure resolves`, timeoutMs: 1500 },
+    );
+    await delay(10);
+    const connB = h.connections[1];
+    const streamB = h.streams[1];
+    assert.equal(connA.setDeferred !== null, true, 'A configure must still be pending while B is connected');
+    assert.equal(closeNotifications.length, 1, 'only A confirmed close has notified so far');
+
+    connA.setDeferred.resolve();
+    await openPromise;
+    await delay(15);
+
+    assert.equal(openOutcome.status, 'rejected', `late-configure #${round}: stale A open must reject`);
+    assert.equal(openOutcome.error.code, 'session/closed');
+    assert.equal(session.getState(), 'connected', `late-configure #${round}: Session must stay connected to B`);
+    assert.equal(transport.isOpen, true, `late-configure #${round}: Transport must still own B`);
+    assert.equal(transport.getCloseState().status, 'open');
+    assert.equal(transport.getCloseState().released, false);
+    assert.equal(h.lockOwner, connB.id, `late-configure #${round}: B must keep the driver lock`);
+    assert.equal(h.connections.length, 2, 'stale A cleanup must not open or close another connection');
+    assert.equal(connB.closeDeferred, null, 'stale A cleanup must not close B');
+    assert.equal(closeNotifications.length, 1, 'stale A settle must not notify close');
+    assert.ok(streamB.listenerCount('data') >= 1, 'B must keep its data listener');
+    assert.ok(streamB.listenerCount('close') >= 1, 'B must keep its close listener');
+    assert.equal((await session.write('ping')).bytesWritten, 4, 'Session writes must reach B');
+
+    const notificationsBeforeClose = closeNotifications.length;
+    const closeSession = session.close();
+    await waitFor(() => connB.closeDeferred !== null, { label: `late-configure #${round} B close call` });
+    connB.closeDeferred.resolve();
+    await closeSession;
+    assert.equal(session.getState(), 'disconnected');
+    assert.equal(transport.isOpen, false);
+    assert.equal(transport.getCloseState().status, 'released');
+    assert.equal(h.lockOwner, null);
+    assert.equal(closeNotifications.length, notificationsBeforeClose + 1, 'closing B must notify exactly once');
+    assert.equal(closeNotifications.at(-1).status, 'released');
+
+    // The fixed Transport is fully released and can open a fresh connection again.
+    const recovered = new SerialSession({
+      id: `item289-late-configure-recovered-${round}`,
+      path: pathName,
+      transport,
+      reconnectDelaysMs: [8, 8, 8],
+      absenceTimeoutMs: 0,
+      resolvePort: async () => ({ path: pathName }),
+    });
+    await recovered.open();
+    const connC = h.connections[2];
+    assert.equal(recovered.getState(), 'connected');
+    assert.equal(transport.isOpen, true);
+    assert.equal(transport.getCloseState().status, 'open');
+    assert.equal(h.lockOwner, connC.id);
+    const closeRecovered = recovered.close();
+    await waitFor(() => connC.closeDeferred !== null, { label: `late-configure #${round} C close call` });
+    connC.closeDeferred.resolve();
+    await closeRecovered;
+    assert.equal(recovered.getState(), 'disconnected');
+    assert.equal(transport.isOpen, false);
+    assert.equal(h.lockOwner, null);
+  }
+});
+
+test('item 289 second review P3: a stale close waiting on old open never closes B opened from onClose', async (t) => {
+  for (const variant of ['close-before-release', 'close-in-onClose']) {
+    await t.test(variant, async () => {
+      for (let round = 0; round < 3; round += 1) {
+        const pathName = `MOCK-289-STALE-CLOSE-${variant}-${round}`;
+        const h = createOpenRaceHarness();
+        const transport = new SerialPortTransport({
+          path: pathName,
+          closeTimeoutMs: 200,
+          nativePurge: () => false,
+          portFactory: h.portFactory,
+        });
+        const closeNotifications = [];
+        let openBPromise = null;
+        let openBOutcome = null;
+        let handledOpen = false;
+        let oldClose = null;
+        let unsubscribeOpener = null;
+        transport.onClose(() => {
+          closeNotifications.push(transport.getCloseState());
+        });
+        unsubscribeOpener = transport.onClose(() => {
+          if (handledOpen) return;
+          handledOpen = true;
+          unsubscribeOpener?.();
+          if (variant === 'close-in-onClose') {
+            oldClose = transport.close();
+          }
+          openBPromise = transport.open().then(
+            () => {
+              openBOutcome = { status: 'resolved' };
+            },
+            (error) => {
+              openBOutcome = { status: 'rejected', error };
+            },
+          );
+        });
+
+        let openAOutcome = null;
+        const openA = transport.open().then(
+          () => {
+            openAOutcome = { status: 'resolved' };
+          },
+          (error) => {
+            openAOutcome = { status: 'rejected', error };
+          },
+        );
+        await waitFor(
+          () => h.connections.length === 1 && h.connections[0].readDeferred !== null,
+          { label: `${variant} #${round} A binding read` },
+        );
+        const connA = h.connections[0];
+        if (variant === 'close-before-release') {
+          oldClose = transport.close();
+        }
+        connA.rejectRead(Object.assign(new Error('A unplug'), { code: 'EIO' }));
+        await waitFor(() => connA.closeDeferred !== null, { label: `${variant} #${round} A close call` });
+        connA.closeDeferred.resolve();
+        await waitFor(
+          () => handledOpen && openBPromise !== null && h.connections.length === 2
+            && h.connections[1].readDeferred !== null,
+          { label: `${variant} #${round} B opened from onClose` },
+        );
+        const connB = h.connections[1];
+        const streamB = h.streams[1];
+
+        connA.setDeferred.resolve();
+        await openA;
+        await openBPromise;
+        assert.notEqual(oldClose, null, `${variant} #${round}: stale close must have been issued`);
+        await oldClose;
+        await delay(10);
+
+        assert.equal(openAOutcome.status, 'rejected', `${variant} #${round}: stale A open must reject`);
+        assert.equal(openAOutcome.error.code, 'port/open-failed');
+        assert.equal(openAOutcome.error.name, 'SerialPortOpenClosedError');
+        assert.equal(openBOutcome.status, 'resolved', `${variant} #${round}: B must open`);
+        assert.equal(transport.isOpen, true, `${variant} #${round}: B must remain open`);
+        assert.equal(transport.getCloseState().status, 'open');
+        assert.equal(h.lockOwner, connB.id, `${variant} #${round}: B must keep the driver lock`);
+        assert.equal(connB.closeDeferred, null, `${variant} #${round}: stale close must not close B`);
+        assert.equal(h.connections.length, 2);
+        assert.equal(closeNotifications.length, 1, `${variant} #${round}: only A close notified`);
+        assert.ok(streamB.listenerCount('data') >= 1);
+        assert.ok(streamB.listenerCount('close') >= 1);
+
+        const notificationsBeforeClose = closeNotifications.length;
+        const closeB = transport.close();
+        await waitFor(() => connB.closeDeferred !== null, { label: `${variant} #${round} B close call` });
+        connB.closeDeferred.resolve();
+        await closeB;
+        assert.equal(transport.isOpen, false);
+        assert.equal(transport.getCloseState().status, 'released');
+        assert.equal(h.lockOwner, null);
+        assert.equal(closeNotifications.length, notificationsBeforeClose + 1, 'B close must notify once');
+        assert.equal(closeNotifications.at(-1).status, 'released');
+        assert.deepEqual(
+          [h.streams[0].listenerCount('data'), h.streams[0].listenerCount('close'), h.streams[0].listenerCount('error')],
+          [0, 0, 1],
+          `${variant} #${round}: A stream must be fully retired`,
+        );
+        assert.deepEqual(
+          [streamB.listenerCount('data'), streamB.listenerCount('close'), streamB.listenerCount('error')],
+          [0, 0, 1],
+          `${variant} #${round}: B stream must be fully retired`,
+        );
+
+        // Same fixed transport opens a fresh C after the stale close and B close.
+        const openC = transport.open();
+        await waitFor(
+          () => h.connections.length === 3 && h.connections[2].readDeferred !== null,
+          { label: `${variant} #${round} C read` },
+        );
+        await openC;
+        const connC = h.connections[2];
+        assert.equal(transport.isOpen, true);
+        assert.equal(transport.getCloseState().status, 'open');
+        assert.equal(h.lockOwner, connC.id);
+        const closeC = transport.close();
+        await waitFor(() => connC.closeDeferred !== null, { label: `${variant} #${round} C close call` });
+        connC.closeDeferred.resolve();
+        await closeC;
+        assert.equal(transport.isOpen, false);
+        assert.equal(h.lockOwner, null);
+      }
+    });
+  }
+});
+
+test('item 289 third review P2: stale resumeAfterFlash A1 settle never detaches or closes reconnected fixed Transport B', async (t) => {
+  for (const trigger of ['abort', 'device-lost']) {
+    for (const lateSettle of ['resolve', 'reject']) {
+      await t.test(`${trigger}/${lateSettle}`, async () => {
+        for (let round = 0; round < 3; round += 1) {
+          const pathName = `MOCK-289-RESUME-CONFIGURE-${trigger}-${lateSettle}-${round}`;
+          const h = createOpenRaceHarness({ hangSetConnections: [2] });
+          const transport = new SerialPortTransport({
+            path: pathName,
+            closeTimeoutMs: 150,
+            nativePurge: () => false,
+            portFactory: h.portFactory,
+          });
+          const closeNotifications = [];
+          transport.onClose(() => closeNotifications.push(transport.getCloseState()));
+          const session = new SerialSession({
+            id: `item289-resume-${trigger}-${lateSettle}-${round}`,
+            path: pathName,
+            transport,
+            reconnectDelaysMs: [5, 5, 5],
+            absenceTimeoutMs: 0,
+            resolvePort: async () => ({ path: pathName }),
+          });
+
+          await session.open();
+          const connInitial = h.connections[0];
+          assert.equal(session.getState(), 'connected');
+          assert.equal(transport.isOpen, true);
+          const suspend = session.suspendForFlash();
+          await waitFor(
+            () => connInitial.closeDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} suspend close call` },
+          );
+          connInitial.closeDeferred.resolve();
+          await suspend;
+          assert.equal(session.getState(), 'flashing');
+
+          let resumeOutcome = null;
+          const resumePromise = session.resumeAfterFlash().then(
+            () => {
+              resumeOutcome = { status: 'resolved' };
+            },
+            (error) => {
+              resumeOutcome = { status: 'rejected', error };
+            },
+          );
+          await waitFor(
+            () => h.connections.length === 2 && h.connections[1].readDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} resume configure pending` },
+          );
+          const connA1 = h.connections[1];
+          const streamA1 = h.streams[1];
+          connA1.rejectRead(Object.assign(new Error('A1 unplug'), { code: 'EIO' }));
+          await waitFor(
+            () => connA1.closeDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} A1 driver close call` },
+          );
+          connA1.closeDeferred.resolve();
+          await waitFor(
+            () => transport.getCloseState().status === 'released',
+            { label: `${trigger}/${lateSettle} #${round} A1 release confirmed` },
+          );
+
+          if (trigger === 'abort') {
+            await session.abortFlashSuspension();
+          } else {
+            await session.noteDeviceLost('烧录期间设备离线');
+          }
+          await waitFor(
+            () => session.getState() === 'connected' && h.connections.length === 3
+              && h.connections[2].readDeferred !== null,
+            { label: `${trigger}/${lateSettle} #${round} B connected`, timeoutMs: 1500 },
+          );
+          const connB = h.connections[2];
+          const streamB = h.streams[2];
+          assert.equal(transport.isOpen, true, 'B must be open before A1 settles');
+          assert.equal(transport.getCloseState().status, 'open');
+          assert.equal(h.lockOwner, connB.id);
+          assert.equal(connB.closeDeferred, null);
+
+          assert.equal((await session.write('B-PING')).bytesWritten, 6);
+          assert.deepEqual(connB.writes.map((chunk) => chunk.toString('utf8')), ['B-PING']);
+          connB.sendData('B-ALIVE\n');
+          await waitFor(
+            () => session.getSnapshot().lines.some((line) => line.text === 'B-ALIVE'),
+            { label: `${trigger}/${lateSettle} #${round} B data line`, timeoutMs: 500 },
+          );
+          const notificationsBeforeSettle = closeNotifications.length;
+
+          if (lateSettle === 'resolve') {
+            connA1.setDeferred.resolve();
+          } else {
+            connA1.setDeferred.reject(
+              Object.assign(new Error('late A1 configure failed'), { code: 'port/configure-failed' }),
+            );
+          }
+          await resumePromise;
+          await delay(15);
+
+          assert.equal(resumeOutcome.status, 'rejected', `${trigger}/${lateSettle} #${round}: resume must reject`);
+          assert.equal(resumeOutcome.error.code, 'session/closed');
+          assert.equal(session.getState(), 'connected', 'Session must stay connected to B');
+          assert.equal(transport.isOpen, true, 'Transport must still own B');
+          assert.equal(transport.getCloseState().status, 'open');
+          assert.equal(transport.getCloseState().released, false);
+          assert.equal(h.lockOwner, connB.id, 'B must keep the driver lock');
+          assert.equal(connB.closeDeferred, null, 'stale A1 must not close B');
+          assert.equal(closeNotifications.length, notificationsBeforeSettle, 'stale A1 must not notify close');
+          assert.ok(streamB.listenerCount('data') >= 1, 'B must keep its data listener');
+          assert.ok(streamB.listenerCount('close') >= 1, 'B must keep its close listener');
+          assert.equal((await session.write('B-AFTER')).bytesWritten, 7);
+          connB.sendData('B-STILL-ALIVE\n');
+          await waitFor(
+            () => session.getSnapshot().lines.some((line) => line.text === 'B-STILL-ALIVE'),
+            { label: `${trigger}/${lateSettle} #${round} B data after A1 settle`, timeoutMs: 500 },
+          );
+
+          const notificationsBeforeClose = closeNotifications.length;
+          const closeSession = session.close();
+          await waitFor(() => connB.closeDeferred !== null, { label: `${trigger}/${lateSettle} #${round} B close call` });
+          connB.closeDeferred.resolve();
+          await closeSession;
+          assert.equal(session.getState(), 'disconnected');
+          assert.equal(transport.isOpen, false);
+          assert.equal(transport.getCloseState().status, 'released');
+          assert.equal(h.lockOwner, null);
+          assert.equal(closeNotifications.length, notificationsBeforeClose + 1, 'B close must notify exactly once');
+          assert.equal(closeNotifications.at(-1).status, 'released');
+          assert.deepEqual(
+            [streamA1.listenerCount('data'), streamA1.listenerCount('close'), streamA1.listenerCount('error')],
+            [0, 0, 1],
+            'A1 stream must be fully retired',
+          );
+          assert.deepEqual(
+            [streamB.listenerCount('data'), streamB.listenerCount('close'), streamB.listenerCount('error')],
+            [0, 0, 1],
+            'B stream must be fully retired',
+          );
+        }
+      });
+    }
   }
 });

@@ -290,6 +290,9 @@ export class SerialSession {
   #generation = 0;
   // 当前 transport 回调钉住的代次 pin；transport.open() 成功推进代次时同步更新。
   #transportPin = null;
+  // 每次 attach 的不可变 token：固定 Transport 被新连接重新 attach 后，旧尝试
+  // 只能撤销自己捕获的 attach，不能按对象身份误关新连接。
+  #transportAttach = null;
   // 单调递增的传输打开尝试序号：初开重试、重连重试与恢复每次真实尝试 transport.open() 都 +1，
   // 供证据层区分同一代次内失败尝试与成功尝试的窗口行（失败尝试不得泄漏进最终会话）。
   #attempt = 0;
@@ -1124,23 +1127,23 @@ export class SerialSession {
 
     this.#attempt += 1;
     this.#transport = transport;
-    this.#attachTransport(transport);
+    const attach = this.#attachTransport(transport);
 
     try {
       await transport.open();
       if (closeGuard()) {
-        await this.#discardTransport(transport);
+        await this.#discardTransport(transport, attach);
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (closeGuard()) {
-        await this.#discardTransport(transport);
+        await this.#discardTransport(transport, attach);
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       if (closeGuard()) {
-        await this.#discardTransport(transport);
+        await this.#discardTransport(transport, attach);
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       this.#markSeen();
@@ -1155,11 +1158,11 @@ export class SerialSession {
       return this;
     } catch (error) {
       if (closeGuard()) {
-        await this.#discardTransport(transport);
+        await this.#discardTransport(transport, attach);
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       this.#suspendedForFlash = false;
-      await this.#discardTransport(transport);
+      await this.#discardTransport(transport, attach);
       const normalized = normalizeOpenError(error);
       if (TRANSIENT_OPEN_CODES.includes(normalized.code)) {
         this.#enterWaitingDevice(normalized.message);
@@ -1489,18 +1492,18 @@ export class SerialSession {
         } else {
           this.#attempt += 1;
           this.#transport = transport;
-          this.#attachTransport(transport);
+          const attach = this.#attachTransport(transport);
           try {
             await transport.open();
             if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
-              await this.#discardTransport(transport);
+              await this.#discardTransport(transport, attach);
               throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
             }
             if (typeof transport.setSignals === 'function') {
               await transport.setSignals({ dtr: this.dtr, rts: this.rts });
             }
             if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
-              await this.#discardTransport(transport);
+              await this.#discardTransport(transport, attach);
               throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
             }
             this.#markSeen();
@@ -1519,7 +1522,7 @@ export class SerialSession {
             this.#flushDataFrame();
             let discardError = null;
             try {
-              await this.#discardTransport(transport);
+              await this.#discardTransport(transport, attach);
             } catch (closeError) {
               discardError = closeError;
             }
@@ -2482,7 +2485,9 @@ export class SerialSession {
     // 连接成功建立时同一 transport 会推进代次（#adoptConnectionGeneration），因此钉住的
     // 代次放在可变 pin 上，随当前 transport 同步；旧 transport 的 pin 永不更新。
     const pin = { generation: this.#generation };
+    const attach = { transport, pin };
     this.#transportPin = pin;
+    this.#transportAttach = attach;
     const current = () => this.#transport === transport && pin.generation === this.#generation;
     if (typeof transport.onData === 'function') {
       this.#transportUnsubscribers.push(transport.onData((chunk) => {
@@ -2509,10 +2514,13 @@ export class SerialSession {
         if (current()) this.#handleCloseFailed(closeState);
       }));
     }
+    return attach;
   }
 
-  #detachTransport() {
+  #detachTransport(expected = null) {
+    if (expected !== null && this.#transportAttach !== expected) return false;
     this.#transportPin = null;
+    this.#transportAttach = null;
     for (const unsubscribe of this.#transportUnsubscribers.splice(0)) {
       try {
         unsubscribe?.();
@@ -2520,6 +2528,7 @@ export class SerialSession {
         // Cleanup must not mask the session error.
       }
     }
+    return true;
   }
 
   /**
@@ -2984,11 +2993,11 @@ export class SerialSession {
     }
 
     this.#transport = transport;
-    this.#attachTransport(transport);
+    const attach = this.#attachTransport(transport);
     try {
       await transport.open();
       if (!this.#isPresenceCurrent(generation)) {
-        await this.#discardAttemptTransport(transport);
+        await this.#discardAttemptTransport(transport, attach);
         return;
       }
       const openedGeneration = this.#generation;
@@ -2996,7 +3005,7 @@ export class SerialSession {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isPresenceCurrent(generation) || openedGeneration !== this.#generation) {
-        const closeError = await this.#discardAttemptTransport(transport);
+        const closeError = await this.#discardAttemptTransport(transport, attach);
         if (closeError !== null) this.#failAttemptClose(closeError);
         return;
       }
@@ -3012,7 +3021,7 @@ export class SerialSession {
       this.#startStats();
     } catch (error) {
       this.#flushDataFrame();
-      const closeError = await this.#discardAttemptTransport(transport);
+      const closeError = await this.#discardAttemptTransport(transport, attach);
       if (!this.#isPresenceCurrent(generation)) {
         if (closeError !== null) this.#failAttemptClose(closeError);
         return;
@@ -3026,9 +3035,9 @@ export class SerialSession {
     }
   }
 
-  async #discardAttemptTransport(transport) {
+  async #discardAttemptTransport(transport, attach = null) {
     try {
-      await this.#discardTransport(transport);
+      await this.#discardTransport(transport, attach);
       return null;
     } catch (error) {
       return normalizeError(error, CLOSE_FAILED);
@@ -3211,12 +3220,12 @@ export class SerialSession {
     }
 
     this.#transport = transport;
-    this.#attachTransport(transport);
+    const attach = this.#attachTransport(transport);
 
     try {
       await transport.open();
       if (!this.#isReconnectCurrent(generation)) {
-        const closeError = await this.#discardAttemptTransport(transport);
+        const closeError = await this.#discardAttemptTransport(transport, attach);
         return closeError === null
           ? { ok: false, stale: true }
           : { ok: false, stale: true, error: closeError };
@@ -3226,7 +3235,7 @@ export class SerialSession {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isReconnectCurrent(generation) || openedGeneration !== this.#generation) {
-        const closeError = await this.#discardAttemptTransport(transport);
+        const closeError = await this.#discardAttemptTransport(transport, attach);
         if (closeError !== null) this.#failAttemptClose(closeError);
         return closeError === null
           ? { ok: false, stale: true }
@@ -3237,7 +3246,7 @@ export class SerialSession {
       return { ok: true };
     } catch (error) {
       this.#flushDataFrame();
-      const closeError = await this.#discardAttemptTransport(transport);
+      const closeError = await this.#discardAttemptTransport(transport, attach);
       if (!this.#isReconnectCurrent(generation)) {
         if (closeError !== null) this.#failAttemptClose(closeError);
         return closeError === null
@@ -3252,9 +3261,19 @@ export class SerialSession {
     }
   }
 
-  async #discardTransport(transport) {
+  async #discardTransport(transport, attach = null) {
     if (transport === null || transport === undefined) return;
-    if (this.#transport === transport) this.#detachTransport();
+    if (attach !== null && this.#transport === transport
+      && this.#transportAttach !== null && this.#transportAttach !== attach) {
+      // A newer connection is attached to the same (fixed) transport object.
+      // This stale attempt only owns its captured attach and must not detach
+      // or close the newer connection.
+      return;
+    }
+    if (this.#transport === transport
+      && (attach === null || this.#transportAttach === attach)) {
+      this.#detachTransport(attach);
+    }
     // Keep the reference until close() really succeeds; a failed close leaves
     // the handle on the session so later close() calls share/retry it.
     await this.#ensureTransportRelease(transport);
