@@ -1628,9 +1628,10 @@ test('packaging: b7 release script injects built-in update config read-only with
   assert.match(script, /SKYLIGHT_BUILD_UPDATE_PUBLIC_KEY/);
   assert.match(script, /app\\update\\builtin-config\.json/);
   assert.match(script, /must use https:\/\//);
-  assert.match(script, /feedUrl = ''/);
-  assert.match(script, /publicKey = ''/);
   assert.match(script, /must be set together/);
+  assert.match(script, /built-in update config placeholder missing from payload/);
+  assert.doesNotMatch(script, /feedUrl = ''/, '默认不得重写仓库空占位文件，否则会破坏 payload/app 与仓库逐字节一致性');
+  assert.doesNotMatch(script, /publicKey = ''/);
 });
 
 // ────────────────────────────── isolated rehearsal (Windows PowerShell scripts) ──────────────────────────────
