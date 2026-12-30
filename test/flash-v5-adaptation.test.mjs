@@ -1341,6 +1341,12 @@ test('能力识别：本地版本标量合法分段识别为 v5，空分段不�
     '5.0.0+.foo',
     '5.0.0+foo.',
     '5.0.0+foo...bar',
+    '5.0.0+foo-',
+    '5.0.0+foo--bar',
+    '5.0.0+-',
+    '5.0.0+-foo',
+    '5.0.0+foo.-bar',
+    '5.0.0+foo-.bar',
   ]) {
     for (const version of [invalid, `esptool v${invalid}`]) {
       const explicit = createTool({ version });

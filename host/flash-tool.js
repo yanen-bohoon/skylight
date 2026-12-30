@@ -1225,7 +1225,7 @@ function normalizeCommandStyle(value) {
   return null;
 }
 
-const ESPTOOL_VERSION_TOKEN = 'v?(\\d+\\.\\d+(?:\\.\\d+)?(?:[.-]?(?:dev|a|b|rc|post)\\d+)*(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)';
+const ESPTOOL_VERSION_TOKEN = 'v?(\\d+\\.\\d+(?:\\.\\d+)?(?:[.-]?(?:dev|a|b|rc|post)\\d+)*(?:\\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)';
 const ESPTOOL_BANNER_LINE = new RegExp(`^[ \\t]*esptool(?:\\.py)?\\s+${ESPTOOL_VERSION_TOKEN}[ \\t]*$`, 'i');
 const ESPTOOL_PLAIN_VERSION = new RegExp(`^${ESPTOOL_VERSION_TOKEN}$`, 'i');
 
