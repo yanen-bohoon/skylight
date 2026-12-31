@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, verify as cryptoVerify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
@@ -2115,6 +2115,64 @@ test('部分重跑边界：单独重跑 sign-only 解析旧 attempt bundle，ver
   assert.ok(staleCandidate.reasons.some((reason) => reason.includes('sourceCi.runAttempt=')));
 });
 
+test('P1 回归：上游 sourceCi.attempt 不被 release run_attempt 1 误拒，sourceCi.attempt>runAttempt 仍拒绝', (t) => {
+  const now = '2026-12-30T00:00:00Z';
+  const RUN = '90000000004';
+  const CI_RUN = '52228414005';
+  const artifact = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-1`;
+  const bundle = makeBundle(t, {
+    expiresAt: '2099-01-01T00:00:00Z',
+    verifiedAt: '2026-12-29T00:00:00Z',
+    attempt: 2,
+    runAttempt: 2,
+  });
+  assert.equal(bundle.metadata.sourceCi.attempt, 2);
+  assert.equal(bundle.metadata.sourceCi.runAttempt, 2);
+  const root = tempDir(t, 'release-bundle-p1-sourceci-');
+  placeBundle(root, artifact, bundle);
+  const base = {
+    runId: RUN,
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedCiRunId: CI_RUN,
+    expectedCiRunAttempt: 2,
+    now,
+  };
+  const resolved = resolveVerifiedBundle({
+    bundlesRoot: root,
+    ...base,
+    runAttempt: 1,
+    downloadOutcome: 'success',
+  });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.artifactName, artifact);
+  assert.equal(resolved.attempt, 1);
+  assert.equal(resolved.metadata.sourceCi.attempt, 2);
+  assert.equal(resolved.metadata.sourceCi.runAttempt, 2);
+  assert.equal(resolved.reusedPreviousAttempt, false);
+
+  const badRoot = tempDir(t, 'release-bundle-p1-bad-sourceci-');
+  const badDir = placeBundle(badRoot, artifact, bundle);
+  const badMetadata = {
+    ...bundle.metadata,
+    sourceCi: { ...bundle.metadata.sourceCi, attempt: 3 },
+  };
+  writeFileSync(path.join(badDir, METADATA_NAME), `${JSON.stringify(badMetadata, null, 2)}\n`);
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: badRoot,
+      ...base,
+      runAttempt: 1,
+      downloadOutcome: 'success',
+    }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.reason === 'NO_USABLE_BUNDLE_ARTIFACT'
+      && error.details.candidates[0].eligible === false
+      && error.details.candidates[0].reasons.some((reason) => /sourceCi\.attempt/.test(reason)),
+  );
+});
+
 test('部分重跑边界：bundle 解析对错误来源/未来 attempt/过期/缺 metadata/下载失败/歧义给出结构化拒绝', (t) => {
   const now = '2026-12-30T00:00:00Z';
   const RUN = '90000000002';
@@ -2228,6 +2286,61 @@ test('部分重跑边界：bundle 解析对错误来源/未来 attempt/过期/�
       && error.details.attempt === 1
       && /多个 verified release bundle 候选/.test(error.message),
   );
+
+  // 最高 attempt 存在但非法时 fail-closed，不得静默回退更旧 attempt。
+  const latestInvalidRoot = tempDir(t, 'release-bundle-latest-invalid-');
+  placeBundle(latestInvalidRoot, artifact1, valid);
+  mkdirSync(path.join(latestInvalidRoot, artifact2), { recursive: true });
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: latestInvalidRoot, ...base, runAttempt: 2, downloadOutcome: 'success',
+    }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.reason === 'LATEST_BUNDLE_INVALID'
+      && error.details.latestAttempt === 2
+      && error.details.candidates.some((candidate) => candidate.name === artifact1 && candidate.eligible === true)
+      && error.details.candidates.some((candidate) => candidate.name === artifact2 && candidate.eligible === false)
+      && /拒绝回退更旧 attempt/.test(error.message),
+  );
+
+  // --download-outcome 显式为空不得当作成功；非 success 一律拒绝。
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: root, ...base, runAttempt: 1, downloadOutcome: '',
+    }),
+    (error) => error.code === 'INVALID_ARGUMENT' && /downloadOutcome 不能为空/.test(error.message),
+  );
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: root, ...base, runAttempt: 1, downloadOutcome: 'skipped',
+    }),
+    (error) => error.code === 'RELEASE_BUNDLE_DOWNLOAD_FAILED'
+      && error.details.downloadOutcome === 'skipped'
+      && error.details.candidates.some((candidate) => candidate.name === artifact1 && candidate.eligible === true),
+  );
+
+  // metadata.json 符号链接不得被跟随；平台不支持创建符号链接时跳过该断言。
+  const symlinkRoot = tempDir(t, 'release-bundle-symlink-');
+  const symlinkDir = path.join(symlinkRoot, artifact1);
+  mkdirSync(symlinkDir, { recursive: true });
+  const symlinkTarget = path.join(tempDir(t, 'release-bundle-symlink-target-'), METADATA_NAME);
+  writeFileSync(symlinkTarget, `${JSON.stringify(valid.metadata, null, 2)}\n`);
+  let symlinkCreated = false;
+  try {
+    symlinkSync(symlinkTarget, path.join(symlinkDir, METADATA_NAME), 'file');
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+  if (symlinkCreated) {
+    assert.throws(
+      () => resolveVerifiedBundle({
+        bundlesRoot: symlinkRoot, ...base, runAttempt: 1, downloadOutcome: 'success',
+      }),
+      (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+        && error.details.candidates[0].reasons.some((reason) => /符号链接/.test(reason)),
+    );
+  }
 });
 
 test('CLI resolve-bundle：写出选中 bundle 路径与来源报告，失败时 stderr 输出结构化诊断', (t) => {
@@ -2299,6 +2412,28 @@ test('CLI resolve-bundle：写出选中 bundle 路径与来源报告，失败时
   assert.equal(details.runAttempt, 2);
   assert.equal(details.downloadOutcome, 'failure');
   assert.deepEqual(details.candidates, []);
+
+  for (const extraArgs of [['--download-outcome', ''], []]) {
+    const badOutcome = spawnSync(
+      process.execPath,
+      [
+        SCRIPT, 'resolve-bundle',
+        '--bundles-root', root,
+        '--run-id', RUN,
+        '--run-attempt', '1',
+        '--expected-sha', SHA,
+        '--expected-channel', 'stable',
+        '--expected-tag', 'v0.5.0',
+        '--expected-run-id', '52228414005',
+        '--expected-run-attempt', '1',
+        ...extraArgs,
+      ],
+      { encoding: 'utf8', windowsHide: true, env: { ...process.env } },
+    );
+    assert.equal(badOutcome.status, 1);
+    assert.match(badOutcome.stderr, /INVALID_ARGUMENT/);
+    assert.match(badOutcome.stderr, /--download-outcome/);
+  }
 });
 
 test('ZIP 夹具：确定性目录归档保留 UTF-8 路径与文件内容', (t) => {

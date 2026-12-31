@@ -20,7 +20,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -31,6 +31,7 @@ import { deflateRawSync } from 'node:zlib';
 import {
   buildRunListArgs,
   fetchReleasePackage,
+  parseArtifactAttempt,
   selectSuccessfulRun,
 } from './fetch-release-package.mjs';
 
@@ -2196,15 +2197,7 @@ export function signReleaseWithoutPublish({
  */
 
 export function parseBundleArtifactAttempt(artifactName, runId) {
-  const id = String(runId ?? '').trim();
-  if (!/^[1-9]\d*$/.test(id)) return null;
-  const name = String(artifactName ?? '');
-  const prefix = `${BUNDLE_ARTIFACT_PREFIX}${id}-`;
-  if (!name.startsWith(prefix)) return null;
-  const suffix = name.slice(prefix.length);
-  if (!/^[1-9]\d*$/.test(suffix)) return null;
-  const attempt = Number(suffix);
-  return Number.isSafeInteger(attempt) && attempt >= 1 ? attempt : null;
+  return parseArtifactAttempt(artifactName, BUNDLE_ARTIFACT_PREFIX, runId);
 }
 
 function publicBundleCandidate(candidate) {
@@ -2281,7 +2274,10 @@ export function resolveVerifiedBundleCandidates(candidates, {
     const metadata = raw.metadata ?? null;
     let metadataValid = false;
     if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
-      reasons.push('缺少或无法解析 metadata.json');
+      const metadataError = typeof raw.metadataError === 'string' && raw.metadataError.trim() !== ''
+        ? raw.metadataError.trim()
+        : '缺少或无法解析 metadata.json';
+      reasons.push(metadataError);
     } else {
       try {
         validateReleaseMetadata(metadata);
@@ -2313,8 +2309,8 @@ export function resolveVerifiedBundleCandidates(candidates, {
         if (sourceCi.runAttempt !== ciRunAttempt) {
           reasons.push(`sourceCi.runAttempt=${sourceCi.runAttempt ?? '(缺失)'} 与预期 ${ciRunAttempt} 不一致`);
         }
-        if (Number.isSafeInteger(sourceCi.attempt) && sourceCi.attempt > attemptLimit) {
-          reasons.push(`sourceCi.attempt ${sourceCi.attempt} 超过当前 run.attempt ${attemptLimit}`);
+        if (Number.isSafeInteger(sourceCi.attempt) && sourceCi.attempt > ciRunAttempt) {
+          reasons.push(`sourceCi.attempt ${sourceCi.attempt} 超过上游 CI run.attempt ${ciRunAttempt}`);
         }
       }
       const expiresMs = Date.parse(metadata.expiresAt);
@@ -2344,10 +2340,12 @@ export function resolveVerifiedBundleCandidates(candidates, {
 
   const publicCandidates = () => described.map(publicBundleCandidate);
   const attemptedName = `${BUNDLE_ARTIFACT_PREFIX}${id}-${attemptLimit}`;
-  const downloadText = downloadOutcome === null || downloadOutcome === undefined
-    ? ''
-    : String(downloadOutcome).trim().toLowerCase();
-  const downloadFailed = downloadText !== '' && downloadText !== 'success';
+  const hasDownloadOutcome = downloadOutcome !== null && downloadOutcome !== undefined;
+  const downloadText = hasDownloadOutcome ? String(downloadOutcome).trim().toLowerCase() : '';
+  if (hasDownloadOutcome && downloadText === '') {
+    fail('INVALID_ARGUMENT', 'downloadOutcome 不能为空（必须为 success|failure），拒绝按成功处理', { downloadOutcome });
+  }
+  const downloadFailed = hasDownloadOutcome && downloadText !== 'success';
   if (downloadFailed) {
     const code = described.length === 0 ? 'RELEASE_BUNDLE_UNAVAILABLE' : 'RELEASE_BUNDLE_DOWNLOAD_FAILED';
     fail(
@@ -2364,46 +2362,56 @@ export function resolveVerifiedBundleCandidates(candidates, {
     );
   }
 
-  const eligible = described.filter((candidate) => candidate.eligible);
-  if (eligible.length === 0) {
-    const reason = described.length === 0
-      ? 'NO_BUNDLE_ARTIFACT'
-      : (described.every((candidate) => candidate.reasons.includes('bundle 已过期'))
-        ? 'BUNDLE_EXPIRED'
-        : 'NO_USABLE_BUNDLE_ARTIFACT');
+  const namedCandidates = described.filter((candidate) => candidate.attempt !== null);
+  const latestAttempt = namedCandidates.length > 0 ? namedCandidates[0].attempt : null;
+  const latestCandidates = latestAttempt === null
+    ? []
+    : described.filter((candidate) => candidate.attempt === latestAttempt);
+  const latestEligible = latestCandidates.filter((candidate) => candidate.eligible);
+  if (latestEligible.length === 0) {
+    const olderEligible = described.some((candidate) => candidate.eligible);
+    const reason = olderEligible
+      ? 'LATEST_BUNDLE_INVALID'
+      : (described.length === 0
+        ? 'NO_BUNDLE_ARTIFACT'
+        : (described.every((candidate) => candidate.reasons.includes('bundle 已过期'))
+          ? 'BUNDLE_EXPIRED'
+          : 'NO_USABLE_BUNDLE_ARTIFACT'));
     const rerunHint = attemptLimit > 1
       ? '；部分重跑（仅重跑 sign-only）要求此前 attempt 的 verify bundle 仍保留且来源 SHA/CI run/attempt/tag/channel 与当前 verify 输出一致，否则请重跑 verify 或整个 run'
       : '；请确认 verify job 已成功上传 bundle 后重试';
+    const latestHint = olderEligible
+      ? `；最新 attempt ${latestAttempt} 的 bundle 候选均不可用，拒绝回退更旧 attempt`
+      : '';
     fail(
       'RELEASE_BUNDLE_UNAVAILABLE',
-      `run ${id} attempt ${attemptLimit} 无法定位可用的 verified release bundle ${attemptedName}；实际候选：${formatBundleCandidates(described)}${rerunHint}`,
+      `run ${id} attempt ${attemptLimit} 无法定位可用的 verified release bundle ${attemptedName}${latestHint}；实际候选：${formatBundleCandidates(described)}${rerunHint}`,
       {
         runId: id,
         runAttempt: attemptLimit,
         expectedArtifactName: attemptedName,
         reason,
+        latestAttempt,
         downloadOutcome: downloadText || null,
         candidates: publicCandidates(),
       },
     );
   }
 
-  const winningAttempt = eligible[0].attempt;
-  const winners = eligible.filter((candidate) => candidate.attempt === winningAttempt);
-  if (winners.length > 1) {
+  if (latestCandidates.length > 1) {
     fail(
       'AMBIGUOUS_RELEASE_BUNDLE',
-      `run ${id} 的 attempt ${winningAttempt} 存在多个 verified release bundle 候选：${winners.map((candidate) => candidate.name).join('、')}`,
+      `run ${id} 的 attempt ${latestAttempt} 存在多个 verified release bundle 候选：${latestCandidates.map((candidate) => candidate.name).join('、')}`,
       {
         runId: id,
         runAttempt: attemptLimit,
-        attempt: winningAttempt,
-        candidates: winners.map(publicBundleCandidate),
+        attempt: latestAttempt,
+        candidates: latestCandidates.map(publicBundleCandidate),
       },
     );
   }
 
-  const selected = winners[0];
+  const selected = latestCandidates[0];
   return {
     ok: true,
     runId: id,
@@ -2433,14 +2441,20 @@ export function loadBundleCandidates(bundlesRoot) {
     const bundleDir = path.join(root, entry.name);
     const metadataPath = path.join(bundleDir, METADATA_NAME);
     let metadata = null;
-    if (existsSync(metadataPath) && statSync(metadataPath).isFile()) {
-      try {
+    let metadataError = null;
+    try {
+      const metadataStat = lstatSync(metadataPath);
+      if (metadataStat.isSymbolicLink()) {
+        metadataError = 'metadata.json 为符号链接，拒绝';
+      } else if (!metadataStat.isFile()) {
+        metadataError = 'metadata.json 不是普通文件，拒绝';
+      } else {
         metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
-      } catch {
-        metadata = null;
       }
+    } catch {
+      metadata = null;
     }
-    candidates.push({ name: entry.name, bundleDir, metadata });
+    candidates.push({ name: entry.name, bundleDir, metadata, metadataError });
   }
   return candidates;
 }
@@ -3132,6 +3146,9 @@ function main() {
     if (options.command === 'resolve-bundle') {
       if (options.bundlesRoot === null) {
         fail('INVALID_ARGUMENT', 'resolve-bundle 需要 --bundles-root');
+      }
+      if (options.downloadOutcome === null || String(options.downloadOutcome).trim() === '') {
+        fail('INVALID_ARGUMENT', 'resolve-bundle 需要非空 --download-outcome（success|failure）');
       }
       const result = resolveVerifiedBundle({
         bundlesRoot: options.bundlesRoot,

@@ -149,16 +149,20 @@ export function buildRunArtifactsArgs(runId) {
   ];
 }
 
-export function parseReleaseArtifactAttempt(artifactName, runId) {
+export function parseArtifactAttempt(artifactName, artifactPrefix, runId) {
   const id = String(runId ?? '').trim();
-  if (!/^\d+$/.test(id)) return null;
+  if (!/^[1-9]\d*$/.test(id)) return null;
   const name = String(artifactName ?? '');
-  const prefix = `${ARTIFACT_PREFIX}${id}-`;
+  const prefix = `${String(artifactPrefix ?? '')}${id}-`;
   if (!name.startsWith(prefix)) return null;
   const suffix = name.slice(prefix.length);
   if (!/^[1-9]\d*$/.test(suffix)) return null;
   const attempt = Number(suffix);
   return Number.isSafeInteger(attempt) && attempt >= 1 ? attempt : null;
+}
+
+export function parseReleaseArtifactAttempt(artifactName, runId) {
+  return parseArtifactAttempt(artifactName, ARTIFACT_PREFIX, runId);
 }
 
 export function parseRunArtifactsOutput(output) {
