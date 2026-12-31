@@ -16,6 +16,7 @@
  * chip-id-mismatch / chip-id-read-fail / chip-id-missing / chip-id-malformed / chip-id-zero /
  * flash-error / flash-verify-fail / flash-verify-missing / flash-verify-wrong-count /
  * flash-hang / flash-noisy / flash-stale-verify / erase-error / reset-fail /
+ * fault-missing-reg / fault-partial / fault-malformed /
  * no-shutdown / bind-fail
  */
 import { existsSync, statSync } from 'node:fs';
@@ -351,6 +352,15 @@ async function executeCommand(inner) {
       dfsr: '0x00000000', sfsr: '0x00000000', sfar: '0x00000000',
     };
     for (let index = 0; index <= 12; index += 1) values[`r${index}`] = `0x${(0x20000000 + index * 4).toString(16)}`;
+    if (mode === 'fault-missing-reg' && name === 'cfsr') {
+      return { ok: false, error: `invalid register ${name}` };
+    }
+    if (mode === 'fault-partial' && name === 'hfsr') {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-malformed' && name === 'bfar') {
+      return { ok: true, value: 'not-a-register-value' };
+    }
     if (!Object.hasOwn(values, name)) return { ok: false, error: `invalid register ${name}` };
     return { ok: true, value: values[name] };
   }

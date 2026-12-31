@@ -38,6 +38,8 @@ import {
 } from './operation-result.js';
 import { memoryRangeProblem } from './debug-tools-contract.js';
 import {
+  ARM_CORTEX_M_FAULT_REGISTER_NAMES,
+  ESP32S3_FAULT_REGISTER_NAMES,
   STM32U5A5_CHIP_IDENTITY,
   STM32U5A5_DEV_ID,
   STM32U5A5_DEV_ID_HEX,
@@ -137,6 +139,24 @@ export const DEBUG_OPENOCD_SWD_CHIP_IDENTITY = Object.freeze({
   ids: DEBUG_OPENOCD_SWD_CHIP_ID_IDS,
 });
 
+export const DEBUG_OPENOCD_FAULT_SNAPSHOT_STATUSES = Object.freeze(['verified', 'unverified', 'unsupported']);
+/**
+ * fault 快照只通过通用 `reg <name>` 读取原始寄存器值。假进程测试只证明 Host↔OpenOCD
+ * 软件接口，不代表真实固定版本 OpenOCD 与目标硬件已支持完整故障诊断；因此在没有真实
+ * 版本/硬件证据前，矩阵中允许的版本一律标记为 unverified，未列出的版本/目标为 unsupported。
+ */
+export const DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE = 'generic reg reads and fake-process tests prove the Host software interface only; real fixed OpenOCD version and hardware fault diagnostics remain unverified';
+
+function faultSnapshotCapability(targetChip, registers, versions) {
+  return Object.freeze({
+    targetChip,
+    transport: 'generic-reg',
+    registers: Object.freeze([...registers]),
+    versions: Object.freeze({ ...versions }),
+    note: DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE,
+  });
+}
+
 export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
   [DEBUG_OPENOCD_PROFILE_ESP32_JTAG]: Object.freeze({
     profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
@@ -146,6 +166,9 @@ export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
         targetChip: TARGET_PROFILE_ESP32S3,
         targetConfig: 'board/esp32s3-builtin.cfg',
         allowedVersions: Object.freeze([DEBUG_OPENOCD_EXPECTED_VERSION]),
+        faultSnapshot: faultSnapshotCapability(TARGET_PROFILE_ESP32S3, ESP32S3_FAULT_REGISTER_NAMES, {
+          [DEBUG_OPENOCD_EXPECTED_VERSION]: 'unverified',
+        }),
       }),
     }),
   }),
@@ -157,6 +180,9 @@ export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
         targetChip: 'stm32f4x',
         targetConfig: DEBUG_OPENOCD_SWD_TARGET_CONFIG,
         allowedVersions: Object.freeze([DEBUG_OPENOCD_EXPECTED_VERSION]),
+        faultSnapshot: faultSnapshotCapability('stm32f4x', ARM_CORTEX_M_FAULT_REGISTER_NAMES, {
+          [DEBUG_OPENOCD_EXPECTED_VERSION]: 'unverified',
+        }),
       }),
       [TARGET_PROFILE_STM32U5A5]: Object.freeze({
         targetChip: TARGET_PROFILE_STM32U5A5,
@@ -167,6 +193,12 @@ export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
           '0.12.0-7',
           'v0.12.0-7',
         ]),
+        faultSnapshot: faultSnapshotCapability(TARGET_PROFILE_STM32U5A5, ARM_CORTEX_M_FAULT_REGISTER_NAMES, {
+          [DEBUG_OPENOCD_EXPECTED_VERSION]: 'unverified',
+          'v0.12.0': 'unverified',
+          '0.12.0-7': 'unverified',
+          'v0.12.0-7': 'unverified',
+        }),
       }),
     }),
   }),
@@ -475,6 +507,75 @@ export function openOcdVersionAllowed(policy, version) {
   if (typeof version !== 'string' || version.trim() === '') return false;
   const allowed = policy?.allowedVersions;
   return Array.isArray(allowed) && allowed.includes(version.trim());
+}
+
+/**
+ * 按固定版本能力矩阵解析 fault 快照能力，区分：
+ * - `verified`：矩阵明确有真实固定版本 OpenOCD + 真实硬件的完整证据；
+ * - `unverified`：版本在矩阵允许范围，但仅由假进程证明通用 `reg <name>` 软件接口；
+ * - `unsupported`：版本/目标不在矩阵，或目标未声明 fault 寄存器。
+ *
+ * 本函数是纯查询，不启动 OpenOCD、不访问探针/设备。
+ */
+export function resolveOpenOcdFaultSnapshotCapability({
+  profile = null,
+  targetChip = null,
+  targetProfile = null,
+  targetProfileRef = null,
+  toolVersion = null,
+} = {}) {
+  let resolvedProfile = openOcdSafeText(profile);
+  let resolvedChip = openOcdSafeText(targetChip);
+  let resolvedTargetProfileRef = openOcdSafeText(targetProfileRef);
+  if (targetProfile !== null && targetProfile !== undefined) {
+    const resolved = targetProfileOfOption({ targetProfile });
+    resolvedProfile = openOcdSafeText(resolved.debugBackend?.profile) ?? resolvedProfile;
+    resolvedChip = openOcdSafeText(resolved.debugBackend?.targetChip) ?? resolvedChip;
+    resolvedTargetProfileRef = resolved.profileRef;
+  }
+  if (resolvedProfile === null) resolvedProfile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
+  if (resolvedProfile === DEBUG_OPENOCD_PROFILE_ESP32_JTAG && resolvedChip === null) {
+    resolvedChip = DEBUG_OPENOCD_ESP32_TARGET_CHIP;
+  }
+  if (resolvedProfile === DEBUG_OPENOCD_PROFILE_SWD && resolvedChip === null) {
+    resolvedChip = DEBUG_OPENOCD_SWD_TARGET_CHIP;
+  }
+  const matrixTarget = DEBUG_OPENOCD_CAPABILITY_MATRIX[resolvedProfile]?.targets?.[resolvedChip] ?? null;
+  const fault = matrixTarget?.faultSnapshot ?? null;
+  const registers = Array.isArray(fault?.registers) ? [...fault.registers] : [];
+  const versions = isPlainObject(fault?.versions) ? { ...fault.versions } : {};
+  const version = openOcdSafeText(toolVersion);
+  const base = {
+    status: 'unsupported',
+    profile: resolvedProfile,
+    targetChip: resolvedChip ?? null,
+    targetProfileRef: resolvedTargetProfileRef,
+    transport: fault?.transport ?? 'generic-reg',
+    registers,
+    versions,
+    version,
+    verification: 'none',
+    note: DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE,
+  };
+  if (fault === null || registers.length === 0) {
+    return Object.freeze({ ...base, status: 'unsupported', reason: 'fault-registers-unavailable' });
+  }
+  if (version === null) {
+    return Object.freeze({ ...base, status: 'unverified', reason: 'tool-version-not-observed' });
+  }
+  const versionStatus = versions[version];
+  if (versionStatus !== 'verified' && versionStatus !== 'unverified') {
+    return Object.freeze({ ...base, status: 'unsupported', reason: 'openocd-version-unsupported' });
+  }
+  if (versionStatus === 'verified') {
+    return Object.freeze({ ...base, status: 'verified', reason: null, verification: 'verified' });
+  }
+  return Object.freeze({
+    ...base,
+    status: 'unverified',
+    reason: 'software-interface-only',
+    verification: 'software-interface-only',
+  });
 }
 
 function validateBindingOverrides(binding, options) {
@@ -1097,13 +1198,20 @@ function classifyStartupFailure(text, exitCode) {
 function tclFailureOf(message, command, operationId) {
   const text = String(message ?? '').trim();
   const notExamined = /not examined|no target|invalid target|target.*not.*examined/i.test(text);
+  const registerMatch = /^reg ([A-Za-z0-9_]+)$/.exec(String(command ?? ''));
+  const registerMissing = registerMatch !== null
+    && /invalid register|unknown register|no such register|register.*not found|can't find register|unable to find register/i.test(text);
+  const reason = registerMissing
+    ? 'register-missing'
+    : (notExamined ? 'target-not-examined' : 'tcl-command-failed');
   return failure(
     notExamined ? 'device/target-absent' : 'device/outcome-unknown',
     `OpenOCD 命令 ${command} 失败：${text === '' ? '未给出原因' : text}`,
     {
       details: {
-        reason: notExamined ? 'target-not-examined' : 'tcl-command-failed',
+        reason,
         command,
+        ...registerMissing ? { register: registerMatch[1] } : {},
         tclError: text.slice(0, 512),
         ...typeof operationId === 'string' && operationId !== '' ? { operationId } : {},
       },
@@ -1349,6 +1457,12 @@ export function createOpenOcdAdapter({
     : null;
   const versionPolicy = binding.versionPolicy;
   const expectedVersionLabel = versionPolicy?.expected ?? null;
+  const faultSnapshotCapabilityOf = (toolVersion = null) => resolveOpenOcdFaultSnapshotCapability({
+    profile: binding.profile,
+    targetChip: binding.targetChip,
+    targetProfileRef: binding.targetProfileRef,
+    toolVersion,
+  });
 
   const args = [...prefixArgs, ...buildOpenOcdArgs({
     scriptsDir,
@@ -1609,6 +1723,7 @@ export function createOpenOcdAdapter({
       expectedVersion: expectedVersionLabel,
       allowedVersions: [...versionPolicy.allowedVersions],
       versionPolicy: { ...versionPolicy, allowedVersions: [...versionPolicy.allowedVersions] },
+      faultSnapshotCapability: faultSnapshotCapabilityOf(evidence.toolVersion),
       profile: binding.profile,
       transport: binding.transport,
       targetChip: binding.targetChip,
@@ -1964,6 +2079,7 @@ export function createOpenOcdAdapter({
           expectedVersions: [...versionPolicy.allowedVersions],
           actual: evidence.toolVersion,
           versionPolicy: { ...versionPolicy, allowedVersions: [...versionPolicy.allowedVersions] },
+          faultSnapshotCapability: faultSnapshotCapabilityOf(evidence.toolVersion),
         },
       }));
       return;
@@ -1985,6 +2101,7 @@ export function createOpenOcdAdapter({
           reason: 'tool-version-missing',
           expected: expectedVersionLabel,
           expectedVersions: [...versionPolicy.allowedVersions],
+          faultSnapshotCapability: faultSnapshotCapabilityOf(null),
         },
       }));
       return;
@@ -2655,6 +2772,7 @@ export function createOpenOcdAdapter({
         profile,
         transport: DEBUG_OPENOCD_SWD_TRANSPORT,
         toolVersion: evidence.toolVersion,
+        faultSnapshotCapability: faultSnapshotCapabilityOf(evidence.toolVersion),
         mac: evidence.serial,
         probeSerial: evidence.serial,
         deviceId: targetDeviceId,
@@ -2775,6 +2893,7 @@ export function createOpenOcdAdapter({
         profile,
         transport: 'jtag',
         toolVersion: evidence.toolVersion,
+        faultSnapshotCapability: faultSnapshotCapabilityOf(evidence.toolVersion),
         mac: evidence.serial,
         probeSerial: evidence.serial,
         chip: activeChip,
@@ -3189,7 +3308,9 @@ export function createOpenOcdAdapter({
       const reply = await sendCommand(`reg ${wireName}`, { operationId, signal, timeoutMs: readTimeout() });
       if (reply.ok !== true) {
         if (firstError === null) firstError = reply;
-        data.missing.push({ kind: 'register', name, reason: reply.error?.details?.reason ?? 'read-failed' });
+        const reason = reply.error?.details?.reason ?? 'read-failed';
+        const detail = String(reply.error?.details?.tclError ?? reply.error?.message ?? '').slice(0, 256);
+        data.missing.push({ kind: 'register', name, reason, ...detail === '' ? {} : { detail } });
         continue;
       }
       const parsed = parseRegister(reply.value, name);
@@ -3487,7 +3608,9 @@ export function createOpenOcdAdapter({
       const reply = await sendCommand(`reg ${wireName}`, { operationId, signal, timeoutMs });
       if (reply.ok !== true) {
         if (firstError === null) firstError = reply;
-        data.missing.push({ kind: 'register', name, reason: reply.error?.details?.reason ?? 'read-failed' });
+        const reason = reply.error?.details?.reason ?? 'read-failed';
+        const detail = String(reply.error?.details?.tclError ?? reply.error?.message ?? '').slice(0, 256);
+        data.missing.push({ kind: 'register', name, reason, ...detail === '' ? {} : { detail } });
         continue;
       }
       const parsed = parseRegister(reply.value, name);
