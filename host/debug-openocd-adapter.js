@@ -38,7 +38,8 @@ import {
 } from './operation-result.js';
 import { memoryRangeProblem } from './debug-tools-contract.js';
 import {
-  ARM_CORTEX_M_FAULT_REGISTER_NAMES,
+  ARM_CORTEX_M33_FAULT_REGISTER_NAMES,
+  ARM_CORTEX_M4_FAULT_REGISTER_NAMES,
   ESP32S3_FAULT_REGISTER_NAMES,
   STM32U5A5_CHIP_IDENTITY,
   STM32U5A5_DEV_ID,
@@ -143,7 +144,8 @@ export const DEBUG_OPENOCD_FAULT_SNAPSHOT_STATUSES = Object.freeze(['verified', 
 /**
  * fault 快照只通过通用 `reg <name>` 读取原始寄存器值。假进程测试只证明 Host↔OpenOCD
  * 软件接口，不代表真实固定版本 OpenOCD 与目标硬件已支持完整故障诊断；因此在没有真实
- * 版本/硬件证据前，矩阵中允许的版本一律标记为 unverified，未列出的版本/目标为 unsupported。
+ * 版本/硬件证据前，矩阵中允许的版本一律标记为 unverified，未列出或未观测到的版本/目标
+ * 一律为 unsupported。
  */
 export const DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE = 'generic reg reads and fake-process tests prove the Host software interface only; real fixed OpenOCD version and hardware fault diagnostics remain unverified';
 
@@ -180,7 +182,7 @@ export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
         targetChip: 'stm32f4x',
         targetConfig: DEBUG_OPENOCD_SWD_TARGET_CONFIG,
         allowedVersions: Object.freeze([DEBUG_OPENOCD_EXPECTED_VERSION]),
-        faultSnapshot: faultSnapshotCapability('stm32f4x', ARM_CORTEX_M_FAULT_REGISTER_NAMES, {
+        faultSnapshot: faultSnapshotCapability('stm32f4x', ARM_CORTEX_M4_FAULT_REGISTER_NAMES, {
           [DEBUG_OPENOCD_EXPECTED_VERSION]: 'unverified',
         }),
       }),
@@ -193,7 +195,7 @@ export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
           '0.12.0-7',
           'v0.12.0-7',
         ]),
-        faultSnapshot: faultSnapshotCapability(TARGET_PROFILE_STM32U5A5, ARM_CORTEX_M_FAULT_REGISTER_NAMES, {
+        faultSnapshot: faultSnapshotCapability(TARGET_PROFILE_STM32U5A5, ARM_CORTEX_M33_FAULT_REGISTER_NAMES, {
           [DEBUG_OPENOCD_EXPECTED_VERSION]: 'unverified',
           'v0.12.0': 'unverified',
           '0.12.0-7': 'unverified',
@@ -513,7 +515,8 @@ export function openOcdVersionAllowed(policy, version) {
  * 按固定版本能力矩阵解析 fault 快照能力，区分：
  * - `verified`：矩阵明确有真实固定版本 OpenOCD + 真实硬件的完整证据；
  * - `unverified`：版本在矩阵允许范围，但仅由假进程证明通用 `reg <name>` 软件接口；
- * - `unsupported`：版本/目标不在矩阵，或目标未声明 fault 寄存器。
+ * - `unsupported`：缺失/未知 profile、版本/目标不在矩阵、版本未观测，
+ *   或目标未声明 fault 寄存器。
  *
  * 本函数是纯查询，不启动 OpenOCD、不访问探针/设备。
  */
@@ -527,24 +530,52 @@ export function resolveOpenOcdFaultSnapshotCapability({
   let resolvedProfile = openOcdSafeText(profile);
   let resolvedChip = openOcdSafeText(targetChip);
   let resolvedTargetProfileRef = openOcdSafeText(targetProfileRef);
-  if (targetProfile !== null && targetProfile !== undefined) {
-    const resolved = targetProfileOfOption({ targetProfile });
-    resolvedProfile = openOcdSafeText(resolved.debugBackend?.profile) ?? resolvedProfile;
-    resolvedChip = openOcdSafeText(resolved.debugBackend?.targetChip) ?? resolvedChip;
-    resolvedTargetProfileRef = resolved.profileRef;
+  const rawTargetProfile = targetProfile !== null && targetProfile !== undefined
+    ? targetProfile
+    : (resolvedProfile === null && resolvedTargetProfileRef !== null ? resolvedTargetProfileRef : null);
+  let targetProfileProblem = false;
+  if (rawTargetProfile !== null) {
+    try {
+      const resolved = targetProfileOfOption({ targetProfile: rawTargetProfile });
+      resolvedProfile = openOcdSafeText(resolved.debugBackend?.profile) ?? resolvedProfile;
+      resolvedChip = openOcdSafeText(resolved.debugBackend?.targetChip) ?? resolvedChip;
+      resolvedTargetProfileRef = resolved.profileRef;
+    } catch {
+      targetProfileProblem = true;
+      if (resolvedTargetProfileRef === null && typeof rawTargetProfile === 'string') {
+        resolvedTargetProfileRef = openOcdSafeText(rawTargetProfile);
+      }
+    }
   }
-  if (resolvedProfile === null) resolvedProfile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
+  const version = openOcdSafeText(toolVersion);
+  const matrixProfile = resolvedProfile === null
+    ? null
+    : DEBUG_OPENOCD_CAPABILITY_MATRIX[resolvedProfile] ?? null;
+  if (targetProfileProblem || matrixProfile === null) {
+    return Object.freeze({
+      status: 'unsupported',
+      profile: resolvedProfile,
+      targetChip: resolvedChip,
+      targetProfileRef: resolvedTargetProfileRef,
+      transport: 'generic-reg',
+      registers: [],
+      versions: {},
+      version,
+      verification: 'none',
+      reason: 'profile-unsupported',
+      note: DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE,
+    });
+  }
   if (resolvedProfile === DEBUG_OPENOCD_PROFILE_ESP32_JTAG && resolvedChip === null) {
     resolvedChip = DEBUG_OPENOCD_ESP32_TARGET_CHIP;
   }
   if (resolvedProfile === DEBUG_OPENOCD_PROFILE_SWD && resolvedChip === null) {
     resolvedChip = DEBUG_OPENOCD_SWD_TARGET_CHIP;
   }
-  const matrixTarget = DEBUG_OPENOCD_CAPABILITY_MATRIX[resolvedProfile]?.targets?.[resolvedChip] ?? null;
+  const matrixTarget = matrixProfile.targets?.[resolvedChip] ?? null;
   const fault = matrixTarget?.faultSnapshot ?? null;
   const registers = Array.isArray(fault?.registers) ? [...fault.registers] : [];
   const versions = isPlainObject(fault?.versions) ? { ...fault.versions } : {};
-  const version = openOcdSafeText(toolVersion);
   const base = {
     status: 'unsupported',
     profile: resolvedProfile,
@@ -561,7 +592,7 @@ export function resolveOpenOcdFaultSnapshotCapability({
     return Object.freeze({ ...base, status: 'unsupported', reason: 'fault-registers-unavailable' });
   }
   if (version === null) {
-    return Object.freeze({ ...base, status: 'unverified', reason: 'tool-version-not-observed' });
+    return Object.freeze({ ...base, status: 'unsupported', reason: 'tool-version-not-observed' });
   }
   const versionStatus = versions[version];
   if (versionStatus !== 'verified' && versionStatus !== 'unverified') {
@@ -1195,15 +1226,52 @@ function classifyStartupFailure(text, exitCode) {
   });
 }
 
+function escapeRegExpText(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 仅匹配明确指向当前 `reg <name>` 缺失的 Tcl 错误，禁止跨子句吞掉目标/设备 not found。 */
+function isRegisterMissingMessage(text, registerName) {
+  const name = escapeRegExpText(registerName);
+  return new RegExp(`\\b(?:invalid|unknown)\\s+register\\s+["']?${name}["']?\\b`, 'i').test(text)
+    || /\b(?:invalid|unknown)\s+register\s+name\b/i.test(text)
+    || new RegExp(`\\bno\\s+such\\s+register(?:\\s+["']?${name}["']?)?\\b`, 'i').test(text)
+    || new RegExp(`\\bregister\\s+["']?${name}["']?\\s+not\\s+found\\b`, 'i').test(text)
+    || /\b(?:can't|cannot|unable\s+to)\s+find\s+register\b/i.test(text);
+}
+
+const FAULT_DETAIL_MAX_CHARS = 256;
+
+/** fault 诊断 detail：去 ANSI/控制字符、压成单行，并脱敏 Windows/POSIX 路径。 */
+function sanitizeFaultDetail(value) {
+  let text = String(value ?? '');
+  text = text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b[P^_][^\u001b]*(?:\u001b\\)/g, '')
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-_]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+  text = text
+    .replace(/[A-Za-z]:[\\/][^\s"'<>|,;]*/g, '<path>')
+    .replace(/(^|[\s"'(=\[{,:])\/(?:[^\s"'<>|,;]*)/g, '$1<path>');
+  return text.replace(/\s+/g, ' ').trim().slice(0, FAULT_DETAIL_MAX_CHARS).trim();
+}
+
+function malformedRegisterDetailOf(reply) {
+  const raw = String(reply?.value ?? '');
+  return sanitizeFaultDetail(`malformed register value: ${raw === '' ? '(empty)' : raw}`);
+}
+
 function tclFailureOf(message, command, operationId) {
   const text = String(message ?? '').trim();
   const notExamined = /not examined|no target|invalid target|target.*not.*examined/i.test(text);
   const registerMatch = /^reg ([A-Za-z0-9_]+)$/.exec(String(command ?? ''));
-  const registerMissing = registerMatch !== null
-    && /invalid register|unknown register|no such register|register.*not found|can't find register|unable to find register/i.test(text);
-  const reason = registerMissing
-    ? 'register-missing'
-    : (notExamined ? 'target-not-examined' : 'tcl-command-failed');
+  const registerMissing = !notExamined
+    && registerMatch !== null
+    && isRegisterMissingMessage(text, registerMatch[1]);
+  const reason = notExamined
+    ? 'target-not-examined'
+    : (registerMissing ? 'register-missing' : 'tcl-command-failed');
   return failure(
     notExamined ? 'device/target-absent' : 'device/outcome-unknown',
     `OpenOCD 命令 ${command} 失败：${text === '' ? '未给出原因' : text}`,
@@ -3309,7 +3377,7 @@ export function createOpenOcdAdapter({
       if (reply.ok !== true) {
         if (firstError === null) firstError = reply;
         const reason = reply.error?.details?.reason ?? 'read-failed';
-        const detail = String(reply.error?.details?.tclError ?? reply.error?.message ?? '').slice(0, 256);
+        const detail = sanitizeFaultDetail(reply.error?.details?.tclError ?? reply.error?.message ?? '');
         data.missing.push({ kind: 'register', name, reason, ...detail === '' ? {} : { detail } });
         continue;
       }
@@ -3317,10 +3385,11 @@ export function createOpenOcdAdapter({
       if (parsed === null) {
         if (firstError === null) {
           firstError = failure('device/outcome-unknown', `OpenOCD 返回的 ${name} 无法解析`, {
-            details: { reason: 'register-malformed', register: name, raw: String(reply.value ?? '').slice(0, 128) },
+            details: { reason: 'register-malformed', register: name, raw: sanitizeFaultDetail(reply.value).slice(0, 128) },
           });
         }
-        data.missing.push({ kind: 'register', name, reason: 'register-malformed' });
+        const detail = malformedRegisterDetailOf(reply);
+        data.missing.push({ kind: 'register', name, reason: 'register-malformed', ...detail === '' ? {} : { detail } });
         continue;
       }
       data.registers[name] = parsed.value;
@@ -3609,7 +3678,7 @@ export function createOpenOcdAdapter({
       if (reply.ok !== true) {
         if (firstError === null) firstError = reply;
         const reason = reply.error?.details?.reason ?? 'read-failed';
-        const detail = String(reply.error?.details?.tclError ?? reply.error?.message ?? '').slice(0, 256);
+        const detail = sanitizeFaultDetail(reply.error?.details?.tclError ?? reply.error?.message ?? '');
         data.missing.push({ kind: 'register', name, reason, ...detail === '' ? {} : { detail } });
         continue;
       }
@@ -3620,7 +3689,8 @@ export function createOpenOcdAdapter({
             details: { reason: 'register-malformed', register: name },
           });
         }
-        data.missing.push({ kind: 'register', name, reason: 'register-malformed' });
+        const detail = malformedRegisterDetailOf(reply);
+        data.missing.push({ kind: 'register', name, reason: 'register-malformed', ...detail === '' ? {} : { detail } });
         continue;
       }
       data.registers[name] = parsed.value;

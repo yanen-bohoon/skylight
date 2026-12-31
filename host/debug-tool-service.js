@@ -7759,18 +7759,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }, ctx);
     const liveCapability = faultSnapshotCapabilityForProfile(liveProfile, record.evidence?.toolVersion ?? null);
     let data = reply?.value?.capture ?? {};
-    let partialFaultDiagnostic = false;
     if (reply?.ok !== true) {
       const partialCapture = isPlainObject(reply?.error?.details?.capture) ? reply.error.details.capture : null;
       const failureReason = reply?.error?.details?.reason ?? null;
-      const faultRequested = normalized.items.some((item) => item.kind === 'fault');
-      const diagnosablePartial = partialCapture !== null && faultRequested
-        && Array.isArray(partialCapture.missing)
-        && partialCapture.missing.some((entry) => entry?.kind === 'register')
+      const faultRequestedNames = new Set(normalized.items
+        .filter((item) => item.kind === 'fault' && item.core === 0)
+        .flatMap((item) => item.names));
+      const partialMissing = Array.isArray(partialCapture?.missing) ? partialCapture.missing : [];
+      // 只有失败项全部属于 fault 请求寄存器集合时才作为 fault partial 诊断；
+      // 普通寄存器/内存等非 fault 失败必须保留原始失败信封，不得吞成 ok:true partial。
+      const faultOnlyPartial = partialCapture !== null
+        && faultRequestedNames.size > 0
+        && partialMissing.length > 0
+        && partialMissing.every((entry) => entry?.kind === 'register'
+          && typeof entry.name === 'string'
+          && faultRequestedNames.has(entry.name))
         && ['tcl-command-failed', 'register-missing', 'register-malformed', 'register-unsupported'].includes(failureReason);
-      if (!diagnosablePartial) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
+      if (!faultOnlyPartial) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
       data = partialCapture;
-      partialFaultDiagnostic = true;
     }
     const items = normalized.items.map((item, index) => {
       if (item.core !== 0) return { kind: item.kind, core: item.core, status: 'unsupported', reason: 'core-not-examined' };
@@ -7825,6 +7831,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return { kind: item.kind, core: 0, status: 'not_captured', reason: 'symbols-not-captured' };
     });
+    const faultItems = items.filter((item) => item.kind === 'fault');
+    const hasPartialFault = faultItems.some((item) => item.status === 'partial');
+    const hasNotCapturedFault = faultItems.some((item) => item.status === 'not_captured');
+    const faultStatusFields = hasPartialFault
+      ? { partial: true, captureStatus: 'partial', warning: 'fault-snapshot-partial' }
+      : (hasNotCapturedFault
+        ? { partial: false, captureStatus: 'not_captured', warning: 'fault-snapshot-not-captured' }
+        : {});
     updateCore(record, 0, 'halted');
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
       sessionId: record.session.sessionId,
@@ -7842,7 +7856,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stopId: record.stop?.stopId ?? null,
       observedAt: now(),
       consistency: reply.value?.consistency ?? { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
-      ...(partialFaultDiagnostic ? { partial: true, captureStatus: 'partial', warning: 'fault-snapshot-partial' } : {}),
+      ...faultStatusFields,
       items,
       summary: inspectItemsSummary(items),
     });

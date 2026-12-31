@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ARM_CORTEX_M4_FAULT_REGISTER_NAMES,
   STM32U5A5_TARGET_PROFILE,
+  TARGET_PROFILE_ESP32S3,
   TARGET_PROFILE_STM32U5A5,
 } from '../host/target-profile-registry.js';
 import { CMSIS_DAP_V2_PROBE_PROFILE } from '../host/probe-registry.js';
@@ -13,6 +15,7 @@ import {
   DEBUG_OPENOCD_CAPABILITY_MATRIX,
   DEBUG_OPENOCD_EXPECTED_VERSION,
   DEBUG_OPENOCD_FAULT_SNAPSHOT_STATUSES,
+  DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
   DEBUG_OPENOCD_PROFILE_SWD,
   DEBUG_OPENOCD_STM32U5_CHIP_ID_REGISTER,
   DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
@@ -34,6 +37,19 @@ const SWD_FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd-swd.mjs
 const U5_SERIAL = 'SN-U5-TEST-0001';
 const U5_UID = '0123456789ABCDEF01234567';
 const U5_FAULT_REGISTERS = ['cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr', 'sfsr', 'sfar'];
+const M4_FAULT_REGISTERS = ['cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr'];
+const U5_FAULT_VALUES = Object.freeze({
+  cfsr: '0x00000000',
+  hfsr: '0x40000000',
+  mmfar: '0x00000000',
+  bfar: '0x00000000',
+  dfsr: '0x00000000',
+  sfsr: '0x00000000',
+  sfar: '0x00000000',
+});
+const expectedFaultValuesExcept = (missing) => Object.fromEntries(
+  Object.entries(U5_FAULT_VALUES).filter(([name]) => name !== missing),
+);
 
 const adapters = new Set();
 after(async () => {
@@ -169,6 +185,31 @@ test('item 336 P2: 固定版本 fault 能力矩阵区分 unverified/unsupported�
   assert.match(swdTarget.faultSnapshot.note, /software interface only/i);
   assert.match(swdTarget.faultSnapshot.note, /unverified/i);
 
+  const f4Target = DEBUG_OPENOCD_CAPABILITY_MATRIX[DEBUG_OPENOCD_PROFILE_SWD].targets.stm32f4x;
+  assert.equal(Object.isFrozen(f4Target.faultSnapshot), true);
+  assert.equal(f4Target.faultSnapshot.transport, 'generic-reg');
+  assert.deepEqual(f4Target.faultSnapshot.registers, M4_FAULT_REGISTERS);
+  assert.deepEqual(f4Target.faultSnapshot.registers, ARM_CORTEX_M4_FAULT_REGISTER_NAMES);
+  for (const trustZoneOnly of ['sfsr', 'sfar']) {
+    assert.equal(f4Target.faultSnapshot.registers.includes(trustZoneOnly), false,
+      `stm32f4x Cortex-M4 不得声明 TrustZone 专用寄存器 ${trustZoneOnly}`);
+  }
+  assert.deepEqual(Object.keys(f4Target.faultSnapshot.versions), f4Target.allowedVersions);
+  for (const version of f4Target.allowedVersions) {
+    assert.equal(f4Target.faultSnapshot.versions[version], 'unverified',
+      `stm32f4x ${version} 没有真实证据，不得标记为 verified`);
+  }
+
+  const espTarget = DEBUG_OPENOCD_CAPABILITY_MATRIX[DEBUG_OPENOCD_PROFILE_ESP32_JTAG].targets[TARGET_PROFILE_ESP32S3];
+  assert.equal(Object.isFrozen(espTarget.faultSnapshot), true);
+  assert.equal(espTarget.faultSnapshot.transport, 'generic-reg');
+  assert.deepEqual(espTarget.faultSnapshot.registers, ['epc1', 'exccause', 'excvaddr']);
+  assert.deepEqual(Object.keys(espTarget.faultSnapshot.versions), espTarget.allowedVersions);
+  for (const version of espTarget.allowedVersions) {
+    assert.equal(espTarget.faultSnapshot.versions[version], 'unverified',
+      `esp32s3 ${version} 没有真实证据，不得标记为 verified`);
+  }
+
   const known = resolveOpenOcdFaultSnapshotCapability({
     profile: DEBUG_OPENOCD_PROFILE_SWD,
     targetChip: TARGET_PROFILE_STM32U5A5,
@@ -180,6 +221,28 @@ test('item 336 P2: 固定版本 fault 能力矩阵区分 unverified/unsupported�
   assert.equal(known.transport, 'generic-reg');
   assert.deepEqual(known.registers, U5_FAULT_REGISTERS);
   assert.equal(known.version, DEBUG_OPENOCD_EXPECTED_VERSION);
+
+  for (const [version, profile, targetChip] of [
+    ['v0.12.0', DEBUG_OPENOCD_PROFILE_SWD, TARGET_PROFILE_STM32U5A5],
+    [DEBUG_OPENOCD_EXPECTED_VERSION, DEBUG_OPENOCD_PROFILE_SWD, 'stm32f4x'],
+    [DEBUG_OPENOCD_EXPECTED_VERSION, DEBUG_OPENOCD_PROFILE_ESP32_JTAG, TARGET_PROFILE_ESP32S3],
+  ]) {
+    const allowed = resolveOpenOcdFaultSnapshotCapability({ profile, targetChip, toolVersion: version });
+    assert.equal(allowed.status, 'unverified', `${profile}/${targetChip}/${version} 允许版本必须为 unverified`);
+    assert.equal(allowed.reason, 'software-interface-only');
+  }
+  const f4Resolved = resolveOpenOcdFaultSnapshotCapability({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    targetChip: 'stm32f4x',
+    toolVersion: DEBUG_OPENOCD_EXPECTED_VERSION,
+  });
+  assert.deepEqual(f4Resolved.registers, M4_FAULT_REGISTERS);
+  const espResolved = resolveOpenOcdFaultSnapshotCapability({
+    profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+    targetChip: TARGET_PROFILE_ESP32S3,
+    toolVersion: DEBUG_OPENOCD_EXPECTED_VERSION,
+  });
+  assert.deepEqual(espResolved.registers, ['epc1', 'exccause', 'excvaddr']);
 
   const byProfile = resolveOpenOcdFaultSnapshotCapability({
     targetProfile: STM32U5A5_TARGET_PROFILE,
@@ -205,13 +268,42 @@ test('item 336 P2: 固定版本 fault 能力矩阵区分 unverified/unsupported�
   assert.equal(unsupportedTarget.status, 'unsupported');
   assert.equal(unsupportedTarget.reason, 'fault-registers-unavailable');
 
-  const unobserved = resolveOpenOcdFaultSnapshotCapability({
-    profile: DEBUG_OPENOCD_PROFILE_SWD,
+  for (const toolVersion of [null, undefined, '', '   ']) {
+    const unobserved = resolveOpenOcdFaultSnapshotCapability({
+      profile: DEBUG_OPENOCD_PROFILE_SWD,
+      targetChip: TARGET_PROFILE_STM32U5A5,
+      toolVersion,
+    });
+    assert.equal(unobserved.status, 'unsupported', `toolVersion=${JSON.stringify(toolVersion)}`);
+    assert.equal(unobserved.reason, 'tool-version-not-observed');
+    assert.equal(unobserved.verification, 'none');
+  }
+
+  const missingProfile = resolveOpenOcdFaultSnapshotCapability({});
+  assert.equal(missingProfile.status, 'unsupported');
+  assert.equal(missingProfile.reason, 'profile-unsupported');
+  assert.equal(missingProfile.profile, null);
+  assert.deepEqual(missingProfile.registers, []);
+  assert.deepEqual(missingProfile.versions, {});
+  assert.equal(missingProfile.verification, 'none');
+
+  const unknownProfile = resolveOpenOcdFaultSnapshotCapability({
+    profile: 'unknown-profile',
     targetChip: TARGET_PROFILE_STM32U5A5,
-    toolVersion: null,
+    toolVersion: DEBUG_OPENOCD_EXPECTED_VERSION,
   });
-  assert.equal(unobserved.status, 'unverified');
-  assert.equal(unobserved.reason, 'tool-version-not-observed');
+  assert.equal(unknownProfile.status, 'unsupported');
+  assert.equal(unknownProfile.reason, 'profile-unsupported');
+  assert.equal(unknownProfile.profile, 'unknown-profile');
+  assert.deepEqual(unknownProfile.registers, []);
+
+  const unknownTargetProfile = resolveOpenOcdFaultSnapshotCapability({
+    targetProfile: 'unknown-target-profile',
+    toolVersion: DEBUG_OPENOCD_EXPECTED_VERSION,
+  });
+  assert.equal(unknownTargetProfile.status, 'unsupported');
+  assert.equal(unknownTargetProfile.reason, 'profile-unsupported');
+  assert.deepEqual(unknownTargetProfile.registers, []);
 });
 
 test('item 336 P2: 假进程 fault 读取成功仍标 unverified，能力表不表述为真实完整诊断', async (t) => {
@@ -235,6 +327,7 @@ test('item 336 P2: 假进程 fault 读取成功仍标 unverified，能力表不�
   assert.equal(live.value.items[0].status, 'ok', JSON.stringify(live.value.items[0]));
   assert.equal(live.value.items[0].allRequestedRegistersRead, true);
   assert.deepEqual(Object.keys(live.value.items[0].values), U5_FAULT_REGISTERS);
+  assert.deepEqual(live.value.items[0].values, U5_FAULT_VALUES);
   assert.equal(live.value.items[0].capability.status, 'unverified');
   assert.equal(live.value.items[0].capability.reason, 'software-interface-only');
 
@@ -244,6 +337,7 @@ test('item 336 P2: 假进程 fault 读取成功仍标 unverified，能力表不�
   });
   assert.equal(captured.ok, true, JSON.stringify(captured));
   assert.equal(captured.value.faultSnapshot.status, 'ok');
+  assert.deepEqual(captured.value.faultSnapshot.values, U5_FAULT_VALUES);
   assert.equal(captured.value.faultSnapshot.capability.status, 'unverified');
   assert.equal(captured.value.faultSnapshot.capability.reason, 'software-interface-only');
 
@@ -252,6 +346,7 @@ test('item 336 P2: 假进程 fault 读取成功仍标 unverified，能力表不�
   });
   assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
   assert.equal(snapshot.value.items[0].status, 'ok', JSON.stringify(snapshot.value.items[0]));
+  assert.deepEqual(snapshot.value.items[0].values, U5_FAULT_VALUES);
   assert.equal(snapshot.value.items[0].capability.status, 'unverified');
   await ctx.close();
 });
@@ -272,11 +367,13 @@ test('item 336 P2: 缺 fault 寄存器名返回逐项结构化诊断而非完整
   assert.deepEqual(item.missing, ['cfsr']);
   assert.equal(Object.hasOwn(item.values, 'cfsr'), false);
   assert.equal(Object.hasOwn(item.values, 'hfsr'), true);
+  assert.deepEqual(item.values, expectedFaultValuesExcept('cfsr'));
   assert.equal(item.diagnostics.length, 1);
   assert.equal(item.diagnostics[0].register, 'cfsr');
   assert.equal(item.diagnostics[0].reason, 'register-missing');
   assert.match(item.diagnostics[0].detail, /invalid register cfsr/i);
   assert.equal(item.capability.status, 'unverified');
+  assert.equal(live.value.summary.partial, 1);
 
   const captured = await ctx.call('debug.control', {
     action: 'capture', devSessionId: ctx.sessionId, generation: ctx.generation,
@@ -288,7 +385,9 @@ test('item 336 P2: 缺 fault 寄存器名返回逐项结构化诊断而非完整
   assert.equal(captured.faultSnapshot.status, 'partial');
   assert.equal(captured.faultSnapshot.allRequestedRegistersRead, false);
   assert.deepEqual(captured.faultSnapshot.missing, ['cfsr']);
+  assert.deepEqual(captured.faultSnapshot.values, expectedFaultValuesExcept('cfsr'));
   assert.equal(captured.faultSnapshot.diagnostics[0].reason, 'register-missing');
+  assert.match(captured.faultSnapshot.diagnostics[0].detail, /invalid register cfsr/i);
   assert.equal(captured.faultSnapshot.capability.status, 'unverified');
 
   assert.equal(typeof captured.snapshotId, 'string');
@@ -299,15 +398,155 @@ test('item 336 P2: 缺 fault 寄存器名返回逐项结构化诊断而非完整
   assert.equal(snapshot.value.completeness, 'partial');
   assert.equal(snapshot.value.items[0].status, 'partial', JSON.stringify(snapshot.value.items[0]));
   assert.deepEqual(snapshot.value.items[0].missing, ['cfsr']);
+  assert.deepEqual(snapshot.value.items[0].values, expectedFaultValuesExcept('cfsr'));
   assert.equal(snapshot.value.items[0].diagnostics[0].reason, 'register-missing');
+  assert.match(snapshot.value.items[0].diagnostics[0].detail, /invalid register cfsr/i);
   assert.equal(snapshot.value.items[0].allRequestedRegistersRead, false);
   await ctx.close();
 });
 
-test('item 336 P2: 部分 fault 读取失败/畸形返回结构化诊断，不冒充完整读取', async (t) => {
-  for (const [mode, register, reason] of [
-    ['fault-partial', 'hfsr', 'tcl-command-failed'],
-    ['fault-malformed', 'bfar', 'register-malformed'],
+test('item 336 P2: 部分 fault 读取失败/畸形在 live/capture/snapshot 返回一致结构化诊断', async (t) => {
+  for (const [mode, register, reason, detailPattern] of [
+    ['fault-partial', 'hfsr', 'tcl-command-failed', /Failed to read register hfsr/i],
+    ['fault-malformed', 'bfar', 'register-malformed', /malformed register value: not-a-register-value/i],
+  ]) {
+    const ctx = await openU5Service(t, { mode });
+    const expectedValues = expectedFaultValuesExcept(register);
+    const live = await ctx.call('debug.inspect', {
+      action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+      items: [{ kind: 'fault' }],
+    });
+    assert.equal(live.ok, true, `${mode}: ${JSON.stringify(live)}`);
+    assert.equal(live.value.partial, true, mode);
+    assert.equal(live.value.captureStatus, 'partial', mode);
+    assert.equal(live.value.warning, 'fault-snapshot-partial', mode);
+    const item = live.value.items[0];
+    assert.equal(item.status, 'partial', `${mode}: ${JSON.stringify(item)}`);
+    assert.deepEqual(item.missing, [register], mode);
+    assert.deepEqual(item.values, expectedValues, mode);
+    assert.equal(item.diagnostics.length, 1, mode);
+    assert.equal(item.diagnostics[0].register, register, mode);
+    assert.equal(item.diagnostics[0].reason, reason, `${mode}: ${JSON.stringify(item.diagnostics)}`);
+    assert.match(item.diagnostics[0].detail, detailPattern, mode);
+    assert.equal(item.capability.status, 'unverified', mode);
+
+    const captured = await ctx.call('debug.control', {
+      action: 'capture', devSessionId: ctx.sessionId, generation: ctx.generation,
+      requestId: `item336-cap-${mode}`, include: [{ kind: 'fault', required: true }],
+    });
+    assert.equal(captured.ok, false, `${mode}: ${JSON.stringify(captured)}`);
+    assert.equal(captured.captureStatus, 'partial', mode);
+    assert.equal(captured.completeness, 'partial', mode);
+    assert.equal(captured.faultSnapshot.status, 'partial', mode);
+    assert.equal(captured.faultSnapshot.allRequestedRegistersRead, false, mode);
+    assert.deepEqual(captured.faultSnapshot.missing, [register], mode);
+    assert.deepEqual(captured.faultSnapshot.values, expectedValues, mode);
+    assert.equal(captured.faultSnapshot.diagnostics[0].register, register, mode);
+    assert.equal(captured.faultSnapshot.diagnostics[0].reason, reason,
+      `${mode}: ${JSON.stringify(captured.faultSnapshot.diagnostics)}`);
+    assert.match(captured.faultSnapshot.diagnostics[0].detail, detailPattern, mode);
+    assert.equal(captured.faultSnapshot.capability.status, 'unverified', mode);
+    assert.equal(typeof captured.snapshotId, 'string', mode);
+
+    const snapshot = await ctx.call('debug.inspect', {
+      action: 'read', snapshotId: captured.snapshotId, items: [{ kind: 'fault' }],
+    });
+    assert.equal(snapshot.ok, true, `${mode}: ${JSON.stringify(snapshot)}`);
+    assert.equal(snapshot.value.completeness, 'partial', mode);
+    const snapItem = snapshot.value.items[0];
+    assert.equal(snapItem.status, 'partial', `${mode}: ${JSON.stringify(snapItem)}`);
+    assert.deepEqual(snapItem.missing, [register], mode);
+    assert.deepEqual(snapItem.values, expectedValues, mode);
+    assert.equal(snapItem.diagnostics.length, 1, mode);
+    assert.equal(snapItem.diagnostics[0].register, register, mode);
+    assert.equal(snapItem.diagnostics[0].reason, reason, `${mode}: ${JSON.stringify(snapItem.diagnostics)}`);
+    assert.match(snapItem.diagnostics[0].detail, detailPattern, mode);
+    assert.equal(snapItem.allRequestedRegistersRead, false, mode);
+    await ctx.close();
+  }
+});
+
+test('item 336 P2: 全部 fault 寄存器缺失时 live 顶层与 item 一致为 not_captured，capture 失败不生成 snapshot', async (t) => {
+  const ctx = await openU5Service(t, { mode: 'fault-all-missing' });
+  const live = await ctx.call('debug.inspect', {
+    action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+    items: [{ kind: 'fault' }],
+  });
+  assert.equal(live.ok, true, JSON.stringify(live));
+  assert.equal(live.value.partial, false);
+  assert.equal(live.value.captureStatus, 'not_captured');
+  assert.equal(live.value.warning, 'fault-snapshot-not-captured');
+  assert.equal(live.value.summary.notCaptured, 1);
+  assert.equal(live.value.summary.partial, 0);
+  assert.equal(live.value.summary.ok, 0);
+  const item = live.value.items[0];
+  assert.equal(item.status, 'not_captured', JSON.stringify(item));
+  assert.equal(item.allRequestedRegistersRead, false);
+  assert.deepEqual(item.values, {});
+  assert.deepEqual(item.missing, U5_FAULT_REGISTERS);
+  assert.equal(item.diagnostics.length, U5_FAULT_REGISTERS.length);
+  for (const diagnostic of item.diagnostics) {
+    assert.equal(diagnostic.reason, 'register-missing');
+    assert.match(diagnostic.detail, new RegExp(`invalid register ${diagnostic.register}`, 'i'));
+  }
+  assert.equal(item.capability.status, 'unverified');
+
+  const captured = await ctx.call('debug.control', {
+    action: 'capture', devSessionId: ctx.sessionId, generation: ctx.generation,
+    requestId: 'item336-cap-all-missing', include: [{ kind: 'fault', required: true }],
+  });
+  assert.equal(captured.ok, false, JSON.stringify(captured));
+  assert.equal(captured.captureStatus, 'failed');
+  assert.equal(captured.completeness, 'failed');
+  assert.equal(captured.snapshotId, null);
+  assert.equal(captured.faultSnapshot.status, 'not_captured');
+  assert.equal(captured.faultSnapshot.allRequestedRegistersRead, false);
+  assert.deepEqual(captured.faultSnapshot.values, {});
+  assert.deepEqual(captured.faultSnapshot.missing, U5_FAULT_REGISTERS);
+  assert.equal(captured.faultSnapshot.diagnostics.length, U5_FAULT_REGISTERS.length);
+  assert.equal(captured.faultSnapshot.diagnostics[0].reason, 'register-missing');
+  assert.equal(captured.faultSnapshot.capability.status, 'unverified');
+  await ctx.close();
+});
+
+test('item 336 P2: 非 fault 寄存器失败不得被吞成 ok:true partial', async (t) => {
+  for (const mode of ['fault-nonfault-reg-fail', 'fault-partial-mixed']) {
+    const ctx = await openU5Service(t, { mode });
+    const live = await ctx.call('debug.inspect', {
+      action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['pc'] }],
+    });
+    assert.equal(live.ok, false, `${mode}: ${JSON.stringify(live)}`);
+    assert.equal(live.error.details.reason, 'register-missing', mode);
+    assert.ok(Array.isArray(live.error.details.capture?.missing), mode);
+    assert.ok(live.error.details.capture.missing.some((entry) => entry.kind === 'register' && entry.name === 'pc'),
+      `${mode}: ${JSON.stringify(live.error.details.capture?.missing)}`);
+    if (mode === 'fault-nonfault-reg-fail') {
+      assert.equal(live.error.details.register, 'pc', mode);
+      assert.equal(live.error.details.command, 'reg pc', mode);
+    }
+    await ctx.close();
+  }
+});
+
+test('item 336 P2: target-not-examined 优先于 register-missing 且不进入 fault partial', async (t) => {
+  const ctx = await openU5Service(t, { mode: 'fault-target-not-examined' });
+  const live = await ctx.call('debug.inspect', {
+    action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+    items: [{ kind: 'fault' }],
+  });
+  assert.equal(live.ok, false, JSON.stringify(live));
+  assert.equal(live.error.code, 'disconnected', JSON.stringify(live.error));
+  assert.equal(live.error.details.reason, 'target-not-examined');
+  assert.equal(Object.hasOwn(live.error.details, 'register'), false);
+  await ctx.close();
+});
+
+test('item 336 P3: Tcl 权限/超时/语法错误不得误归类为 register-missing', async (t) => {
+  for (const [mode, pattern] of [
+    ['fault-permission', /permission denied reading register hfsr; device not found/i],
+    ['fault-timeout', /timeout while reading register hfsr; target not found/i],
+    ['fault-syntax', /syntax error in register command; target not found/i],
   ]) {
     const ctx = await openU5Service(t, { mode });
     const live = await ctx.call('debug.inspect', {
@@ -318,14 +557,48 @@ test('item 336 P2: 部分 fault 读取失败/畸形返回结构化诊断，不�
     assert.equal(live.value.partial, true, mode);
     const item = live.value.items[0];
     assert.equal(item.status, 'partial', `${mode}: ${JSON.stringify(item)}`);
-    assert.deepEqual(item.missing, [register], mode);
+    assert.deepEqual(item.missing, ['hfsr'], mode);
     assert.equal(item.diagnostics.length, 1, mode);
-    assert.equal(item.diagnostics[0].register, register, mode);
-    assert.equal(item.diagnostics[0].reason, reason, `${mode}: ${JSON.stringify(item.diagnostics)}`);
-    assert.equal(item.capability.status, 'unverified', mode);
-    assert.equal(Object.keys(item.values).length, U5_FAULT_REGISTERS.length - 1, mode);
+    assert.equal(item.diagnostics[0].register, 'hfsr', mode);
+    assert.equal(item.diagnostics[0].reason, 'tcl-command-failed',
+      `${mode}: ${JSON.stringify(item.diagnostics)}`);
+    assert.match(item.diagnostics[0].detail, pattern, mode);
     await ctx.close();
   }
+});
+
+test('item 336 P3: fault detail 规范化路径、控制字符与空白，capture/snapshot 保持一致', async (t) => {
+  const ctx = await openU5Service(t, { mode: 'fault-partial-noisy' });
+  const expectedDetail = 'Failed to read register hfsr at <path> and <path> boom end';
+  const live = await ctx.call('debug.inspect', {
+    action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+    items: [{ kind: 'fault' }],
+  });
+  assert.equal(live.ok, true, JSON.stringify(live));
+  const diagnostic = live.value.items[0].diagnostics[0];
+  assert.equal(diagnostic.register, 'hfsr');
+  assert.equal(diagnostic.reason, 'tcl-command-failed');
+  assert.equal(diagnostic.detail, expectedDetail);
+  assert.doesNotMatch(diagnostic.detail, /[\u0000-\u001f\u007f-\u009f]/);
+  assert.doesNotMatch(diagnostic.detail, /\s{2,}/);
+  assert.equal(diagnostic.detail.includes('C:\\'), false);
+  assert.equal(diagnostic.detail.includes('/home/'), false);
+  assert.ok(diagnostic.detail.length <= 256);
+
+  const captured = await ctx.call('debug.control', {
+    action: 'capture', devSessionId: ctx.sessionId, generation: ctx.generation,
+    requestId: 'item336-cap-noisy', include: [{ kind: 'fault', required: true }],
+  });
+  assert.equal(captured.ok, false, JSON.stringify(captured));
+  assert.equal(captured.captureStatus, 'partial');
+  assert.equal(captured.faultSnapshot.diagnostics[0].detail, expectedDetail);
+  assert.equal(typeof captured.snapshotId, 'string');
+  const snapshot = await ctx.call('debug.inspect', {
+    action: 'read', snapshotId: captured.snapshotId, items: [{ kind: 'fault' }],
+  });
+  assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+  assert.equal(snapshot.value.items[0].diagnostics[0].detail, expectedDetail);
+  await ctx.close();
 });
 
 test('item 336 P2: 假进程不支持的 OpenOCD 版本结构化拒绝并标记 fault 能力 unsupported', async () => {
