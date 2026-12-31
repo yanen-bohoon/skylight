@@ -20,7 +20,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -31,6 +31,7 @@ import { deflateRawSync } from 'node:zlib';
 import {
   buildRunListArgs,
   fetchReleasePackage,
+  parseArtifactAttempt,
   selectSuccessfulRun,
 } from './fetch-release-package.mjs';
 
@@ -44,6 +45,7 @@ export const MANIFEST_NAME = 'release-manifest.json';
 export const MANIFEST_SIGNATURE_NAME = [MANIFEST_NAME, 'sig'].join('.');
 export const CHECKSUMS_NAME = 'SHA256SUMS.txt';
 export const METADATA_NAME = 'metadata.json';
+export const BUNDLE_ARTIFACT_PREFIX = 'skylight-release-bundle-';
 
 export const SHA_RE = /^[0-9a-f]{40}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -2180,6 +2182,288 @@ export function signReleaseWithoutPublish({
   };
 }
 
+/* ── verify→sign-only bundle 解析（支持 sign-only 单独重跑） ─────────────── */
+
+/**
+ * 部分重跑边界：
+ * - verify 上传 `skylight-release-bundle-<run_id>-<run_attempt>`；仅重跑 sign-only 时
+ *   github.run_attempt 已递增，但原 verify bundle 仍保留此前 attempt 的命名；
+ * - sign-only 用 pattern 下载同一 run_id 下全部 bundle 候选，再由本解析器按产物名
+ *   （run id / attempt）、metadata 内 sourceSha/tag/channel/sourceCi、过期时间与
+ *   metadata 合法性逐项校验，选取当前 attempt 及之前最高可用 attempt；
+ * - 不存在可用候选、下载动作失败、候选歧义或校验失败均 fail-closed 并输出结构化诊断；
+ * - 解析器只读取已下载 bundle 的 metadata，不访问 GitHub；来源 SHA、CI run/attempt、
+ *   指纹、过期与包摘要仍由后续 sign-without-publish 完成最终校验。
+ */
+
+export function parseBundleArtifactAttempt(artifactName, runId) {
+  return parseArtifactAttempt(artifactName, BUNDLE_ARTIFACT_PREFIX, runId);
+}
+
+function publicBundleCandidate(candidate) {
+  const metadata = candidate.metadata;
+  const sourceCi = metadata !== null && typeof metadata === 'object'
+    && metadata.sourceCi !== null && typeof metadata.sourceCi === 'object'
+    ? metadata.sourceCi
+    : null;
+  return {
+    name: candidate.name,
+    attempt: candidate.attempt,
+    eligible: candidate.eligible,
+    reasons: [...candidate.reasons],
+    sourceSha: typeof metadata?.sourceSha === 'string' ? metadata.sourceSha : null,
+    tag: typeof metadata?.tag === 'string' ? metadata.tag : null,
+    channel: typeof metadata?.channel === 'string' ? metadata.channel : null,
+    sourceCi: sourceCi === null
+      ? null
+      : {
+        runId: sourceCi.runId ?? null,
+        attempt: sourceCi.attempt ?? null,
+        runAttempt: sourceCi.runAttempt ?? null,
+      },
+    expiresAt: typeof metadata?.expiresAt === 'string' ? metadata.expiresAt : null,
+    verifiedAt: typeof metadata?.verifiedAt === 'string' ? metadata.verifiedAt : null,
+  };
+}
+
+function formatBundleCandidates(candidates) {
+  if (candidates.length === 0) return '（无）';
+  return candidates.map((candidate) => (
+    candidate.reasons.length > 0
+      ? `${candidate.name}（${candidate.reasons.join('；')}）`
+      : candidate.name
+  )).join('、');
+}
+
+export function resolveVerifiedBundleCandidates(candidates, {
+  runId,
+  runAttempt,
+  expectedSha,
+  expectedChannel,
+  expectedTag,
+  expectedCiRunId,
+  expectedCiRunAttempt,
+  downloadOutcome = null,
+  now = () => new Date(),
+} = {}) {
+  const id = requireRunId(runId, 'runId');
+  const attemptLimit = requirePositiveSafeInt(runAttempt, 'runAttempt');
+  const sha = requireSha(expectedSha, 'expectedSha');
+  const channel = String(expectedChannel ?? '').trim();
+  if (!['stable', 'nightly'].includes(channel)) {
+    fail('INVALID_CHANNEL', `expectedChannel 必须为 stable|nightly：${expectedChannel ?? ''}`, { expectedChannel });
+  }
+  const tag = requireTagName(expectedTag);
+  const ciRunId = requireRunId(expectedCiRunId, 'expectedCiRunId');
+  const ciRunAttempt = requirePositiveSafeInt(expectedCiRunAttempt, 'expectedCiRunAttempt');
+  const nowMs = resolveNowMs(now);
+  if (!Array.isArray(candidates)) {
+    fail('INVALID_ARGUMENT', 'resolveVerifiedBundleCandidates 需要 candidates 数组');
+  }
+
+  const described = [];
+  for (const raw of candidates) {
+    if (raw === null || typeof raw !== 'object' || typeof raw.name !== 'string') continue;
+    const name = raw.name;
+    if (!name.startsWith(BUNDLE_ARTIFACT_PREFIX)) continue;
+    const attempt = parseBundleArtifactAttempt(name, id);
+    const reasons = [];
+    if (attempt === null) reasons.push(`产物名不匹配 run ${id}`);
+    else if (attempt > attemptLimit) reasons.push(`attempt ${attempt} 超过当前 run.attempt ${attemptLimit}`);
+
+    const metadata = raw.metadata ?? null;
+    let metadataValid = false;
+    if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
+      const metadataError = typeof raw.metadataError === 'string' && raw.metadataError.trim() !== ''
+        ? raw.metadataError.trim()
+        : '缺少或无法解析 metadata.json';
+      reasons.push(metadataError);
+    } else {
+      try {
+        validateReleaseMetadata(metadata);
+        metadataValid = true;
+      } catch (error) {
+        reasons.push(`metadata 校验失败：${error.message}`);
+      }
+    }
+
+    if (metadataValid) {
+      if (metadata.sourceSha !== sha) {
+        reasons.push(`sourceSha=${metadata.sourceSha} 与预期 ${sha} 不一致`);
+      }
+      if (metadata.channel !== channel) {
+        reasons.push(`channel=${metadata.channel} 与预期 ${channel} 不一致`);
+      }
+      if (metadata.tag !== tag) {
+        reasons.push(`tag=${metadata.tag} 与预期 ${tag} 不一致`);
+      }
+      const sourceCi = metadata.sourceCi !== null && typeof metadata.sourceCi === 'object' && !Array.isArray(metadata.sourceCi)
+        ? metadata.sourceCi
+        : null;
+      if (sourceCi === null) {
+        reasons.push('metadata 缺少 sourceCi');
+      } else {
+        if (sourceCi.runId !== ciRunId) {
+          reasons.push(`sourceCi.runId=${sourceCi.runId ?? '(缺失)'} 与预期 ${ciRunId} 不一致`);
+        }
+        if (sourceCi.runAttempt !== ciRunAttempt) {
+          reasons.push(`sourceCi.runAttempt=${sourceCi.runAttempt ?? '(缺失)'} 与预期 ${ciRunAttempt} 不一致`);
+        }
+        if (Number.isSafeInteger(sourceCi.attempt) && sourceCi.attempt > ciRunAttempt) {
+          reasons.push(`sourceCi.attempt ${sourceCi.attempt} 超过上游 CI run.attempt ${ciRunAttempt}`);
+        }
+      }
+      const expiresMs = Date.parse(metadata.expiresAt);
+      if (!Number.isFinite(expiresMs)) reasons.push('缺少合法 expiresAt');
+      else if (expiresMs <= nowMs) reasons.push('bundle 已过期');
+      const verifiedMs = Date.parse(metadata.verifiedAt);
+      if (!Number.isFinite(verifiedMs)) reasons.push('缺少合法 verifiedAt');
+      else if (verifiedMs > nowMs) reasons.push('verifiedAt 位于未来');
+    }
+
+    described.push({
+      name,
+      attempt,
+      eligible: reasons.length === 0,
+      reasons,
+      metadata: metadataValid ? metadata : null,
+      bundleDir: typeof raw.bundleDir === 'string' ? raw.bundleDir : null,
+    });
+  }
+
+  described.sort((left, right) => {
+    const leftAttempt = left.attempt ?? -1;
+    const rightAttempt = right.attempt ?? -1;
+    if (leftAttempt !== rightAttempt) return rightAttempt - leftAttempt;
+    return left.name.localeCompare(right.name);
+  });
+
+  const publicCandidates = () => described.map(publicBundleCandidate);
+  const attemptedName = `${BUNDLE_ARTIFACT_PREFIX}${id}-${attemptLimit}`;
+  const hasDownloadOutcome = downloadOutcome !== null && downloadOutcome !== undefined;
+  const downloadText = hasDownloadOutcome ? String(downloadOutcome).trim().toLowerCase() : '';
+  if (hasDownloadOutcome && downloadText === '') {
+    fail('INVALID_ARGUMENT', 'downloadOutcome 不能为空（必须为 success|failure），拒绝按成功处理', { downloadOutcome });
+  }
+  const downloadFailed = hasDownloadOutcome && downloadText !== 'success';
+  if (downloadFailed) {
+    const code = described.length === 0 ? 'RELEASE_BUNDLE_UNAVAILABLE' : 'RELEASE_BUNDLE_DOWNLOAD_FAILED';
+    fail(
+      code,
+      `下载 verified release bundle 失败（outcome=${downloadText}）：run ${id} attempt ${attemptLimit} 未获得完整候选；实际候选：${formatBundleCandidates(described)}；若仅重跑了 sign-only 而未重跑 verify，此前的 bundle 必须仍可用且与当前 verify 输出一致，否则请重跑 verify 或整个 run`,
+      {
+        runId: id,
+        runAttempt: attemptLimit,
+        expectedArtifactName: attemptedName,
+        reason: described.length === 0 ? 'DOWNLOAD_FAILED_NO_BUNDLE' : 'DOWNLOAD_FAILED',
+        downloadOutcome: downloadText,
+        candidates: publicCandidates(),
+      },
+    );
+  }
+
+  const namedCandidates = described.filter((candidate) => candidate.attempt !== null);
+  const latestAttempt = namedCandidates.length > 0 ? namedCandidates[0].attempt : null;
+  const latestCandidates = latestAttempt === null
+    ? []
+    : described.filter((candidate) => candidate.attempt === latestAttempt);
+  const latestEligible = latestCandidates.filter((candidate) => candidate.eligible);
+  if (latestEligible.length === 0) {
+    const olderEligible = described.some((candidate) => candidate.eligible);
+    const reason = olderEligible
+      ? 'LATEST_BUNDLE_INVALID'
+      : (described.length === 0
+        ? 'NO_BUNDLE_ARTIFACT'
+        : (described.every((candidate) => candidate.reasons.includes('bundle 已过期'))
+          ? 'BUNDLE_EXPIRED'
+          : 'NO_USABLE_BUNDLE_ARTIFACT'));
+    const rerunHint = attemptLimit > 1
+      ? '；部分重跑（仅重跑 sign-only）要求此前 attempt 的 verify bundle 仍保留且来源 SHA/CI run/attempt/tag/channel 与当前 verify 输出一致，否则请重跑 verify 或整个 run'
+      : '；请确认 verify job 已成功上传 bundle 后重试';
+    const latestHint = olderEligible
+      ? `；最新 attempt ${latestAttempt} 的 bundle 候选均不可用，拒绝回退更旧 attempt`
+      : '';
+    fail(
+      'RELEASE_BUNDLE_UNAVAILABLE',
+      `run ${id} attempt ${attemptLimit} 无法定位可用的 verified release bundle ${attemptedName}${latestHint}；实际候选：${formatBundleCandidates(described)}${rerunHint}`,
+      {
+        runId: id,
+        runAttempt: attemptLimit,
+        expectedArtifactName: attemptedName,
+        reason,
+        latestAttempt,
+        downloadOutcome: downloadText || null,
+        candidates: publicCandidates(),
+      },
+    );
+  }
+
+  if (latestCandidates.length > 1) {
+    fail(
+      'AMBIGUOUS_RELEASE_BUNDLE',
+      `run ${id} 的 attempt ${latestAttempt} 存在多个 verified release bundle 候选：${latestCandidates.map((candidate) => candidate.name).join('、')}`,
+      {
+        runId: id,
+        runAttempt: attemptLimit,
+        attempt: latestAttempt,
+        candidates: latestCandidates.map(publicBundleCandidate),
+      },
+    );
+  }
+
+  const selected = latestCandidates[0];
+  return {
+    ok: true,
+    runId: id,
+    runAttempt: attemptLimit,
+    artifactName: selected.name,
+    attempt: selected.attempt,
+    reusedPreviousAttempt: selected.attempt !== attemptLimit,
+    bundleDir: selected.bundleDir,
+    metadata: selected.metadata,
+    candidates: publicCandidates(),
+  };
+}
+
+export function loadBundleCandidates(bundlesRoot) {
+  if (bundlesRoot === null || bundlesRoot === undefined || String(bundlesRoot).trim() === '') {
+    fail('INVALID_ARGUMENT', '必须提供 bundlesRoot（已下载的 bundle 候选目录）');
+  }
+  const root = path.resolve(String(bundlesRoot));
+  if (!existsSync(root)) return [];
+  if (!statSync(root).isDirectory()) {
+    fail('INVALID_ARGUMENT', `bundlesRoot 不是目录：${root}`, { bundlesRoot: root });
+  }
+  const candidates = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (!entry.name.startsWith(BUNDLE_ARTIFACT_PREFIX)) continue;
+    const bundleDir = path.join(root, entry.name);
+    const metadataPath = path.join(bundleDir, METADATA_NAME);
+    let metadata = null;
+    let metadataError = null;
+    try {
+      const metadataStat = lstatSync(metadataPath);
+      if (metadataStat.isSymbolicLink()) {
+        metadataError = 'metadata.json 为符号链接，拒绝';
+      } else if (!metadataStat.isFile()) {
+        metadataError = 'metadata.json 不是普通文件，拒绝';
+      } else {
+        metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
+      }
+    } catch {
+      metadata = null;
+    }
+    candidates.push({ name: entry.name, bundleDir, metadata, metadataError });
+  }
+  return candidates;
+}
+
+export function resolveVerifiedBundle({ bundlesRoot, ...options } = {}) {
+  const candidates = loadBundleCandidates(bundlesRoot);
+  return resolveVerifiedBundleCandidates(candidates, options);
+}
+
 /* ── verify 主流程（PR/schedule/tag） ───────────────────────────────────── */
 
 export function verifyRelease({
@@ -2758,8 +3042,8 @@ export function publishRelease({
 export function parseArgs(argv) {
   const args = argv.slice();
   const command = args.shift();
-  if (!['verify', 'publish', 'sign-without-publish'].includes(command)) {
-    fail('INVALID_ARGUMENT', `需要子命令 verify|publish|sign-without-publish，实际：${command ?? ''}`);
+  if (!['verify', 'publish', 'sign-without-publish', 'resolve-bundle'].includes(command)) {
+    fail('INVALID_ARGUMENT', `需要子命令 verify|publish|sign-without-publish|resolve-bundle，实际：${command ?? ''}`);
   }
   const options = {
     command,
@@ -2770,6 +3054,10 @@ export function parseArgs(argv) {
     repo: null,
     out: null,
     bundle: null,
+    bundlesRoot: null,
+    runId: null,
+    runAttempt: null,
+    downloadOutcome: null,
     gh: 'gh',
     date: null,
     expectedSha: null,
@@ -2794,6 +3082,10 @@ export function parseArgs(argv) {
     else if (arg === '--repo') options.repo = take(arg);
     else if (arg === '--out') options.out = take(arg);
     else if (arg === '--bundle') options.bundle = take(arg);
+    else if (arg === '--bundles-root') options.bundlesRoot = take(arg);
+    else if (arg === '--run-id') options.runId = take(arg);
+    else if (arg === '--run-attempt') options.runAttempt = take(arg);
+    else if (arg === '--download-outcome') options.downloadOutcome = take(arg);
     else if (arg === '--gh') options.gh = take(arg);
     else if (arg === '--date') options.date = take(arg);
     else if (arg === '--expected-sha') options.expectedSha = take(arg);
@@ -2851,6 +3143,33 @@ function main() {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }
+    if (options.command === 'resolve-bundle') {
+      if (options.bundlesRoot === null) {
+        fail('INVALID_ARGUMENT', 'resolve-bundle 需要 --bundles-root');
+      }
+      if (options.downloadOutcome === null || String(options.downloadOutcome).trim() === '') {
+        fail('INVALID_ARGUMENT', 'resolve-bundle 需要非空 --download-outcome（success|failure）');
+      }
+      const result = resolveVerifiedBundle({
+        bundlesRoot: options.bundlesRoot,
+        runId: options.runId,
+        runAttempt: options.runAttempt,
+        expectedSha: options.expectedSha,
+        expectedChannel: options.expectedChannel,
+        expectedTag: options.expectedTag,
+        expectedCiRunId: options.expectedRunId,
+        expectedCiRunAttempt: options.expectedRunAttempt,
+        downloadOutcome: options.downloadOutcome,
+      });
+      writeGithubOutput({
+        bundle_dir: result.bundleDir ?? '',
+        bundle_artifact: result.artifactName,
+        bundle_attempt: result.attempt,
+        bundle_reused_previous_attempt: result.reusedPreviousAttempt ? 'true' : 'false',
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
     if (options.command === 'sign-without-publish') {
       if (options.bundle === null || options.out === null) {
         fail('INVALID_ARGUMENT', 'sign-without-publish 需要 --bundle、--out');
@@ -2893,8 +3212,13 @@ function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const code = typeof error?.code === 'string' && error.code !== '' ? ` [${error.code}]` : '';
+    const errorCode = typeof error?.code === 'string' ? error.code : '';
+    const code = errorCode !== '' ? ` [${errorCode}]` : '';
     console.error(`release-automation: ${message}${code}`);
+    if (['RELEASE_BUNDLE_UNAVAILABLE', 'RELEASE_BUNDLE_DOWNLOAD_FAILED', 'AMBIGUOUS_RELEASE_BUNDLE'].includes(errorCode)
+      && error?.details !== null && typeof error?.details === 'object') {
+      console.error(`release-automation-details: ${JSON.stringify(error.details)}`);
+    }
     process.exit(1);
   }
 }
