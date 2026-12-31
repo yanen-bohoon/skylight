@@ -81,6 +81,8 @@ export const FLASH_OUTCOME_VALUES = Object.freeze(['succeeded', 'failed', 'unkno
 export const FLASH_EXECUTION_PHASES = Object.freeze(['pre-submit', 'open-only', 'committed', 'phase-unknown']);
 /** 与既有 flash-tool 的 8 KiB 输出尾巴同口径；后端/能力层统一在此边界。 */
 export const FLASH_BACKEND_OUTPUT_LIMIT_CHARS = 8 * 1024;
+import { resolveStm32U5AccessPolicyAliases } from './target-profile-registry.js';
+
 export const FLASH_BACKEND_DEFAULTS = Object.freeze({
   verify: true,
   timeoutMs: 60000,
@@ -109,6 +111,8 @@ export const FLASH_BACKEND_REQUEST_FIELDS = Object.freeze([
   'resetType',
   'layout',
   'sourceElf',
+  'accessPolicy',
+  'securityPolicy',
 ]);
 
 const REQUEST_FIELD_SET = new Set(FLASH_BACKEND_REQUEST_FIELDS);
@@ -287,6 +291,25 @@ export function normalizeFlashBackendRequest(input) {
     }
     return { ok: true, value: value.trim() };
   };
+  const accessPolicyField = (() => {
+    if (!present(input.accessPolicy)) return { ok: true, value: null };
+    if (!isPlainObject(input.accessPolicy)) return { ok: false, message: 'accessPolicy must be an object' };
+    return { ok: true, value: input.accessPolicy };
+  })();
+  if (!accessPolicyField.ok) return accessPolicyField;
+  const securityPolicyField = (() => {
+    if (!present(input.securityPolicy)) return { ok: true, value: null };
+    if (!isPlainObject(input.securityPolicy)) return { ok: false, message: 'securityPolicy must be an object' };
+    return { ok: true, value: input.securityPolicy };
+  })();
+  if (!securityPolicyField.ok) return securityPolicyField;
+  const policyAliases = resolveStm32U5AccessPolicyAliases({
+    accessPolicy: accessPolicyField.value,
+    securityPolicy: securityPolicyField.value,
+  });
+  if (!policyAliases.ok) {
+    return { ok: false, message: policyAliases.error?.message ?? 'accessPolicy/securityPolicy conflict' };
+  }
   const probeSerialField = serialField(input.probeSerial, 'probeSerial');
   if (!probeSerialField.ok) return probeSerialField;
   const expectedSerialField = serialField(input.expectedSerial, 'expectedSerial');
@@ -359,6 +382,8 @@ export function normalizeFlashBackendRequest(input) {
       resetType,
       ...(layout === null ? {} : { layout }),
       ...(sourceElf === null ? {} : { sourceElf }),
+      ...(accessPolicyField.value === null ? {} : { accessPolicy: accessPolicyField.value }),
+      ...(securityPolicyField.value === null ? {} : { securityPolicy: securityPolicyField.value }),
     },
   };
 }
@@ -642,9 +667,12 @@ export function boundFlashBackendOutput(result, limit = FLASH_BACKEND_OUTPUT_LIM
   return next;
 }
 
-/** 校验芯片名是否属于当前支持的 ESP32 系列（后端实现与测试共用同一判据）。 */
+/** 校验芯片名是否属于当前支持的 ESP32 系列或已注册 SWD 目标 profile（后端与测试共用）。 */
 export function isFlashChipSupported(chip) {
-  return chip === null || isSupportedEsp32Chip(chip);
+  if (chip === null || chip === undefined) return true;
+  if (isSupportedEsp32Chip(chip)) return true;
+  const normalized = typeof chip === 'string' ? chip.trim().toLowerCase().replace(/[\s_-]+/g, '') : '';
+  return normalized === 'stm32u5a5';
 }
 
 /** 归一化芯片比较键（与固件校验/记录口径一致）。 */

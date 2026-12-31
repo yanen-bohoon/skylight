@@ -8,17 +8,36 @@
 
 import { failure } from './operation-result.js';
 import {
-  DEBUG_OPENOCD_ESP32_TARGET_CHIP,
+  DEBUG_OPENOCD_CAPABILITY_MATRIX,
   DEBUG_OPENOCD_METHODS,
   DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
   DEBUG_OPENOCD_PROFILE_SWD,
-  DEBUG_OPENOCD_SWD_TARGET_CHIP,
-  DEBUG_OPENOCD_SWD_TRANSPORT,
+  DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+  composeOpenOcdBinding,
   createOpenOcdAdapter,
 } from './debug-openocd-adapter.js';
 
 export const DEBUG_BACKEND_IDS = Object.freeze(['openocd']);
 const DEBUG_BACKEND_OPENOCD = 'openocd';
+
+/**
+ * 调试后端声明能力矩阵（L1）：传输/目标 profile/OpenOCD 版本约束都在这里声明，
+ * 不把 ESP32-S3 或某一固定版本硬编码进通用适配器分层。
+ */
+export const DEBUG_BACKEND_CAPABILITIES = Object.freeze({
+  openocd: Object.freeze({
+    id: DEBUG_BACKEND_OPENOCD,
+    transports: Object.freeze(['jtag', 'swd']),
+    profiles: Object.freeze([DEBUG_OPENOCD_PROFILE_ESP32_JTAG, DEBUG_OPENOCD_PROFILE_SWD]),
+    targetProfiles: Object.freeze(['esp32s3', 'stm32u5a5']),
+    targetConfigs: Object.freeze({
+      esp32s3: DEBUG_OPENOCD_CAPABILITY_MATRIX[DEBUG_OPENOCD_PROFILE_ESP32_JTAG].targets.esp32s3.targetConfig,
+      stm32u5a5: DEBUG_OPENOCD_CAPABILITY_MATRIX[DEBUG_OPENOCD_PROFILE_SWD].targets.stm32u5a5.targetConfig,
+    }),
+    versionMatrix: DEBUG_OPENOCD_CAPABILITY_MATRIX,
+  }),
+});
+export const DEBUG_BACKEND_CONTRACT = DEBUG_BACKEND_CAPABILITIES;
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
@@ -55,6 +74,10 @@ export function createDebugBackendAdapter({
   adapter,
   capabilities = null,
   enforceCapabilities = false,
+  targetProfile = undefined,
+  targetProfileRef = undefined,
+  probe = undefined,
+  probeProfile = undefined,
 } = {}) {
   const backendProblem = DEBUG_BACKEND_IDS.includes(id)
     ? null
@@ -72,7 +95,33 @@ export function createDebugBackendAdapter({
   }
   const problem = debugBackendAdapterProblem(adapter);
   if (problem !== null) throw adapterInvalidError(problem);
-  const resolvedCapabilities = isPlainObject(capabilities) ? capabilities : {};
+  let boundCapabilities = {};
+  if (targetProfile !== undefined || targetProfileRef !== undefined || probe !== undefined || probeProfile !== undefined) {
+    const binding = id === DEBUG_BACKEND_OPENOCD
+      ? composeOpenOcdBinding({ targetProfile, targetProfileRef, probe, probeProfile })
+      : null;
+    if (binding !== null) {
+      boundCapabilities = {
+        profile: binding.profile,
+        transport: binding.transport,
+        targetChip: binding.targetChip,
+        targetName: binding.targetName,
+        ...(binding.targetConfig === null ? {} : { targetConfig: binding.targetConfig }),
+        ...(binding.boardConfig === null ? {} : { boardConfig: binding.boardConfig }),
+        ...(binding.targetProfileRef === null ? {} : { targetProfileRef: binding.targetProfileRef }),
+        ...(binding.probeProfileRef === null ? {} : { probeProfileRef: binding.probeProfileRef }),
+        supportedToolVersions: [...binding.versionPolicy.allowedVersions],
+        toolVersionPolicy: Object.freeze({
+          ...binding.versionPolicy,
+          allowedVersions: Object.freeze([...binding.versionPolicy.allowedVersions]),
+        }),
+      };
+    }
+  }
+  const resolvedCapabilities = {
+    ...boundCapabilities,
+    ...(isPlainObject(capabilities) ? capabilities : {}),
+  };
   const methods = Array.isArray(resolvedCapabilities.methods)
     ? Object.freeze([...resolvedCapabilities.methods])
     : DEBUG_OPENOCD_METHODS;
@@ -113,22 +162,38 @@ export function createDebugBackendAdapter({
   return Object.freeze(facade);
 }
 
-/** 现有 OpenOCD 适配器迁入契约的构造入口（行为与 createOpenOcdAdapter 一致）。 */
+/**
+ * 现有 OpenOCD 适配器迁入契约的构造入口。
+ *
+ * 优先按 Probe + TargetProfile 动态组装（binding 决定 profile/transport/targetChip/
+ * targetConfig/版本能力矩阵）；未给出时保持旧版显式 profile 参数行为。能力元数据
+ * 与真实适配器使用同一份 binding，不在表现层再写一套全局默认。
+ */
 export function createOpenOcdDebugBackendAdapter(options = {}) {
+  const binding = composeOpenOcdBinding(options);
   const adapter = createOpenOcdAdapter(options);
-  const profile = options.profile ?? DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
-  const isSwd = profile === DEBUG_OPENOCD_PROFILE_SWD;
+  const capabilities = {
+    profile: binding.profile,
+    transport: binding.transport,
+    targetChip: binding.targetChip,
+    targetName: binding.targetName,
+    ...(binding.targetConfig === null ? {} : { targetConfig: binding.targetConfig }),
+    ...(binding.boardConfig === null ? {} : { boardConfig: binding.boardConfig }),
+    ...(binding.interfaceConfig === null ? {} : { interfaceConfig: binding.interfaceConfig }),
+    ...(binding.targetProfileRef === null ? {} : { targetProfileRef: binding.targetProfileRef }),
+    ...(binding.probeProfileRef === null ? {} : { probeProfileRef: binding.probeProfileRef }),
+    supportedToolVersions: [...binding.versionPolicy.allowedVersions],
+    versionMatrix: DEBUG_OPENOCD_CAPABILITY_MATRIX,
+    toolVersionPolicy: Object.freeze({
+      ...binding.versionPolicy,
+      allowedVersions: Object.freeze([...binding.versionPolicy.allowedVersions]),
+    }),
+    methods: DEBUG_OPENOCD_METHODS,
+  };
   return createDebugBackendAdapter({
     id: DEBUG_BACKEND_OPENOCD,
     adapter,
-    capabilities: {
-      profile,
-      transport: isSwd ? DEBUG_OPENOCD_SWD_TRANSPORT : 'jtag',
-      targetChip: isSwd
-        ? (textOf(options.targetChip) ?? DEBUG_OPENOCD_SWD_TARGET_CHIP)
-        : DEBUG_OPENOCD_ESP32_TARGET_CHIP,
-      methods: DEBUG_OPENOCD_METHODS,
-    },
+    capabilities,
     enforceCapabilities: true,
   });
 }

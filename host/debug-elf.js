@@ -1,7 +1,7 @@
 /**
  * 最小 ELF32 符号读取（L1，供 debug_inspect 的变量/任务符号匹配使用）。
  *
- * 只解析 ESP32-S3（Xtensa ELF32 little-endian）的 `.symtab`/`.strtab` 与 build-id；
+ * 只解析 ELF32 little-endian（ESP32-S3 Xtensa / ARM Cortex-M）的 `.symtab`/`.strtab` 与 build-id；
  * 不执行任何代码、不做 DWARF 展开。无法证明与设备固件匹配时由服务层标
  * `symbolMatch.verified:false`，这里只提供 ELF 自身的事实（sha256/symbols/build-id）。
  */
@@ -12,6 +12,8 @@ import { readFileSync, statSync } from 'node:fs';
 export const ELF_MAX_BYTES = 16 * 1024 * 1024;
 export const ELF_MAX_SYMBOLS = 20_000;
 export const EM_XTENSA = 94;
+export const EM_ARM = 40;
+const MACHINE_NAMES = Object.freeze({ [EM_XTENSA]: 'xtensa', [EM_ARM]: 'arm' });
 const ELF_MAGIC = 0x7f454c46;
 const SHT_SYMTAB = 2;
 const SHT_STRTAB = 3;
@@ -40,14 +42,16 @@ export function parseElfBuffer(buffer) {
   if (elfClass !== 1) throw new Error(`只支持 ELF32，收到 class=${elfClass}`);
   if (elfData !== 1) throw new Error(`只支持 little-endian ELF，收到 data=${elfData}`);
   const machine = buffer.readUInt16LE(18);
-  if (machine !== EM_XTENSA) throw new Error(`只支持 Xtensa ELF（e_machine=94），收到 ${machine}`);
+  if (machine !== EM_XTENSA && machine !== EM_ARM) {
+    throw new Error(`只支持 Xtensa (e_machine=94) 或 ARM (e_machine=40) ELF，收到 ${machine}`);
+  }
   const entry = buffer.readUInt32LE(24);
   const shoff = buffer.readUInt32LE(32);
   const shentsize = buffer.readUInt16LE(46);
   const shnum = buffer.readUInt16LE(48);
   const shstrndx = buffer.readUInt16LE(50);
   if (shnum === 0 || shoff === 0) {
-    return { format: 'elf32-le', machine, machineName: 'xtensa', entry, buildId: null, symbols: [], symbolCount: 0 };
+    return { format: 'elf32-le', machine, machineName: MACHINE_NAMES[machine], entry, buildId: null, symbols: [], symbolCount: 0 };
   }
   if (shentsize < 40 || shoff + shnum * shentsize > buffer.length) throw new Error('ELF section table 越界');
   const sections = [];
@@ -124,7 +128,7 @@ export function parseElfBuffer(buffer) {
   return {
     format: 'elf32-le',
     machine,
-    machineName: 'xtensa',
+    machineName: MACHINE_NAMES[machine],
     entry,
     buildId,
     symbols,
