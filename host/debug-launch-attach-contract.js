@@ -16,6 +16,7 @@ import {
   debugFiveToolValue,
 } from './debug-tools-contract.js';
 import { normalizeFlashBackendRequest } from './flash-backend-contract.js';
+import { resolveStm32U5AccessPolicyAliases } from './target-profile-registry.js';
 import { sanitizeDeclaredSourceElf, sanitizeSourceElfProvenance } from './firmware-image.js';
 
 export const DEBUG_LAUNCH_ATTACH_MODES = Object.freeze(['launch', 'attach']);
@@ -329,6 +330,15 @@ export function normalizeDebugLaunchAttachRequest(input) {
     ...(openInput.accessPolicy === undefined ? {} : { accessPolicy: openInput.accessPolicy }),
     ...(openInput.securityPolicy === undefined ? {} : { securityPolicy: openInput.securityPolicy }),
   };
+  const openPolicyAliases = resolveStm32U5AccessPolicyAliases({
+    accessPolicy: open.accessPolicy,
+    securityPolicy: open.securityPolicy,
+  });
+  if (openPolicyAliases.ok !== true) {
+    return failure(openPolicyAliases.error.code, openPolicyAliases.error.reason,
+      openPolicyAliases.error.message, 'accessPolicy',
+      { details: { ...(openPolicyAliases.error.details ?? {}) } });
+  }
   let flash = null;
   if (mode === 'launch' && rawFlash !== undefined && rawFlash !== null) {
     if (!isPlainObject(rawFlash)) {

@@ -40,11 +40,42 @@ function runExecFile(command, args, options) {
 }
 
 /**
+ * USBD_PIPE_TYPE 枚举（WinUsb_QueryPipe 返回）：Control=0, Isochronous=1, Bulk=2, Interrupt=3。
+ * CMSIS-DAP v2 的批量端点必须是 Bulk IN（PipeId 最高位 1），且 WinUsb_QueryPipe 不返回端点 0。
+ */
+export const WINUSB_PIPE_TYPE_CONTROL = 0;
+export const WINUSB_PIPE_TYPE_ISOCHRONOUS = 1;
+export const WINUSB_PIPE_TYPE_BULK = 2;
+export const WINUSB_PIPE_TYPE_INTERRUPT = 3;
+export const USB_ENDPOINT_DIRECTION_IN = 0x80;
+
+/**
+ * 与脚本内 C# 选择逻辑同构的纯函数：只接受 Bulk(2) 且 IN 方向的端点，返回最大包长。
+ * 用于单元测试覆盖 PipeType 判定；脚本本身另有静态断言保证常量与分支一致。
+ */
+export function selectWinUsbBulkInMaxPacketSize(pipes) {
+  if (!Array.isArray(pipes)) return 0;
+  let maxPacket = 0;
+  for (const pipe of pipes) {
+    if (pipe === null || typeof pipe !== 'object') continue;
+    const pipeType = pipe.pipeType ?? pipe.PipeType;
+    const pipeId = pipe.pipeId ?? pipe.PipeId;
+    const maxPacketSize = pipe.maximumPacketSize ?? pipe.MaximumPacketSize;
+    if (pipeType !== WINUSB_PIPE_TYPE_BULK) continue;
+    if (typeof pipeId !== 'number' || !Number.isInteger(pipeId) || pipeId <= 0 || pipeId > 0xff) continue;
+    if ((pipeId & USB_ENDPOINT_DIRECTION_IN) === 0) continue;
+    if (typeof maxPacketSize !== 'number' || !Number.isInteger(maxPacketSize) || maxPacketSize <= 0) continue;
+    if (maxPacketSize > maxPacket) maxPacket = maxPacketSize;
+  }
+  return maxPacket;
+}
+
+/**
  * WinUSB 描述符查询脚本：枚举匹配过滤器的 USB 接口实例，打开对应设备接口路径，
  * 读取 USB device descriptor / string descriptor(iSerialNumber) / DEVICE_SPEED /
  * 批量端点最大包长。任何一步失败都返回 serialStable=false 的观测，让上层 fail-closed。
  */
-const WINDOWS_CMSIS_ENUMERATION_SCRIPT = `
+export const WINDOWS_CMSIS_ENUMERATION_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -86,7 +117,10 @@ public static class SkyCmsisWinUsb {
     if (fileHandle == new IntPtr(-1)) return "{\\"error\\":\\"open-failed\\"}";
     IntPtr winUsbHandle;
     try {
-      if (!WinUsb_Initialize(fileHandle, out winUsbHandle)) return "{\\"error\\":\\"winusb-init-failed\\"}";
+      if (!WinUsb_Initialize(fileHandle, out winUsbHandle)) {
+        CloseHandle(fileHandle);
+        return "{\\"error\\":\\"winusb-init-failed\\"}";
+      }
     } catch { CloseHandle(fileHandle); return "{\\"error\\":\\"winusb-init-failed\\"}"; }
     try {
       uint speed = 0; uint speedLen = 4;
@@ -111,16 +145,26 @@ public static class SkyCmsisWinUsb {
           stable = serial.Length > 0;
         }
       }
+      const uint UsbdPipeTypeBulk = 2;
+      const byte UsbEndpointDirectionIn = 0x80;
       uint maxPacket = 0;
+      bool sawBulkIn = false;
       UsbInterfaceDescriptor iface = new UsbInterfaceDescriptor();
       if (WinUsb_QueryInterfaceSettings(winUsbHandle, 0, ref iface)) {
         for (byte i = 0; i < iface.bNumEndpoints; i++) {
           WinUsbPipeInformation pipe = new WinUsbPipeInformation();
           if (WinUsb_QueryPipe(winUsbHandle, 0, i, ref pipe)) {
-            if (pipe.PipeType == 0 && pipe.MaximumPacketSize > maxPacket) maxPacket = pipe.MaximumPacketSize;
+            if (pipe.PipeType == UsbdPipeTypeBulk
+                && pipe.PipeId != 0
+                && (pipe.PipeId & UsbEndpointDirectionIn) != 0
+                && pipe.MaximumPacketSize > maxPacket) {
+              maxPacket = pipe.MaximumPacketSize;
+              sawBulkIn = true;
+            }
           }
         }
       }
+      if (!sawBulkIn) maxPacket = 0;
       string vid = ((int)vidHi << 8 | vidLo).ToString("X4");
       string pid = ((int)pidHi << 8 | pidLo).ToString("X4");
       return "{\\"ok\\":true,\\"vid\\":\\"" + vid + "\\",\\"pid\\":\\"" + pid + "\\",\\"serial\\":\\"" + serial.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"") + "\\",\\"serialStable\\":" + (stable ? "true" : "false") + ",\\"speed\\":" + speed + ",\\"maxPacketSize\\":" + maxPacket + "}";
@@ -229,6 +273,7 @@ export async function readWindowsCmsisDapV2Devices({
   timeoutMs = undefined,
   env = process.env,
   profile = CMSIS_DAP_V2_PROBE_PROFILE,
+  signal = undefined,
 } = {}) {
   const budgetMs = resolveWindowsCmsisDapQueryTimeoutMs({ timeoutMs, env });
   const whitelist = probeProfileVidPidWhitelist(profile);
@@ -237,20 +282,47 @@ export async function readWindowsCmsisDapV2Devices({
     interfaceNumbers: [...profile.interfaceNumbers],
     interfaceGuid: profile.interfaceGuids[0],
   };
-  const result = await run(
-    powershellPath,
-    [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-EncodedCommand', ENCODED_WINDOWS_CMSIS_SCRIPT,
-    ],
-    {
-      env: { ...process.env, SKYLIGHT_CMSIS_FILTER: JSON.stringify(filter) },
-      encoding: 'utf8',
-      timeout: budgetMs,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-    },
-  );
+  if (signal?.aborted === true) {
+    const error = new Error('CMSIS-DAP v2 Windows 枚举已取消');
+    error.code = 'probe/enumeration-failed';
+    error.reason = 'winusb-enumeration-aborted';
+    error.details = { reason: 'winusb-enumeration-aborted' };
+    throw error;
+  }
+  let result;
+  try {
+    result = await run(
+      powershellPath,
+      [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-EncodedCommand', ENCODED_WINDOWS_CMSIS_SCRIPT,
+      ],
+      {
+        env: { ...process.env, SKYLIGHT_CMSIS_FILTER: JSON.stringify(filter) },
+        encoding: 'utf8',
+        timeout: budgetMs,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+        ...(signal === undefined || signal === null ? {} : { signal }),
+      },
+    );
+  } catch (error) {
+    const aborted = signal?.aborted === true || error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
+    const timedOut = !aborted && (error?.killed === true || error?.code === 'ETIMEDOUT' || error?.signal === 'SIGTERM');
+    const reason = aborted ? 'winusb-enumeration-aborted'
+      : (timedOut ? 'winusb-enumeration-timeout' : 'winusb-enumeration-failed');
+    const wrapped = new Error(timedOut
+      ? `CMSIS-DAP v2 Windows 枚举超时（${budgetMs}ms）`
+      : (aborted ? 'CMSIS-DAP v2 Windows 枚举已取消' : `CMSIS-DAP v2 Windows 枚举执行失败：${error?.message ?? error}`));
+    wrapped.code = 'probe/enumeration-failed';
+    wrapped.reason = reason;
+    wrapped.details = {
+      reason,
+      ...(timedOut ? { timeoutMs: budgetMs } : {}),
+      ...(aborted ? { aborted: true } : {}),
+    };
+    throw wrapped;
+  }
   return parseWindowsCmsisDapJson(result?.stdout).map(normalizeObservation);
 }
 
@@ -277,6 +349,11 @@ export function createDefaultCmsisDapV2Provider({
     ...(typeof powershellPath === 'string' && powershellPath.trim() !== '' ? { powershellPath } : {}),
   };
   return createCmsisDapV2Provider({
-    readDevices: () => readWindowsCmsisDapV2Devices(readerOptions),
+    readDevices: (context) => readWindowsCmsisDapV2Devices({
+      ...readerOptions,
+      ...(context !== null && typeof context === 'object' && context.signal !== undefined
+        ? { signal: context.signal }
+        : {}),
+    }),
   });
 }

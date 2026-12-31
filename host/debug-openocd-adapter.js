@@ -50,6 +50,7 @@ import {
   TARGET_PROFILE_STM32U5A5,
   createDefaultTargetProfileRegistry,
   rdpLevelFromFlashOptr,
+  resolveStm32U5AccessPolicyAliases,
   validateStm32U5A5AccessPolicy,
 } from './target-profile-registry.js';
 import {
@@ -1315,7 +1316,12 @@ export function createOpenOcdAdapter({
       resolvedTargetProfile = known;
     }
   }
-  const resolvedAccessPolicy = accessPolicy ?? securityPolicy ?? (
+  const policyAliases = resolveStm32U5AccessPolicyAliases({ accessPolicy, securityPolicy });
+  if (policyAliases.ok !== true) {
+    throw openOcdBindingError(policyAliases.error.code, policyAliases.error.reason,
+      policyAliases.error.message, policyAliases.error.details ?? {});
+  }
+  const resolvedAccessPolicy = policyAliases.policy ?? (
     rdpLevel !== undefined || trustZone !== undefined || accessDomain !== undefined
       ? { operation: 'debug', rdpLevel, trustZone, accessDomain }
       : null

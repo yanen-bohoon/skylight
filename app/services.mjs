@@ -18,6 +18,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createFlashCapability } from '../host/flash-capability.js';
+import { flashBackendNotExecuted } from '../host/flash-backend-contract.js';
 import { createOpenOcdFlashBackend } from '../host/flash-openocd-backend.js';
 import { createFlashRecordStore } from '../host/flash-records.js';
 import { createDeviceTimelineStore } from '../host/device-timeline.js';
@@ -145,6 +146,25 @@ export function createProductionDebugFlashCapability({
       const chip = typeof request?.expectedChip === 'string'
         ? request.expectedChip.trim().toLowerCase().replace(/[\s_-]+/g, '')
         : '';
+      if (chip === '') {
+        // 直接 Flash 请求缺 expectedChip 时绝不隐式假设 U5 或 f4 目标：fail-closed。
+        return flashBackendNotExecuted(
+          'flash/invalid-plan',
+          'SWD Flash 请求必须显式提供 expectedChip，拒绝隐式回退到默认目标芯片',
+          {
+            reason: 'expected-chip-required',
+            backend: swdDefault.id,
+            transport: swdDefault.transport,
+            action: typeof request?.action === 'string' ? request.action : null,
+          },
+          {
+            backend: swdDefault.id,
+            transport: swdDefault.transport,
+            profile: swdDefault.profile,
+            action: typeof request?.action === 'string' ? request.action : null,
+          },
+        );
+      }
       const delegate = chip === 'stm32u5a5' ? swdStm32U5 : swdDefault;
       return delegate.execute(request, context);
     },

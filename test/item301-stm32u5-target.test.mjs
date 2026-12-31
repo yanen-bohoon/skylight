@@ -22,6 +22,7 @@ import {
   assertStm32U5A5FlashRange,
   createDefaultTargetProfileRegistry,
   parseTargetDeviceRef,
+  resolveStm32U5AccessPolicyAliases,
   validateStm32U5A5AccessPolicy,
   validateStm32U5A5FlashRange,
   verifyEsp32S3Identity,
@@ -61,6 +62,18 @@ import {
 } from '../host/debug-backend-adapter.js';
 import { createDebugSession } from '../host/debug-session.js';
 import { createCmsisDapV2Provider } from '../host/probe-cmsis-dap-v2.js';
+import {
+  USB_ENDPOINT_DIRECTION_IN,
+  WINDOWS_CMSIS_ENUMERATION_SCRIPT,
+  WINUSB_PIPE_TYPE_BULK,
+  WINUSB_PIPE_TYPE_CONTROL,
+  WINUSB_PIPE_TYPE_INTERRUPT,
+  WINUSB_PIPE_TYPE_ISOCHRONOUS,
+  readWindowsCmsisDapV2Devices,
+  selectWinUsbBulkInMaxPacketSize,
+} from '../host/cmsis-dap-winusb-reader.js';
+import { FLASH_LIVE_AUTH } from '../host/actions.js';
+import { normalizeFlashBackendRequest } from '../host/flash-backend-contract.js';
 import { createDeviceClaimStore } from '../host/device-claim-store.js';
 import { persistentTargetIdentity } from '../host/persistent-session-store.js';
 import { canonicalTargetDeviceId, targetDeviceIdProblem } from '../host/devsession-contract.js';
@@ -1259,6 +1272,19 @@ test('P1-3 U5 inspect/capture：ARM 寄存器与 U5 内存范围生效；capture
   assert.equal(read.value.items[0].values.pc, '0x08000000');
   assert.equal(read.value.items[1].status, 'ok');
   assert.equal(read.value.items[2].status, 'ok');
+  const u5Profile = createDefaultTargetProfileRegistry().get('stm32u5a5');
+  assert.equal(u5Profile.registerSchema.faultRegisters.every((name) => u5Profile.registerSchema.names.includes(name)), true,
+    'ARM fault 寄存器必须包含在 registerSchema.names 中');
+  const faultRead = await serviceCall(harness, token, 'debug.inspect', {
+    action: 'read', devSessionId: sessionId, generation,
+    items: [{ kind: 'fault' }],
+  });
+  assert.equal(faultRead.ok, true, JSON.stringify(faultRead));
+  assert.equal(faultRead.value.items[0].status, 'ok', JSON.stringify(faultRead));
+  assert.deepEqual(Object.keys(faultRead.value.items[0].values),
+    ['cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr', 'sfsr', 'sfar']);
+  assert.equal(faultRead.value.items[0].values.cfsr, '0x00000000');
+  assert.equal(faultRead.value.items[0].values.hfsr, '0x40000000');
   const rejectedReg = await serviceCall(harness, token, 'debug.inspect', {
     action: 'read', devSessionId: sessionId, generation,
     items: [{ kind: 'registers', names: ['epc1'] }],
@@ -1276,6 +1302,7 @@ test('P1-3 U5 inspect/capture：ARM 寄存器与 U5 内存范围生效；capture
     action: 'capture', devSessionId: sessionId, generation, requestId: 'u5-capture-1',
     include: [
       { kind: 'registers', required: true },
+      { kind: 'fault', required: true },
       { kind: 'memory', address: '0x20000000', length: 8, required: true },
       { kind: 'stack', depth: 4, required: false },
     ],
@@ -1285,12 +1312,17 @@ test('P1-3 U5 inspect/capture：ARM 寄存器与 U5 内存范围生效；capture
     action: 'read', snapshotId: captured.value.snapshotId,
     items: [
       { kind: 'registers', names: ['pc', 'lr', 'sp'] },
+      { kind: 'fault' },
       { kind: 'memory', address: '0x20000000', length: 8 },
     ],
   });
   assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
   assert.equal(snapshot.value.items[0].status, 'ok');
-  assert.equal(snapshot.value.items[1].status, 'ok');
+  assert.equal(snapshot.value.items[1].status, 'ok', JSON.stringify(snapshot.value.items[1]));
+  assert.deepEqual(Object.keys(snapshot.value.items[1].values),
+    ['cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr', 'sfsr', 'sfar']);
+  assert.equal(snapshot.value.items[1].values.hfsr, '0x40000000');
+  assert.equal(snapshot.value.items[2].status, 'ok');
   await serviceCall(harness, token, 'debug.session', {
     action: 'close', devSessionId: sessionId, generation,
   });
@@ -2225,6 +2257,7 @@ test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + �
         targetConfig: options.targetConfig ?? null,
         targetChip: options.targetChip ?? null,
         expectedSerial: options.expectedSerial ?? null,
+        accessPolicy: options.accessPolicy ?? null,
       });
       const adapter = createOpenOcdAdapter({
         ...options,
@@ -2256,6 +2289,7 @@ test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + �
   const u5Probe = standardU5Probe();
   const devices = createDeviceService({ now: () => 1000 });
   const debugAdapters = [];
+  const debugAdapterPolicies = [];
   // 不提供 readFirmwareIdentity：U5 launch 不得依赖未注入的读取器。
   debugTools = createDebugToolService({
     enabled: true,
@@ -2269,6 +2303,7 @@ test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + �
     flashCapability,
     adapterFactory: (options) => {
       const { probe: probeBinding, rawProbe: topRawProbe, ...adapterOptions } = options;
+      debugAdapterPolicies.push(options.accessPolicy ?? null);
       const adapter = createOpenOcdAdapter({
         ...adapterOptions,
         probe: topRawProbe ?? probeBinding?.rawProbe ?? probeBinding,
@@ -2402,6 +2437,52 @@ test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + �
     action: 'close', devSessionId: attached.value.session.sessionId, generation: attached.value.session.generation,
   });
   assert.equal(attachClosed.ok, true, JSON.stringify(attachClosed));
+
+  // 策略别名透传：顶层 accessPolicy/securityPolicy 与 flash 级策略一致时到达 Flash 后端
+  // 适配器并生效；两层矛盾或顶层两别名矛盾时在构造任何适配器前 fail-closed。
+  const policy = { operation: 'flash', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure' };
+  const conflicting = { ...policy, accessDomain: 'non-secure' };
+  const flashCallsBeforePolicy = flashAdapterCalls.length;
+  const debugAdaptersBeforePolicy = debugAdapters.length;
+  const topConflict = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-policy-top-conflict',
+    ...base,
+    accessPolicy: policy,
+    securityPolicy: conflicting,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-session' },
+  });
+  assert.equal(topConflict.ok, false, JSON.stringify(topConflict));
+  assert.equal(topConflict.error.code, 'invalid_argument');
+  assert.equal(topConflict.error.details.reason, 'access-policy-conflict');
+  const flashLevelConflict = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-policy-flash-conflict',
+    ...base,
+    accessPolicy: policy,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-session', securityPolicy: conflicting },
+  });
+  assert.equal(flashLevelConflict.ok, false, JSON.stringify(flashLevelConflict));
+  assert.equal(flashLevelConflict.error.code, 'invalid_argument');
+  assert.equal(flashLevelConflict.error.details.reason, 'access-policy-conflict');
+  assert.equal(flashAdapterCalls.length, flashCallsBeforePolicy, '策略矛盾不得构造 Flash 适配器');
+  assert.equal(debugAdapters.length, debugAdaptersBeforePolicy, '策略矛盾不得构造调试适配器');
+  // 同一策略分别通过 accessPolicy 与 securityPolicy 提供不矛盾，允许继续。
+  const policyLaunch = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-policy-ok',
+    ...base,
+    accessPolicy: policy,
+    flash: { ...baseFlash, securityPolicy: policy, devSessionId: 'u5-serial-session' },
+  });
+  assert.equal(policyLaunch.ok, true, JSON.stringify(policyLaunch));
+  assert.equal(flashAdapterCalls.length, flashCallsBeforePolicy + 1);
+  assert.deepEqual(flashAdapterCalls.at(-1).accessPolicy, policy, 'Flash 后端必须把 accessPolicy 透传给适配器');
+  assert.deepEqual(debugAdapterPolicies.at(-1), policy, '调试适配器同样收到显式安全策略');
+  const policyClosed = await serviceCall(harness, token, 'debug.session', {
+    action: 'close', devSessionId: policyLaunch.value.session.sessionId, generation: policyLaunch.value.session.generation,
+  });
+  assert.equal(policyClosed.ok, true, JSON.stringify(policyClosed));
 });
 
 test('P1-4 Flash 后端不信任适配器自报 securityState：篡改原始证据/摘要/identity 关系均拒绝写入', async (t) => {
@@ -2526,4 +2607,367 @@ test('P1-4 Flash 后端不信任适配器自报 securityState：篡改原始证�
     assert.equal(adapters.length, 1, detail);
     await adapters[0].close();
   }
+});
+
+test('P0-1 WinUSB 脚本：Bulk=2/IN 端点选择、WinUsb_Initialize 失败释放句柄与取消/超时结构化传递', async () => {
+  assert.equal(WINUSB_PIPE_TYPE_CONTROL, 0);
+  assert.equal(WINUSB_PIPE_TYPE_ISOCHRONOUS, 1);
+  assert.equal(WINUSB_PIPE_TYPE_BULK, 2);
+  assert.equal(WINUSB_PIPE_TYPE_INTERRUPT, 3);
+  assert.equal(USB_ENDPOINT_DIRECTION_IN, 0x80);
+  const script = WINDOWS_CMSIS_ENUMERATION_SCRIPT;
+  // USBD_PIPE_TYPE: Control=0, Isochronous=1, Bulk=2, Interrupt=3；绝不能再把 Control 当 Bulk。
+  assert.equal(/PipeType\s*==\s*0/.test(script), false, 'WinUSB 脚本不得把 Control(0) 当批量端点');
+  assert.match(script, /const uint UsbdPipeTypeBulk = 2;/);
+  assert.match(script, /const byte UsbEndpointDirectionIn = 0x80;/);
+  assert.match(script, /pipe\.PipeType == UsbdPipeTypeBulk/);
+  assert.match(script, /pipe\.PipeId != 0/);
+  assert.match(script, /\(pipe\.PipeId & UsbEndpointDirectionIn\) != 0/);
+  assert.match(script, /if \(!sawBulkIn\) maxPacket = 0;/);
+  assert.match(script, /if \(WinUsb_QueryPipe\(winUsbHandle, 0, i, ref pipe\)\)/);
+  assert.match(script, /finally \{ WinUsb_Free\(winUsbHandle\); CloseHandle\(fileHandle\); \}/);
+  // WinUsb_Initialize 失败分支必须释放 CreateFile 得到的 fileHandle，避免句柄泄漏。
+  assert.equal(script.includes('if (!WinUsb_Initialize(fileHandle, out winUsbHandle)) {\n        CloseHandle(fileHandle);'), true,
+    'WinUsb_Initialize 失败时须 CloseHandle(fileHandle)');
+  assert.equal(script.includes('catch { CloseHandle(fileHandle); return "{\\"error\\":\\"winusb-init-failed\\"}"; }'), true,
+    'WinUsb_Initialize 抛异常时也须 CloseHandle(fileHandle)');
+
+  const select = selectWinUsbBulkInMaxPacketSize;
+  assert.equal(select([]), 0);
+  assert.equal(select([{ PipeType: 0, PipeId: 0x81, MaximumPacketSize: 512 }]), 0, 'Control 不得被选中');
+  assert.equal(select([{ PipeType: 1, PipeId: 0x81, MaximumPacketSize: 512 }]), 0, 'Isochronous 不得被选中');
+  assert.equal(select([{ PipeType: 3, PipeId: 0x81, MaximumPacketSize: 512 }]), 0, 'Interrupt 不得被选中');
+  assert.equal(select([{ PipeType: 2, PipeId: 0x01, MaximumPacketSize: 512 }]), 0, 'Bulk OUT 不得被选中');
+  assert.equal(select([{ PipeType: 2, PipeId: 0x00, MaximumPacketSize: 512 }]), 0, '端点 0 不得被选中');
+  assert.equal(select([{ PipeType: 2, PipeId: 0x81, MaximumPacketSize: 0 }]), 0, '非法包长被忽略');
+  assert.equal(select([
+    { PipeType: 0, PipeId: 0x81, MaximumPacketSize: 512 },
+    { PipeType: 2, PipeId: 0x82, MaximumPacketSize: 64 },
+    { PipeType: 2, PipeId: 0x81, MaximumPacketSize: 512 },
+  ]), 512);
+  assert.equal(select([{ pipeType: 2, pipeId: 0x83, maximumPacketSize: 512 }]), 512);
+  assert.equal(select('not-array'), 0);
+
+  // 读取器边界：只能替换 OS runner，不访问真实 PowerShell/WinUSB。
+  let seenSignal = null;
+  let seenTimeout = null;
+  let runnerCalls = 0;
+  const signal = new AbortController().signal;
+  const devices = await readWindowsCmsisDapV2Devices({
+    timeoutMs: 1234,
+    signal,
+    run: async (command, args, options) => {
+      runnerCalls += 1;
+      seenSignal = options.signal ?? null;
+      seenTimeout = options.timeout;
+      assert.match(String(command), /powershell/i);
+      assert.equal(args.includes('-EncodedCommand'), true);
+      return { stdout: JSON.stringify([{ ...CMSIS_RAW_DEVICE, serial: U5_SERIAL }]), stderr: '' };
+    },
+  });
+  assert.equal(runnerCalls, 1);
+  assert.equal(seenSignal, signal);
+  assert.equal(seenTimeout, 1234);
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].path, CMSIS_WINUSB_PATH);
+  assert.equal(devices[0].serial, U5_SERIAL);
+  assert.equal(devices[0].maxPacketSize, 512);
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(() => readWindowsCmsisDapV2Devices({
+    signal: preAborted.signal,
+    run: async () => assert.fail('已取消时不得调用 runner'),
+  }), (error) => error.code === 'probe/enumeration-failed'
+    && error.reason === 'winusb-enumeration-aborted'
+    && error.details.reason === 'winusb-enumeration-aborted');
+
+  await assert.rejects(() => readWindowsCmsisDapV2Devices({
+    timeoutMs: 2345,
+    run: async () => {
+      throw Object.assign(new Error('runner timeout'), { killed: true, signal: 'SIGTERM' });
+    },
+  }), (error) => error.code === 'probe/enumeration-failed'
+    && error.reason === 'winusb-enumeration-timeout'
+    && error.details.timeoutMs === 2345);
+
+  const aborting = new AbortController();
+  await assert.rejects(() => readWindowsCmsisDapV2Devices({
+    signal: aborting.signal,
+    run: async () => {
+      throw Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+    },
+  }), (error) => error.code === 'probe/enumeration-failed'
+    && error.reason === 'winusb-enumeration-aborted'
+    && error.details.aborted === true);
+});
+
+test('ADV-002 默认枚举并发隔离：慢 CMSIS 独立超时，外部 AbortSignal/cancelRequested 传播且不阻塞 ESP32', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'u5-adv002-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const ESP_PORT = {
+    path: '/dev/ttyUSB-U5-ADV002',
+    vendorId: '303A',
+    productId: '1001',
+    serialNumber: 'CC:68:C7:8D:B4:0C',
+  };
+  const makeCtx = (extra = {}) => ({
+    scope: { level: 'project', projectKey: 'project-u5' },
+    identity: { actor: 'adv-002', kind: 'mcp' },
+    client: { kind: 'mcp', pid: 1 },
+    controlAuthorizer: createControlAuthorizer({ now: () => 1000 }),
+    ...extra,
+  });
+  const runScenario = async ({ timeoutMs = 5000, abortAfterMs = null, cancelAfterMs = null }) => {
+    const events = [];
+    let seenSignal = null;
+    let espStartedAtAbort = null;
+    const provider = createCmsisDapV2Provider({
+      readDevices: (context) => {
+        events.push('cmsis-start');
+        seenSignal = context?.signal ?? null;
+        return new Promise((resolve) => {
+          const signal = context?.signal ?? null;
+          const finish = () => {
+            espStartedAtAbort = events.includes('esp-start');
+            events.push('cmsis-abort');
+            resolve([]);
+          };
+          if (signal === null) return; // 未收到 signal 则模拟一直挂起（由服务超时兜底）
+          if (signal.aborted === true) finish();
+          else signal.addEventListener('abort', finish, { once: true });
+        });
+      },
+    });
+    const devices = createDeviceService({ now: () => 1000 });
+    const debugTools = createDebugToolService({
+      enabled: true,
+      devices,
+      serial: null,
+      audit: null,
+      env: {
+        ...process.env,
+        SKYLIGHT_DEBUG_OPENOCD: '1',
+        SKYLIGHT_HOME: home,
+        SKYLIGHT_OPENOCD_PATH: process.execPath,
+      },
+      platform: 'linux',
+      now: () => 1000,
+      cmsisDapV2Provider: provider,
+      cmsisEnumerationTimeoutMs: timeoutMs,
+      listSerialPorts: async () => {
+        events.push('esp-start');
+        return [ESP_PORT];
+      },
+      requestTimeoutMs: 1500,
+      closeTimeoutMs: 1000,
+    });
+    const controller = new AbortController();
+    let cancelFlag = false;
+    const pending = debugTools.command({
+      ctx: makeCtx({
+        signal: controller.signal,
+        cancelRequested: () => cancelFlag,
+      }),
+      action: 'debug.session',
+      params: { projectKey: 'project-u5', action: 'probes' },
+    });
+    if (abortAfterMs !== null) setTimeout(() => controller.abort(), abortAfterMs);
+    if (cancelAfterMs !== null) setTimeout(() => { cancelFlag = true; }, cancelAfterMs);
+    const result = await pending;
+    await debugTools.dispose();
+    return { result, events, seenSignal, espStartedAtAbort };
+  };
+
+  // 1) CMSIS 慢 provider 在独立预算处被中止；ESP32 并发枚举结果不被阻塞。
+  {
+    const { result, events, seenSignal, espStartedAtAbort } = await runScenario({ timeoutMs: 40 });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(events.includes('cmsis-start'), true);
+    assert.equal(events.includes('esp-start'), true);
+    assert.equal(espStartedAtAbort, true, 'ESP32 枚举必须在 CMSIS 超时中止前已并发启动');
+    assert.equal(seenSignal?.aborted, true, '超时必须中止传给 provider 的独立 signal');
+    const espProbe = result.value.probes.find((probe) => probe.id === 'esp32s3-usb-jtag');
+    assert.ok(espProbe, `慢 CMSIS 不得阻塞 ESP32 探针返回: ${JSON.stringify(result.value.probes)}`);
+    const timeoutError = result.value.enumeration.errors.find((entry) => entry.reason === 'winusb-enumeration-timeout');
+    assert.ok(timeoutError, JSON.stringify(result.value.enumeration.errors));
+    assert.equal(timeoutError.code, 'probe/enumeration-failed');
+    assert.equal(timeoutError.timeoutMs, 40);
+  }
+  // 2) 外部 AbortSignal 取消传播到 provider，并结构化返回 aborted。
+  {
+    const { result, events, seenSignal } = await runScenario({ timeoutMs: 5000, abortAfterMs: 20 });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(events.includes('cmsis-abort'), true);
+    assert.equal(seenSignal?.aborted, true, '外部取消必须传播到 provider signal');
+    const aborted = result.value.enumeration.errors.find((entry) => entry.reason === 'winusb-enumeration-aborted');
+    assert.ok(aborted, JSON.stringify(result.value.enumeration.errors));
+    assert.equal(aborted.code, 'probe/enumeration-failed');
+    assert.equal(result.value.probes.some((probe) => probe.id === 'esp32s3-usb-jtag'), true,
+      '取消 CMSIS 不得丢弃已完成的 ESP32 枚举');
+  }
+  // 3) cancelRequested() 轮询取消同样传播到 provider，不等待总预算耗尽。
+  {
+    const { result, events, seenSignal, espStartedAtAbort } = await runScenario({ timeoutMs: 5000, cancelAfterMs: 20 });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(events.includes('cmsis-abort'), true);
+    assert.equal(seenSignal?.aborted, true, 'cancelRequested 必须传播到 provider signal');
+    assert.equal(espStartedAtAbort, true, 'ESP32 应在取消前并发启动');
+    assert.ok(result.value.enumeration.errors.find((entry) => entry.reason === 'winusb-enumeration-aborted'),
+      JSON.stringify(result.value.enumeration.errors));
+  }
+});
+
+test('策略与路由收口：accessPolicy/securityPolicy 冲突 fail-closed、直接 Flash 缺 expectedChip 拒绝、ARM 规则统一', async (t) => {
+  const policy = { operation: 'flash', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure' };
+  const sameAlias = resolveStm32U5AccessPolicyAliases({ accessPolicy: policy, securityPolicy: { ...policy } });
+  assert.equal(sameAlias.ok, true, JSON.stringify(sameAlias));
+  assert.deepEqual(sameAlias.policy, policy);
+  const conflictAlias = resolveStm32U5AccessPolicyAliases({
+    accessPolicy: policy,
+    securityPolicy: { ...policy, accessDomain: 'non-secure' },
+  });
+  assert.equal(conflictAlias.ok, false, JSON.stringify(conflictAlias));
+  assert.equal(conflictAlias.error.code, 'invalid_argument');
+  assert.equal(conflictAlias.error.reason, 'access-policy-conflict');
+  const invalidAlias = resolveStm32U5AccessPolicyAliases({ accessPolicy: 'not-an-object' });
+  assert.equal(invalidAlias.ok, false);
+  assert.equal(invalidAlias.error.code, 'invalid_argument');
+  assert.equal(invalidAlias.error.reason, 'access-policy-invalid');
+  const neitherAlias = resolveStm32U5AccessPolicyAliases({});
+  assert.equal(neitherAlias.ok, true);
+  assert.equal(neitherAlias.policy, null);
+  assert.equal(neitherAlias.provided, false);
+
+  const normalized = normalizeFlashBackendRequest({
+    action: 'plan',
+    backend: 'openocd',
+    transport: 'swd',
+    firmwarePath: 'u5.bin',
+    offset: '0x08000000',
+    format: 'bin',
+    expectedChip: 'stm32u5a5',
+    accessPolicy: policy,
+    securityPolicy: { ...policy },
+  });
+  assert.equal(normalized.ok, true, JSON.stringify(normalized));
+  assert.deepEqual(normalized.value.accessPolicy, policy);
+  assert.deepEqual(normalized.value.securityPolicy, policy);
+  const normalizedConflict = normalizeFlashBackendRequest({
+    action: 'plan',
+    backend: 'openocd',
+    transport: 'swd',
+    firmwarePath: 'u5.bin',
+    offset: '0x08000000',
+    format: 'bin',
+    expectedChip: 'stm32u5a5',
+    accessPolicy: policy,
+    securityPolicy: { ...policy, trustZone: true, accessDomain: 'non-secure' },
+  });
+  assert.equal(normalizedConflict.ok, false);
+  assert.match(normalizedConflict.message, /矛盾/);
+
+  assert.throws(() => createOpenOcdAdapter({
+    command: process.execPath,
+    prefixArgs: [SWD_FIXTURE],
+    scriptsDir: process.cwd(),
+    targetProfile: TARGET_PROFILE_STM32U5A5,
+    probe: standardU5Probe(),
+    accessPolicy: policy,
+    securityPolicy: { ...policy, accessDomain: 'non-secure' },
+  }), (error) => error.code === 'invalid_argument' && error.reason === 'access-policy-conflict');
+
+  const home = mkdtempSync(join(tmpdir(), 'u5-direct-flash-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  let adapterCreated = 0;
+  const flashCapability = createProductionDebugFlashCapability({
+    env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
+    flashRecords: createFlashRecordStore(),
+    now: () => 1000,
+    adapterFactory: () => {
+      adapterCreated += 1;
+      throw new Error('缺少 expectedChip 不得构造 Flash 适配器');
+    },
+  });
+  const direct = await flashCapability.execute({
+    action: 'plan',
+    backend: 'openocd',
+    transport: 'swd',
+    firmwarePath: 'u5.bin',
+    offset: '0x08000000',
+    format: 'bin',
+  }, {
+    scope: { level: 'project', projectKey: 'project-u5' },
+    [FLASH_LIVE_AUTH]: async (_request, options = null) => ({ ok: true, value: options?.finalSubmit?.() }),
+  });
+  assert.equal(direct.ok, false, JSON.stringify(direct));
+  assert.equal(direct.error.code, 'flash/invalid-plan');
+  assert.equal(direct.error.details.reason, 'expected-chip-required');
+  assert.equal(adapterCreated, 0);
+
+  // TZEN=1 的 U5 显式 accessPolicy 经生产 Flash capability 到达适配器并完成 SWD 烧录。
+  const tzAdapterPolicies = [];
+  const tzCapability = createProductionDebugFlashCapability({
+    env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
+    flashRecords: createFlashRecordStore(),
+    now: () => 1000,
+    fileSystem: createVirtualFileSystem({ 'u5-tz.bin': Buffer.from('U5-TZ-FLASH-FIXTURE') }),
+    adapterFactory: (options) => {
+      tzAdapterPolicies.push(options.accessPolicy ?? null);
+      const adapter = createOpenOcdAdapter({
+        ...options,
+        command: process.execPath,
+        prefixArgs: [SWD_FIXTURE],
+        scriptsDir: process.cwd(),
+        env: { ...process.env, ...u5FakeOpenOcdEnv({ FAKE_SWD_OPTR: '0x800000aa' }) },
+        startupTimeoutMs: 5000,
+        requestTimeoutMs: 2000,
+        connectTimeoutMs: 1000,
+        connectionLogSettleMs: 50,
+        closeGraceMs: 300,
+        killWaitMs: 2000,
+      });
+      adapters.add(adapter);
+      return adapter;
+    },
+  });
+  const tzPolicy = { operation: 'flash', rdpLevel: 'rdp0', trustZone: true, accessDomain: 'non-secure' };
+  const tzFlashed = await tzCapability.execute({
+    action: 'flash',
+    backend: 'openocd',
+    transport: 'swd',
+    firmwarePath: 'u5-tz.bin',
+    offset: '0x08200000',
+    format: 'bin',
+    expectedChip: 'stm32u5a5',
+    probeSerial: U5_SERIAL,
+    verify: true,
+    accessPolicy: tzPolicy,
+  }, {
+    scope: { level: 'project', projectKey: 'project-u5' },
+    [FLASH_LIVE_AUTH]: async (_request, options = null) => ({ ok: true, value: options?.finalSubmit?.() }),
+  });
+  assert.equal(tzFlashed.ok, true, JSON.stringify(tzFlashed));
+  assert.equal(tzFlashed.outcome, 'succeeded', JSON.stringify(tzFlashed));
+  assert.equal(tzAdapterPolicies.length, 1);
+  assert.deepEqual(tzAdapterPolicies[0], tzPolicy, 'TZ Flash 必须把显式 accessPolicy 透传到适配器 open');
+
+  // ARM 目标身份规则统一：含额外冒号的 host:123 形态在 devsession/profile/claim 全链路拒绝。
+  assert.notEqual(targetDeviceIdProblem('arm-cortex-m:host:123'), null);
+  assert.equal(canonicalTargetDeviceId('arm-cortex-m:host:123'), null);
+  assert.equal(parseTargetDeviceRef('arm-cortex-m:host:123', ARM_CORTEX_M_TARGET_PROFILE), null);
+  const parsedArm = parseTargetDeviceRef('arm-cortex-m:board-1_a.b', ARM_CORTEX_M_TARGET_PROFILE);
+  assert.equal(parsedArm.deviceId, 'arm-cortex-m:BOARD-1_A.B');
+  assert.equal(parsedArm.serial, 'BOARD-1_A.B');
+  assert.equal(canonicalTargetDeviceId('arm-cortex-m:board-1_a.b'), 'arm-cortex-m:BOARD-1_A.B');
+  const claims = createDeviceClaimStore({ now: () => 1000 });
+  const armProbe = { probeRef: 'winusb:1209:0001:ARM-BOARD', locator: 'winusb://1209:0001/ARM-BOARD', kind: 'winusb', serialNumber: 'ARM-BOARD' };
+  await assert.rejects(() => claims.claimDevice({
+    projectKey: 'project-u5', deviceId: 'arm-cortex-m:host:123', probe: armProbe, at: 10,
+  }), (error) => error.code === 'session/validation-failed');
+  const armClaimed = await claims.claimDevice({
+    projectKey: 'project-u5', deviceId: 'arm-cortex-m:board-1_a.b', probe: armProbe, at: 11,
+  });
+  assert.equal(armClaimed.ok, true, JSON.stringify(armClaimed));
+  assert.equal(armClaimed.claim.deviceId, 'arm-cortex-m:BOARD-1_A.B');
 });

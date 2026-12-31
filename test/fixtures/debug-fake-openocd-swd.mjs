@@ -346,6 +346,9 @@ async function executeCommand(inner) {
     const values = {
       pc: '0x08000000', lr: '0x08000101', sp: '0x20002000', xPSR: '0x01000000',
       ps: '0x00000000', a1: '0x20002000', a0: '0x00000000',
+      // ARM Cortex-M fault registers（与 target profile registerSchema.faultRegisters 对齐）
+      cfsr: '0x00000000', hfsr: '0x40000000', mmfar: '0x00000000', bfar: '0x00000000',
+      dfsr: '0x00000000', sfsr: '0x00000000', sfar: '0x00000000',
     };
     for (let index = 0; index <= 12; index += 1) values[`r${index}`] = `0x${(0x20000000 + index * 4).toString(16)}`;
     if (!Object.hasOwn(values, name)) return { ok: false, error: `invalid register ${name}` };

@@ -215,7 +215,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_open',
-    description: 'Open/reuse persistent session; name/stableId optional; offline recovers. '
+    description: 'Open/reuse persistent session; name/stableId optional; warnings []; offline recovers. '
       + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}).',
     inputSchema: withProject({
       type: 'object',

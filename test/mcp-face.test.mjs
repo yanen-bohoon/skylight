@@ -120,6 +120,22 @@ test('tools: exactly 17 names in v3 + v2.0 debug order', () => {
   for (const tool of face.TOOLS) assert.equal(tool.inputSchema.type, 'object');
 });
 
+// 回归：debug_session 增加 accessPolicy/securityPolicy 字段时仍须守住 18KB 预算，
+// 且不得通过删减 serial_open 的 warnings/持久化/离线语义来腾空间。
+test('tools: 18KB budget preserves serial_open warnings semantics alongside debug policy schema', () => {
+  const tools = byName();
+  const open = tools.get('serial_open');
+  assert.match(open.description, /reuse/i);
+  assert.match(open.description, /persistent/i);
+  assert.match(open.description, /stableId/i);
+  assert.match(open.description, /warnings\s*\[\]/i);
+  assert.match(open.description, /offline/i);
+  const debug = tools.get('debug_session');
+  assert.equal(debug.inputSchema.properties.accessPolicy.type, 'object');
+  assert.equal(debug.inputSchema.properties.securityPolicy.type, 'object');
+  assert.ok(Buffer.byteLength(JSON.stringify(face.TOOLS)) <= 18 * 1024, 'tools/list 仍须守住 18KB 预算');
+});
+
 test('tools: required arrays and enums are identical to the frozen contract for all 17', () => {
   const tools = byName();
   for (const name of TOOL_NAMES) {

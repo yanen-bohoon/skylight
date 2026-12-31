@@ -51,6 +51,7 @@ import {
 } from './firmware-image.js';
 import {
   TARGET_PROFILE_STM32U5A5,
+  resolveStm32U5AccessPolicyAliases,
   validateStm32U5A5AccessPolicy,
   validateStm32U5A5FlashRange,
 } from './target-profile-registry.js';
@@ -845,7 +846,7 @@ export function createOpenOcdFlashBackend({
     );
   }
 
-  function createAdapterForBinding(bindingSerial) {
+  function createAdapterForBinding(bindingSerial, accessPolicy = null) {
     const adapterOptions = {
       command: configuredCommand,
       prefixArgs: [...(prefixArgs ?? [])],
@@ -853,6 +854,7 @@ export function createOpenOcdFlashBackend({
       boardConfig,
       env,
       now,
+      ...(accessPolicy === null || accessPolicy === undefined ? {} : { accessPolicy }),
       expectedSerial: bindingSerial,
       adapterSerial: bindingSerial,
       startupTimeoutMs,
@@ -1050,9 +1052,27 @@ export function createOpenOcdFlashBackend({
   }
 
   async function openAndPrepare({ request, context, bindingSerial }) {
+    const requestedPolicyAliases = resolveStm32U5AccessPolicyAliases({
+      accessPolicy: request?.accessPolicy,
+      securityPolicy: request?.securityPolicy,
+    });
+    if (!requestedPolicyAliases.ok) {
+      return {
+        ok: false,
+        adapter: null,
+        adapterCreated: false,
+        preCommandFailure: {
+          ok: false,
+          code: requestedPolicyAliases.error.code,
+          message: requestedPolicyAliases.error.message,
+          details: requestedPolicyAliases.error.details ?? { reason: 'access-policy-conflict' },
+        },
+      };
+    }
+    const requestedPolicy = requestedPolicyAliases.policy;
     let adapter;
     try {
-      adapter = createAdapterForBinding(bindingSerial);
+      adapter = createAdapterForBinding(bindingSerial, requestedPolicy);
     } catch (error) {
       return {
         ok: false,
@@ -1201,12 +1221,78 @@ export function createOpenOcdFlashBackend({
           },
         };
       }
-      const policyCheck = validateStm32U5A5AccessPolicy({
-        operation: request.action === 'erase' ? 'erase' : (request.action === 'flash' ? 'flash' : 'debug'),
+      const policyOperation = request.action === 'erase' ? 'erase' : (request.action === 'flash' ? 'flash' : 'debug');
+      let policyInputForCheck = {
+        operation: policyOperation,
         rdpLevel: derived.rdpLevel,
         trustZone: derived.trustZone,
         accessDomain: securityState.accessDomain,
-      });
+      };
+      if (requestedPolicy !== null) {
+        const normalizedRequested = validateStm32U5A5AccessPolicy(requestedPolicy);
+        if (normalizedRequested.ok !== true) {
+          return {
+            ok: false,
+            adapter,
+            adapterCreated: true,
+            openValue: openReply.value,
+            preCommandFailure: {
+              ok: false,
+              code: normalizedRequested.error.code,
+              message: normalizedRequested.error.message,
+              details: { ...(normalizedRequested.error.details ?? {}) },
+            },
+          };
+        }
+        const requestedValue = normalizedRequested.value;
+        const requestedDomain = requestedValue.trustZoneEnabled ? requestedValue.accessDomain : 'secure';
+        if (requestedValue.rdpLevel !== derived.rdpLevel || requestedValue.trustZoneEnabled !== derived.trustZone) {
+          return {
+            ok: false,
+            adapter,
+            adapterCreated: true,
+            openValue: openReply.value,
+            preCommandFailure: {
+              ok: false,
+              code: 'target/access-denied',
+              message: 'STM32U5A5 烧录策略与硬件 OPTR 状态不一致，拒绝继续',
+              details: {
+                reason: 'security-policy-hardware-mismatch',
+                policyRdpLevel: requestedValue.rdpLevel,
+                hardwareRdpLevel: derived.rdpLevel,
+                policyTrustZone: requestedValue.trustZoneEnabled,
+                hardwareTrustZone: derived.trustZone,
+              },
+            },
+          };
+        }
+        if (requestedDomain !== securityState.accessDomain) {
+          return {
+            ok: false,
+            adapter,
+            adapterCreated: true,
+            openValue: openReply.value,
+            preCommandFailure: {
+              ok: false,
+              code: 'target/access-denied',
+              message: 'STM32U5A5 烧录策略的访问域与适配器实际选择不一致，拒绝继续',
+              details: {
+                reason: 'security-policy-access-domain-mismatch',
+                policyAccessDomain: requestedDomain,
+                selectedAccessDomain: securityState.accessDomain,
+              },
+            },
+          };
+        }
+        policyInputForCheck = {
+          operation: policyOperation,
+          rdpLevel: requestedValue.rdpLevel,
+          trustZone: requestedValue.trustZoneEnabled,
+          accessDomain: securityState.accessDomain,
+          ...(requestedValue.allowRdp1Regression ? { allowRdp1Regression: true } : {}),
+        };
+      }
+      const policyCheck = validateStm32U5A5AccessPolicy(policyInputForCheck);
       if (policyCheck.ok !== true) {
         return {
           ok: false,
@@ -2870,6 +2956,17 @@ export function createOpenOcdFlashBackend({
       ), request.action, redactionPaths);
     }
     const action = request.dryRun === true ? 'plan' : request.action;
+    const policyAliases = resolveStm32U5AccessPolicyAliases({
+      accessPolicy: request.accessPolicy,
+      securityPolicy: request.securityPolicy,
+    });
+    if (!policyAliases.ok) {
+      return finishResult(flashBackendNotExecuted(
+        'flash/invalid-plan',
+        policyAliases.error.message,
+        { ...(policyAliases.error.details ?? {}), reason: 'access-policy-conflict', backend: backendId, action },
+      ), action, redactionPaths);
+    }
     if (action !== 'plan' && request.format === 'elf') {
       return finishResult(flashBackendNotExecuted(
         'flash/unsupported',

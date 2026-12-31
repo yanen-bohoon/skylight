@@ -43,12 +43,16 @@ import {
   probeTargetCompatibilityProblem,
 } from './probe-registry.js';
 import { createCmsisDapV2Provider, enumerateCmsisDapV2Probes } from './probe-cmsis-dap-v2.js';
-import { createDefaultCmsisDapV2Provider } from './cmsis-dap-winusb-reader.js';
+import {
+  WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_DEFAULT_MS,
+  createDefaultCmsisDapV2Provider,
+} from './cmsis-dap-winusb-reader.js';
 import {
   TARGET_PROFILE_ESP32S3,
   TARGET_PROFILE_STM32U5A5,
   createDefaultTargetProfileRegistry,
   parseTargetDeviceRef,
+  resolveStm32U5AccessPolicyAliases,
   validateStm32U5A5AccessPolicy,
 } from './target-profile-registry.js';
 import { assignTraceEventSeq, traceSourceLostStateOf } from './trace-event-source-contract.js';
@@ -533,6 +537,7 @@ export function createDebugToolService({
   platform = process.platform,
   pnpQuery = null,
   pnpQueryTimeoutMs = null,
+  cmsisEnumerationTimeoutMs = WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_DEFAULT_MS,
   grants = null,
   deferLedger = false,
   elfs = null,
@@ -592,6 +597,8 @@ export function createDebugToolService({
     }
     return null;
   };
+  const cmsisEnumerationBudgetMs = positiveBudget(cmsisEnumerationTimeoutMs)
+    ?? WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_DEFAULT_MS;
   // Windows PnP 查询预算仅用于 win32 复合设备解析；非 Windows 不解析/不拦截 Windows 专属配置。
   const resolvedPnpQueryTimeoutMs = platform === 'win32' ? (() => {
     try {
@@ -2599,7 +2606,27 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function capabilityTable({ measured = false, record = null } = {}) {
-    const profile = targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE;
+    const profile = targetProfileOfRecord(record);
+    if (profile === null) {
+      // 显式未知 targetProfileRef 的只读记录也不得回落 ESP32 默认能力。
+      return {
+        source: 'declared',
+        capturedAt: now(),
+        gate: DEBUG_GATE_REQUIREMENTS,
+        dimensions: {
+          hardware: { status: 'unverified', detail: 'unknown target profile' },
+          driver: { status: 'unimplemented', detail: 'profile-unsupported' },
+          device: { status: 'unverified', detail: 'profile-unsupported' },
+          callable: { status: 'unsupported', reason: 'profile-unsupported' },
+        },
+        cores: [],
+        traceSources: [],
+        profileError: {
+          reason: 'profile-unsupported',
+          targetProfileRef: record?.targetProfileRef ?? null,
+        },
+      };
+    }
     const callable = active ? 'available' : 'unsupported';
     const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
     const core0Actions = {
@@ -2866,10 +2893,100 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
-  async function enumerateCmsisProbesDefault(authorizedCtx) {
-    const result = await enumerateCmsisDapV2Probes(
-      resolvedCmsisProvider === null ? {} : { provider: resolvedCmsisProvider },
-    );
+  async function enumerateCmsisProbesDefault(authorizedCtx, { signal = null, timeoutMs = cmsisEnumerationBudgetMs } = {}) {
+    const providerConfigured = cmsisProviderConfigured;
+    const failure = (reason, message, details = {}) => ({
+      matched: [],
+      authorized: [],
+      unauthorized: [],
+      unrecognized: 0,
+      errors: [{
+        code: 'probe/enumeration-failed',
+        reason,
+        message,
+        path: null,
+        probeRef: null,
+        details: { ...details, reason },
+      }],
+      failed: true,
+      providerConfigured,
+    });
+    if (signal?.aborted === true) {
+      return failure('winusb-enumeration-aborted', 'CMSIS-DAP v2 枚举已取消');
+    }
+    // 独立 AbortController：外部取消或本来源超时都会取消底层 provider/runner，
+    // 且与 ESP32 枚举互不共享 signal。
+    const providerController = new AbortController();
+    const onExternalAbort = () => {
+      if (!providerController.signal.aborted) providerController.abort();
+    };
+    if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
+      if (signal.aborted === true) onExternalAbort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const enumPromise = (async () => {
+      try {
+        return await enumerateCmsisDapV2Probes({
+          ...(resolvedCmsisProvider === null ? {} : { provider: resolvedCmsisProvider }),
+          signal: providerController.signal,
+        });
+      } catch (error) {
+        const reason = typeof error?.reason === 'string' && error.reason !== ''
+          ? error.reason
+          : 'winusb-enumeration-failed';
+        const code = typeof error?.code === 'string' && error.code !== ''
+          ? error.code
+          : 'probe/enumeration-failed';
+        return {
+          ok: false,
+          failed: true,
+          unrecognized: 0,
+          errors: [{
+            code,
+            reason,
+            message: typeof error?.message === 'string' ? error.message : String(error),
+            path: null,
+            probeRef: null,
+            details: {
+              ...(isPlainObject(error?.details) ? error.details : {}),
+              reason,
+            },
+          }],
+        };
+      }
+    })();
+    let timer = null;
+    let externalAbortListener = null;
+    const abortPromise = new Promise((resolve) => {
+      if (signal === null || signal === undefined || typeof signal.addEventListener !== 'function') return;
+      externalAbortListener = () => {
+        if (!providerController.signal.aborted) providerController.abort();
+        resolve(failure('winusb-enumeration-aborted', 'CMSIS-DAP v2 枚举已取消'));
+      };
+      if (signal.aborted === true) externalAbortListener();
+      else signal.addEventListener('abort', externalAbortListener, { once: true });
+    });
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        if (!providerController.signal.aborted) providerController.abort();
+        resolve(failure(
+          'winusb-enumeration-timeout',
+          `CMSIS-DAP v2 枚举超时（${timeoutMs}ms）`,
+          { timeoutMs },
+        ));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    let result;
+    try {
+      result = await Promise.race([enumPromise, abortPromise, timeoutPromise]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (signal !== null && signal !== undefined && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onExternalAbort);
+        if (externalAbortListener !== null) signal.removeEventListener('abort', externalAbortListener);
+      }
+    }
     if (result?.ok !== true) {
       return {
         matched: [],
@@ -2878,7 +2995,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         unrecognized: result?.unrecognized ?? 0,
         errors: Array.isArray(result?.errors) ? result.errors : [],
         failed: result?.failed === true,
-        providerConfigured: cmsisProviderConfigured,
+        providerConfigured,
       };
     }
     const matched = [];
@@ -2902,30 +3019,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       unrecognized: result.unrecognized ?? 0,
       errors: Array.isArray(result.errors) ? result.errors : [],
       failed: result.failed === true,
-      providerConfigured: cmsisProviderConfigured,
+      providerConfigured,
     };
   }
 
-  async function defaultEnumerateProbes({ scope, ctx: authCtx }) {
-    if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
-    // 默认枚举入口必须拿到已认证请求上下文；绝不静默降级为猜测的 scope。
-    const authorizedCtx = authCtx;
-    if (authorizedCtx === null || typeof authorizedCtx !== 'object') {
-      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
-    }
-    // Windows 专属配置错误仅在 win32 分支中拦截，避免影响非 Windows 正常枚举/连接。
-    if (platform === 'win32' && resolvedPnpQueryTimeoutMs?.configProblem !== undefined) {
-      return {
-        matched: [],
-        authorized: [],
-        unauthorized: [],
-        unrecognized: 0,
-        failed: true,
-        errors: [resolvedPnpQueryTimeoutMs.configProblem],
-      };
-    }
-    const cmsis = await enumerateCmsisProbesDefault(authorizedCtx);
-    let esp;
+  async function enumerateEspProbesDefault(authorizedCtx) {
     try {
       const ports = await listSystemSerialPorts();
       const authorize = (mac) => authorizeHostAction(authorizedCtx, {
@@ -2982,7 +3080,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           const kept = byRef.get(descriptor.probeRef);
           (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
         }
-        esp = {
+        return {
           matched,
           authorized,
           unauthorized,
@@ -2990,93 +3088,148 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           errors: plan.errors,
           ...(plan.failed ? { failed: true } : {}),
         };
-      } else {
-        const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === PROBE_PROFILE.vendorId
-          && String(port.productId) === PROBE_PROFILE.productId && textOf(port.path) !== null);
-        const toProbe = (port) => ({
-          probeRef: `usb-serial:${port.path}`,
-          id: PROBE_PROFILE.id,
-          transport: PROBE_PROFILE.transport,
-          protocol: PROBE_PROFILE.protocol,
-          capabilities: PROBE_PROFILE.capabilities,
-          kind: 'usb-serial-function',
-          locator: port.path,
-          vendorId: port.vendorId ?? null,
-          productId: port.productId ?? null,
-          serialNumber: port.serialNumber ?? null,
-          recognized: true,
-          identitySource: 'usb-serial-number',
-        });
-        const registry = createProbeRegistry();
-        const byRef = new Map();
-        const conflicted = new Set();
-        const pathCounts = new Map();
-        for (const port of candidates) {
-          const path = textOf(port.path);
-          pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
-        }
-        const normalizedCandidates = [];
-        for (const port of candidates) {
-          const mac = textOf(port.serialNumber)?.toUpperCase();
-          if (!mac || !MAC_PATTERN.test(mac)) continue;
-          const probe = toProbe(port);
-          const descriptor = discoveryProbeDescriptorOf(probe);
-          if (!descriptor.ok) continue;
-          normalizedCandidates.push({ probe, mac, descriptor: descriptor.value });
-        }
-        const refCounts = new Map();
-        const physicalCounts = new Map();
-        for (const { descriptor } of normalizedCandidates) {
-          refCounts.set(descriptor.probeRef, (refCounts.get(descriptor.probeRef) ?? 0) + 1);
-          physicalCounts.set(descriptor.physicalId, (physicalCounts.get(descriptor.physicalId) ?? 0) + 1);
-        }
-        for (const { probe, mac, descriptor } of normalizedCandidates) {
-          try {
-            registry.register(descriptor);
-            byRef.set(descriptor.probeRef, { probe, mac });
-          } catch (error) {
-            if (error?.code === 'probe/duplicate') {
-              conflicted.add(error.details?.probeRef);
-              conflicted.add(error.details?.existingProbeRef);
-            }
+      }
+      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === PROBE_PROFILE.vendorId
+        && String(port.productId) === PROBE_PROFILE.productId && textOf(port.path) !== null);
+      const toProbe = (port) => ({
+        probeRef: `usb-serial:${port.path}`,
+        id: PROBE_PROFILE.id,
+        transport: PROBE_PROFILE.transport,
+        protocol: PROBE_PROFILE.protocol,
+        capabilities: PROBE_PROFILE.capabilities,
+        kind: 'usb-serial-function',
+        locator: port.path,
+        vendorId: port.vendorId ?? null,
+        productId: port.productId ?? null,
+        serialNumber: port.serialNumber ?? null,
+        recognized: true,
+        identitySource: 'usb-serial-number',
+      });
+      const registry = createProbeRegistry();
+      const byRef = new Map();
+      const conflicted = new Set();
+      const pathCounts = new Map();
+      for (const port of candidates) {
+        const path = textOf(port.path);
+        pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
+      }
+      const normalizedCandidates = [];
+      for (const port of candidates) {
+        const mac = textOf(port.serialNumber)?.toUpperCase();
+        if (!mac || !MAC_PATTERN.test(mac)) continue;
+        const probe = toProbe(port);
+        const descriptor = discoveryProbeDescriptorOf(probe);
+        if (!descriptor.ok) continue;
+        normalizedCandidates.push({ probe, mac, descriptor: descriptor.value });
+      }
+      const refCounts = new Map();
+      const physicalCounts = new Map();
+      for (const { descriptor } of normalizedCandidates) {
+        refCounts.set(descriptor.probeRef, (refCounts.get(descriptor.probeRef) ?? 0) + 1);
+        physicalCounts.set(descriptor.physicalId, (physicalCounts.get(descriptor.physicalId) ?? 0) + 1);
+      }
+      for (const { probe, mac, descriptor } of normalizedCandidates) {
+        try {
+          registry.register(descriptor);
+          byRef.set(descriptor.probeRef, { probe, mac });
+        } catch (error) {
+          if (error?.code === 'probe/duplicate') {
+            conflicted.add(error.details?.probeRef);
+            conflicted.add(error.details?.existingProbeRef);
           }
         }
-        const authorized = [];
-        const unauthorized = [];
-        const usableDescriptor = (descriptor) => {
-          const kept = byRef.get(descriptor.probeRef);
-          if (kept === undefined) return false;
-          return !conflicted.has(descriptor.probeRef)
-            && (refCounts.get(descriptor.probeRef) ?? 0) === 1
-            && (physicalCounts.get(descriptor.physicalId) ?? 0) === 1
-            && (pathCounts.get(textOf(kept.probe.locator)) ?? 0) === 1;
-        };
-        const matchedProbes = registry.list()
-          .filter(usableDescriptor)
-          .map((descriptor) => byRef.get(descriptor.probeRef).probe);
-        for (const descriptor of registry.list()) {
-          if (!usableDescriptor(descriptor)) continue;
-          const kept = byRef.get(descriptor.probeRef);
-          (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
-        }
-        esp = {
-          matched: matchedProbes,
-          authorized,
-          unauthorized,
-          unrecognized: candidates.length - matchedProbes.length,
-        };
       }
+      const authorized = [];
+      const unauthorized = [];
+      const usableDescriptor = (descriptor) => {
+        const kept = byRef.get(descriptor.probeRef);
+        if (kept === undefined) return false;
+        return !conflicted.has(descriptor.probeRef)
+          && (refCounts.get(descriptor.probeRef) ?? 0) === 1
+          && (physicalCounts.get(descriptor.physicalId) ?? 0) === 1
+          && (pathCounts.get(textOf(kept.probe.locator)) ?? 0) === 1;
+      };
+      const matchedProbes = registry.list()
+        .filter(usableDescriptor)
+        .map((descriptor) => byRef.get(descriptor.probeRef).probe);
+      for (const descriptor of registry.list()) {
+        if (!usableDescriptor(descriptor)) continue;
+        const kept = byRef.get(descriptor.probeRef);
+        (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
+      }
+      return {
+        matched: matchedProbes,
+        authorized,
+        unauthorized,
+        unrecognized: candidates.length - matchedProbes.length,
+      };
     } catch {
-      esp = { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
+      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
+    }
+  }
+
+  async function defaultEnumerateProbes({ scope, ctx: authCtx }) {
+    if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
+    // 默认枚举入口必须拿到已认证请求上下文；绝不静默降级为猜测的 scope。
+    const authorizedCtx = authCtx;
+    if (authorizedCtx === null || typeof authorizedCtx !== 'object') {
+      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
+    }
+    // Windows 专属配置错误仅在 win32 分支中拦截，避免影响非 Windows 正常枚举/连接。
+    if (platform === 'win32' && resolvedPnpQueryTimeoutMs?.configProblem !== undefined) {
+      return {
+        matched: [],
+        authorized: [],
+        unauthorized: [],
+        unrecognized: 0,
+        failed: true,
+        errors: [resolvedPnpQueryTimeoutMs.configProblem],
+      };
+    }
+    // CMSIS-DAP v2 与 ESP32-S3 枚举并发且失败/超时隔离：慢 provider 不得阻塞另一类枚举。
+    const controller = new AbortController();
+    const parentSignal = authorizedCtx?.signal ?? null;
+    const abortForCancellation = () => {
+      if (!controller.signal.aborted) controller.abort();
+    };
+    const onParentAbort = () => abortForCancellation();
+    if (parentSignal?.aborted === true) abortForCancellation();
+    else parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
+    let cancelTimer = null;
+    if (typeof authorizedCtx?.cancelRequested === 'function') {
+      if (authorizedCtx.cancelRequested() === true) abortForCancellation();
+      else {
+        cancelTimer = setInterval(() => {
+          if (authorizedCtx.cancelRequested?.() === true) abortForCancellation();
+        }, 20);
+        cancelTimer.unref?.();
+      }
+    }
+    let cmsis;
+    let esp;
+    try {
+      [cmsis, esp] = await Promise.all([
+        enumerateCmsisProbesDefault(authorizedCtx, {
+          signal: controller.signal,
+          timeoutMs: cmsisEnumerationBudgetMs,
+        }),
+        enumerateEspProbesDefault(authorizedCtx),
+      ]);
+    } finally {
+      if (cancelTimer !== null) clearInterval(cancelTimer);
+      if (typeof parentSignal?.removeEventListener === 'function') {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
     }
     const cmsisErrors = cmsis.providerConfigured === false && (esp.matched?.length > 0 || (esp.errors?.length ?? 0) > 0)
       ? []
       : (cmsis.errors ?? []);
     const errors = [...cmsisErrors, ...(esp.errors ?? [])];
-    // 只要某个已启用的枚举来源失败，就不能把整体结果读成“已确认无探针”；
-    // 未配置 CMSIS provider 的 provider-missing 是预期的非 Windows 状态，不单独置 failed。
-    const anyFailed = esp.failed === true
-      || (cmsis.failed === true && cmsis.providerConfigured !== false);
+    const matchedCount = (esp.matched?.length ?? 0) + (cmsis.matched?.length ?? 0);
+    // 已启用的枚举来源失败且另一类也未发现任何探针时才整体标记 failed；
+    // 若另一类已枚举到探针，仍返回探针并保留 errors，避免阻塞发现缓存。
+    const cmsisFailed = cmsis.failed === true && cmsis.providerConfigured !== false;
+    const anyFailed = (esp.failed === true || cmsisFailed) && matchedCount === 0;
     return {
       matched: [...esp.matched, ...cmsis.matched],
       authorized: [...esp.authorized, ...cmsis.authorized],
@@ -3783,10 +3936,94 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }) {
     const activeProfile = targetProfileOfParams({ ...params, ...(isPlainObject(normalized) ? normalized : {}) });
     if (activeProfile === null) return { failure: unsupportedProfileFailure(params.profileRef) };
+    const topPolicyAliases = resolveStm32U5AccessPolicyAliases({
+      accessPolicy: normalized?.accessPolicy ?? params?.accessPolicy,
+      securityPolicy: normalized?.securityPolicy ?? params?.securityPolicy,
+    });
+    if (topPolicyAliases.ok !== true) {
+      return {
+        failure: debugEnvelopeError(topPolicyAliases.error.code, topPolicyAliases.error.message, {
+          stage: 'validate', executed: false,
+          details: { ...(topPolicyAliases.error.details ?? {}), argument: 'accessPolicy' },
+        }),
+      };
+    }
+    const topAccessPolicy = topPolicyAliases.policy;
+    if (topAccessPolicy !== null) {
+      if (activeProfile.profileRef !== TARGET_PROFILE_STM32U5A5) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', 'accessPolicy 仅支持 STM32U5A5 目标策略', {
+            stage: 'validate', executed: false,
+            details: { reason: 'access-policy-unsupported', argument: 'accessPolicy', profileRef: activeProfile.profileRef },
+          }),
+        };
+      }
+      const topPolicyCheck = validateStm32U5A5AccessPolicy(topAccessPolicy);
+      if (topPolicyCheck.ok !== true) {
+        return {
+          failure: debugEnvelopeError(topPolicyCheck.error.code, topPolicyCheck.error.message, {
+            stage: 'validate', executed: false,
+            details: { ...(topPolicyCheck.error.details ?? {}), argument: 'accessPolicy' },
+          }),
+        };
+      }
+    }
     const flashSpec = normalized.flash;
-    const planRequest = flashSpec === null
+    let planRequest = flashSpec === null
       ? null
       : effectiveLaunchFlashRequest(flashSpec.planRequest, { target, probe, targetProfile: activeProfile });
+    if (planRequest !== null) {
+      const flashPolicyAliases = resolveStm32U5AccessPolicyAliases({
+        accessPolicy: planRequest.accessPolicy,
+        securityPolicy: planRequest.securityPolicy,
+      });
+      if (flashPolicyAliases.ok !== true) {
+        return {
+          failure: debugEnvelopeError(flashPolicyAliases.error.code, flashPolicyAliases.error.message, {
+            stage: 'validate', executed: false,
+            details: { ...(flashPolicyAliases.error.details ?? {}), argument: 'flash' },
+          }),
+        };
+      }
+      const flashAccessPolicy = flashPolicyAliases.policy;
+      let effectivePolicy = topAccessPolicy;
+      if (topAccessPolicy !== null && flashAccessPolicy !== null) {
+        const crossConflict = resolveStm32U5AccessPolicyAliases({
+          accessPolicy: topAccessPolicy,
+          securityPolicy: flashAccessPolicy,
+        });
+        if (crossConflict.ok !== true) {
+          return {
+            failure: debugEnvelopeError('invalid_argument', 'debug_session 顶层安全策略与 flash 安全策略矛盾，拒绝继续', {
+              stage: 'validate', executed: false,
+              details: { reason: 'access-policy-conflict', argument: 'flash' },
+            }),
+          };
+        }
+      }
+      if (effectivePolicy === null) effectivePolicy = flashAccessPolicy;
+      if (effectivePolicy !== null) {
+        if (activeProfile.profileRef !== TARGET_PROFILE_STM32U5A5) {
+          return {
+            failure: debugEnvelopeError('invalid_argument', 'accessPolicy 仅支持 STM32U5A5 目标策略', {
+              stage: 'validate', executed: false,
+              details: { reason: 'access-policy-unsupported', argument: 'flash', profileRef: activeProfile.profileRef },
+            }),
+          };
+        }
+        const flashPolicyCheck = validateStm32U5A5AccessPolicy(effectivePolicy);
+        if (flashPolicyCheck.ok !== true) {
+          return {
+            failure: debugEnvelopeError(flashPolicyCheck.error.code, flashPolicyCheck.error.message, {
+              stage: 'validate', executed: false,
+              details: { ...(flashPolicyCheck.error.details ?? {}), argument: 'flash' },
+            }),
+          };
+        }
+        const { securityPolicy: _ignoredSecurityPolicy, ...restPlanRequest } = planRequest;
+        planRequest = { ...restPlanRequest, accessPolicy: effectivePolicy };
+      }
+    }
     let plannedImageSha = null;
     let plannedImageSize = null;
     let plannedOffset = null;
@@ -5674,13 +5911,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const adapterTargetProfile = targetProfileOfParams(params);
     if (adapterTargetProfile === null) return unsupportedProfileFailure(params.profileRef);
     const adapterProbeProfile = probeProfileForTargetProfile(adapterTargetProfile);
-    const openAccessPolicy = params.accessPolicy ?? params.securityPolicy ?? null;
+    const openPolicyAliases = resolveStm32U5AccessPolicyAliases({
+      accessPolicy: params.accessPolicy,
+      securityPolicy: params.securityPolicy,
+    });
+    if (openPolicyAliases.ok !== true) {
+      return debugEnvelopeError(openPolicyAliases.error.code, openPolicyAliases.error.message, {
+        stage: 'validate', executed: false,
+        details: { ...(openPolicyAliases.error.details ?? {}), argument: 'accessPolicy' },
+      });
+    }
+    const openAccessPolicy = openPolicyAliases.policy;
     if (openAccessPolicy !== null) {
-      if (!isPlainObject(openAccessPolicy)) {
-        return debugEnvelopeError('invalid_argument', 'accessPolicy 必须是对象', {
-          stage: 'validate', executed: false, details: { reason: 'access-policy-invalid', argument: 'accessPolicy' },
-        });
-      }
       if (adapterTargetProfile.profileRef !== TARGET_PROFILE_STM32U5A5) {
         return debugEnvelopeError('invalid_argument', 'accessPolicy 仅支持 STM32U5A5 目标策略', {
           stage: 'validate', executed: false,
@@ -6491,6 +6733,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
+      const profileFailure = targetProfileFailureOfRecord(record);
+      if (profileFailure !== null) return profileFailure;
     }
     return debugEnvelopeOk(capabilityTable({ measured: record !== null, record }));
   }
@@ -6904,6 +7148,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   /* ───────────────────────── debug_inspect ───────────────────────── */
 
   function takeSnapshot(record, capture, stop, symbolData = {}) {
+    const recordProfile = targetProfileOfRecord(record);
+    if (recordProfile === null) return null;
     const id = `snap-${++snapshotSequence}`;
     const snapshot = freezeDeep({
       snapshotId: id,
@@ -6916,13 +7162,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stopId: stop?.stopId ?? null,
       core: capture.core ?? 0,
       source: 'real',
-      targetProfileRef: record.targetProfileRef ?? DEFAULT_TARGET_PROFILE.profileRef,
+      targetProfileRef: recordProfile.profileRef,
       hardware: {
         deviceId: record.deviceId,
         endpointId: record.endpointId,
         target: textOf(record.evidence?.target)
-          ?? ((targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE).arch === 'arm-cortex-m'
-            ? (targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE).debugBackend?.targetName
+          ?? (recordProfile.arch === 'arm-cortex-m'
+            ? recordProfile.debugBackend?.targetName
             : 'esp32s3.cpu0'),
       },
       before: capture.before ?? null,
@@ -7873,6 +8119,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         snapshot = takeSnapshot(record, {
           core: 0, before, after, capture: captured, consistency: details.consistency, captureStatus,
         }, stop, { variables: plan.variables, tasks: plan.tasks });
+        if (snapshot === null) return targetProfileFailureOfRecord(record);
         record.stop = stop;
       }
       record.lastRestore = restore;
@@ -7939,6 +8186,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       consistency: value.consistency,
       captureStatus,
     }, stop, { variables: plan.variables, tasks: plan.tasks });
+    if (snapshot === null) return targetProfileFailureOfRecord(record);
     record.stop = stop;
     record.lastRestore = restore;
     updateCore(record, 0, after === 'running' ? 'running' : after === 'halted' ? 'halted' : 'unknown', {
@@ -9493,6 +9741,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
+      const profileFailure = targetProfileFailureOfRecord(record);
+      if (profileFailure !== null) return profileFailure;
     }
     const actionName = debugControlValue('plan', params, 'actionName');
     let includePlan = null;
@@ -9659,12 +9909,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   async function startTraceNow(ctx, params, scope, record, auth) {
+    const recordProfile = targetProfileOfRecord(record);
+    if (recordProfile === null) return targetProfileFailureOfRecord(record);
     const source = textOf(params.source) ?? 'serial_event';
     if (source !== 'serial_event') {
       return debugEnvelopeError('unsupported', `trace 来源 ${source} 不可用`, {
         stage: 'preflight',
         executed: false,
-        details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable(targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE) },
+        details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable(recordProfile) },
       });
     }
     if (params.intervalMs !== undefined) {

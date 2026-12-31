@@ -37,6 +37,7 @@ export const ARM_CORTEX_M_REGISTER_NAMES = Object.freeze([
   'primask', 'basepri', 'faultmask', 'control',
   'r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10', 'r11', 'r12',
 ]);
+export const ARM_CORTEX_M_SERIAL_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const ARM_CORTEX_M_TASK_SYMBOL_NAMES = Object.freeze(['pxCurrentTCB', 'pxCurrentTCBs']);
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -74,7 +75,8 @@ const REGISTER_SCHEMA = Object.freeze({
 });
 
 const ARM_CORTEX_M_REGISTER_SCHEMA = Object.freeze({
-  names: ARM_CORTEX_M_REGISTER_NAMES,
+  // fault 寄存器必须同时出现在 names 中，inspect/capture 预检才与实际读取路径一致。
+  names: Object.freeze([...ARM_CORTEX_M_REGISTER_NAMES, ...ARM_CORTEX_M_FAULT_REGISTER_NAMES]),
   faultRegisters: ARM_CORTEX_M_FAULT_REGISTER_NAMES,
   hasSideEffect: registerNameHasSideEffect,
 });
@@ -228,7 +230,10 @@ export function parseTargetDeviceRef(deviceRef, profile = ESP32S3_TARGET_PROFILE
   }
   if (idKind === 'serial') {
     const serial = textOf(match[1]);
-    if (serial === null || serial !== match[1] || !SERIAL_PATTERN.test(serial)) return null;
+    const serialPattern = profile.chip?.serialPattern instanceof RegExp
+      ? profile.chip.serialPattern
+      : SERIAL_PATTERN;
+    if (serial === null || serial !== match[1] || !serialPattern.test(serial)) return null;
     const canonical = serial.toUpperCase();
     return { deviceId: `${profile.chip.deviceIdPrefix}:${canonical}`, serial: canonical };
   }
@@ -330,7 +335,8 @@ function canonicalSerialOf(value, prefix) {
   const upper = text.toUpperCase();
   const withPrefix = `${prefix.toUpperCase()}:`;
   const token = upper.startsWith(withPrefix) ? upper.slice(withPrefix.length) : upper;
-  return SERIAL_PATTERN.test(token) ? token : null;
+  const pattern = prefix === TARGET_PROFILE_ARM_CORTEX_M ? ARM_CORTEX_M_SERIAL_PATTERN : SERIAL_PATTERN;
+  return pattern.test(token) ? token : null;
 }
 
 const STM32U5A5_UID_PATTERN = /^[0-9A-Fa-f]{24}$/;
@@ -564,8 +570,8 @@ export const ARM_CORTEX_M_TARGET_PROFILE = Object.freeze({
     model: 'ARM Cortex-M',
     deviceIdPrefix: TARGET_PROFILE_ARM_CORTEX_M,
     deviceRefIdKind: 'serial',
-    deviceRefPattern: /^arm-cortex-m:([A-Za-z0-9._:-]{1,128})$/,
-    serialPattern: SERIAL_PATTERN,
+    deviceRefPattern: new RegExp(`^arm-cortex-m:(${ARM_CORTEX_M_SERIAL_PATTERN.source.slice(1, -1)})$`, 'i'),
+    serialPattern: ARM_CORTEX_M_SERIAL_PATTERN,
     core: 'cortex-m',
     taskSymbolNames: ARM_CORTEX_M_TASK_SYMBOL_NAMES,
   }),
@@ -955,6 +961,38 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
       devIdHex: STM32U5A5_DEV_ID_HEX,
     }),
   };
+}
+
+function stablePolicyString(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((entry) => stablePolicyString(entry)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stablePolicyString(value[key])}`).join(',')}}`;
+}
+
+/**
+ * 解析 accessPolicy / securityPolicy 两个策略别名：
+ * - 同时提供且内容矛盾时 fail-closed 拒绝（不按 `??` 静默取第一个）；
+ * - 均未提供返回 policy:null；
+ * - 非对象值返回 invalid_argument。
+ */
+export function resolveStm32U5AccessPolicyAliases({ accessPolicy = undefined, securityPolicy = undefined } = {}) {
+  const hasAccess = accessPolicy !== undefined && accessPolicy !== null;
+  const hasSecurity = securityPolicy !== undefined && securityPolicy !== null;
+  if (hasAccess && !isPlainObject(accessPolicy)) {
+    return targetFailure('invalid_argument', 'access-policy-invalid',
+      'accessPolicy 必须是对象', { argument: 'accessPolicy' });
+  }
+  if (hasSecurity && !isPlainObject(securityPolicy)) {
+    return targetFailure('invalid_argument', 'access-policy-invalid',
+      'securityPolicy 必须是对象', { argument: 'securityPolicy' });
+  }
+  if (!hasAccess && !hasSecurity) return { ok: true, policy: null, provided: false };
+  if (hasAccess && hasSecurity && stablePolicyString(accessPolicy) !== stablePolicyString(securityPolicy)) {
+    return targetFailure('invalid_argument', 'access-policy-conflict',
+      'accessPolicy 与 securityPolicy 同时提供但内容矛盾，拒绝继续');
+  }
+  return { ok: true, policy: hasAccess ? accessPolicy : securityPolicy, provided: true };
 }
 
 export function stm32u5a5AccessProblem(input = {}) {

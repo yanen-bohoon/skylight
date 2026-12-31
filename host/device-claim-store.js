@@ -29,7 +29,7 @@ export class DeviceClaimError extends Error {
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 const MAC_RE = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
-const SERIAL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SERIAL_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 const CLAIM_PROFILE_PREFIXES = new Set(['esp32s3', 'stm32u5a5', 'arm-cortex-m']);
 const deviceIdentityOf = (deviceId) => {
