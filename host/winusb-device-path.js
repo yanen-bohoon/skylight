@@ -32,6 +32,24 @@ function pathError(reason, message, details = {}) {
   };
 }
 
+function configError(message, details = {}) {
+  return {
+    ok: false,
+    error: {
+      code: 'probe/invalid-path-config',
+      reason: 'winusb-parser-config-invalid',
+      message,
+      details: { ...details, reason: 'winusb-parser-config-invalid' },
+    },
+  };
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function normalizeAllowedGuids(values) {
   if (!Array.isArray(values) || values.length === 0) return null;
   const result = [];
@@ -61,14 +79,26 @@ function isPathCanonicalizer(value) {
   return text.length > 0 ? text.toUpperCase() : null;
 }
 
-export function parseWinUsbInterfacePath(value, {
-  interfaceGuids = [WINUSB_STANDARD_INTERFACE_GUID],
-  interfaceNumbers = [WINUSB_STANDARD_INTERFACE_NUMBER],
-} = {}) {
+export function parseWinUsbInterfacePath(value, options = {}) {
+  if (!isPlainRecord(options)) {
+    return configError('WinUSB path parser options must be a plain object');
+  }
+  let interfaceGuids;
+  let interfaceNumbers;
+  try {
+    interfaceGuids = Object.prototype.hasOwnProperty.call(options, 'interfaceGuids') && options.interfaceGuids !== undefined
+      ? options.interfaceGuids
+      : [WINUSB_STANDARD_INTERFACE_GUID];
+    interfaceNumbers = Object.prototype.hasOwnProperty.call(options, 'interfaceNumbers') && options.interfaceNumbers !== undefined
+      ? options.interfaceNumbers
+      : [WINUSB_STANDARD_INTERFACE_NUMBER];
+  } catch {
+    return configError('WinUSB path parser options could not be read');
+  }
   const allowedGuids = normalizeAllowedGuids(interfaceGuids);
   const allowedInterfaces = normalizeAllowedInterfaces(interfaceNumbers);
   if (allowedGuids === null || allowedInterfaces === null) {
-    throw new TypeError('WinUSB path parser requires valid interface GUID and interface number allowlists');
+    return configError('WinUSB path parser requires valid non-empty interface GUID and interface number allowlists');
   }
   if (typeof value !== 'string') {
     return pathError('winusb-path-invalid', 'WinUSB device path must be a string');
