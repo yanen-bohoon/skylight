@@ -29,11 +29,15 @@ export class DeviceClaimError extends Error {
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 const MAC_RE = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
+const SERIAL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const macOfDeviceId = (deviceId) => {
   const text = textOf(deviceId);
-  const match = text === null ? null : /^esp32s3:([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$/i.exec(text);
-  return match === null ? null : match[1].toUpperCase();
+  if (text === null) return null;
+  const match = /^esp32s3:([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$/i.exec(text);
+  if (match !== null) return match[1].toUpperCase();
+  const serialMatch = /^stm32u5a5:([A-Za-z0-9._:-]{1,128})$/i.exec(text);
+  return serialMatch === null ? null : serialMatch[1].toUpperCase();
 };
 
 const emptyDocument = () => ({ version: DEVICE_CLAIMS_VERSION, nextClaimSeq: 1, projects: {}, pending: [] });
@@ -189,11 +193,12 @@ function endpointOfProbe(probe, at) {
     throw new DeviceClaimError('session/validation-failed', '探针需要 probeRef 与 locator');
   }
   const serialNumber = textOf(probe.serialNumber) ?? textOf(probe.serial) ?? textOf(probe.mac);
+  const serialStorable = serialNumber !== null && (MAC_RE.test(serialNumber) || SERIAL_ID_RE.test(serialNumber));
   return {
     probeRef,
     kind: textOf(probe.kind) ?? 'probe',
     locator,
-    ...(serialNumber === null || !MAC_RE.test(serialNumber) ? {} : { serialNumber: serialNumber.toUpperCase() }),
+    ...(serialStorable ? { serialNumber: serialNumber.toUpperCase() } : {}),
     ...(textOf(probe.vendorId) === null ? {} : { vendorId: textOf(probe.vendorId).toUpperCase() }),
     ...(textOf(probe.productId) === null ? {} : { productId: textOf(probe.productId).toUpperCase() }),
     ...(textOf(probe.pnpId) === null ? {} : { pnpId: textOf(probe.pnpId) }),
@@ -394,10 +399,11 @@ export class DeviceClaimStore {
     }
     const evidenceMac = textOf(evidence?.mac)?.toUpperCase() ?? null;
     if (evidenceMac !== null && evidenceMac !== mac) {
+      const devicePrefix = deviceId.slice(0, deviceId.indexOf(':'));
       return Promise.reject(new DeviceClaimError('device/identity-changed', '连接证据的设备身份与目标不一致', {
         reason: 'identity-changed',
         expected: deviceId,
-        actual: `esp32s3:${evidenceMac}`,
+        actual: `${devicePrefix}:${evidenceMac}`,
       }));
     }
     const moment = at === undefined ? this.#now() : at;

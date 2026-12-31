@@ -149,7 +149,7 @@ export const DEBUG_PROBE_ENUMERATION_STATES = Object.freeze({
  * - 门禁保留 `SKYLIGHT_DEBUG_OPENOCD=1` + 隔离 `SKYLIGHT_HOME` + 绝对路径 `SKYLIGHT_OPENOCD_PATH`，
  *   不提供一键绕过；
  * - 零人工审批：Host 从项目令牌自动授权，`grantRef` 既非必填也不被接受；
- * - `profileRef`：`open`/`launch`/`attach` 必填，当前只支持 `esp32s3`；
+ * - `profileRef`：`open`/`launch`/`attach` 必填，支持 `esp32s3` 与 `stm32u5a5`；
  * - `elfRef`：`launch`/`attach` 必填，`open` 可选（仅符号查询需要），须来自受控 ELF 配置表。
  */
 export const DEBUG_GATE_REQUIREMENTS = freezeDeep({
@@ -202,7 +202,7 @@ export const DEBUG_GATE_REQUIREMENTS = freezeDeep({
     },
     profileRef: {
       requiredFor: ['open', 'launch', 'attach'],
-      enum: ['esp32s3'],
+      enum: ['esp32s3', 'stm32u5a5'],
     },
     elfRef: {
       requiredFor: ['launch', 'attach'],
@@ -483,7 +483,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       defaults: { onClose: 'leave' },
       constraints: {
         profileRef: {
-          enum: ['esp32s3'],
+          enum: ['esp32s3', 'stm32u5a5'],
           unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
           reason: 'profile-unsupported',
           message: '不支持的调试配置',
@@ -499,7 +499,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       defaults: { onClose: 'leave' },
       constraints: {
         profileRef: {
-          enum: ['esp32s3'],
+          enum: ['esp32s3', 'stm32u5a5'],
           unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
           reason: 'profile-unsupported',
           message: '不支持的调试配置',
@@ -515,7 +515,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       defaults: { onClose: 'leave' },
       constraints: {
         profileRef: {
-          enum: ['esp32s3'],
+          enum: ['esp32s3', 'stm32u5a5'],
           unsupportedOthers: { reason: 'profile-unsupported', message: '不支持的调试配置' },
           reason: 'profile-unsupported',
           message: '不支持的调试配置',
@@ -611,7 +611,7 @@ function controlRequiredProblem(toolName, action, key) {
     };
   }
   if (key === 'items') return { reason: 'items-required', message: 'read 需要非空 items' };
-  if (key === 'profileRef') return { reason: 'profile-ref-required', message: `${action} 需要 profileRef（支持: esp32s3）` };
+  if (key === 'profileRef') return { reason: 'profile-ref-required', message: `${action} 需要 profileRef（支持: esp32s3, stm32u5a5）` };
   if (key === 'elfRef') return { reason: 'elf-ref-required', message: `${action} 需要受控 elfRef` };
   if (key === 'probeRef') return { reason: 'probe-ref-required', message: `${action} 需要 probeRef` };
   if (key === 'deviceRef') return { reason: 'device-ref-required', message: `${action} 需要 deviceRef` };
@@ -692,7 +692,7 @@ export function debugFiveToolActionProblem(toolName, params) {
         message: detail.message,
         ...(extraDetails === undefined ? {} : { details: extraDetails }),
         ...(toolName === 'debug_session' && key === 'profileRef'
-          ? { next: 'set profileRef:"esp32s3" and retry with the minimalCall shape' }
+          ? { next: 'set profileRef:"esp32s3" or "stm32u5a5" and retry with the minimalCall shape' }
           : toolName === 'debug_session' && key === 'elfRef'
             ? { next: 'provide a controlled elfRef from the configured ELF registry' }
             : {}),
@@ -745,7 +745,7 @@ export function debugFiveToolActionProblem(toolName, params) {
               ? {}
               : { minimalCall: DEBUG_GATE_REQUIREMENTS.minimalCalls[action] }),
           },
-          next: 'set profileRef:"esp32s3" (only esp32s3 is supported)',
+          next: 'set profileRef:"esp32s3" or "stm32u5a5" (supported profiles)',
         }
         : {};
       if (constraint.unsupportedOthers !== undefined) {

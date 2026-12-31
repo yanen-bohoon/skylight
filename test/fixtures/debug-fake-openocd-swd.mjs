@@ -28,6 +28,7 @@ const expectedInterface = process.env.FAKE_SWD_EXPECT_INTERFACE ?? 'interface/cm
 const expectedTarget = process.env.FAKE_SWD_EXPECT_TARGET ?? 'target/stm32f4x.cfg';
 const targetName = process.env.FAKE_SWD_TARGET_NAME ?? 'stm32f4x.cpu';
 const chipIdcode = process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036413';
+const identityRegister = process.env.FAKE_SWD_IDENTITY_REGISTER ?? '0xe0042000';
 const FRAME = '\x1a';
 const say = (line) => process.stderr.write(`${line}\n`);
 
@@ -246,11 +247,12 @@ async function executeCommand(inner) {
     if (currentTarget === null) return { ok: false, error: 'no target selected for read_memory' };
     const match = /^read_memory (0x[0-9a-fA-F]+) 32 1$/.exec(inner);
     if (match === null) return { ok: false, error: 'invalid read_memory arguments' };
-    if (Number.parseInt(match[1].slice(2), 16) >>> 0 !== 0xE0042000) {
+    const parsedRegister = Number.parseInt(identityRegister, 16) >>> 0;
+    if ((Number.parseInt(match[1].slice(2), 16) >>> 0) !== parsedRegister) {
       return { ok: false, error: `unexpected read_memory address ${match[1]}` };
     }
     if (mode === 'chip-id-read-fail') {
-      return { ok: false, error: 'Failed to read memory at 0xe0042000 (fake SWD)' };
+      return { ok: false, error: `Failed to read memory at ${identityRegister} (fake SWD)` };
     }
     if (mode === 'chip-id-missing') return { ok: true, value: '' };
     if (mode === 'chip-id-malformed') return { ok: true, value: 'not-a-hex-word' };

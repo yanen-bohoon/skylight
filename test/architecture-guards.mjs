@@ -911,6 +911,8 @@ export const NON_ACTION_LITERALS = Object.freeze([
   'esp32s3.cpu0',
   'esp32s3.cpu1',
   'stm32f4x.cpu',
+  'stm32u5x.cpu',
+  'cortex_m.cpu',
 ]);
 
 export function protocolNameViolations(source, importerFile, { actionNames, eventNames, shellActionNames = [] }) {

@@ -403,7 +403,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3; elfRef(launch/attach).',
+    description: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3|stm32u5a5; elfRef(launch/attach).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -411,7 +411,7 @@ const TOOL_DEFINITIONS = [
         requestId: { type: 'string' },
         deviceRef: { type: 'string' },
         probeRef: { type: 'string' },
-        profileRef: { type: 'string', enum: ['esp32s3'] },
+        profileRef: { type: 'string', enum: ['esp32s3', 'stm32u5a5'] },
         elfRef: { type: 'string' },
         flash: { type: 'object' },
         devSessionId: devSessionIdSchema,

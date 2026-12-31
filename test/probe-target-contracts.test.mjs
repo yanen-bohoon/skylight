@@ -438,7 +438,7 @@ test('TargetProfileRegistry 契约：仅具名 esp32s3/xtensa，读区/寄存器
   });
   assert.equal(parseTargetDeviceRef(`usb-jtag:${MAC}`), null);
   assert.equal(parseTargetDeviceRef('esp32s3:CC:68:C7'), null);
-  assert.equal(DEBUG_GATE_REQUIREMENTS.refs.profileRef.enum.join(','), 'esp32s3');
+  assert.equal(DEBUG_GATE_REQUIREMENTS.refs.profileRef.enum.join(','), 'esp32s3,stm32u5a5');
 
   const ok = verifyEsp32S3Identity({
     deviceRef: `esp32s3:${MAC}`,

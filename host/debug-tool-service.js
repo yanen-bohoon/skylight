@@ -30,12 +30,12 @@ import { dirname, join, resolve } from 'node:path';
 import { createDebugSession } from './debug-session.js';
 import { debugOpenOcdGateProblem } from './debug-gate.js';
 import {
-  DEBUG_OPENOCD_BOARD_CONFIG,
   DEBUG_OPENOCD_SOURCE,
   openOcdScriptsDirFor,
 } from './debug-openocd-adapter.js';
 import { createOpenOcdDebugBackendAdapter } from './debug-backend-adapter.js';
 import {
+  CMSIS_DAP_V2_PROBE_PROFILE,
   ESP32S3_PROBE_PROFILE,
   MAC_PATTERN,
   createProbeRegistry,
@@ -43,6 +43,7 @@ import {
 } from './probe-registry.js';
 import {
   TARGET_PROFILE_ESP32S3,
+  TARGET_PROFILE_STM32U5A5,
   createDefaultTargetProfileRegistry,
   parseTargetDeviceRef,
 } from './target-profile-registry.js';
@@ -123,6 +124,20 @@ const LAUNCH_FLASH_EXECUTION_PHASES = new Set([
 const TARGET_PROFILE_REGISTRY = createDefaultTargetProfileRegistry();
 const DEFAULT_TARGET_PROFILE = TARGET_PROFILE_REGISTRY.get(TARGET_PROFILE_ESP32S3);
 const PROBE_PROFILE = ESP32S3_PROBE_PROFILE;
+
+/** 按请求 profileRef 解析目标 profile；未指定时保持 ESP32-S3 默认，不再全局钉死适配器目标。 */
+function targetProfileOfParams(params = {}) {
+  const ref = textOf(params.profileRef);
+  if (ref === null) return DEFAULT_TARGET_PROFILE;
+  const resolved = TARGET_PROFILE_REGISTRY.resolve(ref);
+  return resolved.ok === true ? resolved.profile : DEFAULT_TARGET_PROFILE;
+}
+
+function probeProfileForTargetProfile(targetProfile) {
+  return targetProfile?.profileRef === TARGET_PROFILE_STM32U5A5
+    ? CMSIS_DAP_V2_PROBE_PROFILE
+    : ESP32S3_PROBE_PROFILE;
+}
 
 /**
  * 从 flash 能力返回值/异常中提取真实执行证据（item 257 同口径的 executionPhase/
@@ -2961,16 +2976,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     errors = [],
     scope = null,
     ctx = null,
+    profile = DEFAULT_TARGET_PROFILE,
   } = {}) {
     const normalizedRef = canonicalProbeRefOf(probeRef);
-    const normalizedMac = typeof mac === 'string' && MAC_PATTERN.test(mac) ? mac.toUpperCase() : null;
+    const serialKind = (profile?.chip?.deviceRefIdKind ?? 'mac') === 'serial';
+    const normalizedMac = typeof mac === 'string'
+      ? (serialKind ? textOf(mac)?.toUpperCase() ?? null : (MAC_PATTERN.test(mac) ? mac.toUpperCase() : null))
+      : null;
     const usable = parts.matched.filter((entry) => isPlainObject(entry));
     const byRef = normalizedRef === null
       ? []
       : usable.filter((entry) => canonicalProbeRefOf(entry.probeRef) === normalizedRef);
     const byMac = normalizedMac === null
       ? []
-      : usable.filter((entry) => probeMacOf(entry) === normalizedMac);
+      : usable.filter((entry) => probeMacOf(entry, profile)?.toUpperCase() === normalizedMac);
     // 身份比对优先认稳定 MAC：同端口同 probeRef 但出现不同 MAC 时，旧会话/旧目标不能把
     // 新板当自己；ported alias 仍可凭 MAC 找到原目标。
     let candidates = usable;
@@ -2981,8 +3000,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         candidates = byMac;
       } else {
         candidates = byRef;
-        const refMac = byRef.map((entry) => probeMacOf(entry)).find((value) => value !== null) ?? null;
-        if (refMac !== null && refMac !== normalizedMac) {
+        const refMac = byRef.map((entry) => probeMacOf(entry, profile)).find((value) => value !== null) ?? null;
+        if (refMac !== null && refMac.toUpperCase() !== normalizedMac) {
           identityChanged = true;
           observedMac = refMac;
         }
@@ -3283,7 +3302,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, {
         stage: 'preflight',
         executed: false,
-        next: 'set profileRef:"esp32s3" (only esp32s3 is supported)',
+        next: 'set profileRef:"esp32s3" or "stm32u5a5" (supported profiles)',
         details: {
           reason: 'profile-unsupported',
           argument: 'profileRef',
@@ -4096,12 +4115,30 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   const MAC_IN_TEXT = /([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/;
 
-  function parseDeviceRefOf(deviceRef) {
-    return parseTargetDeviceRef(deviceRef, DEFAULT_TARGET_PROFILE);
+  function parseDeviceRefOf(deviceRef, profile = DEFAULT_TARGET_PROFILE) {
+    const parsed = parseTargetDeviceRef(deviceRef, profile);
+    if (parsed === null) return null;
+    if ((profile.chip?.deviceRefIdKind ?? 'mac') === 'mac') return parsed;
+    return { ...parsed, mac: parsed.mac ?? parsed.serial, serial: parsed.serial ?? parsed.mac };
   }
 
-  function probeMacOf(probe) {
+  function probeMacOf(probe, profile = DEFAULT_TARGET_PROFILE) {
     if (!isPlainObject(probe)) return null;
+    if ((profile?.chip?.deviceRefIdKind ?? 'mac') === 'serial') {
+      const pattern = profile.chip.serialPattern instanceof RegExp
+        ? profile.chip.serialPattern
+        : /^[A-Za-z0-9._:-]{1,128}$/;
+      for (const key of ['serial', 'serialNumber', 'probeSerial', 'mac']) {
+        const value = textOf(probe[key]);
+        if (value !== null && pattern.test(value)) return value;
+      }
+      const locator = textOf(probe.locator);
+      if (locator !== null) {
+        const last = locator.slice(locator.lastIndexOf(':') + 1);
+        if (pattern.test(last)) return last;
+      }
+      return null;
+    }
     for (const key of ['mac', 'deviceMac', 'serial', 'serialNumber']) {
       const value = textOf(probe[key]);
       if (value !== null && MAC_PATTERN.test(value)) return value.toUpperCase();
@@ -4121,6 +4158,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
    */
   async function resolveProbeBinding(ctx, params, scope, target, phase = 'probe-check') {
+    const activeProfile = targetProfileOfParams(params);
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
@@ -4142,7 +4180,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       : list.filter((entry) => canonicalProbeRefOf(entry?.probeRef) === canonicalRequestedProbeRef);
     if (matches.length === 0) {
       const presence = probePresenceOfParts(parts, {
-        probeRef, mac: target.mac, failed, errors, scope, ctx,
+        probeRef, mac: target.mac, failed, errors, scope, ctx, profile: activeProfile,
       });
       // 请求的 probeRef 未在已授权枚举中命中时，身份不一致仍按未命中脱敏拒绝；
       // 但设备身份已知且确认缺席（含 PnP 明确 interface-not-present）统一走 F2 离线拒绝。
@@ -4172,7 +4210,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const probe = matches[0];
     if (probe.present === false) {
-      const basePresence = probePresenceOfParts(parts, { probeRef, mac: target.mac, failed, errors, scope, ctx });
+      const basePresence = probePresenceOfParts(parts, { probeRef, mac: target.mac, failed, errors, scope, ctx, profile: activeProfile });
       const presence = {
         ...basePresence,
         offline: true,
@@ -4184,7 +4222,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return { failure: offlineProbeFailure(presence) };
     }
-    const mac = probeMacOf(probe);
+    const mac = probeMacOf(probe, activeProfile);
     if (mac === null) {
       return {
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
@@ -4193,19 +4231,28 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
-    const identityCheck = DEFAULT_TARGET_PROFILE.identityVerifier({
+    const identityCheck = activeProfile.identityVerifier({
       deviceRef: target.deviceId,
-      probe: { mac, probeRef },
+      probe: { mac, serial: mac, serialNumber: mac, probeRef },
     });
     if (identityCheck.ok !== true) {
       return {
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
           stage: 'authorize', executed: false,
-          details: { reason: 'device-mismatch', expected: target.deviceId, actual: `esp32s3:${mac}`, probeRef, probeMac: mac },
+          details: {
+            reason: 'device-mismatch',
+            expected: target.deviceId,
+            actual: `${activeProfile.chip.deviceIdPrefix}:${mac}`,
+            probeRef,
+            probeMac: mac,
+          },
         }),
       };
     }
-    const sameTarget = list.filter((entry) => probeMacOf(entry) === target.mac);
+    const sameTarget = list.filter((entry) => {
+      const identity = probeMacOf(entry, activeProfile);
+      return identity !== null && identity.toUpperCase() === String(target.mac).toUpperCase();
+    });
     if (sameTarget.length > 1) {
       return {
         failure: debugEnvelopeError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
@@ -5120,9 +5167,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   async function openSession(ctx, params, scope, internal = null) {
-    const target = parseDeviceRefOf(params.deviceRef);
+    const openTargetProfile = targetProfileOfParams(params);
+    const target = parseDeviceRefOf(params.deviceRef, openTargetProfile);
     if (target === null) {
-      return debugEnvelopeError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
+      return debugEnvelopeError('invalid_argument', `deviceRef 必须是 ${openTargetProfile.chip.deviceIdPrefix}:<${openTargetProfile.chip.deviceRefIdKind === 'mac' ? 'MAC' : 'serial'}>`, {
         stage: 'validate', executed: false,
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
@@ -5387,12 +5435,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const toolPath = textOf(env?.SKYLIGHT_OPENOCD_PATH);
     const scriptsDir = textOf(env?.SKYLIGHT_OPENOCD_SCRIPTS)
       ?? (toolPath === null ? null : openOcdScriptsDirFor(toolPath));
+    const adapterTargetProfile = targetProfileOfParams(params);
+    const adapterProbeProfile = probeProfileForTargetProfile(adapterTargetProfile);
     try {
       adapter = typeof adapterFactory === 'function'
         ? adapterFactory({
           env, now, scope,
           target: { ...target },
           probe: { ...probe },
+          targetProfile: adapterTargetProfile,
+          probeProfile: adapterProbeProfile,
           expectedSerial: probe.adapterSerial,
           adapterSerial: probe.adapterSerial,
         })
@@ -5400,7 +5452,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           command: toolPath,
           prefixArgs: [],
           scriptsDir,
-          boardConfig: DEBUG_OPENOCD_BOARD_CONFIG,
+          targetProfile: adapterTargetProfile,
+          probeProfile: adapterProbeProfile,
           env,
           now,
           requestTimeoutMs,
@@ -5479,8 +5532,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return failed;
     }
     const evidence = opened.value ?? {};
+    const activeProfile = targetProfileOfParams(params);
     const mac = textOf(evidence.mac);
-    const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
+    const macIdentity = activeProfile.profileRef === TARGET_PROFILE_ESP32S3
+      ? mac?.toUpperCase() ?? null
+      : mac;
+    const deviceId = macIdentity === null ? null : `${activeProfile.chip.deviceIdPrefix}:${macIdentity}`;
     if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
       const cleanup = await closeFailedOpen(session, reservation, 'evidence-invalid');
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
@@ -5492,9 +5549,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return failed;
     }
     const expectedDevice = target.deviceId;
-    if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
+    const expectedSerialMatches = expectedDevice.toUpperCase() === deviceId.toUpperCase()
+      && mac.toUpperCase() === String(probe.mac).toUpperCase();
+    if (!expectedSerialMatches) {
       const cleanup = await closeFailedOpen(session, reservation, 'device-mismatch');
-      const mismatchReason = mac.toUpperCase() === probe.mac ? 'device-mismatch' : 'probe-serial-mismatch';
+      const mismatchReason = mac.toUpperCase() === String(probe.mac).toUpperCase() ? 'device-mismatch' : 'probe-serial-mismatch';
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
@@ -5508,7 +5567,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     let registered;
     try {
-      registered = await registerDevice(scope, evidence, deviceId, probe, rawProbe);
+      registered = await registerDevice(scope, evidence, deviceId, probe, rawProbe, activeProfile);
     } catch (error) {
       const cleanup = await closeFailedOpen(session, reservation, 'register-failed');
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
@@ -5552,6 +5611,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       scope,
       projectKey: scope.projectKey,
       deviceId,
+      targetProfileRef: activeProfile.profileRef,
       probeRef: probe.probeRef,
       probeSerial: probe.mac,
       probeLocator: probe.locator,
@@ -5719,10 +5779,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serial: probe.mac,
         locator: probe.locator,
         selectedBy: 'adapter-serial',
-        verified: mac.toUpperCase() === probe.mac,
+        verified: mac.toUpperCase() === String(probe.mac).toUpperCase(),
       },
       target: {
         mac,
+        ...(activeProfile.profileRef === TARGET_PROFILE_ESP32S3 ? {} : { serial: mac }),
         deviceId,
         endpointLocator: evidence.endpointLocator,
         targets: Array.isArray(evidence.targets) ? [...evidence.targets] : [],
@@ -5765,9 +5826,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
   }
 
-  async function registerDevice(scope, evidence, deviceId, probe, rawProbe) {
-    const mac = textOf(evidence.mac)?.toUpperCase();
-    if (mac === null || !MAC_PATTERN.test(mac) || deviceId !== `esp32s3:${mac}`) {
+  async function registerDevice(scope, evidence, deviceId, probe, rawProbe, profile = DEFAULT_TARGET_PROFILE) {
+    const rawSerial = textOf(evidence.mac ?? evidence.probeSerial);
+    const mac = rawSerial?.toUpperCase() ?? null;
+    const serialPattern = profile.profileRef === TARGET_PROFILE_ESP32S3
+      ? MAC_PATTERN
+      : (profile.chip.serialPattern instanceof RegExp ? profile.chip.serialPattern : null);
+    const identityPrefix = profile.chip.deviceIdPrefix;
+    if (mac === null || serialPattern === null || !serialPattern.test(mac)
+      || deviceId.toUpperCase() !== `${identityPrefix}:${mac}`.toUpperCase()) {
       return {
         failure: debugEnvelopeError('permission_denied', '打开证据的设备身份不完整，不能建立设备归属', {
           stage: 'connect',
@@ -5775,7 +5842,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           details: {
             reason: 'identity-changed',
             expected: deviceId,
-            actual: mac === null ? null : `esp32s3:${mac}`,
+            actual: mac === null ? null : `${identityPrefix}:${mac}`,
           },
         }),
       };
@@ -5829,7 +5896,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         devices.addDevice({
           projectKey: scope.projectKey,
           deviceId,
-          alias: `ESP32-S3 ${mac}`,
+          alias: `${profile.chip.model ?? profile.profileRef} ${mac}`,
           identityEvidence: [{
             kind: 'device-identity',
             value: mac,

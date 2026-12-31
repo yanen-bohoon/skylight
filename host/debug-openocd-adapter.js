@@ -37,6 +37,22 @@ import {
   failure,
 } from './operation-result.js';
 import { memoryRangeProblem } from './debug-tools-contract.js';
+import {
+  STM32U5A5_CHIP_IDENTITY,
+  STM32U5A5_DEV_ID,
+  STM32U5A5_DEV_ID_HEX,
+  TARGET_PROFILE_ARM_CORTEX_M,
+  TARGET_PROFILE_ESP32S3,
+  TARGET_PROFILE_STM32U5A5,
+  createDefaultTargetProfileRegistry,
+  validateStm32U5A5AccessPolicy,
+} from './target-profile-registry.js';
+import {
+  CMSIS_DAP_V2_OPENOCD_INTERFACE_CONFIG,
+  probeTargetCompatibilityProblem,
+} from './probe-registry.js';
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 export const DEBUG_OPENOCD_SOURCE = 'openocd';
 export const DEBUG_OPENOCD_BOARD_CONFIG = 'board/esp32s3-builtin.cfg';
@@ -48,6 +64,22 @@ export const DEBUG_OPENOCD_METHODS = Object.freeze([
   'flash-program', 'flash-erase',
 ]);
 export const DEBUG_OPENOCD_EXPECTED_VERSION = 'v0.12.0-esp32-20240318';
+export const DEBUG_OPENOCD_STM32U5_TARGET_CONFIG = 'target/stm32u5x.cfg';
+export const DEBUG_OPENOCD_STM32U5_TARGET_NAME = 'stm32u5x.cpu';
+export const DEBUG_OPENOCD_STM32U5_TARGET_CHIP = 'stm32u5a5';
+export const DEBUG_OPENOCD_STM32U5_CHIP_ID_REGISTER = '0xe0044000';
+export const DEBUG_OPENOCD_STM32U5_CHIP_ID_MASK = 0xfff;
+export const DEBUG_OPENOCD_STM32U5_CHIP_ID_IDS = Object.freeze({
+  [STM32U5A5_DEV_ID_HEX]: TARGET_PROFILE_STM32U5A5,
+});
+export const DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY = Object.freeze({
+  source: STM32U5A5_CHIP_IDENTITY.source,
+  register: DEBUG_OPENOCD_STM32U5_CHIP_ID_REGISTER,
+  width: STM32U5A5_CHIP_IDENTITY.width,
+  mask: STM32U5A5_CHIP_IDENTITY.mask,
+  maskValue: STM32U5A5_CHIP_IDENTITY.maskValue,
+  ids: Object.freeze({ ...STM32U5A5_CHIP_IDENTITY.ids }),
+});
 export const DEBUG_OPENOCD_FRAME = '\x1a';
 export const DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES = 64 * 1024;
 export const DEBUG_OPENOCD_OUTPUT_TAIL_CHARS = 256 * 1024;
@@ -93,6 +125,43 @@ export const DEBUG_OPENOCD_SWD_CHIP_IDENTITY = Object.freeze({
   ids: DEBUG_OPENOCD_SWD_CHIP_ID_IDS,
 });
 
+export const DEBUG_OPENOCD_CAPABILITY_MATRIX = Object.freeze({
+  [DEBUG_OPENOCD_PROFILE_ESP32_JTAG]: Object.freeze({
+    profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+    transport: 'jtag',
+    targets: Object.freeze({
+      [TARGET_PROFILE_ESP32S3]: Object.freeze({
+        targetChip: TARGET_PROFILE_ESP32S3,
+        targetConfig: 'board/esp32s3-builtin.cfg',
+        allowedVersions: Object.freeze([DEBUG_OPENOCD_EXPECTED_VERSION]),
+      }),
+    }),
+  }),
+  [DEBUG_OPENOCD_PROFILE_SWD]: Object.freeze({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    transport: DEBUG_OPENOCD_SWD_TRANSPORT,
+    targets: Object.freeze({
+      stm32f4x: Object.freeze({
+        targetChip: 'stm32f4x',
+        targetConfig: DEBUG_OPENOCD_SWD_TARGET_CONFIG,
+        allowedVersions: Object.freeze([DEBUG_OPENOCD_EXPECTED_VERSION]),
+      }),
+      [TARGET_PROFILE_STM32U5A5]: Object.freeze({
+        targetChip: TARGET_PROFILE_STM32U5A5,
+        targetConfig: DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+        allowedVersions: Object.freeze([
+          DEBUG_OPENOCD_EXPECTED_VERSION,
+          'v0.12.0',
+          '0.12.0-7',
+          'v0.12.0-7',
+        ]),
+      }),
+    }),
+  }),
+});
+export const DEBUG_OPENOCD_VERSION_MATRIX = DEBUG_OPENOCD_CAPABILITY_MATRIX;
+export const DEBUG_OPENOCD_BACKEND_VERSION_MATRIX = DEBUG_OPENOCD_CAPABILITY_MATRIX;
+
 function parseHexWord(value, label) {
   if (typeof value === 'number') {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
@@ -120,10 +189,12 @@ export function resolveOpenOcdChipIdentity({
 } = {}) {
   if (profile !== DEBUG_OPENOCD_PROFILE_SWD) return null;
   if (chipIdentity === null || chipIdentity === undefined) {
-    return typeof targetChip === 'string'
-      && targetChip.trim().toLowerCase() === DEBUG_OPENOCD_SWD_TARGET_CHIP
-      ? DEBUG_OPENOCD_SWD_CHIP_IDENTITY
-      : null;
+    const chip = typeof targetChip === 'string' ? targetChip.trim().toLowerCase() : null;
+    if (chip === DEBUG_OPENOCD_SWD_TARGET_CHIP) return DEBUG_OPENOCD_SWD_CHIP_IDENTITY;
+    if (chip === TARGET_PROFILE_STM32U5A5 || chip === 'stm32u5' || chip === 'stm32u5a5zj') {
+      return DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY;
+    }
+    return null;
   }
   if (typeof chipIdentity !== 'object' || Array.isArray(chipIdentity)) {
     throw new TypeError('OpenOCD SWD chipIdentity must be an object or null');
@@ -160,6 +231,334 @@ export function resolveOpenOcdChipIdentity({
   });
 }
 
+const DEFAULT_TARGET_PROFILES = createDefaultTargetProfileRegistry();
+
+function openOcdText(value, label) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new TypeError(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function openOcdBindingError(code, reason, message, details = {}) {
+  const error = new TypeError(message);
+  error.code = code;
+  error.reason = reason;
+  error.details = { ...details, reason };
+  return error;
+}
+
+function targetProfileOfOption(options = {}) {
+  const legacyTarget = isPlainObject(options.target) && typeof options.target.profileRef === 'string'
+    ? options.target
+    : null;
+  const raw = options.targetProfile ?? options.targetProfileRef ?? legacyTarget ?? null;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const ref = raw.trim();
+    if (ref === '') throw openOcdBindingError('target/invalid-profile', 'invalid-profile', 'targetProfileRef must be non-empty');
+    const profile = DEFAULT_TARGET_PROFILES.get(ref);
+    if (profile === null || profile === undefined) {
+      throw openOcdBindingError('target/unsupported-profile', 'unknown-profile',
+        `unsupported target profile ${ref}`, { profileRef: ref, supported: ['arm-cortex-m', 'esp32s3', 'stm32u5a5'] });
+    }
+    return profile;
+  }
+  if (!isPlainObject(raw)) {
+    throw openOcdBindingError('target/invalid-profile', 'invalid-profile', 'targetProfile must be a profile object or profileRef string');
+  }
+  if (typeof raw.profileRef !== 'string' || raw.profileRef.trim() === '') {
+    throw openOcdBindingError('target/invalid-profile', 'invalid-profile', 'targetProfile requires profileRef');
+  }
+  if (raw.abstract === true) {
+    throw openOcdBindingError('target/unsupported-profile', 'abstract-target-profile',
+      `target profile ${raw.profileRef} is abstract and cannot be bound to a debug session`, {
+        profileRef: raw.profileRef,
+      });
+  }
+  if (!isPlainObject(raw.debugBackend)) {
+    throw openOcdBindingError('target/invalid-profile', 'invalid-debug-backend',
+      `target profile ${raw.profileRef} has no debugBackend binding`, { profileRef: raw.profileRef });
+  }
+  return raw;
+}
+
+function probeProfileRefOf(probe, binding) {
+  if (probe === null || probe === undefined) return binding?.probeProfileRefs?.[0] ?? null;
+  if (!isPlainObject(probe)) return null;
+  const explicit = openOcdSafeText(probe.id) ?? openOcdSafeText(probe.probeProfileId) ?? openOcdSafeText(probe.probeProfileRef);
+  if (explicit !== null) return explicit;
+  const protocol = openOcdSafeText(probe.protocol) ?? openOcdSafeText(probe.probeProtocol);
+  const transport = openOcdSafeText(probe.transport);
+  const kind = openOcdSafeText(probe.kind)?.toLowerCase() ?? null;
+  if (protocol === 'cmsis-dap-v2' || transport === 'winusb' || kind === 'cmsis-dap-v2' || kind === 'cmsis-dap') {
+    return 'cmsis-dap-v2-winusb';
+  }
+  if (protocol === 'esp-usb-jtag' || transport === 'usb-serial' || kind === 'usb-jtag' || kind === 'usb-serial-function') {
+    return 'esp32s3-usb-jtag';
+  }
+  return null;
+}
+
+function openOcdSafeText(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+/**
+ * 解析 OpenOCD 版本能力策略：版本约束按后端声明的能力矩阵（profile + targetChip）
+ * 解析；显式 expectedVersion/expectedVersions 仍作为受限覆盖，绝不当成全局解除固定。
+ */
+export function resolveOpenOcdVersionPolicy({
+  profile = null,
+  targetChip = null,
+  targetProfile = null,
+  targetProfileRef = null,
+  expectedVersion = undefined,
+  expectedVersions = null,
+} = {}) {
+  let resolvedProfile = openOcdSafeText(profile);
+  let resolvedChip = openOcdSafeText(targetChip);
+  let resolvedTargetProfileRef = openOcdSafeText(targetProfileRef);
+  if (targetProfile !== null && targetProfile !== undefined) {
+    const resolved = targetProfileOfOption({ targetProfile });
+    resolvedProfile = openOcdSafeText(resolved.debugBackend?.profile) ?? resolvedProfile;
+    resolvedChip = openOcdSafeText(resolved.debugBackend?.targetChip) ?? resolvedChip;
+    resolvedTargetProfileRef = resolved.profileRef;
+  }
+  if (resolvedProfile === null) resolvedProfile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
+  if (resolvedProfile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && resolvedProfile !== DEBUG_OPENOCD_PROFILE_SWD) {
+    throw openOcdBindingError('device/unsupported', 'openocd-profile-invalid',
+      `OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`, {
+        profile: resolvedProfile,
+      });
+  }
+  if (resolvedProfile === DEBUG_OPENOCD_PROFILE_ESP32_JTAG && resolvedChip === null) {
+    resolvedChip = DEBUG_OPENOCD_ESP32_TARGET_CHIP;
+  }
+  if (resolvedProfile === DEBUG_OPENOCD_PROFILE_SWD && resolvedChip === null) {
+    resolvedChip = DEBUG_OPENOCD_SWD_TARGET_CHIP;
+  }
+  let allowedVersions;
+  let source;
+  if (Array.isArray(expectedVersions) && expectedVersions.length > 0) {
+    if (expectedVersions.some((value) => typeof value !== 'string' || value.trim() === '')) {
+      throw new TypeError('OpenOCD expectedVersions must contain non-empty version strings');
+    }
+    allowedVersions = [...new Set(expectedVersions.map((value) => value.trim()))];
+    source = 'explicit-list';
+  } else if (typeof expectedVersion === 'string') {
+    const text = expectedVersion.trim();
+    if (text === '') throw new TypeError('OpenOCD expectedVersion must be a non-empty string or null');
+    allowedVersions = [text];
+    source = 'explicit';
+  } else if (expectedVersion === null) {
+    allowedVersions = [DEBUG_OPENOCD_EXPECTED_VERSION];
+    source = 'matrix-default';
+  } else {
+    const matrixProfile = DEBUG_OPENOCD_CAPABILITY_MATRIX[resolvedProfile];
+    const matrixTarget = matrixProfile?.targets?.[resolvedChip] ?? null;
+    if (matrixTarget?.allowedVersions?.length > 0) {
+      allowedVersions = [...matrixTarget.allowedVersions];
+      source = 'capability-matrix';
+    } else {
+      allowedVersions = [DEBUG_OPENOCD_EXPECTED_VERSION];
+      source = 'matrix-fallback-default';
+    }
+  }
+  return Object.freeze({
+    profile: resolvedProfile,
+    targetChip: resolvedChip,
+    targetProfileRef: resolvedTargetProfileRef,
+    allowedVersions: Object.freeze(allowedVersions),
+    expected: allowedVersions[0],
+    source,
+  });
+}
+
+export function openOcdVersionAllowed(policy, version) {
+  if (typeof version !== 'string' || version.trim() === '') return false;
+  const allowed = policy?.allowedVersions;
+  return Array.isArray(allowed) && allowed.includes(version.trim());
+}
+
+function validateBindingOverrides(binding, options) {
+  const conflicts = [];
+  if (options.profile !== undefined && options.profile !== null && options.profile !== binding.profile) {
+    conflicts.push({ field: 'profile', requested: options.profile, bound: binding.profile });
+  }
+  if (options.transport !== undefined && options.transport !== null && options.transport !== binding.transport) {
+    conflicts.push({ field: 'transport', requested: options.transport, bound: binding.transport });
+  }
+  for (const field of ['targetConfig', 'targetName', 'targetChip']) {
+    if (options[field] !== undefined && options[field] !== null && options[field] !== binding[field]) {
+      conflicts.push({ field, requested: options[field], bound: binding[field] });
+    }
+  }
+  if (binding.boardConfig !== null && options.boardConfig !== undefined && options.boardConfig !== null
+    && options.boardConfig !== binding.boardConfig) {
+    conflicts.push({ field: 'boardConfig', requested: options.boardConfig, bound: binding.boardConfig });
+  }
+  if (conflicts.length > 0) {
+    const first = conflicts[0];
+    throw openOcdBindingError('device/unsupported', 'target-binding-conflict',
+      `explicit OpenOCD ${first.field} conflicts with Probe+TargetProfile binding`, { conflicts });
+  }
+}
+
+/**
+ * 按 Probe + TargetProfile 动态组装 OpenOCD 适配器绑定（纯函数，不启动进程）。
+ *
+ * - 目标 profile 决定传输/目标配置/目标名/芯片与硬件身份表；
+ * - 探针必须通过与目标 profile 的兼容校验（防止 ESP32-S3 探针被误放给 STM32U5）；
+ * - 版本约束来自后端能力矩阵，不以全局解除固定代替声明；
+ * - 未给 targetProfile 时保持旧版显式 profile/自定义目标参数行为。
+ */
+export function composeOpenOcdBinding(options = {}) {
+  if (!isPlainObject(options)) throw new TypeError('OpenOCD binding options must be an object');
+  const targetProfile = targetProfileOfOption(options);
+  const explicitProbeProfile = options.probeProfile ?? null;
+  const rawProbe = options.probe ?? null;
+  const probe = rawProbe !== null
+    ? (isPlainObject(explicitProbeProfile) && isPlainObject(rawProbe)
+      ? {
+        ...explicitProbeProfile,
+        ...rawProbe,
+        id: rawProbe.id ?? explicitProbeProfile.id ?? null,
+        transport: rawProbe.transport ?? explicitProbeProfile.transport ?? null,
+        protocol: rawProbe.protocol ?? explicitProbeProfile.protocol ?? null,
+        capabilities: rawProbe.capabilities ?? explicitProbeProfile.capabilities ?? null,
+        targetProfileRefs: rawProbe.targetProfileRefs ?? explicitProbeProfile.targetProfileRefs ?? null,
+      }
+      : rawProbe)
+    : explicitProbeProfile;
+  if (targetProfile !== null) {
+    if (probe !== null) {
+      const compatibility = probeTargetCompatibilityProblem(probe, targetProfile);
+      if (compatibility !== null) {
+        throw openOcdBindingError(compatibility.code, compatibility.reason, compatibility.message, compatibility.details ?? {});
+      }
+    }
+    const backend = targetProfile.debugBackend;
+    const binding = Object.freeze({
+      profile: openOcdText(backend.profile, 'OpenOCD profile'),
+      transport: openOcdText(backend.transport, 'OpenOCD transport'),
+      targetChip: openOcdText(backend.targetChip, 'OpenOCD targetChip'),
+      targetName: openOcdText(backend.targetName, 'OpenOCD targetName'),
+      targetConfig: typeof backend.targetConfig === 'string' && backend.targetConfig.trim() !== ''
+        ? backend.targetConfig.trim()
+        : null,
+      boardConfig: typeof backend.boardConfig === 'string' && backend.boardConfig.trim() !== ''
+        ? backend.boardConfig.trim()
+        : null,
+      interfaceConfig: typeof backend.interfaceConfig === 'string' && backend.interfaceConfig.trim() !== ''
+        ? backend.interfaceConfig.trim()
+        : (backend.transport === DEBUG_OPENOCD_SWD_TRANSPORT ? CMSIS_DAP_V2_OPENOCD_INTERFACE_CONFIG : null),
+      chipIdentity: options.chipIdentity ?? backend.chipIdentity ?? null,
+      targetProfileRef: targetProfile.profileRef,
+      probeProfileRef: probeProfileRefOf(probe, backend),
+      probeProtocol: openOcdSafeText(probe?.protocol) ?? null,
+      probeTransport: openOcdSafeText(probe?.transport) ?? null,
+      probeTargetRef: openOcdSafeText(probe?.probeRef) ?? null,
+      expectedSerial: options.expectedSerial ?? null,
+      adapterSerial: options.adapterSerial ?? options.expectedSerial ?? null,
+      versionPolicy: null,
+    });
+    validateBindingOverrides(binding, options);
+    const versionPolicy = resolveOpenOcdVersionPolicy({
+      profile: binding.profile,
+      targetChip: binding.targetChip,
+      targetProfile,
+      expectedVersion: options.expectedVersion,
+      expectedVersions: options.expectedVersions ?? null,
+    });
+    return Object.freeze({
+      ...binding,
+      versionPolicy,
+      allowedVersions: versionPolicy.allowedVersions,
+    });
+  }
+  const profile = options.profile ?? DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
+  if (profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
+    throw new TypeError(`OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`);
+  }
+  const isSwd = profile === DEBUG_OPENOCD_PROFILE_SWD;
+  if (isSwd) {
+    if (options.interfaceConfig !== undefined && options.interfaceConfig !== null
+      && (typeof options.interfaceConfig !== 'string' || options.interfaceConfig.trim() === '')) {
+      throw new TypeError('OpenOCD interfaceConfig must be a non-empty string or null');
+    }
+    if (options.targetConfig !== undefined && options.targetConfig !== null
+      && (typeof options.targetConfig !== 'string' || options.targetConfig.trim() === '')) {
+      throw new TypeError('OpenOCD targetConfig must be a non-empty string or null');
+    }
+  }
+  const targetChip = isSwd
+    ? openOcdText(options.targetChip ?? DEBUG_OPENOCD_SWD_TARGET_CHIP, 'OpenOCD targetChip')
+    : DEBUG_OPENOCD_ESP32_TARGET_CHIP;
+  const binding = Object.freeze({
+    profile,
+    transport: isSwd ? DEBUG_OPENOCD_SWD_TRANSPORT : 'jtag',
+    targetChip,
+    targetName: isSwd
+      ? openOcdText(options.targetName ?? DEBUG_OPENOCD_SWD_TARGET_NAME, 'OpenOCD targetName')
+      : DEBUG_OPENOCD_CPU0,
+    targetConfig: isSwd
+      ? (typeof options.targetConfig === 'string' && options.targetConfig.trim() !== ''
+        ? options.targetConfig.trim()
+        : DEBUG_OPENOCD_SWD_TARGET_CONFIG)
+      : null,
+    boardConfig: isSwd ? null : (options.boardConfig ?? DEBUG_OPENOCD_BOARD_CONFIG),
+    interfaceConfig: isSwd
+      ? (typeof options.interfaceConfig === 'string' && options.interfaceConfig.trim() !== ''
+        ? options.interfaceConfig.trim()
+        : DEBUG_OPENOCD_SWD_INTERFACE_CONFIG)
+      : null,
+    chipIdentity: options.chipIdentity ?? null,
+    targetProfileRef: null,
+    probeProfileRef: openOcdSafeText(probe?.id) ?? null,
+    probeProtocol: openOcdSafeText(probe?.protocol) ?? null,
+    probeTransport: openOcdSafeText(probe?.transport) ?? null,
+    probeTargetRef: openOcdSafeText(probe?.probeRef) ?? null,
+    expectedSerial: options.expectedSerial ?? null,
+    adapterSerial: options.adapterSerial ?? options.expectedSerial ?? null,
+    versionPolicy: null,
+  });
+  const versionPolicy = resolveOpenOcdVersionPolicy({
+    profile,
+    targetChip,
+    expectedVersion: options.expectedVersion,
+    expectedVersions: options.expectedVersions ?? null,
+  });
+  return Object.freeze({
+    ...binding,
+    versionPolicy,
+    allowedVersions: versionPolicy.allowedVersions,
+  });
+}
+
+export function resolveOpenOcdBackendBinding(options = {}) {
+  try {
+    return { ok: true, value: composeOpenOcdBinding(options) };
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && typeof error.code === 'string') {
+      return {
+        ok: false,
+        code: error.code,
+        reason: error.reason ?? 'binding-invalid',
+        message: error.message,
+        error: { code: error.code, reason: error.reason ?? 'binding-invalid', message: error.message, details: error.details ?? {} },
+      };
+    }
+    return {
+      ok: false,
+      code: 'device/unsupported',
+      reason: 'binding-invalid',
+      message: error instanceof Error ? error.message : String(error),
+      error: { code: 'device/unsupported', reason: 'binding-invalid', message: error instanceof Error ? error.message : String(error), details: {} },
+    };
+  }
+}
+
 /** Tcl RPC 的结果包一层 catch：错误和正常结果都以固定前缀回来，不靠猜。 */
 const TCL_OK = '##SKYLIGHT-OK:';
 const TCL_ERR = '##SKYLIGHT-ERR:';
@@ -179,24 +578,47 @@ export function tclScriptFor(command) {
  * `-c` 的顺序就是 OpenOCD 的处理顺序：先把三个服务器配置好，再加载板级配置；
  * `tcl_port 0` 的含义是自动挑一个端口，不是禁用——实际端口从日志解析。
  */
-export function buildOpenOcdArgs({
-  scriptsDir,
-  boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
-  adapterSerial = null,
-  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
-  transport = null,
-  interfaceConfig = null,
-  targetConfig = null,
-} = {}) {
+export function buildOpenOcdArgs(options = {}) {
+  const {
+    scriptsDir,
+    boardConfig = undefined,
+    adapterSerial = null,
+    profile = undefined,
+    transport = undefined,
+    interfaceConfig = undefined,
+    targetConfig = undefined,
+    targetProfile = undefined,
+    targetProfileRef = undefined,
+    probe = undefined,
+    probeProfile = undefined,
+    expectedVersion = undefined,
+    expectedVersions = undefined,
+  } = options ?? {};
   if (typeof scriptsDir !== 'string' || scriptsDir.trim() === '') {
     throw new TypeError('OpenOCD 适配器需要 scriptsDir');
   }
   if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
     throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
   }
-  if (profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
+  const dynamic = targetProfile !== undefined || targetProfileRef !== undefined || probe !== undefined || probeProfile !== undefined;
+  if (!dynamic && profile !== undefined && profile !== null
+    && profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
     throw new TypeError(`OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`);
   }
+  const binding = composeOpenOcdBinding({
+    profile: profile === undefined ? null : profile,
+    transport: transport === undefined ? null : transport,
+    interfaceConfig,
+    targetConfig,
+    boardConfig,
+    adapterSerial,
+    targetProfile,
+    targetProfileRef,
+    probe,
+    probeProfile,
+    expectedVersion,
+    expectedVersions,
+  });
   const serverArgs = [
     '-s', scriptsDir,
     '-c', 'gdb_port disabled',
@@ -204,22 +626,12 @@ export function buildOpenOcdArgs({
     '-c', 'tcl_port 0',
     '-c', 'bindto 127.0.0.1',
   ];
-  if (profile === DEBUG_OPENOCD_PROFILE_SWD) {
-    if (transport !== null && transport !== DEBUG_OPENOCD_SWD_TRANSPORT) {
+  if (binding.profile === DEBUG_OPENOCD_PROFILE_SWD) {
+    if (transport !== undefined && transport !== null && transport !== DEBUG_OPENOCD_SWD_TRANSPORT) {
       throw new TypeError(`OpenOCD SWD profile requires transport ${DEBUG_OPENOCD_SWD_TRANSPORT}`);
     }
-    const resolvedInterface = typeof interfaceConfig === 'string' && interfaceConfig.trim() !== ''
-      ? interfaceConfig.trim()
-      : DEBUG_OPENOCD_SWD_INTERFACE_CONFIG;
-    const resolvedTarget = typeof targetConfig === 'string' && targetConfig.trim() !== ''
-      ? targetConfig.trim()
-      : DEBUG_OPENOCD_SWD_TARGET_CONFIG;
-    if (interfaceConfig !== null && (typeof interfaceConfig !== 'string' || interfaceConfig.trim() === '')) {
-      throw new TypeError('OpenOCD interfaceConfig must be a non-empty string or null');
-    }
-    if (targetConfig !== null && (typeof targetConfig !== 'string' || targetConfig.trim() === '')) {
-      throw new TypeError('OpenOCD targetConfig must be a non-empty string or null');
-    }
+    const resolvedInterface = binding.interfaceConfig ?? DEBUG_OPENOCD_SWD_INTERFACE_CONFIG;
+    const resolvedTarget = binding.targetConfig ?? DEBUG_OPENOCD_SWD_TARGET_CONFIG;
     return [
       ...serverArgs,
       '-f', resolvedInterface,
@@ -228,13 +640,14 @@ export function buildOpenOcdArgs({
       '-f', resolvedTarget,
     ];
   }
-  if (typeof boardConfig !== 'string' || boardConfig.trim() === '') {
+  const resolvedBoard = binding.boardConfig ?? boardConfig;
+  if (typeof resolvedBoard !== 'string' || resolvedBoard.trim() === '') {
     throw new TypeError('OpenOCD boardConfig must be a non-empty string');
   }
   return [
     ...serverArgs,
     ...adapterSerial === null ? [] : ['-c', `adapter serial ${adapterSerial.trim()}`],
-    '-f', boardConfig,
+    '-f', resolvedBoard,
   ];
 }
 
@@ -589,7 +1002,7 @@ export function createOpenOcdAdapter({
   command,
   prefixArgs = [],
   scriptsDir,
-  boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
+  boardConfig = undefined,
   env = process.env,
   spawn = nodeSpawn,
   platform = process.platform,
@@ -601,16 +1014,26 @@ export function createOpenOcdAdapter({
   responseLimitBytes = DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES,
   closeGraceMs = DEBUG_OPENOCD_CLOSE_GRACE_MS,
   killWaitMs = DEBUG_OPENOCD_KILL_WAIT_MS,
-  expectedVersion = DEBUG_OPENOCD_EXPECTED_VERSION,
+  expectedVersion = undefined,
+  expectedVersions = undefined,
   expectedSerial = null,
   adapterSerial = expectedSerial,
-  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
-  transport = null,
-  interfaceConfig = null,
-  targetConfig = null,
-  targetName = DEBUG_OPENOCD_SWD_TARGET_NAME,
-  targetChip = DEBUG_OPENOCD_SWD_TARGET_CHIP,
-  chipIdentity = null,
+  profile = undefined,
+  transport = undefined,
+  interfaceConfig = undefined,
+  targetConfig = undefined,
+  targetName = undefined,
+  targetChip = undefined,
+  chipIdentity = undefined,
+  targetProfile = undefined,
+  targetProfileRef = undefined,
+  probe = undefined,
+  probeProfile = undefined,
+  accessPolicy = null,
+  securityPolicy = null,
+  rdpLevel = undefined,
+  trustZone = undefined,
+  accessDomain = undefined,
   processTreeFactory = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -627,30 +1050,59 @@ export function createOpenOcdAdapter({
   if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
     throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
   }
-  if (profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
-    throw new TypeError(`OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`);
-  }
-  const isSwdProfile = profile === DEBUG_OPENOCD_PROFILE_SWD;
-  if (isSwdProfile && (typeof targetName !== 'string' || targetName.trim() === '')) {
-    throw new TypeError('OpenOCD SWD profile requires a non-empty targetName');
-  }
-  if (isSwdProfile && (typeof targetChip !== 'string' || targetChip.trim() === '')) {
-    throw new TypeError('OpenOCD SWD profile requires a non-empty targetChip');
-  }
-  const activeTarget = isSwdProfile ? targetName.trim() : DEBUG_OPENOCD_CPU0;
-  const activeChip = isSwdProfile ? targetChip.trim() : DEBUG_OPENOCD_ESP32_TARGET_CHIP;
-  const resolvedChipIdentity = isSwdProfile
-    ? resolveOpenOcdChipIdentity({ chipIdentity, profile, targetChip: activeChip })
-    : null;
-
-  const args = [...prefixArgs, ...buildOpenOcdArgs({
-    scriptsDir,
-    boardConfig,
-    adapterSerial,
+  const binding = composeOpenOcdBinding({
     profile,
     transport,
     interfaceConfig,
     targetConfig,
+    targetName,
+    targetChip,
+    boardConfig,
+    chipIdentity,
+    targetProfile,
+    targetProfileRef,
+    probe,
+    probeProfile,
+    expectedVersion,
+    expectedVersions,
+    expectedSerial,
+    adapterSerial,
+  });
+  profile = binding.profile;
+  const resolvedTargetProfile = targetProfileOfOption({ targetProfile, targetProfileRef });
+  const resolvedAccessPolicy = accessPolicy ?? securityPolicy ?? (
+    rdpLevel !== undefined || trustZone !== undefined || accessDomain !== undefined
+      ? { rdpLevel, trustZone, accessDomain }
+      : null
+  );
+  if (resolvedAccessPolicy !== null && resolvedAccessPolicy !== undefined) {
+    const policyCheck = validateStm32U5A5AccessPolicy(resolvedAccessPolicy);
+    if (policyCheck.ok !== true) {
+      throw openOcdBindingError(policyCheck.error.code, policyCheck.error.reason, policyCheck.error.message, policyCheck.error.details ?? {});
+    }
+  } else if (resolvedTargetProfile?.profileRef === TARGET_PROFILE_STM32U5A5 && rdpLevel !== undefined) {
+    const policyCheck = validateStm32U5A5AccessPolicy({ rdpLevel, trustZone, accessDomain });
+    if (policyCheck.ok !== true) {
+      throw openOcdBindingError(policyCheck.error.code, policyCheck.error.reason, policyCheck.error.message, policyCheck.error.details ?? {});
+    }
+  }
+  const isSwdProfile = binding.profile === DEBUG_OPENOCD_PROFILE_SWD;
+  const activeTarget = binding.targetName;
+  const activeChip = binding.targetChip;
+  const resolvedChipIdentity = isSwdProfile
+    ? resolveOpenOcdChipIdentity({ chipIdentity: binding.chipIdentity, profile: binding.profile, targetChip: activeChip })
+    : null;
+  const versionPolicy = binding.versionPolicy;
+  const expectedVersionLabel = versionPolicy?.expected ?? null;
+
+  const args = [...prefixArgs, ...buildOpenOcdArgs({
+    scriptsDir,
+    boardConfig: binding.boardConfig,
+    adapterSerial,
+    profile: binding.profile,
+    transport: binding.transport,
+    interfaceConfig: binding.interfaceConfig,
+    targetConfig: binding.targetConfig,
   })];
   let child = null;
   let startPromise = null;
@@ -898,8 +1350,17 @@ export function createOpenOcdAdapter({
       prefixArgs: [...prefixArgs],
       args: [...args],
       scriptsDir,
-      boardConfig,
-      expectedVersion,
+      boardConfig: binding.boardConfig,
+      expectedVersion: expectedVersionLabel,
+      allowedVersions: [...versionPolicy.allowedVersions],
+      versionPolicy: { ...versionPolicy, allowedVersions: [...versionPolicy.allowedVersions] },
+      profile: binding.profile,
+      transport: binding.transport,
+      targetChip: binding.targetChip,
+      targetName: binding.targetName,
+      targetConfig: binding.targetConfig,
+      targetProfileRef: binding.targetProfileRef,
+      probeProfileRef: binding.probeProfileRef,
       tclPort,
       pid: child?.pid ?? null,
       evidence: {
@@ -1240,9 +1701,15 @@ export function createOpenOcdAdapter({
       finishStartup(classifyStartupFailure(textAll, null));
       return;
     }
-    if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {
-      finishStartup(failure('device/unsupported', `OpenOCD 版本不符：期望 ${expectedVersion}，实际 ${evidence.toolVersion}`, {
-        details: { reason: 'tool-version-mismatch', expected: expectedVersion, actual: evidence.toolVersion },
+    if (evidence.toolVersion !== null && !openOcdVersionAllowed(versionPolicy, evidence.toolVersion)) {
+      finishStartup(failure('device/unsupported', `OpenOCD 版本不符：期望 ${versionPolicy.allowedVersions.join(' / ')}，实际 ${evidence.toolVersion}`, {
+        details: {
+          reason: 'tool-version-mismatch',
+          expected: expectedVersionLabel,
+          expectedVersions: [...versionPolicy.allowedVersions],
+          actual: evidence.toolVersion,
+          versionPolicy: { ...versionPolicy, allowedVersions: [...versionPolicy.allowedVersions] },
+        },
       }));
       return;
     }
