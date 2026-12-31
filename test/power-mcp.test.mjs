@@ -10,6 +10,7 @@ import { TOOLS, TOOL_NAMES } from '../host/mcp-face.js';
 import {
   POWER_TOOLS,
   POWER_TOOL_NAMES,
+  createPowerTools,
   powerMcpResult,
   powerRpcRequest,
   powerToolArgumentFailure,
@@ -18,6 +19,7 @@ import {
 } from '../host/power-mcp-face.js';
 import { POWER_ACTION_LIST, POWER_TOOL_ACTIONS } from '../host/power-contract.js';
 import { PowerAnalyzerService } from '../host/power-service.js';
+import { createEmk850Adapter, EMK850_PROFILE } from '../host/power-emk850-adapter.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 import { TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
 import { createFakeTransport, emkResponder, fakeDevice } from './power-test-helpers.mjs';
@@ -29,7 +31,7 @@ const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index *
 /* Recorded budget facts (measured separately; asserts use actual serialized bytes). */
 const CORE_TOOLS_BASELINE_BYTES = 18388;
 const CORE_TOOLS_CAP_BYTES = 18432;
-const POWER_TOOLS_BASELINE_BYTES = 4504;
+const POWER_TOOLS_BASELINE_BYTES = 4583;
 const POWER_TOOLS_CAP_BYTES = 6000;
 
 test('budget: default core tools/list is byte-identical to baseline with power module unloaded/disabled', () => {
@@ -133,21 +135,23 @@ test('power MCP request mapping uses independent actions and strips identity/cre
   assert.equal(JSON.parse(success.content[0].text).outputState, 'off');
 });
 
-function makePowerService() {
+function makePowerService({ eventsCapacity = 32 } = {}) {
   return new PowerAnalyzerService({
+    adapter: createEmk850Adapter(),
     physicalPortLock: new PhysicalPortLock(),
     enumerateDevices: async () => [fakeDevice()],
     transportFactory: async () => createFakeTransport({ responder: emkResponder() }),
     commandTimeoutMs: 100,
     handshakeTimeoutMs: 100,
+    eventsCapacity,
   });
 }
 
-async function startHost(t, { powerMcp = false, withPower = false } = {}) {
+async function startHost(t, { powerMcp = false, withPower = false, eventsCapacity = 32 } = {}) {
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const granted = clients.register({ kind: 'mcp', projectKey: PROJECT });
   const services = {};
-  const power = withPower ? makePowerService() : null;
+  const power = withPower ? makePowerService({ eventsCapacity }) : null;
   if (power !== null) services.power = power;
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services });
   const server = createHostServer({ dispatcher, clientRegistry: clients, powerMcp });
@@ -270,15 +274,159 @@ test('HTTP: /mcp/power tools/call reaches the real power actions end-to-end with
   assert.equal(JSON.parse(closed.result.content[0].text).leaseReleased, true);
 });
 
-test('HTTP /rpc: optional power actions route through dispatchPower without changing the public 30-action table', async (t) => {
-  const { port } = await startHost(t, { withPower: true });
-  const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
+test('HTTP /rpc: power actions are rejected by default and only reachable when powerMcp is enabled explicitly', async (t) => {
+  const disabled = await startHost(t, { withPower: true, powerMcp: false });
+  const listResponse = await fetch(`http://127.0.0.1:${disabled.port}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: ROOT_TOKEN },
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: disabled.token },
+    body: JSON.stringify({ action: 'power.session', params: { projectKey: PROJECT, action: 'list' }, client: { kind: 'shell', pid: 111 } }),
+  });
+  assert.equal(listResponse.status, 404);
+  const listBody = await listResponse.json();
+  assert.equal(listBody.ok, false);
+  assert.equal(listBody.error.details.reason, 'power-module-disabled');
+  assert.equal('value' in listBody, false);
+
+  const openResponse = await fetch(`http://127.0.0.1:${disabled.port}/rpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: disabled.token },
+    body: JSON.stringify({
+      action: 'power.session',
+      params: { projectKey: PROJECT, action: 'open', path: 'COM_TEST_A' },
+      client: { kind: 'shell', pid: 111 },
+    }),
+  });
+  assert.equal(openResponse.status, 404);
+  const openBody = await openResponse.json();
+  assert.equal(openBody.ok, false);
+  assert.equal('sessionId' in openBody, false);
+  assert.equal('leaseId' in openBody, false);
+  assert.equal('revision' in openBody, false);
+  const afterReject = await disabled.power.listDevices({ scope: { level: 'project', projectKey: PROJECT } });
+  assert.equal(afterReject.ok, true);
+  assert.equal(afterReject.value.sessions.length, 0, 'rejected /rpc open must not create a session');
+
+  const enabled = await startHost(t, { withPower: true, powerMcp: true });
+  const response = await fetch(`http://127.0.0.1:${enabled.port}/rpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: enabled.token },
     body: JSON.stringify({ action: 'power.session', params: { projectKey: PROJECT, action: 'list' }, client: { kind: 'shell', pid: process.pid } }),
   });
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.ok, true);
   assert.equal(body.value.devices.length, 1);
+});
+
+test('power MCP tools are generated from the enabled profile without hardcoded EMK ranges or channel names', () => {
+  const genericDescriptions = POWER_TOOLS.map((tool) => tool.description).join('\n')
+    .replaceAll('set_voltage', '')
+    .replaceAll('voltage_upload', '');
+  for (const forbidden of ['20 V', '0.1 V', '10000', 'voltage', 'current']) {
+    assert.equal(genericDescriptions.includes(forbidden), false, `generic power descriptions must not hardcode ${forbidden}`);
+  }
+  const profileTools = createPowerTools(EMK850_PROFILE);
+  const profileText = JSON.stringify(profileTools);
+  assert.equal(profileText.includes('0..20 V'), true);
+  assert.equal(profileText.includes('0.1 V resolution'), true);
+  assert.equal(profileText.includes('1..10000'), true);
+  assert.equal(profileText.includes('current (mA)'), true);
+  assert.equal(profileText.includes('voltage (V)'), true);
+  assert.equal(profileText.includes('computed power (mW from voltage * current)'), true);
+  assert.ok(Buffer.byteLength(profileText, 'utf8') <= POWER_TOOLS_CAP_BYTES);
+  const byName = Object.fromEntries(profileTools.map((tool) => [tool.name, tool]));
+  assert.equal(byName.power_session.inputSchema.properties.rateHz.minimum, 1);
+  assert.equal(byName.power_session.inputSchema.properties.rateHz.maximum, 10000);
+});
+
+test('power MCP schema accepts close expectedDeviceRef and rejects blank selectors and dead read cursor', () => {
+  const byName = Object.fromEntries(POWER_TOOLS.map((tool) => [tool.name, tool]));
+  assert.equal(powerToolArgumentProblem(byName.power_session, {
+    project: PROJECT, action: 'close', sessionId: 's', expectedDeviceRef: 'ref',
+  }), null);
+  assert.equal(powerToolArgumentProblem(byName.power_session, {
+    project: PROJECT, action: 'status', sessionId: 's', expectedDeviceRef: 'ref',
+  }) !== null, true);
+  assert.equal(powerToolArgumentProblem(byName.power_session, {
+    project: PROJECT, action: 'open', path: '   ',
+  }) !== null, true);
+  assert.equal(powerToolArgumentProblem(byName.power_session, {
+    project: PROJECT, action: 'open', deviceRef: ' ',
+  }) !== null, true);
+  assert.equal(powerToolArgumentProblem(byName.power_read, {
+    project: PROJECT, action: 'raw', sessionId: 's', cursor: '1',
+  }) !== null, true, 'power_read does not declare a dead string cursor');
+  assert.equal(powerToolArgumentProblem(byName.power_events, {
+    project: PROJECT, cursor: '1',
+  }) !== null, true, 'power_events cursor must be an integer');
+  assert.equal(powerToolArgumentProblem(byName.power_events, { project: PROJECT, cursor: 0 }), null);
+  assert.equal(powerToolArgumentProblem(byName.power_events, {
+    project: PROJECT, cursor: 1, afterCursor: 2,
+  }) !== null, true);
+});
+
+
+test('HTTP /mcp/power: power_events cursor continuation, time filter, expiry and cross-project isolation', async (t) => {
+  const { port, token, clients } = await startHost(t, { powerMcp: true, withPower: true, eventsCapacity: 3 });
+  const url = `http://127.0.0.1:${port}/mcp/power`;
+  const call = async (id, name, args, callToken = token) => {
+    const response = await post(url, {
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }, callToken);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    return JSON.parse(body.result.content[0].text);
+  };
+  const opened = await call(1, 'power_session', { project: PROJECT, action: 'open', path: 'COM_TEST_A' });
+  assert.equal(opened.ok, true);
+  const sessionId = opened.sessionId;
+  const stopped = await call(2, 'power_control', { project: PROJECT, action: 'stop_output', sessionId });
+  assert.equal(stopped.ok, true);
+
+  const first = await call(3, 'power_events', {
+    project: PROJECT, sessionId, cursor: 0, limit: 2,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.events.length, 2);
+  assert.equal(first.nextCursor, first.events[1].seq);
+  assert.equal(Number.isInteger(first.nextCursor), true);
+  const second = await call(4, 'power_events', {
+    project: PROJECT, sessionId, afterCursor: first.nextCursor, limit: 1,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].seq > first.events[1].seq, true, 'continuation must not skip events');
+  assert.equal(second.events[0].type, 'control-output');
+
+  const future = await call(5, 'power_events', {
+    project: PROJECT, sessionId, fromMs: Date.now() + 100_000_000,
+  });
+  assert.equal(future.ok, true);
+  assert.equal(future.events.length, 0);
+  const past = await call(6, 'power_events', {
+    project: PROJECT, sessionId, fromMs: 0, toMs: 1,
+  });
+  assert.equal(past.ok, true);
+  assert.equal(past.events.length, 0);
+
+  const paused = await call(7, 'power_session', { project: PROJECT, action: 'pause', sessionId });
+  assert.equal(paused.ok, true);
+  const expired = await call(8, 'power_events', { project: PROJECT, sessionId, cursor: 0 });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.error.code, 'power/cursor-expired');
+
+  const otherProject = 'project-mcp-other';
+  const other = clients.register({ kind: 'mcp', projectKey: otherProject });
+  const otherEvents = await call(9, 'power_events', { project: otherProject, limit: 50 }, other.token);
+  assert.equal(otherEvents.ok, true);
+  assert.deepEqual(otherEvents.events, []);
+  assert.equal(JSON.stringify(otherEvents).includes(sessionId), false);
+  const foreign = await call(10, 'power_events', {
+    project: otherProject, sessionId, limit: 50,
+  }, other.token);
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.error.code, 'power/session-unknown');
 });

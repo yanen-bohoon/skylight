@@ -238,7 +238,7 @@ test('event ring: bounded cursor stream and expired cursor structured error', ()
   const kept = ring.read({ cursor: 1, limit: 2 });
   assert.equal(kept.ok, true);
   assert.deepEqual(kept.value.events.map((event) => event.type), ['b', 'c']);
-  assert.equal(kept.value.nextCursor, 4);
+  assert.equal(kept.value.nextCursor, 3);
   assert.equal(kept.value.dropped, 1);
   const rest = ring.read({ cursor: kept.value.cursor, limit: 10 });
   assert.deepEqual(rest.value.events.map((event) => event.type), ['d']);
@@ -246,4 +246,171 @@ test('event ring: bounded cursor stream and expired cursor structured error', ()
   assert.deepEqual(empty.value.events, []);
   assert.equal(ring.read({ cursor: -1 }).ok, false);
   assert.equal(ring.read({ cursor: 5, limit: 513 }).ok, false);
+});
+
+test('stream: cross-bucket filter count is attributed once and gap duration is clipped per bucket', () => {
+  const { stream } = makeStream();
+  stream.ingestSamples('current', [100000], 0);
+  stream.ingestSamples('voltage', [960], 0);
+  stream.ingestSamples('current', [100000], 100);
+  stream.ingestSamples('voltage', [960], 100);
+  stream.noteFilter('negative-value', { atMs: 95, count: 3 });
+  const result = stream.readBuckets({ fromMs: 0, toMs: 200, bucketMs: 100 });
+  assert.equal(result.ok, true);
+  const [bucket0, bucket1] = result.value.buckets;
+  assert.equal(bucket0.filtered['negative-value'], 3);
+  assert.equal(bucket1.filtered['negative-value'] ?? 0, 0);
+  const sumBuckets = result.value.buckets
+    .reduce((total, bucket) => total + (bucket.filtered['negative-value'] ?? 0), 0);
+  assert.equal(sumBuckets, 3, 'bucket sum must equal global filter count');
+  assert.equal(result.value.meta.filtered['negative-value'], 3);
+  const gap0 = bucket0.gaps.find((gap) => gap.kind === 'filter');
+  const gap1 = bucket1.gaps.find((gap) => gap.kind === 'filter');
+  assert.equal(gap0.startMs, 95);
+  assert.equal(gap0.endMs, 100);
+  assert.equal(gap0.durationMs, 5);
+  assert.equal(gap0.count, 3);
+  assert.equal(gap1.startMs, 100);
+  assert.equal(gap1.endMs, 105);
+  assert.equal(gap1.durationMs, 5);
+  assert.equal('count' in gap1, false);
+
+  const { stream: gapStream } = makeStream();
+  gapStream.ingestSamples('current', [100000], 0);
+  gapStream.ingestSamples('current', [100000], 120);
+  const gapResult = gapStream.readBuckets({ fromMs: 0, toMs: 200, bucketMs: 100 });
+  assert.equal(gapResult.ok, true);
+  const [g0, g1] = gapResult.value.buckets;
+  const missing0 = g0.gaps.find((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+  const missing1 = g1.gaps.find((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+  assert.equal(missing0.startMs, 10);
+  assert.equal(missing0.endMs, 100);
+  assert.equal(missing0.durationMs, 90);
+  assert.equal(missing1.startMs, 100);
+  assert.equal(missing1.endMs, 120);
+  assert.equal(missing1.durationMs, 20);
+});
+
+test('stream: event-only and empty buckets are preserved with exact filter/gap attachment', () => {
+  const { stream } = makeStream();
+  stream.ingestSamples('current', [100000], 0);
+  stream.noteFilter('negative-value', { atMs: 350, count: 2 });
+  const result = stream.readBuckets({ fromMs: 0, toMs: 600, bucketMs: 100 });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.buckets.length, 6);
+  assert.deepEqual(result.value.buckets.map((bucket) => bucket.index), [0, 1, 2, 3, 4, 5]);
+  const eventOnly = result.value.buckets[3];
+  assert.equal(eventOnly.sampleCount, 0);
+  assert.equal(eventOnly.current, null);
+  assert.equal(eventOnly.filtered['negative-value'], 2);
+  const eventGap = eventOnly.gaps.find((gap) => gap.kind === 'filter');
+  assert.equal(eventGap.startMs, 350);
+  assert.equal(eventGap.endMs, 360);
+  assert.equal(eventGap.durationMs, 10);
+  assert.equal(eventGap.count, 2);
+  const empty = result.value.buckets[5];
+  assert.equal(empty.sampleCount, 0);
+  assert.equal(empty.current, null);
+  assert.deepEqual(empty.gaps, []);
+  assert.deepEqual(empty.filtered, {});
+});
+
+test('stream: bucket sum/avg/power use exact raw integer accumulation without float tails', () => {
+  const { stream } = makeStream();
+  stream.ingestSamples('voltage', [10, 10, 10], 0);
+  stream.ingestSamples('current', [100000, 100000, 100000], 0);
+  const result = stream.readBuckets({ fromMs: 0, toMs: 1000, bucketMs: 1000 });
+  assert.equal(result.ok, true);
+  const bucket = result.value.buckets[0];
+  assert.equal(bucket.voltage.sum, 0.3);
+  assert.equal(bucket.voltage.avg, 0.1);
+  assert.deepEqual(bucket.voltage.raw, { min: 10, max: 10, sum: 30 });
+  assert.equal(bucket.power.sum, 0.3);
+  assert.equal(bucket.power.avg, 0.1);
+  assert.equal(bucket.power.min, 0.1);
+  assert.equal(bucket.power.max, 0.1);
+  assert.equal(bucket.power.count, 3);
+});
+
+test('stream: pause drops unexpected samples until resume; overflowed filter facts are counted', () => {
+  const { stream } = makeStream({ maxEvents: 2 });
+  stream.noteFilter('dirty-packet');
+  stream.noteFilter('dirty-packet');
+  stream.noteFilter('dirty-packet');
+  assert.equal(stream.stats().filtered['dirty-packet'], 3);
+  assert.equal(stream.stats().filteredEventsDropped, 1);
+
+  stream.pause(100);
+  const whilePaused = stream.ingestSamples('current', [100000], 110);
+  assert.equal(whilePaused.accepted.length, 0);
+  assert.equal(stream.stats().rawSize, 0);
+  stream.resume(200);
+  const afterResume = stream.ingestSamples('current', [100000], 210);
+  assert.equal(afterResume.accepted.length, 1);
+  assert.equal(stream.stats().rawSize, 1);
+});
+
+test('stream: non-EMK v/i profile drives channels, pairing, units, rate range and filter reasons', () => {
+  const profile = Object.freeze({
+    id: 'v-i-profile',
+    displayName: 'V/I bench',
+    channels: Object.freeze([
+      Object.freeze({ id: 'i', role: 'primary', unit: 'A', scale: 1000, decimals: 3 }),
+      Object.freeze({ id: 'v', role: 'secondary', unit: 'V', scale: 1000, decimals: 3 }),
+    ]),
+    power: Object.freeze({ unit: 'W', from: Object.freeze(['v', 'i']), decimals: 3 }),
+    safety: Object.freeze({ rateHz: Object.freeze({ min: 1, max: 50, default: 50 }) }),
+    limits: Object.freeze({ maxRawSamples: 64, maxEvents: 64, maxPendingFrames: 64, maxBucketWidthMs: 60000 }),
+    filterReasons: Object.freeze(['custom-drop']),
+  });
+  let nowMs = 0;
+  const stream = createPowerAnalyzerStream({
+    profile,
+    now: () => nowMs,
+    sessionStartAt: 0,
+    rawCapacity: 64,
+    maxEvents: 64,
+  });
+  assert.equal(stream.rateHz, 50);
+  assert.equal(stream.setRate(51).ok, false);
+  assert.equal(stream.setRate(25).ok, true);
+  stream.ingestSamples('i', [500], 0);
+  stream.ingestSamples('v', [2000], 0);
+  stream.noteFilter('custom-drop', { atMs: 100, count: 1 });
+  const result = stream.readBuckets({ fromMs: 0, toMs: 1000, bucketMs: 1000 });
+  assert.equal(result.ok, true);
+  const bucket = result.value?.buckets?.[0];
+  assert.ok(bucket, JSON.stringify(result));
+  assert.equal(result.value.meta.powerPair[0], 'v');
+  assert.equal(result.value.meta.powerPair[1], 'i');
+  assert.equal(result.value.meta.powerUnit, 'W');
+  assert.equal(bucket.i.count, 1);
+  assert.equal(bucket.i.min, 0.5);
+  assert.equal(bucket.i.unit, 'A');
+  assert.equal(bucket.v.count, 1);
+  assert.equal(bucket.v.min, 2);
+  assert.equal(bucket.v.unit, 'V');
+  assert.equal(bucket.voltage, undefined);
+  assert.equal(bucket.current, undefined);
+  assert.equal(bucket.power.count, 1);
+  assert.equal(bucket.power.min, 1);
+  assert.equal(bucket.power.max, 1);
+  assert.equal(bucket.power.avg, 1);
+  assert.equal(bucket.power.sum, 1);
+  assert.equal(bucket.power.unit, 'W');
+  assert.equal(bucket.pairedCount, 1);
+  assert.equal(bucket.first.vRaw, 2000);
+  assert.equal(bucket.first.vValue, 2);
+  assert.equal(bucket.first.vV, 2);
+  assert.equal(bucket.first.iRaw, 500);
+  assert.equal(bucket.first.iValue, 0.5);
+  assert.equal(bucket.first.iA, 0.5);
+  assert.equal(bucket.first.powerW, 1);
+  assert.equal(bucket.first.powerUnit, 'W');
+  assert.equal(bucket.filtered['custom-drop'], 1);
+  assert.equal(result.value.meta.filtered['custom-drop'], 1);
+
+  const noRate = createPowerAnalyzerStream({ profile: { ...profile, safety: {} }, now: () => 0 });
+  assert.equal(noRate.setRate(1).ok, false);
+  assert.equal(noRate.setRate(1).error.code, 'power/unsupported');
 });

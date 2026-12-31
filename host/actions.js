@@ -98,7 +98,7 @@ import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 // item 321: optional independent power tools share the same dispatch pipeline.
 import { POWER_ROWS } from './power-tool-actions.js';
-import { POWER_ACTION_LIST } from './power-contract.js';
+import { POWER_ACTION_LIST, POWER_CONTROL_ACTION } from './power-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
 import { observeSessionsWithDebug } from './session-observation.js';
@@ -996,6 +996,13 @@ const UPDATE_BLOCKED_ACTIONS = new Set([
   ...POWER_ROWS.map((row) => row.action),
 ]);
 
+/** Fail-safe stop_output stays executable during an update/rollback lease. */
+export function isUpdateBlockedAction(action, params) {
+  if (!UPDATE_BLOCKED_ACTIONS.has(action)) return false;
+  if (action === POWER_CONTROL_ACTION && params?.action === 'stop_output') return false;
+  return true;
+}
+
 /**
  * 处理器名册：登记表的 `run:` 与实现之间只这一层。
  *
@@ -1843,7 +1850,7 @@ function highImpactActionOf(action, params) {
     return ['open', 'launch', 'attach', 'close'].includes(params?.action) ? action : null;
   }
   if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
-  if (action === POWER_ACTION_LIST[1]) {
+  if (action === POWER_CONTROL_ACTION) {
     return params?.action === 'start' || params?.action === 'set_voltage' ? action : null;
   }
   return null;
@@ -3585,7 +3592,7 @@ export function createActionDispatcher({
       updateGateToken = null;
       if (updateActivity !== null) endHostHardwareOperation(updateActivity, token);
     };
-    if (updateActivity !== null && UPDATE_BLOCKED_ACTIONS.has(row.action)) {
+    if (updateActivity !== null && isUpdateBlockedAction(row.action, request.params)) {
       let gate;
       try {
         gate = beginHostHardwareOperation(updateActivity, row.action);

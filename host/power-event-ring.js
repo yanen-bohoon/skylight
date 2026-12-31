@@ -1,6 +1,8 @@
 /**
  * Bounded front-end fact event ring for one power session with an explicit
- * cursor. Cursor expiry is a structured error, never a silent gap.
+ * integer sequence cursor. Cursor expiry is a structured error, never a
+ * silent gap. `cursor`/`afterCursor` both mean "last delivered sequence";
+ * `nextCursor` is the value to pass back on the next read (never skips).
  */
 
 import {
@@ -42,7 +44,7 @@ export function createPowerEventRing({
     return event;
   }
 
-  function read({ cursor = undefined, afterCursor = undefined, limit = undefined } = {}) {
+  function read({ cursor = undefined, afterCursor = undefined, limit = undefined, fromMs = undefined, toMs = undefined, filter = null } = {}) {
     const after = afterCursor ?? cursor ?? 0;
     const maxLimit = POWER_LIMITS.maxEventsLimit;
     const window = limit === undefined ? POWER_LIMITS.defaultEventsLimit : limit;
@@ -51,9 +53,29 @@ export function createPowerEventRing({
         reason: 'invalid-cursor',
       });
     }
+    if (cursor !== undefined && afterCursor !== undefined && cursor !== afterCursor) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'cursor and afterCursor must match when both are supplied', {
+        reason: 'ambiguous-cursor',
+      });
+    }
     if (!Number.isInteger(window) || window < 1 || window > maxLimit) {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `limit must be an integer 1..${maxLimit}`, {
         reason: 'event-limit-out-of-range',
+      });
+    }
+    if (fromMs !== undefined && (typeof fromMs !== 'number' || !Number.isFinite(fromMs) || fromMs < 0)) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'fromMs must be a non-negative finite number', {
+        reason: 'invalid-time-range',
+      });
+    }
+    if (toMs !== undefined && (typeof toMs !== 'number' || !Number.isFinite(toMs) || toMs < 0)) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'toMs must be a non-negative finite number', {
+        reason: 'invalid-time-range',
+      });
+    }
+    if (fromMs !== undefined && toMs !== undefined && toMs < fromMs) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'toMs must be >= fromMs', {
+        reason: 'invalid-time-range',
       });
     }
     const oldestSeq = size > 0 ? ring[head].seq : null;
@@ -67,33 +89,31 @@ export function createPowerEventRing({
         capacity: bound,
       });
     }
-    if (size === 0 || after >= newestSeq) {
-      const lastSeq = Math.max(after, newestSeq);
-      return {
-        ok: true,
-        value: {
-          events: [],
-          cursor: lastSeq,
-          nextCursor: lastSeq + 1,
-          oldestSeq,
-          newestSeq,
-          dropped,
-          capacity: bound,
-        },
-      };
-    }
+    const timeMatches = (event) => {
+      if (fromMs !== undefined && event.at < fromMs) return false;
+      if (toMs !== undefined && event.at >= toMs) return false;
+      return true;
+    };
+    const filterMatches = (event) => (typeof filter === 'function' ? filter(event) === true : true);
     const events = [];
-    for (let index = 0; index < size && events.length < window; index += 1) {
-      const event = ring[(head + index) % bound];
-      if (event.seq > after) events.push({ ...event, data: { ...event.data } });
+    if (size > 0 && after < newestSeq) {
+      for (let index = 0; index < size && events.length < window; index += 1) {
+        const event = ring[(head + index) % bound];
+        if (event.seq <= after) continue;
+        if (!timeMatches(event) || !filterMatches(event)) continue;
+        events.push({ ...event, data: { ...event.data } });
+      }
     }
-    const lastSeq = events.length > 0 ? events[events.length - 1].seq : after;
+    const lastSeq = events.length > 0
+      ? events[events.length - 1].seq
+      : (after >= newestSeq ? Math.max(after, newestSeq) : after);
     return {
       ok: true,
       value: {
         events,
         cursor: lastSeq,
-        nextCursor: lastSeq + 1,
+        nextCursor: lastSeq,
+        afterCursor: lastSeq,
         oldestSeq,
         newestSeq,
         dropped,

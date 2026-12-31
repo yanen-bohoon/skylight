@@ -163,6 +163,7 @@ export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze([
 /** item 321 power audit detail whitelist: scalar command/reason/measurement facts only. */
 export const POWER_AUDIT_DETAIL_KEYS = Object.freeze([
   'powerCommand', 'reason', 'status', 'rateHz', 'voltageV', 'voltageRaw', 'outcome', 'executed',
+  'deviceRef', 'revision', 'leaseId',
 ]);
 
 export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([

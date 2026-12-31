@@ -1,0 +1,76 @@
+{
+  "schema": "skylight.power.fixture.v1",
+  "provenance": "sanitized capture-derived replay fixture: identifiers/serials replaced, stale RAM filler is deterministic synthetic bytes, no physical device was accessed",
+  "profile": "pa-emk850-plus",
+  "version": {
+    "string": "PA-EMK850+-KL-24090301-00000000",
+    "frameHex": "edfd211150412d454d4b3835302b2d4b4c2d32343039303330312d303030303030303000"
+  },
+  "pausedVersion": {
+    "staleBeforeHex": "259a764f453117f5654a444e4feb1016d0b0978860b5d7b0f082e747ff94c24f7a66540f172f8f0b189c9d27b54a871493c6e4a9104f65d040b24829e4e31a87",
+    "frameHex": "edfd211150412d454d4b3835302b2d4b4c2d32343039303330312d303030303030303000",
+    "staleAfterHex": "231af7b9de15e58c0c73baa1633492142bc513b4dbfdac5231d893b5449594155a2e1e1987702fbc530207b1ef3dc502bd9d45212b1f009d32f5b026e339f5ac"
+  },
+  "acks": {
+    "startHex": "edfd03730000",
+    "stopHex": "edfd035f0000",
+    "nackStartHex": "edfd03730100",
+    "expectedStartCommandHex": "edfd0473600000",
+    "expectedStopCommandHex": "edfd025f00"
+  },
+  "samples": {
+    "current14": {
+      "raw": [
+        100000,
+        101000,
+        102000,
+        103000,
+        104000,
+        105000,
+        106000,
+        107000,
+        108000,
+        109000,
+        110000,
+        111000,
+        112000,
+        113000
+      ],
+      "frameHex": "edfd3a62a0860100888a0100708e01005892010040960100289a0100109e0100f8a10100e0a50100c8a90100b0ad010098b1010080b5010068b9010000"
+    },
+    "voltage14": {
+      "raw": [
+        960,
+        970,
+        980,
+        990,
+        1000,
+        1010,
+        1020,
+        1030,
+        1040,
+        1050,
+        1060,
+        1070,
+        1080,
+        1090
+      ],
+      "frameHex": "edfd3a63c0030000ca030000d4030000de030000e8030000f2030000fc03000006040000100400001a040000240400002e040000380400004204000000"
+    },
+    "legalZeroVolt": {
+      "raw": [
+        0
+      ],
+      "frameHex": "edfd06630000000000"
+    },
+    "zeroVoltageGlitch": {
+      "raw": [
+        0
+      ],
+      "frameHex": "edfd06630000000001"
+    },
+    "dirtySlot": {
+      "frameHex": "edfd06626400000001"
+    }
+  }
+}

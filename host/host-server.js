@@ -315,6 +315,7 @@ export function createHostServer({
   // default; when off, no power schema module is loaded and the core /mcp
   // tools/list stays byte-identical to the baseline.
   powerMcp = false,
+  powerProfile = null,
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
@@ -529,6 +530,11 @@ export function createHostServer({
         && typeof dispatcher.handlesPower === 'function'
         && dispatcher.handlesPower(body.action) === true
         && typeof dispatcher.dispatchPower === 'function';
+      if (powerAction && powerMcp !== true) {
+        return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, '低功耗分析仪模块未启用', {
+          details: { reason: 'power-module-disabled' },
+        }));
+      }
       const run = shellAction
         ? dispatcher.dispatchShell
         : powerAction ? dispatcher.dispatchPower : dispatcher.dispatch;
@@ -639,16 +645,19 @@ export function createHostServer({
       return isRequest ? mcpProtocolError(id, JSONRPC_INVALID_REQUEST, 'invalid request: missing method') : null;
     }
     const face = await loadPowerFace();
+    const powerTools = typeof face.createPowerTools === 'function' && powerProfile !== null
+      ? face.createPowerTools(powerProfile)
+      : face.POWER_TOOLS;
     switch (method) {
       case 'initialize':
         return mcpReply(id, initializeResult(params));
       case 'ping':
         return mcpReply(id, {});
       case 'tools/list':
-        return mcpReply(id, { tools: face.POWER_TOOLS });
+        return mcpReply(id, { tools: powerTools });
       case 'tools/call': {
         const args = params?.arguments ?? {};
-        const tool = face.POWER_TOOLS.find((entry) => entry.name === params?.name);
+        const tool = powerTools.find((entry) => entry.name === params?.name);
         if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
         const argFailure = face.powerToolArgumentFailure(tool, args);
         if (argFailure !== null) return mcpReply(id, face.powerMcpResult(argFailure, tool.name));

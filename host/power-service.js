@@ -1,26 +1,35 @@
 /**
  * Low-power analyzer service: device enumeration/resolution, physical-port lock
- * coordination, project-scoped sessions, precondition checks and host audit.
+ * coordination, project-scoped sessions, precondition checks, host authorization
+ * and persistent audit.
  *
- * The service is adapter-injected; no profile constants or framing live here.
+ * The service has no built-in device profile: adapters/profiles are injected by
+ * the composition root (or a profile registry), and every profile-owned value
+ * comes from that adapter.
  */
 
 import {
-  POWER_ACTION_LIST,
+  POWER_CONTROL_ACTION,
   POWER_CONTROL_ACTIONS,
   POWER_ERROR_CODES,
   POWER_LIMITS,
+  POWER_SESSION_ACTION,
   POWER_SESSION_ACTIONS,
   powerError,
 } from './power-contract.js';
-import { POWER_OUTPUT_STATES } from './power-contract.js';
 import { createPowerEventRing } from './power-event-ring.js';
 import { PowerSession } from './power-session.js';
 import { physicalPortResourceKeys } from './physical-port-lock.js';
-import { createEmk850Adapter } from './power-emk850-adapter.js';
+import { authorizeHostAction } from './actions.js';
 
 const OUTPUT_COMMANDS = new Set(['start', 'set_voltage', 'stop_output']);
-const SESSION_WRITE_COMMANDS = new Set(['pause', 'resume', 'set_rate', 'voltage_upload_enable', 'voltage_upload_disable']);
+const POWER_IMPACTS = Object.freeze({
+  open: Object.freeze(['control']),
+  sessionWrite: Object.freeze(['control']),
+  start: Object.freeze(['power', 'control']),
+  setVoltage: Object.freeze(['power', 'control']),
+  stop: Object.freeze(['power']),
+});
 
 function validAuditProject(projectKey) {
   if (typeof projectKey !== 'string' || projectKey.trim() === '') return 'global';
@@ -30,7 +39,7 @@ function validAuditProject(projectKey) {
 }
 
 function auditActionFor(command) {
-  return OUTPUT_COMMANDS.has(command) ? POWER_ACTION_LIST[1] : POWER_ACTION_LIST[0];
+  return OUTPUT_COMMANDS.has(command) ? POWER_CONTROL_ACTION : POWER_SESSION_ACTION;
 }
 
 function outcomeForAudit(outcome) {
@@ -51,18 +60,23 @@ export class PowerAnalyzerService {
   #commandTimeoutMs;
   #handshakeTimeoutMs;
   #maxSessions;
+  #eventsCapacity;
+  #controlAuthorizer;
   #sessions = new Map();
   #sequence = 0;
   #events;
+  #eventsByProject = new Map();
   #closed = false;
   #defaultAuditClient;
 
   constructor({
     adapter = null,
+    profileRegistry = null,
     physicalPortLock = null,
     enumerateDevices = null,
     transportFactory = null,
     audit = null,
+    controlAuthorizer = null,
     now = Date.now,
     monotonicNow = undefined,
     commandTimeoutMs = POWER_LIMITS.commandTimeoutMs,
@@ -71,26 +85,58 @@ export class PowerAnalyzerService {
     eventsCapacity = POWER_LIMITS.maxEvents,
     defaultAuditClient = { kind: 'mcp', pid: process.pid, name: 'power' },
   } = {}) {
-    this.#adapter = adapter ?? createEmk850Adapter();
+    const registered = adapter
+      ?? (typeof profileRegistry?.defaultAdapter === 'function' ? profileRegistry.defaultAdapter() : null)
+      ?? (typeof profileRegistry?.getDefaultAdapter === 'function' ? profileRegistry.getDefaultAdapter() : null)
+      ?? null;
+    this.#adapter = registered !== null && typeof registered === 'object' ? registered : null;
     this.#lock = physicalPortLock;
     this.#enumerateDevices = typeof enumerateDevices === 'function' ? enumerateDevices : async () => [];
     this.#transportFactory = typeof transportFactory === 'function' ? transportFactory : null;
     this.#audit = audit;
+    this.#controlAuthorizer = controlAuthorizer;
     this.#now = now;
     this.#monotonicNow = typeof monotonicNow === 'function' ? monotonicNow : undefined;
     this.#commandTimeoutMs = commandTimeoutMs;
     this.#handshakeTimeoutMs = handshakeTimeoutMs;
     this.#maxSessions = Number.isInteger(maxSessions) && maxSessions > 0 ? maxSessions : POWER_LIMITS.maxSessions;
-    this.#events = createPowerEventRing({ capacity: eventsCapacity, now });
+    this.#eventsCapacity = Number.isInteger(eventsCapacity) && eventsCapacity > 0
+      ? Math.min(eventsCapacity, POWER_LIMITS.maxEvents)
+      : POWER_LIMITS.maxEvents;
+    this.#events = createPowerEventRing({ capacity: this.#eventsCapacity, now });
     this.#defaultAuditClient = defaultAuditClient;
   }
 
   get adapter() { return this.#adapter; }
-  get profile() { return this.#adapter.profile; }
+  get profile() { return this.#adapter?.profile ?? null; }
+
+  #profileProblem() {
+    if (this.#adapter !== null && this.profile !== null && typeof this.profile === 'object') return null;
+    return powerError(POWER_ERROR_CODES.UNSUPPORTED, 'no power profile adapter is configured', {
+      reason: 'profile-unavailable',
+    });
+  }
 
   #newSessionId() {
     this.#sequence += 1;
     return `power-${this.#now().toString(36)}-${this.#sequence}`;
+  }
+
+  #projectRing(projectKey) {
+    if (typeof projectKey !== 'string' || projectKey.trim() === '') return null;
+    const key = projectKey.trim();
+    let ring = this.#eventsByProject.get(key);
+    if (ring === undefined) {
+      ring = createPowerEventRing({ capacity: this.#eventsCapacity, now: this.#now });
+      this.#eventsByProject.set(key, ring);
+    }
+    return ring;
+  }
+
+  #appendServiceEvent(projectKey, type, data = {}) {
+    const eventData = { ...data, projectKey };
+    this.#events.append(type, eventData);
+    this.#projectRing(projectKey)?.append(type, eventData);
   }
 
   #visible(session, scope) {
@@ -112,6 +158,69 @@ export class PowerAnalyzerService {
     return { ok: true, session };
   }
 
+  #authorizationContext(scope, options = {}) {
+    if (options?.ctx !== null && options?.ctx !== undefined && typeof options.ctx === 'object') {
+      return options.ctx;
+    }
+    if (options?.auth !== null && options?.auth !== undefined && typeof options.auth === 'object') {
+      return options.auth;
+    }
+    if (this.#controlAuthorizer === null || this.#controlAuthorizer === undefined) return null;
+    return {
+      scope,
+      controlAuthorizer: this.#controlAuthorizer,
+      clientRecord: options?.clientRecord ?? null,
+      clientId: options?.clientId ?? null,
+      liveAuthorize: typeof options?.liveAuthorize === 'function' ? options.liveAuthorize : null,
+    };
+  }
+
+  #authorizationProblem(scope, { impacts, deviceId, options = {} } = {}) {
+    const ctx = this.#authorizationContext(scope, options);
+    if (ctx === null) return null;
+    const auth = authorizeHostAction(ctx, {
+      action: 'power',
+      impacts: [...impacts],
+      deviceId,
+    });
+    if (auth.ok === true) return null;
+    return powerError(
+      POWER_ERROR_CODES.AUTHORIZATION_DENIED,
+      `power action is not authorized for this subject: ${auth.reason}`,
+      {
+        reason: auth.reason,
+        grantResult: auth.reason,
+        action: 'power',
+        impacts: [...impacts],
+      },
+      { executed: false, outcome: 'not-executed' },
+    );
+  }
+
+  async #ensureAuditWritable() {
+    const audit = this.#audit;
+    if (audit === null || audit === undefined) return true;
+    if (typeof audit === 'function') return true;
+    if (typeof audit.ensureWritable !== 'function') return true;
+    try {
+      const result = await audit.ensureWritable();
+      return result === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #requireAuditWritable(command) {
+    const ready = await this.#ensureAuditWritable();
+    if (ready) return null;
+    return powerError(
+      POWER_ERROR_CODES.AUDIT_UNAVAILABLE,
+      'host audit storage is unavailable; power write was rejected before touching the device',
+      { reason: 'audit-unavailable', command },
+      { executed: false, outcome: 'not-executed' },
+    );
+  }
+
   async #devices() {
     let raw;
     try {
@@ -127,6 +236,8 @@ export class PowerAnalyzerService {
   }
 
   async listDevices({ scope = null } = {}) {
+    const profileProblem = this.#profileProblem();
+    if (profileProblem !== null) return profileProblem;
     const enumerated = await this.#devices();
     if (enumerated.ok !== true) return enumerated;
     const devices = enumerated.devices
@@ -160,17 +271,23 @@ export class PowerAnalyzerService {
     };
   }
 
-  #recordAudit(session, entry) {
+  async #recordAudit(session, entry) {
     const audit = this.#audit;
-    if (audit === null || audit === undefined) return Promise.resolve();
-    if (entry.outcome === 'attempted') return Promise.resolve();
+    if (audit === null || audit === undefined) return;
+    if (entry.outcome === 'attempted') return;
     const action = auditActionFor(entry.command);
     const outcome = outcomeForAudit(entry.outcome);
     const details = {};
     if (typeof entry.command === 'string' && entry.command !== '') details.powerCommand = entry.command;
-    const allowed = ['reason', 'status', 'rateHz', 'voltageV', 'voltageRaw', 'outcome', 'executed'];
+    const allowed = [
+      'reason', 'status', 'rateHz', 'voltageV', 'voltageRaw', 'outcome', 'executed',
+      'deviceRef', 'revision', 'leaseId',
+    ];
     for (const key of allowed) {
-      if (entry[key] !== undefined && entry[key] !== null) details[key] = entry[key];
+      const value = key === 'deviceRef' || key === 'revision' || key === 'leaseId'
+        ? (entry[key] ?? session[key])
+        : (key === 'outcome' ? (entry.resultOutcome ?? entry.outcome) : entry[key]);
+      if (value !== undefined && value !== null) details[key] = value;
     }
     const record = {
       client: entry.client ?? session.auditClient ?? this.#defaultAuditClient,
@@ -183,15 +300,19 @@ export class PowerAnalyzerService {
       details,
     };
     if (typeof audit === 'function') {
-      return Promise.resolve(audit(record)).catch(() => {});
-    }
-    if (typeof audit.recordBestEffort === 'function') {
-      return Promise.resolve(audit.recordBestEffort(record)).catch(() => {});
+      const result = await audit(record);
+      if (result === null) throw new Error('power audit write failed');
+      return;
     }
     if (typeof audit.record === 'function') {
-      return Promise.resolve(audit.record(record)).catch(() => {});
+      await audit.record(record);
+      return;
     }
-    return Promise.resolve();
+    if (typeof audit.recordBestEffort === 'function') {
+      const result = await audit.recordBestEffort(record);
+      if (result === null) throw new Error('power audit write failed');
+      return;
+    }
   }
 
   #preconditionProblem(session, params, { requirePreconditions = false } = {}) {
@@ -249,7 +370,9 @@ export class PowerAnalyzerService {
     return null;
   }
 
-  async open(scope, params = {}, { client = null } = {}) {
+  async open(scope, params = {}, { client = null, ctx = null } = {}) {
+    const profileProblem = this.#profileProblem();
+    if (profileProblem !== null) return profileProblem;
     if (this.#closed) {
       return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power service is closed');
     }
@@ -266,6 +389,14 @@ export class PowerAnalyzerService {
         reason: 'lock-unavailable',
       });
     }
+    for (const key of ['path', 'stableId', 'deviceRef']) {
+      if (params[key] !== undefined && (typeof params[key] !== 'string' || params[key].trim() === '')) {
+        return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `${key} must be a non-empty string when supplied`, {
+          reason: 'invalid-selector',
+          selector: key,
+        });
+      }
+    }
     const selector = {
       ...(typeof params.path === 'string' ? { path: params.path } : {}),
       ...(typeof params.stableId === 'string' ? { stableId: params.stableId } : {}),
@@ -276,6 +407,14 @@ export class PowerAnalyzerService {
     const resolved = this.#adapter.resolveDevice(enumerated.devices, selector);
     if (resolved.ok !== true) return resolved;
     const device = resolved.device;
+    const denied = this.#authorizationProblem(scope, {
+      impacts: POWER_IMPACTS.open,
+      deviceId: device.deviceRef,
+      options: { ctx, clientRecord: params.clientRecord, clientId: params.clientId },
+    });
+    if (denied !== null) return denied;
+    const auditBlocked = await this.#requireAuditWritable('version');
+    if (auditBlocked !== null) return auditBlocked;
     const sessionId = this.#newSessionId();
     const lockOwnerId = `power:${sessionId}`;
     const projectKey = scope?.level === 'project' && typeof scope.projectKey === 'string'
@@ -333,11 +472,12 @@ export class PowerAnalyzerService {
       ...(this.#monotonicNow === undefined ? {} : { monotonicNow: this.#monotonicNow }),
       commandTimeoutMs: this.#commandTimeoutMs,
       handshakeTimeoutMs: this.#handshakeTimeoutMs,
+      maxEvents: this.#eventsCapacity,
       auditWrite: (entry) => this.#recordAudit(session, entry),
     });
     session.auditClient = client ?? this.#defaultAuditClient;
     session.attachLock({ ownerId: lockOwnerId, token });
-    const initialized = await session.initialize();
+    const initialized = await session.initialize({ client });
     if (initialized.ok !== true) {
       session.dispose();
       this.#lock.release(lockOwnerId, token);
@@ -347,7 +487,7 @@ export class PowerAnalyzerService {
     this.#sessions.set(sessionId, session);
     const leaseId = session.leaseId;
     const value = session.snapshot({ leaseId, revision: session.revision, lockOwnerId });
-    this.#events.append('session.opened', {
+    this.#appendServiceEvent(projectKey, 'session.opened', {
       sessionId,
       deviceRef: device.deviceRef,
       projectKey,
@@ -363,7 +503,7 @@ export class PowerAnalyzerService {
     try { this.#lock?.release(lockOwnerId, session.lockToken ?? undefined); } catch { /* release best effort */ }
   }
 
-  async close(scope, params = {}) {
+  async close(scope, params = {}, { client = null } = {}) {
     const found = this.#findSession(params.sessionId, scope);
     if (found.ok !== true) return found;
     const session = found.session;
@@ -373,40 +513,77 @@ export class PowerAnalyzerService {
     }
     const closed = await session.close();
     this.#releaseSession(session);
-    this.#events.append('session.closed', { sessionId: session.sessionId, deviceRef: session.deviceRef });
+    this.#appendServiceEvent(session.projectKey, 'session.closed', {
+      sessionId: session.sessionId,
+      deviceRef: session.deviceRef,
+    });
     return { ok: true, value: { ...closed.value, leaseReleased: true } };
   }
 
-  async #sessionCall(scope, params, fn, { requirePreconditions = false } = {}) {
+  async #sessionCall(scope, params, fn, {
+    requirePreconditions = false,
+    impacts = null,
+    options = {},
+    auditCommand = null,
+  } = {}) {
     const found = this.#findSession(params.sessionId, scope);
     if (found.ok !== true) return found;
     const session = found.session;
     const mismatch = this.#preconditionProblem(session, params, { requirePreconditions });
     if (mismatch !== null) return mismatch;
+    if (impacts !== null) {
+      const denied = this.#authorizationProblem(scope, {
+        impacts,
+        deviceId: session.deviceRef,
+        options,
+      });
+      if (denied !== null) return denied;
+    }
+    if (auditCommand !== null) {
+      const blocked = await this.#requireAuditWritable(auditCommand);
+      if (blocked !== null) return blocked;
+    }
     return fn(session);
   }
 
-  async sessionAction(scope, params = {}, { client = null } = {}) {
+  async sessionAction(scope, params = {}, options = {}) {
     const action = params.action;
+    const client = options?.client ?? null;
     if (!POWER_SESSION_ACTIONS.includes(action)) {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `unknown power_session action ${String(action)}`, {
         reason: 'unknown-action',
       });
     }
     if (action === 'list') return this.listDevices({ scope });
-    if (action === 'open') return this.open(scope, params, { client });
-    if (action === 'close') return this.close(scope, params);
+    if (action === 'open') return this.open(scope, params, { client, ctx: options?.ctx ?? null });
+    if (action === 'close') return this.close(scope, params, { client });
     if (action === 'status') {
       return this.#sessionCall(scope, params, async (session) => {
-        const result = await session.queryStatus({ refresh: params.refresh === true });
+        const result = await session.queryStatus({ refresh: params.refresh === true, client });
         if (result.ok !== true) return result;
         return { ok: true, value: { ...result.value, leaseId: session.leaseId, revision: session.revision } };
+      }, { options });
+    }
+    if (action === 'pause') {
+      return this.#sessionCall(scope, params, (session) => session.pause({ client }), {
+        impacts: POWER_IMPACTS.sessionWrite,
+        options,
+        auditCommand: 'pause',
       });
     }
-    if (action === 'pause') return this.#sessionCall(scope, params, (session) => session.pause());
-    if (action === 'resume') return this.#sessionCall(scope, params, (session) => session.resume());
+    if (action === 'resume') {
+      return this.#sessionCall(scope, params, (session) => session.resume({ client }), {
+        impacts: POWER_IMPACTS.sessionWrite,
+        options,
+        auditCommand: 'resume',
+      });
+    }
     if (action === 'set_rate') {
-      return this.#sessionCall(scope, params, (session) => session.setRate(params.rateHz));
+      return this.#sessionCall(scope, params, (session) => session.setRate(params.rateHz, { client }), {
+        impacts: POWER_IMPACTS.sessionWrite,
+        options,
+        auditCommand: 'set_rate',
+      });
     }
     if (action === 'voltage_upload') {
       let enabled = params.enabled;
@@ -419,35 +596,66 @@ export class PowerAnalyzerService {
           reason: 'invalid-enabled',
         });
       }
-      return this.#sessionCall(scope, params, (session) => session.setVoltageUpload(enabled));
+      return this.#sessionCall(scope, params, (session) => session.setVoltageUpload(enabled, { client }), {
+        impacts: POWER_IMPACTS.sessionWrite,
+        options,
+        auditCommand: 'voltage_upload',
+      });
     }
     return powerError(POWER_ERROR_CODES.UNSUPPORTED, `power_session action ${action} is not implemented`);
   }
 
-  async control(scope, params = {}) {
+  #voltageTargetProblem(params) {
+    if (params?.voltage === undefined) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `${params.action} requires voltage`, {
+        reason: 'missing-voltage',
+      });
+    }
+    if (typeof this.#adapter.encodeVoltageTarget !== 'function') return null;
+    const encoded = this.#adapter.encodeVoltageTarget(params.voltage);
+    return encoded.ok === true ? null : encoded;
+  }
+
+  async control(scope, params = {}, options = {}) {
     const action = params.action;
+    const client = options?.client ?? null;
     if (!POWER_CONTROL_ACTIONS.includes(action)) {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `unknown power_control action ${String(action)}`, {
         reason: 'unknown-action',
       });
     }
     if (action === 'stop_output') {
-      return this.#sessionCall(scope, params, (session) => session.stopOutput(), { requirePreconditions: false });
+      return this.#sessionCall(scope, params, (session) => session.stopOutput({ client }), {
+        requirePreconditions: false,
+        impacts: POWER_IMPACTS.stop,
+        options,
+        auditCommand: 'stop_output',
+      });
     }
     if (action === 'start') {
-      return this.#sessionCall(scope, params, (session) => session.start({ voltage: params.voltage }), {
+      const targetProblem = this.#voltageTargetProblem(params);
+      if (targetProblem !== null) return targetProblem;
+      return this.#sessionCall(scope, params, (session) => session.start({ voltage: params.voltage }, { client }), {
         requirePreconditions: true,
+        impacts: POWER_IMPACTS.start,
+        options,
+        auditCommand: 'start',
       });
     }
     if (action === 'set_voltage') {
-      return this.#sessionCall(scope, params, (session) => session.setVoltage({ voltage: params.voltage }), {
+      const targetProblem = this.#voltageTargetProblem(params);
+      if (targetProblem !== null) return targetProblem;
+      return this.#sessionCall(scope, params, (session) => session.setVoltage({ voltage: params.voltage }, { client }), {
         requirePreconditions: true,
+        impacts: POWER_IMPACTS.setVoltage,
+        options,
+        auditCommand: 'set_voltage',
       });
     }
     return powerError(POWER_ERROR_CODES.UNSUPPORTED, `power_control action ${action} is not implemented`);
   }
 
-  async read(scope, params = {}) {
+  async read(scope, params = {}, options = {}) {
     const view = params.action ?? params.view;
     if (view !== 'raw' && view !== 'buckets') {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'power_read action must be buckets or raw', {
@@ -457,11 +665,23 @@ export class PowerAnalyzerService {
     const found = this.#findSession(params.sessionId, scope);
     if (found.ok !== true) return found;
     const session = found.session;
+    const denied = this.#authorizationProblem(scope, {
+      impacts: ['read'],
+      deviceId: session.deviceRef,
+      options,
+    });
+    if (denied !== null) return denied;
     return view === 'raw' ? session.readRaw(params) : session.readBuckets(params);
   }
 
-  async events(scope, params = {}) {
+  async events(scope, params = {}, options = {}) {
     if (params.sessionId === undefined) {
+      if (scope !== null && typeof scope === 'object' && scope.level === 'project') {
+        const projectKey = typeof scope.projectKey === 'string' ? scope.projectKey.trim() : '';
+        const ring = this.#projectRing(projectKey);
+        if (ring === null) return this.#eventsCapacity > 0 ? createPowerEventRing({ capacity: this.#eventsCapacity, now: this.#now }).read(params) : this.#events.read(params);
+        return ring.read(params);
+      }
       return this.#events.read(params);
     }
     const found = this.#findSession(params.sessionId, scope);

@@ -10,6 +10,8 @@ import {
   fakeDevice,
   pausedVersionChunks,
   voltageFrame,
+  loadEmkFixture,
+  hexBytes,
 } from './power-test-helpers.mjs';
 
 const adapter = createEmk850Adapter();
@@ -223,7 +225,7 @@ test('session: paused 0x10 version response with 64B stale RAM before/after resy
   const { session, transport } = makeSession({ responder });
   const opened = await session.initialize();
   assert.equal(opened.ok, true);
-  assert.equal(session.firmware.raw, 'PA-EMK850+-KL-24090301-29004800');
+  assert.equal(session.firmware.raw, 'PA-EMK850+-KL-24090301-00000000');
   assert.equal(session.capabilities.minimalReadOnly, false);
   await session.pause();
   const status = await session.queryStatus({ refresh: true });
@@ -293,4 +295,56 @@ test('session: malformed binary version is treated as unknown/minimal read-only'
   assert.equal(session.firmware.malformed, true);
   assert.equal(session.firmware.known, false);
   assert.equal(session.capabilities.minimalReadOnly, true);
+});
+
+
+test('session: timeout then fail-safe stop_output sends 0x5F once; other writes remain blocked', async () => {
+  const silence = new Set([EMK850_COMMAND_IDS.ONE_KEY_START]);
+  const { session, transport } = makeSession({ responder: emkResponder({ silence }), commandTimeoutMs: 20 });
+  await session.initialize();
+  const timedOut = await session.start({ voltage: '9.6' });
+  assert.equal(timedOut.error.code, 'power/timeout');
+  assert.equal(session.writeBlocked, true);
+  assert.equal(session.outputState, 'unknown');
+  assert.equal(transport.writes.length, 2);
+  const stopped = await session.stopOutput({ client: { kind: 'mcp', pid: 777, name: 'fail-safe-caller' } });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.outputState, 'off');
+  assert.equal(transport.writes.length, 3, 'exactly one explicit stop write; no automatic retry');
+  assert.equal(transport.writes[2].join(','), '237,253,2,95,0');
+  assert.equal(session.writeBlocked, true, 'other writes stay blocked after fail-safe stop');
+  const blocked = await session.setVoltage({ voltage: '5.0' });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'power/state-unknown');
+  assert.equal(transport.writes.length, 3);
+});
+
+test('session: sanitized fixture replay covers handshake, sample pairs, legal 0V and dirty/glitch rejects', async () => {
+  const fixture = loadEmkFixture();
+  const { session, transport } = makeSession({
+    responder: emkResponder({ version: fixture.version.string }),
+  });
+  const opened = await session.initialize();
+  assert.equal(opened.ok, true);
+  assert.equal(session.firmware.raw, fixture.version.string);
+  transport.emitData(hexBytes(fixture.samples.current14.frameHex));
+  transport.emitData(hexBytes(fixture.samples.voltage14.frameHex));
+  const raw = session.readRaw({ limit: 100 });
+  assert.equal(raw.ok, true);
+  assert.equal(raw.value.samples.length, 28);
+  const buckets = session.readBuckets({ fromMs: 0, toMs: 1000, bucketMs: 1000 });
+  assert.equal(buckets.ok, true);
+  const bucket = buckets.value.buckets[0];
+  assert.equal(bucket.current.count, 14);
+  assert.equal(bucket.voltage.count, 14);
+  assert.equal(bucket.power.count, 14);
+  assert.equal(bucket.pairedCount, 14);
+
+  transport.emitData(hexBytes(fixture.samples.legalZeroVolt.frameHex));
+  transport.emitData(hexBytes(fixture.samples.dirtySlot.frameHex));
+  transport.emitData(hexBytes(fixture.samples.zeroVoltageGlitch.frameHex));
+  const after = session.readRaw({ limit: 100 });
+  assert.equal(after.value.samples.some((sample) => sample.channel === 'voltage' && sample.raw === 0), true);
+  assert.ok(session.stream.stats().filtered['zero-voltage-glitch'] >= 1);
+  assert.ok(session.stream.stats().filtered['bad-tail'] >= 1);
 });

@@ -4,7 +4,7 @@ import { EMK850_PROFILE } from '../host/power-emk850-adapter.js';
 import { createPowerSerialTransport, createPowerSerialTransportFactory } from '../host/power-serial-transport.js';
 import { versionFrame } from './power-test-helpers.mjs';
 
-function makeFakeSerialPortClass() {
+function makeFakeSerialPortClass({ staleOnOpen = null } = {}) {
   const instances = [];
   class FakeSerialPort {
     constructor(options) {
@@ -31,6 +31,7 @@ function makeFakeSerialPortClass() {
     open(callback) {
       this.calls.push('open');
       this.isOpen = true;
+      if (staleOnOpen !== null) this.emit('data', Uint8Array.from(staleOnOpen));
       callback(null);
     }
     set(options, callback) {
@@ -119,5 +120,23 @@ test('power serial transport factory defers SerialPort loading until a session o
   await transport.open();
   assert.equal(instances[0].options.path, 'COM_TEST_FACTORY');
   assert.deepEqual(instances[0].setOptions, { dtr: true, rts: false });
+  await transport.close();
+});
+
+
+test('power serial transport: open→set line-config window ignores inbound bytes and only exposes data afterwards', async () => {
+  const { FakeSerialPort, instances } = makeFakeSerialPortClass({ staleOnOpen: [0xED, 0xFD, 0x99] });
+  const transport = createPowerSerialTransport({
+    path: 'COM_TEST_WINDOW',
+    profile: EMK850_PROFILE,
+    SerialPortClass: FakeSerialPort,
+  });
+  const received = [];
+  transport.onData((chunk) => received.push(Array.from(chunk)));
+  await transport.open();
+  assert.deepEqual(instances[0].calls.slice(0, 2), ['open', 'set']);
+  assert.deepEqual(received, [], 'bytes before DTR/RTS config completes are ignored');
+  instances[0].emit('data', Uint8Array.from([0x41, 0x42]));
+  assert.deepEqual(received, [[0x41, 0x42]], 'data after line config is delivered normally');
   await transport.close();
 });

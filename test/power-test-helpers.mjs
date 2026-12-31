@@ -1,6 +1,20 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EMK850_COMMAND_IDS, encodeEmk850Frame } from '../host/power-emk850-codec.js';
 
-export const EMK_VERSION = 'PA-EMK850+-KL-24090301-29004800';
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export const EMK_FIXTURE_PATH = path.join(TEST_DIR, 'fixtures', 'power', 'emk850-capture-sanitized.json');
+export const EMK_VERSION = 'PA-EMK850+-KL-24090301-00000000';
+
+export function loadEmkFixture() {
+  return JSON.parse(readFileSync(EMK_FIXTURE_PATH, 'utf8'));
+}
+
+export function hexBytes(hex) {
+  return Uint8Array.from(Buffer.from(String(hex), 'hex'));
+}
 
 export function le32(value) {
   const unsigned = value < 0 ? value + 0x1_0000_0000 : value;
@@ -170,8 +184,16 @@ export function emkResponder({
   };
 }
 
-/** Build a Windows-like stale RAM padding around the paused version reply (64 bytes before + after). */
-export function pausedVersionChunks(version = EMK_VERSION) {
+/** Replay the sanitized fixture's stale-RAM chunks around the paused version reply. */
+export function pausedVersionChunks(version = undefined) {
+  if (version === undefined || version === EMK_VERSION) {
+    const fixture = loadEmkFixture();
+    return [
+      hexBytes(fixture.pausedVersion.staleBeforeHex),
+      hexBytes(fixture.pausedVersion.frameHex),
+      hexBytes(fixture.pausedVersion.staleAfterHex),
+    ];
+  }
   const staleBefore = new Uint8Array(64).fill(0x5A);
   const staleAfter = new Uint8Array(64).fill(0xA5);
   return [staleBefore, versionFrame(version), staleAfter];

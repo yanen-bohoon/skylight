@@ -17,6 +17,8 @@ import {
   rawFrame,
   versionFrame,
   voltageFrame,
+  loadEmkFixture,
+  hexBytes,
 } from './power-test-helpers.mjs';
 
 const legalFrames = [
@@ -199,4 +201,55 @@ test('codec: command encoder whitelist omits forbidden/dangerous IDs and encodes
   assert.equal(Object.values(ids).includes(0xF9), false);
   assert.equal(Object.values(ids).includes(0xFA), false);
   assert.equal(Object.values(ids).includes(0x64), false);
+});
+
+
+test('fixture replay: sanitized capture-derived fixture frames decode deterministically', () => {
+  const fixture = loadEmkFixture();
+  assert.equal(fixture.schema, 'skylight.power.fixture.v1');
+  assert.equal(EMK_VERSION.includes('29004800'), false);
+
+  const versionDecoded = decodeChunks([hexBytes(fixture.version.frameHex)]);
+  assert.equal(versionDecoded.out.length, 1);
+  assert.equal(versionDecoded.out[0].kind, 'version');
+  assert.equal(versionDecoded.out[0].version, fixture.version.string);
+
+  const pausedChunks = [
+    hexBytes(fixture.pausedVersion.staleBeforeHex),
+    hexBytes(fixture.pausedVersion.frameHex),
+    hexBytes(fixture.pausedVersion.staleAfterHex),
+  ];
+  assert.equal(Buffer.from(pausedChunks[0]).length, 64);
+  assert.equal(Buffer.from(pausedChunks[2]).length, 64);
+  const pausedDecoded = decodeChunks(pausedChunks);
+  assert.equal(pausedDecoded.out.length, 1);
+  assert.equal(pausedDecoded.out[0].version, fixture.version.string);
+
+  const startAck = decodeChunks([hexBytes(fixture.acks.startHex)]);
+  assert.equal(startAck.out[0].kind, 'ack');
+  assert.equal(startAck.out[0].id, EMK850_COMMAND_IDS.ONE_KEY_START);
+  assert.equal(startAck.out[0].status, 0);
+  const stopAck = decodeChunks([hexBytes(fixture.acks.stopHex)]);
+  assert.equal(stopAck.out[0].id, EMK850_COMMAND_IDS.STOP_OUTPUT);
+  assert.equal(stopAck.out[0].status, 0);
+  const nack = decodeChunks([hexBytes(fixture.acks.nackStartHex)]);
+  assert.equal(nack.out[0].status, 1);
+
+  const current = decodeChunks([hexBytes(fixture.samples.current14.frameHex)]);
+  assert.equal(current.out.length, 1);
+  assert.deepEqual(current.out[0].samples, fixture.samples.current14.raw);
+  const voltage = decodeChunks([hexBytes(fixture.samples.voltage14.frameHex)]);
+  assert.equal(voltage.out.length, 1);
+  assert.deepEqual(voltage.out[0].samples, fixture.samples.voltage14.raw);
+
+  const dirty = decodeChunks([hexBytes(fixture.samples.dirtySlot.frameHex), currentFrame([100000])]);
+  assert.equal(dirty.out.length, 1);
+  assert.equal(dirty.stats.rejects['bad-tail'], 1);
+  assert.equal(dirty.out[0].samples[0], 100000);
+
+  const legalZero = decodeChunks([hexBytes(fixture.samples.legalZeroVolt.frameHex)]);
+  assert.deepEqual(legalZero.out[0].samples, [0]);
+  const glitch = decodeChunks([hexBytes(fixture.samples.zeroVoltageGlitch.frameHex)]);
+  assert.equal(glitch.stats.rejects['zero-voltage-glitch'], 1);
+  assert.deepEqual(glitch.out, []);
 });

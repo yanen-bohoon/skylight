@@ -160,6 +160,9 @@ export const EMK850_PROFILE = Object.freeze({
     maxBucketWidthMs: POWER_LIMITS.maxBucketWidthMs,
     maxEvents: POWER_LIMITS.maxEvents,
   }),
+  // Profile-specific rejection reason owned by this codec (generic contract
+  // carries only cross-profile reasons).
+  filterReasons: Object.freeze(['zero-voltage-glitch']),
   forbiddenCommandIds: EMK850_FORBIDDEN_COMMAND_IDS,
 });
 
@@ -255,13 +258,23 @@ export function resolveEmk850Device(rawDevices, selector = {}, profile = EMK850_
   const devices = (Array.isArray(rawDevices) ? rawDevices : [])
     .map((raw) => (raw?.canonicalPath !== undefined && Array.isArray(raw?.descriptions) ? raw : normalizePowerDevice(raw)))
     .filter((device) => device !== null);
-  const requestedPath = typeof selector.path === 'string' && selector.path.trim() !== ''
+  for (const key of ['path', 'stableId', 'deviceRef']) {
+    if (selector?.[key] !== undefined) {
+      if (typeof selector[key] !== 'string' || selector[key].trim() === '') {
+        return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `${key} must be a non-empty string when supplied`, {
+          reason: 'invalid-selector',
+          selector: key,
+        });
+      }
+    }
+  }
+  const requestedPath = typeof selector.path === 'string'
     ? selector.path.trim().replace(/^\\\\[?.]\\/, '').toUpperCase()
     : null;
-  const requestedStable = typeof selector.stableId === 'string' && selector.stableId.trim() !== ''
+  const requestedStable = typeof selector.stableId === 'string'
     ? selector.stableId.trim()
     : null;
-  const requestedRef = typeof selector.deviceRef === 'string' && selector.deviceRef.trim() !== ''
+  const requestedRef = typeof selector.deviceRef === 'string'
     ? selector.deviceRef.trim()
     : null;
 
@@ -288,31 +301,36 @@ export function resolveEmk850Device(rawDevices, selector = {}, profile = EMK850_
       reason: 'device-unknown',
     });
   }
-  if (candidates.length > 1) {
-    return powerError(POWER_ERROR_CODES.DEVICE_AMBIGUOUS, 'multiple candidate devices match; refusing to pick the first', {
-      reason: 'device-ambiguous',
-      candidateCount: candidates.length,
-      candidates: candidates.map((device) => ({
-        path: device.path,
-        deviceRef: device.deviceRef,
-        stableId: device.stableId,
-      })),
-    });
-  }
-  const device = candidates[0];
-  if (!descriptorMatchesProfile(device, profile)) {
+  // Profile match is part of candidate adjudication: a generic VCP with the
+  // same VID/PID is not a profile candidate. Never silently choose among
+  // multiple profile matches.
+  const matched = candidates.filter((device) => descriptorMatchesProfile(device, profile));
+  if (matched.length === 0) {
     return powerError(
       POWER_ERROR_CODES.DEVICE_UNKNOWN,
       'device is a generic USB serial candidate, not an exact accepted PA-EMK850+ profile match',
       { reason: 'profile-mismatch' },
     );
   }
+  if (matched.length > 1) {
+    return powerError(POWER_ERROR_CODES.DEVICE_AMBIGUOUS, 'multiple candidate devices match; refusing to pick the first', {
+      reason: 'device-ambiguous',
+      candidateCount: matched.length,
+      candidates: matched.slice(0, 16).map((device) => ({
+        path: device.path,
+        deviceRef: device.deviceRef,
+        stableId: device.stableId,
+      })),
+    });
+  }
+  const device = matched[0];
   return { ok: true, device: { ...device, public: describeDevice(device) } };
 }
 
 /**
- * Firmware parsing: measured format `PA-EMK850+-KL-24090301-29004800`.
- * Unknown/malformed strings stay unknown and downgrade to minimal read-only.
+ * Firmware parsing: measured format `PA-EMK850+-KL-24090301-00000000`
+ * (fixture serial sanitized). Unknown/malformed strings stay unknown and
+ * downgrade to minimal read-only; arbitrary suffixes are not accepted.
  */
 export function parseEmk850Firmware(version) {
   if (typeof version !== 'string') {
@@ -324,7 +342,9 @@ export function parseEmk850Firmware(version) {
     return { known: false, raw: text, model: null, firmwareCode: null, build: null, malformed: true };
   }
   const rest = match[1];
-  const codeMatch = /-(\d{6})(\d*)-(\d+)$/.exec(rest);
+  const codeMatch = rest.length <= 80
+    ? /^KL-(\d{6})(\d{0,2})-(\d{1,16})$/.exec(rest)
+    : null;
   if (codeMatch === null) {
     return { known: false, raw: text, model: 'PA-EMK850+', firmwareCode: null, build: null, malformed: true };
   }
@@ -375,8 +395,8 @@ export function emk850CapabilitiesFor(version, profile = EMK850_PROFILE) {
       ...profile.capabilities.commands,
     ]),
     // Firmware 240903 ignores/never answers 0xFB and 0xFC; never send them.
-    supportsExtendedStart: !is240903 && false,
-    supportsFaultInfo: !is240903 && false,
+    supportsExtendedStart: false,
+    supportsFaultInfo: false,
     blockedFirmwareCommands: is240903 ? Object.freeze(['extended_start_0xFB', 'fault_info_0xFC']) : Object.freeze([]),
     maxSamplesPerFrame: profile.framing.maxSamplesPerFrame,
   });
@@ -469,7 +489,14 @@ export function createEmk850Adapter(options = {}) {
         raw = encoded.raw;
         precision = encoded.precision;
       }
-      if (precision !== 0) {
+      if (!Number.isSafeInteger(raw) || raw < profile.safety.voltageSet.minRaw || raw > profile.safety.voltageSet.maxRaw) {
+        return powerError(
+          POWER_ERROR_CODES.INVALID_ARGUMENT,
+          `voltage raw target must be an integer ${profile.safety.voltageSet.minRaw}..${profile.safety.voltageSet.maxRaw}`,
+          { reason: 'voltage-out-of-range', minRaw: profile.safety.voltageSet.minRaw, maxRaw: profile.safety.voltageSet.maxRaw },
+        );
+      }
+      if (precision !== profile.safety.voltageSet.precision) {
         return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'only precision 0 is enabled for the verified 0x73 command', {
           reason: 'precision-unsupported',
         });

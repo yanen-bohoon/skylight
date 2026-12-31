@@ -25,4 +25,7 @@ export const ACTION_IMPACTS = Object.freeze({
   probe: ['read'],
   'flash:hard-reset': ['write', 'reset'],
   erase: ['write'],
+  // Low-power analyzer tools (item 321): open/telemetry control, output power,
+  // and read/events all stay inside the same Host authorization vocabulary.
+  power: ['read', 'control', 'power'],
 });

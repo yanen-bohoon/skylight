@@ -4,6 +4,9 @@
  * Opens through the single serial-open-options vocabulary, explicitly applies
  * DTR=1/RTS=0 (the profile's required transport line state) before any command
  * is written, and exposes a tiny event surface to the generic PowerSession.
+ * serialport OpenOptions do not expose modem control lines, so the sequence is
+ * open() then set({dtr,rts}); inbound bytes are ignored between open and set,
+ * eliminating any host-visible input window (no write happens before set).
  * Only the version handshake command is ever issued during open; no supply
  * output command is sent here.
  */
@@ -46,6 +49,7 @@ class PowerSerialTransport {
   #offError = null;
   #closed = false;
   #opened = false;
+  #lineConfigured = false;
 
   constructor({ path, profile, SerialPortClass = null, port = null } = {}) {
     if (typeof path !== 'string' || path.trim() === '') throw new TypeError('power serial transport requires path');
@@ -77,6 +81,9 @@ class PowerSerialTransport {
     })();
     this.#port = port;
     const onData = (chunk) => {
+      // No host-visible input window: ignore bytes until DTR/RTS configuration
+      // has completed after open() and before the first command write.
+      if (!this.#lineConfigured) return;
       for (const listener of [...this.#dataListeners]) listener(chunk);
     };
     const onClose = (reason) => {
@@ -107,6 +114,7 @@ class PowerSerialTransport {
       dtr: transportProfile.dtr !== false,
       rts: transportProfile.rts === true,
     }]);
+    this.#lineConfigured = true;
   }
 
   onData(listener) {
@@ -155,6 +163,7 @@ class PowerSerialTransport {
     const port = this.#port;
     this.#port = null;
     this.#opened = false;
+    this.#lineConfigured = false;
     if (port !== null && port.isOpen !== false) {
       try {
         if (typeof port.close === 'function') await callWithCallback(port, 'close', []);

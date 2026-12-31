@@ -11,7 +11,6 @@
 
 import {
   POWER_ERROR_CODES,
-  POWER_FILTER_REASONS,
   POWER_LIMITS,
   powerError,
 } from './power-contract.js';
@@ -74,6 +73,7 @@ export class PowerSession {
   #lastQueriedAt = null;
   #lastSetVoltage = null;
   #lastCommand = null;
+  #auditFailure = null;
   #closed = false;
   #disposed = false;
   #lockToken = null;
@@ -126,7 +126,7 @@ export class PowerSession {
       now: monotonicNow,
       rawCapacity,
       maxEvents,
-      rateHz: rateHz ?? adapter.profile.safety?.rateHz?.default ?? 100,
+      ...(Number.isInteger(rateHz) ? { rateHz } : {}),
       classifySample: ({ channel, raw }) => adapter.classifySample({ channel, raw }),
     });
     this.#events = eventRing ?? createPowerEventRing({ capacity: maxEvents, now });
@@ -206,7 +206,7 @@ export class PowerSession {
     return this.#snapshotValue(extra);
   }
 
-  async initialize() {
+  async initialize({ client = null } = {}) {
     if (this.#state !== 'opening') {
       return powerError(POWER_ERROR_CODES.BUSY, 'session was already initialized');
     }
@@ -216,7 +216,7 @@ export class PowerSession {
       this.#listeners.push(subscribe(this.#transport, 'onError', 'error', (error) => this.#onDisconnect(error)));
       if (typeof this.#transport.open === 'function') await this.#transport.open();
       this.#linkState = 'unknown';
-      const query = await this.#queryVersion({ timeoutMs: this.#options.handshakeTimeoutMs, reason: 'handshake' });
+      const query = await this.#queryVersion({ timeoutMs: this.#options.handshakeTimeoutMs, reason: 'handshake', client });
       if (query.ok !== true) {
         this.#state = 'error';
         await this.#safeCloseTransport();
@@ -260,7 +260,7 @@ export class PowerSession {
 
   #dispatchFilterDeltas(before, after) {
     const atMs = this.#stream.elapsedOf(this.#options.monotonicNow());
-    for (const reason of POWER_FILTER_REASONS) {
+    for (const reason of Object.keys(after.rejects ?? {})) {
       const delta = (after.rejects?.[reason] ?? 0) - (before.rejects?.[reason] ?? 0);
       if (delta > 0) this.#stream.noteFilter(reason, { atMs, count: delta });
     }
@@ -299,9 +299,10 @@ export class PowerSession {
         }
         continue;
       }
-      if (frame.kind === 'current' || frame.kind === 'voltage') {
+      if (Array.isArray(frame.samples)) {
+        const channel = typeof frame.channel === 'string' && frame.channel !== '' ? frame.channel : frame.kind;
         const at = this.#options.monotonicNow();
-        this.#stream.ingestSamples(frame.kind, frame.samples, at);
+        this.#stream.ingestSamples(channel, frame.samples, at);
       }
     }
   }
@@ -364,9 +365,10 @@ export class PowerSession {
     await this.#transport.write(bytes);
   }
 
-  async #audit(command, outcome, code, extra = {}) {
+  async #audit(command, outcome, code, extra = {}, client = null) {
     const auditWrite = this.#options.auditWrite;
-    if (auditWrite === null) return;
+    if (auditWrite === null) return true;
+    const { outcome: resultOutcome, ...remaining } = extra ?? {};
     try {
       await auditWrite({
         command,
@@ -377,11 +379,24 @@ export class PowerSession {
         scope: this.#options.scope,
         revision: this.#revision,
         leaseId: this.#leaseId,
-        ...extra,
+        ...(client === null || client === undefined ? {} : { client }),
+        ...remaining,
+        ...(resultOutcome === undefined ? {} : { resultOutcome }),
       });
-    } catch {
-      // Audit best-effort must not turn an already performed write into a failure.
+      return true;
+    } catch (error) {
+      this.#auditFailure = error;
+      return false;
     }
+  }
+
+  #auditFailureResult(command, executed, outcome) {
+    return powerError(
+      POWER_ERROR_CODES.AUDIT_UNAVAILABLE,
+      `command ${command} audit write failed; operation was not silently reported as audited`,
+      { reason: 'audit-write-failed', command, executed, outcome },
+      { executed, outcome },
+    );
   }
 
   #runSerialized(task) {
@@ -463,7 +478,7 @@ export class PowerSession {
     });
   }
 
-  async #queryVersion({ timeoutMs = this.#options.commandTimeoutMs, reason = 'status-query' } = {}) {
+  async #queryVersion({ timeoutMs = this.#options.commandTimeoutMs, reason = 'status-query', client = null } = {}) {
     return this.#runSerialized(async () => {
       if (this.#state === 'closed' || this.#state === 'disposed') {
         return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is closed');
@@ -475,18 +490,20 @@ export class PowerSession {
       }
       const built = this.#options.adapter.buildCommand('version', {}, this.#capabilities);
       if (built.ok !== true) return built;
-      await this.#audit('version', 'attempted', null, { reason });
+      await this.#audit('version', 'attempted', null, { reason }, client);
       const result = await this.#sendAndWait('version', built.bytes, { timeoutMs });
       if (result.kind === 'timeout') {
         this.#markUnknown('version-timeout');
-        await this.#audit('version', 'failed', POWER_ERROR_CODES.TIMEOUT, { reason });
+        const audited = await this.#audit('version', 'failed', POWER_ERROR_CODES.TIMEOUT, { reason, executed: true, outcome: 'unknown' }, client);
+        if (!audited) return this.#auditFailureResult('version', true, 'unknown');
         return powerError(POWER_ERROR_CODES.TIMEOUT, 'version query timed out', {
           reason: 'version-timeout',
         });
       }
       if (result.kind === 'disconnected' || result.kind === 'write-error') {
         this.#onDisconnect(result.error ?? 'write failed');
-        await this.#audit('version', 'failed', POWER_ERROR_CODES.DISCONNECTED, { reason });
+        const audited = await this.#audit('version', 'failed', POWER_ERROR_CODES.DISCONNECTED, { reason, executed: true, outcome: 'unknown' }, client);
+        if (!audited) return this.#auditFailureResult('version', true, 'unknown');
         return powerError(POWER_ERROR_CODES.DISCONNECTED, 'version query failed: transport disconnected', {
           reason: 'disconnected',
         });
@@ -508,12 +525,13 @@ export class PowerSession {
         malformedVersion: this.#firmware?.malformed === true,
         reason,
       });
-      await this.#audit('version', 'succeeded', null, { reason });
+      const audited = await this.#audit('version', 'succeeded', null, { reason, executed: true, outcome: 'succeeded' }, client);
+      if (!audited) return this.#auditFailureResult('version', true, 'succeeded');
       return { ok: true, value: { version, firmware: this.#firmware } };
     });
   }
 
-  async queryStatus({ refresh = false } = {}) {
+  async queryStatus({ refresh = false, client = null } = {}) {
     if (this.#state === 'closed') {
       return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is closed');
     }
@@ -521,7 +539,7 @@ export class PowerSession {
     const shouldQuery = refresh === true
       || (this.#writeBlocked && this.#linkState !== 'disconnected' && this.#state !== 'disconnected');
     if (shouldQuery) {
-      query = await this.#queryVersion({ reason: refresh === true ? 'refresh' : 'reconcile-unknown' });
+      query = await this.#queryVersion({ reason: refresh === true ? 'refresh' : 'reconcile-unknown', client });
     }
     return {
       ok: true,
@@ -599,47 +617,63 @@ export class PowerSession {
     }
   }
 
-  async #executeCommand(command, params = {}, { timeoutMs = this.#options.commandTimeoutMs, encoded = null, bypassWriteBlock = false } = {}) {
+  async #executeCommand(command, params = {}, { timeoutMs = this.#options.commandTimeoutMs, encoded = null, bypassWriteBlock = false, client = null } = {}) {
     return this.#runSerialized(async () => {
-      if (!bypassWriteBlock) {
+      if (bypassWriteBlock) {
+        if (this.#state === 'closed' || this.#state === 'closing') {
+          return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is closed');
+        }
+        if (this.#linkState === 'disconnected' || this.#state === 'disconnected') {
+          return powerError(POWER_ERROR_CODES.DISCONNECTED, 'power transport is disconnected; fail-safe command cannot reach device', {
+            reason: 'disconnected',
+            outputState: this.#outputState,
+          }, { executed: false, outcome: 'unknown' });
+        }
+        if (this.#state !== 'open' && this.#state !== 'opening') {
+          return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is not open');
+        }
+      } else {
         const blocked = this.#requireUsableForWrite();
         if (blocked !== null) return blocked;
-      } else if (this.#state === 'closed' || this.#state === 'closing') {
-        return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is closed');
-      }
-      if (this.#state !== 'open') {
-        return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is not open');
+        if (this.#state !== 'open') {
+          return powerError(POWER_ERROR_CODES.NOT_OPEN, 'power session is not open');
+        }
       }
       const built = this.#options.adapter.buildCommand(command, params, this.#capabilities);
       if (built.ok !== true) {
-        await this.#audit(command, 'blocked', built.error?.code ?? POWER_ERROR_CODES.UNSUPPORTED, {
+        const audited = await this.#audit(command, 'blocked', built.error?.code ?? POWER_ERROR_CODES.UNSUPPORTED, {
           reason: built.error?.details?.reason ?? 'capability-denied',
-        });
+          executed: false,
+          outcome: 'not-executed',
+        }, client);
+        if (!audited) return this.#auditFailureResult(command, false, 'not-executed');
         return built;
       }
       await this.#audit(command, 'attempted', null, {
         ...(params?.rateHz === undefined ? {} : { rateHz: params.rateHz }),
         ...(params?.voltage === undefined ? {} : { voltage: params.voltage }),
-      });
+      }, client);
       const result = await this.#sendAndWait(command, built.bytes, { timeoutMs });
       if (result.kind === 'timeout' || result.kind === 'disconnected' || result.kind === 'write-error'
         || result.kind === 'busy' || result.kind === 'protocol-error') {
         const failure = this.#handleUncertain(command, result);
-        await this.#audit(command, 'failed', failure.error?.code ?? null, {
+        const audited = await this.#audit(command, 'failed', failure.error?.code ?? null, {
           reason: failure.error?.details?.reason ?? result.kind,
           executed: true,
           outcome: 'unknown',
-        });
+        }, client);
+        if (!audited) return this.#auditFailureResult(command, true, 'unknown');
         return failure;
       }
       if (result.kind === 'ack' && result.frame.status !== 0) {
         if (this.#isOutputControl(command)) this.#outputState = 'unknown';
         this.#lastCommand = { name: command, outcome: 'failed', status: result.frame.status };
-        await this.#audit(command, 'failed', POWER_ERROR_CODES.COMMAND_FAILED, {
+        const audited = await this.#audit(command, 'failed', POWER_ERROR_CODES.COMMAND_FAILED, {
           status: result.frame.status,
           executed: true,
           outcome: 'failed',
-        });
+        }, client);
+        if (!audited) return this.#auditFailureResult(command, true, 'failed');
         return powerError(
           POWER_ERROR_CODES.COMMAND_FAILED,
           `device rejected ${command} with status 0x${Number(result.frame.status).toString(16)}`,
@@ -652,56 +686,64 @@ export class PowerSession {
       }
       const applied = this.#applyCommandSuccess(command, { params, encoded });
       if (applied !== undefined && applied?.ok === false) return applied;
-      await this.#audit(command, 'succeeded', null, {
+      const audited = await this.#audit(command, 'succeeded', null, {
         ...(encoded === null ? {} : { voltageV: encoded.volts, voltageRaw: encoded.raw }),
         ...(params?.rateHz === undefined ? {} : { rateHz: params.rateHz }),
         executed: true,
         outcome: 'succeeded',
-      });
+      }, client);
+      if (!audited) return this.#auditFailureResult(command, true, 'succeeded');
       return { ok: true, value: this.#snapshotValue({ command: { name: command } }) };
     });
   }
 
-  async start({ voltage }) {
+  async start({ voltage }, { client = null } = {}) {
     const encoded = this.#options.adapter.encodeVoltageTarget(voltage);
     if (encoded.ok !== true) return encoded;
-    return this.#executeCommand('start', { voltage }, { encoded });
+    return this.#executeCommand('start', { voltage }, { encoded, client });
   }
 
-  async setVoltage({ voltage }) {
+  async setVoltage({ voltage }, { client = null } = {}) {
     const encoded = this.#options.adapter.encodeVoltageTarget(voltage);
     if (encoded.ok !== true) return encoded;
-    return this.#executeCommand('set_voltage', { voltage }, { encoded });
+    return this.#executeCommand('set_voltage', { voltage }, { encoded, client });
   }
 
   /** Fail-safe stop: one explicit call executes; no second approval; idempotent device command. */
-  async stopOutput() {
-    return this.#executeCommand('stop_output', {});
+  async stopOutput({ client = null } = {}) {
+    // Fail-safe output-down action: one explicit call remains executable even
+    // when state-unknown/writeBlocked or an update lease blocks other writes.
+    return this.#executeCommand('stop_output', {}, { bypassWriteBlock: true, client });
   }
 
-  async pause() {
-    return this.#executeCommand('pause', {});
+  async pause({ client = null } = {}) {
+    return this.#executeCommand('pause', {}, { client });
   }
 
-  async resume() {
-    return this.#executeCommand('resume', {});
+  async resume({ client = null } = {}) {
+    return this.#executeCommand('resume', {}, { client });
   }
 
-  async setRate(rateHz) {
-    const range = this.profile.safety?.rateHz ?? { min: 1, max: 10_000 };
+  async setRate(rateHz, { client = null } = {}) {
+    const range = this.profile.safety?.rateHz;
+    if (range === null || typeof range !== 'object') {
+      return powerError(POWER_ERROR_CODES.UNSUPPORTED, 'profile does not declare a sample rate range', {
+        reason: 'rate-unsupported',
+      });
+    }
     if (!Number.isInteger(rateHz) || rateHz < range.min || rateHz > range.max) {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `rateHz must be an integer ${range.min}..${range.max}`, {
         reason: 'rate-out-of-range',
       });
     }
-    return this.#executeCommand('set_rate', { rateHz });
+    return this.#executeCommand('set_rate', { rateHz }, { client });
   }
 
-  async setVoltageUpload(enabled) {
+  async setVoltageUpload(enabled, { client = null } = {}) {
     if (typeof enabled !== 'boolean') {
       return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'voltage_upload enabled must be a boolean');
     }
-    return this.#executeCommand(enabled ? 'voltage_upload_enable' : 'voltage_upload_disable', {});
+    return this.#executeCommand(enabled ? 'voltage_upload_enable' : 'voltage_upload_disable', {}, { client });
   }
 
   async close() {

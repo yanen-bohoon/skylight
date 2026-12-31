@@ -25,8 +25,6 @@ const DEFAULT_MONOTONIC = (() => {
   };
 })();
 
-const FILTER_SET = new Set(POWER_FILTER_REASONS);
-
 function normalizeChannelConfig(profile) {
   const channels = Array.isArray(profile?.channels) ? profile.channels : [];
   const map = new Map();
@@ -70,6 +68,24 @@ export function createPowerAnalyzerStream({
   if (profile === null || typeof profile !== 'object') throw new TypeError('stream requires a profile');
   const channels = normalizeChannelConfig(profile);
   const defaultChannel = channels.keys().next().value ?? null;
+  const primaryChannel = [...channels.values()].find((meta) => meta.role === 'primary')?.id ?? defaultChannel;
+  const secondaryChannel = [...channels.values()].find((meta) => meta.role === 'secondary')?.id
+    ?? [...channels.keys()].find((id) => id !== primaryChannel)
+    ?? null;
+  const configuredPair = Array.isArray(profile.power?.from) && profile.power.from.length >= 2
+    ? profile.power.from.slice(0, 2)
+    : [secondaryChannel, primaryChannel];
+  const powerPair = [configuredPair[0] ?? null, configuredPair[1] ?? null];
+  const powerUnit = typeof profile.power?.unit === 'string' && profile.power.unit !== ''
+    ? profile.power.unit
+    : (() => {
+      const first = channels.get(powerPair[0]);
+      const second = channels.get(powerPair[1]);
+      if (first === undefined || second === undefined) return '';
+      return `${first.unit}*${second.unit}`;
+    })();
+  const filterReasons = [...new Set([...POWER_FILTER_REASONS, ...(Array.isArray(profile.filterReasons) ? profile.filterReasons : [])])];
+  const FILTER_SET = new Set(filterReasons);
   const limits = profile.limits ?? {};
   const capacityBound = Math.min(
     Number.isInteger(rawCapacity) && rawCapacity > 0 ? rawCapacity : (limits.maxRawSamples ?? POWER_LIMITS.maxRawSamples),
@@ -87,9 +103,11 @@ export function createPowerAnalyzerStream({
   );
 
   const startAt = Number.isFinite(sessionStartAt) ? sessionStartAt : now();
-  let rate = Number.isInteger(rateHz) && rateHz > 0
-    ? rateHz
-    : (profile.safety?.rateHz?.default ?? 100);
+  const profileRate = profile.safety?.rateHz;
+  const profileDefaultRate = Number.isInteger(profileRate?.default)
+    ? profileRate.default
+    : (Number.isInteger(profileRate?.min) ? profileRate.min : 1);
+  let rate = Number.isInteger(rateHz) && rateHz > 0 ? rateHz : profileDefaultRate;
   let periodMs = 1000 / rate;
   let epoch = 0;
   let epochAnchorAt = startAt;
@@ -115,7 +133,7 @@ export function createPowerAnalyzerStream({
   let gapDropped = 0;
   let gapSeq = 0;
 
-  const filteredCounts = Object.fromEntries(POWER_FILTER_REASONS.map((reason) => [reason, 0]));
+  const filteredCounts = Object.fromEntries(filterReasons.map((reason) => [reason, 0]));
   const filteredEventsDropped = { count: 0 };
 
   function elapsedOf(at) {
@@ -131,6 +149,7 @@ export function createPowerAnalyzerStream({
       gapRing[gapHead] = item;
       gapHead = (gapHead + 1) % eventsBound;
       gapDropped += 1;
+      if (entry.kind === 'filter') filteredEventsDropped.count += 1;
     }
     return item;
   }
@@ -219,6 +238,9 @@ export function createPowerAnalyzerStream({
    * never grows past its hard capacity.
    */
   function ingestSamples(channel, rawSamples, at = now()) {
+    // Telemetry is paused: unexpected/stale bytes are not ingested into the
+    // active epoch until resume establishes a new discontinuity anchor.
+    if (paused) return { accepted: [], rejected: [] };
     const config = channels.get(channel);
     if (config === undefined) {
       const reason = 'bad-type';
@@ -304,9 +326,18 @@ export function createPowerAnalyzerStream({
   }
 
   function setRate(nextRate, at = now()) {
-    if (!Number.isInteger(nextRate) || nextRate < 1 || nextRate > 10_000) {
-      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, 'rateHz must be an integer 1..10000', {
+    const range = profile.safety?.rateHz;
+    if (range === null || typeof range !== 'object'
+      || !Number.isSafeInteger(range.min) || !Number.isSafeInteger(range.max) || range.max < range.min) {
+      return powerError(POWER_ERROR_CODES.UNSUPPORTED, 'profile does not declare a sample rate range', {
+        reason: 'rate-unsupported',
+      });
+    }
+    if (!Number.isInteger(nextRate) || nextRate < range.min || nextRate > range.max) {
+      return powerError(POWER_ERROR_CODES.INVALID_ARGUMENT, `rateHz must be an integer ${range.min}..${range.max}`, {
         reason: 'rate-out-of-range',
+        min: range.min,
+        max: range.max,
       });
     }
     markDiscontinuity('rate-change', at, { resetEpoch: true });
@@ -392,8 +423,7 @@ export function createPowerAnalyzerStream({
     };
   }
 
-  function attachEventsToBuckets(buckets, fromMs, toMs) {
-    const byIndex = new Map(buckets.map((bucket) => [bucket.index, bucket]));
+  function attachEventsToBuckets(bucketsByIndex, fromMs, toMs) {
     const events = [];
     for (let index = 0; index < gapSize; index += 1) {
       const event = gapRing[(gapHead + index) % eventsBound];
@@ -402,38 +432,48 @@ export function createPowerAnalyzerStream({
     }
     for (const event of events) {
       const eventStart = Number.isFinite(event.startMs) ? event.startMs : event.atMs;
-      const eventEnd = Number.isFinite(event.endMs) ? event.endMs : event.atMs;
+      const eventEndValue = Number.isFinite(event.endMs) ? event.endMs : eventStart;
+      const eventEnd = Math.max(eventStart, eventEndValue);
       if (eventStart >= toMs || eventEnd < fromMs) continue;
-      const bucketsTouched = new Set();
       const firstIndex = Math.floor(Math.max(eventStart, fromMs) / bucketWidth);
-      const lastIndex = Math.floor(Math.max(eventStart, Math.min(Math.max(eventEnd - 0.001, eventStart), toMs - 0.001)) / bucketWidth);
+      const lastPos = Math.min(
+        Math.max(eventEnd - 1e-9, eventStart),
+        toMs - 1e-9,
+      );
+      const lastIndex = Math.floor(lastPos / bucketWidth);
+      const startBucketIndex = Math.floor(Math.min(Math.max(eventStart, fromMs), toMs - 1e-9) / bucketWidth);
       for (let bucketIndex = firstIndex; bucketIndex <= lastIndex; bucketIndex += 1) {
-        if (!bucketsTouched.has(bucketIndex)) bucketsTouched.add(bucketIndex);
-      }
-      for (const bucketIndex of bucketsTouched) {
-        let bucket = byIndex.get(bucketIndex);
+        let bucket = bucketsByIndex.get(bucketIndex);
         if (bucket === undefined) {
           bucket = emptyBucket(bucketIndex);
-          byIndex.set(bucketIndex, bucket);
+          bucketsByIndex.set(bucketIndex, bucket);
         }
+        const clipStart = Math.max(eventStart, bucket.startMs);
+        const clipEnd = Math.min(eventEnd, bucket.endMs);
+        const safeStart = Math.min(Math.max(clipStart, bucket.startMs), bucket.endMs);
+        const safeEnd = Math.max(safeStart, Math.min(clipEnd, bucket.endMs));
+        const attributedCount = event.kind === 'filter' && bucketIndex === startBucketIndex
+          ? (event.count ?? 1)
+          : undefined;
         const gap = {
           kind: event.kind,
           reason: event.reason,
-          startMs: Math.max(eventStart, bucket.startMs),
-          endMs: Math.min(Math.max(eventEnd, eventStart), bucket.endMs),
-          durationMs: event.durationMs ?? Math.max(0, eventEnd - eventStart),
-          ...(event.count === undefined ? {} : { count: event.count }),
+          startMs: safeStart,
+          endMs: safeEnd,
+          durationMs: Math.max(0, safeEnd - safeStart),
+          ...(attributedCount === undefined ? {} : { count: attributedCount }),
           ...(event.channel === undefined ? {} : { channel: event.channel }),
         };
         bucket.gaps.push(gap);
-        if (event.kind === 'filter') {
-          bucket.filtered[event.reason] = (bucket.filtered[event.reason] ?? 0) + (event.count ?? 1);
+        if (attributedCount !== undefined) {
+          bucket.filtered[event.reason] = (bucket.filtered[event.reason] ?? 0) + attributedCount;
         }
       }
     }
   }
 
   let bucketWidth = POWER_LIMITS.defaultBucketWidthMs;
+  const emptyChannelStats = Object.fromEntries([...channels.keys()].map((id) => [id, null]));
 
   function emptyBucket(index) {
     return {
@@ -441,8 +481,7 @@ export function createPowerAnalyzerStream({
       startMs: index * bucketWidth,
       endMs: (index + 1) * bucketWidth,
       widthMs: bucketWidth,
-      voltage: null,
-      current: null,
+      ...emptyChannelStats,
       power: null,
       first: null,
       last: null,
@@ -455,9 +494,6 @@ export function createPowerAnalyzerStream({
 
   function channelStatAccumulator(meta) {
     return {
-      min: Infinity,
-      max: -Infinity,
-      sum: 0,
       count: 0,
       minRaw: Infinity,
       maxRaw: -Infinity,
@@ -469,16 +505,30 @@ export function createPowerAnalyzerStream({
 
   function finalizeStat(acc) {
     if (acc === null || acc.count === 0) return null;
+    const scale = acc.scale;
+    const sumRaw = acc.sumRaw;
     return {
-      min: acc.min,
-      max: acc.max,
-      avg: acc.sum / acc.count,
-      sum: acc.sum,
+      min: acc.minRaw / scale,
+      max: acc.maxRaw / scale,
+      avg: sumRaw / (scale * acc.count),
+      sum: sumRaw / scale,
       count: acc.count,
       unit: acc.unit,
-      scale: acc.scale,
-      raw: { min: acc.minRaw, max: acc.maxRaw, sum: acc.sumRaw },
+      scale,
+      raw: { min: acc.minRaw, max: acc.maxRaw, sum: sumRaw },
     };
+  }
+
+  function snapshotSuffix(meta) {
+    if (meta.unit === 'V') return 'V';
+    if (meta.unit === 'mA') return 'Ma';
+    return meta.unit;
+  }
+
+  function powerSnapshotSuffix(unit) {
+    if (unit === 'mW') return 'Mw';
+    if (unit === 'kW') return 'Kw';
+    return unit;
   }
 
   function readBuckets({ fromMs = undefined, toMs = undefined, bucketMs = undefined, limit = undefined } = {}) {
@@ -544,6 +594,9 @@ export function createPowerAnalyzerStream({
       }
       return bucket;
     };
+    const firstBucketIndex = Math.floor(effectiveFrom / widthInput);
+    for (let offset = 0; offset < bucketCount; offset += 1) bucketFor(firstBucketIndex + offset);
+
     // Group samples by bucket/alignKey; both maps are bounded by retained samples.
     const slotsByBucket = new Map();
     for (const sample of retained) {
@@ -566,21 +619,21 @@ export function createPowerAnalyzerStream({
       if (sample.tMs < slot.tMs) slot.tMs = sample.tMs;
     }
 
-    const primaryChannel = [...channels.values()].find((meta) => meta.role === 'primary')?.id ?? defaultChannel;
-    const secondaryChannel = [...channels.values()].find((meta) => meta.role === 'secondary')?.id
-      ?? [...channels.keys()].find((id) => id !== primaryChannel)
-      ?? null;
-
     for (const [index, bucket] of bucketsByIndex) {
       const slots = slotsByBucket.get(index);
       if (slots === undefined) continue;
       const acc = new Map();
-      const powerAcc = { min: Infinity, max: -Infinity, sum: 0, count: 0, unit: profile.power?.unit ?? 'mW' };
+      const powerAcc = {
+        minNum: null,
+        maxNum: null,
+        sumNum: 0n,
+        denominator: null,
+        count: 0,
+        unit: powerUnit,
+      };
       const snapshots = [];
       for (const slot of [...slots.values()].sort((left, right) => (left.tMs - right.tMs) || (left.seq - right.seq))) {
         const snapshot = { seq: slot.seq, tMs: slot.tMs };
-        let voltageSample = null;
-        let currentSample = null;
         for (const [channelId, sample] of Object.entries(slot.channels)) {
           const meta = channels.get(channelId);
           if (meta === undefined) continue;
@@ -591,38 +644,42 @@ export function createPowerAnalyzerStream({
           }
           const value = scaledNumber(sample.raw, sample.scale);
           if (value === null) continue;
-          accumulator.min = Math.min(accumulator.min, value);
-          accumulator.max = Math.max(accumulator.max, value);
-          accumulator.sum += value;
-          accumulator.count += 1;
           accumulator.minRaw = Math.min(accumulator.minRaw, sample.raw);
           accumulator.maxRaw = Math.max(accumulator.maxRaw, sample.raw);
           accumulator.sumRaw += sample.raw;
-          const suffix = channelId === secondaryChannel ? 'V' : channelId === primaryChannel ? 'Ma' : channelId;
+          accumulator.count += 1;
           snapshot[`${channelId}Raw`] = sample.raw;
           snapshot[`${channelId}Value`] = value;
-          if (channelId === 'voltage') snapshot.voltageV = value;
-          if (channelId === 'current') snapshot.currentMa = value;
-          if (suffix === 'V' && snapshot.voltageV === undefined) snapshot.voltageV = value;
-          if (channelId === 'voltage') voltageSample = sample;
-          if (channelId === 'current') currentSample = sample;
+          snapshot[`${channelId}${snapshotSuffix(meta)}`] = value;
         }
-        if (voltageSample !== null && currentSample !== null) {
+        const pairA = powerPair[0] === null ? null : (slot.channels[powerPair[0]] ?? null);
+        const pairB = powerPair[1] === null ? null : (slot.channels[powerPair[1]] ?? null);
+        if (pairA !== null && pairB !== null) {
           const power = computePowerMw({
-            voltageRaw: voltageSample.raw,
-            voltageScale: voltageSample.scale,
-            currentRaw: currentSample.raw,
-            currentScale: currentSample.scale,
+            voltageRaw: pairA.raw,
+            voltageScale: pairA.scale,
+            currentRaw: pairB.raw,
+            currentScale: pairB.scale,
           });
           if (power.ok === true) {
-            powerAcc.min = Math.min(powerAcc.min, power.mw);
-            powerAcc.max = Math.max(powerAcc.max, power.mw);
-            powerAcc.sum += power.mw;
             powerAcc.count += 1;
-            snapshot.powerMw = power.mw;
+            powerAcc.sumNum += power.numerator;
+            powerAcc.denominator = power.denominator;
+            if (powerAcc.minNum === null || power.numerator < powerAcc.minNum) powerAcc.minNum = power.numerator;
+            if (powerAcc.maxNum === null || power.numerator > powerAcc.maxNum) powerAcc.maxNum = power.numerator;
+            snapshot[`power${powerSnapshotSuffix(powerUnit) || 'Value'}`] = power.mw;
+            snapshot.powerUnit = powerUnit;
             bucket.pairedCount += 1;
           } else {
             bucket.filtered[power.reason] = (bucket.filtered[power.reason] ?? 0) + 1;
+            bucket.gaps.push({
+              kind: 'filter',
+              reason: power.reason,
+              startMs: slot.tMs,
+              endMs: slot.tMs,
+              durationMs: 0,
+              count: 1,
+            });
           }
         }
         snapshots.push(snapshot);
@@ -631,14 +688,13 @@ export function createPowerAnalyzerStream({
         const stat = finalizeStat(accumulator);
         if (stat !== null) bucket[channelId] = stat;
       }
-      if (primaryChannel !== null && bucket[primaryChannel] !== undefined) bucket.current = bucket[primaryChannel];
-      if (secondaryChannel !== null && bucket[secondaryChannel] !== undefined) bucket.voltage = bucket[secondaryChannel];
-      if (powerAcc.count > 0) {
+      if (powerAcc.count > 0 && powerAcc.denominator !== null) {
+        const denominator = powerAcc.denominator;
         bucket.power = {
-          min: powerAcc.min,
-          max: powerAcc.max,
-          avg: powerAcc.sum / powerAcc.count,
-          sum: powerAcc.sum,
+          min: Number(powerAcc.minNum) / Number(denominator),
+          max: Number(powerAcc.maxNum) / Number(denominator),
+          avg: Number(powerAcc.sumNum) / (Number(denominator) * powerAcc.count),
+          sum: Number(powerAcc.sumNum) / Number(denominator),
           count: powerAcc.count,
           unit: powerAcc.unit,
         };
@@ -647,7 +703,7 @@ export function createPowerAnalyzerStream({
       bucket.last = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
     }
 
-    attachEventsToBuckets([...bucketsByIndex.values()], effectiveFrom, effectiveTo);
+    attachEventsToBuckets(bucketsByIndex, effectiveFrom, effectiveTo);
     let buckets = [...bucketsByIndex.values()].sort((left, right) => left.startMs - right.startMs);
     if (limit !== undefined) buckets = buckets.slice(0, limit);
 
@@ -664,7 +720,8 @@ export function createPowerAnalyzerStream({
           channels: [...channels.values()].map((meta) => ({ ...meta })),
           primaryChannel,
           secondaryChannel,
-          powerUnit: profile.power?.unit ?? 'mW',
+          powerPair,
+          powerUnit,
           filtered: { ...filteredCounts },
           gapDropped,
           rawOldestSeq,

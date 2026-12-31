@@ -162,3 +162,51 @@ test('adapter command builder rejects unknown/forbidden commands and enforces ra
   assert.equal(adapter.profile.id, 'pa-emk850-plus');
   assert.equal(normalizePowerDevice(null), null);
 });
+
+
+test('adapter: blank selectors rejected; generic VCP does not make a unique EMK match ambiguous', () => {
+  const adapter = createEmk850Adapter();
+  for (const selector of [{ path: '   ' }, { stableId: '' }, { deviceRef: '  ' }]) {
+    const result = adapter.resolveDevice([fakeDevice()], selector);
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'power/invalid-argument');
+    assert.equal(result.error.details.reason, 'invalid-selector');
+  }
+  const devices = [
+    fakeDevice({ path: 'COM_TEST_A', pnpId: 'USB\\VID_0483&PID_5740\\A', description: 'Generic USB Serial' }),
+    fakeDevice({ path: 'COM_TEST_B', pnpId: 'USB\\VID_0483&PID_5740\\B', description: 'EMKCom+' }),
+  ];
+  const resolved = adapter.resolveDevice(devices, {});
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.device.path, 'COM_TEST_B');
+});
+
+test('adapter: buildCommand raw path validates safety range and precision; firmware prefix is tight', () => {
+  const adapter = createEmk850Adapter();
+  const caps = adapter.capabilitiesFor(EMK_VERSION);
+  for (const params of [
+    { raw: 65535, precision: 0 },
+    { raw: -1, precision: 0 },
+    { raw: 201, precision: 0 },
+    { raw: 96, precision: 1 },
+    { raw: 96.5, precision: 0 },
+  ]) {
+    const built = adapter.buildCommand('start', params, caps);
+    assert.equal(built.ok, false, JSON.stringify(params));
+    assert.equal(built.error.code, 'power/invalid-argument');
+  }
+  const valid = adapter.buildCommand('start', { raw: 96, precision: 0 }, caps);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.bytes.join(','), '237,253,4,115,96,0,0');
+
+  for (const bogus of [
+    'PA-EMK850+-XX-24090301-1',
+    'PA-EMK850+-KL-24090301-1-extra',
+    'PA-EMK850+-KL-240903-01-1',
+    'PA-EMK850+-KL-24090301-',
+  ]) {
+    const parsed = parseEmk850Firmware(bogus);
+    assert.equal(parsed.known, false, bogus);
+    assert.equal(parsed.malformed, true, bogus);
+  }
+});

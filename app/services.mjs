@@ -480,6 +480,7 @@ export function createHostServices({
       ? powerTransportFactory
       : createPowerSerialTransportFactory(),
     audit: hostAudit,
+    controlAuthorizer,
     now,
   });
   const resolvedPowerMcp = powerMcpEnabled !== undefined && powerMcpEnabled !== null

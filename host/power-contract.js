@@ -24,6 +24,10 @@ export const POWER_TOOL_ACTIONS = Object.freeze({
 });
 
 export const POWER_ACTION_LIST = Object.freeze(Object.values(POWER_TOOL_ACTIONS));
+export const POWER_SESSION_ACTION = POWER_TOOL_ACTIONS.power_session;
+export const POWER_CONTROL_ACTION = POWER_TOOL_ACTIONS.power_control;
+export const POWER_READ_ACTION = POWER_TOOL_ACTIONS.power_read;
+export const POWER_EVENTS_ACTION = POWER_TOOL_ACTIONS.power_events;
 
 /** Session / telemetry-control verbs reachable through power_session only. */
 export const POWER_SESSION_ACTIONS = Object.freeze([
@@ -63,6 +67,8 @@ export const POWER_ERROR_CODES = Object.freeze({
   CURSOR_EXPIRED: 'power/cursor-expired',
   DISCONNECTED: 'power/disconnected',
   COMMAND_FAILED: 'power/command-failed',
+  AUTHORIZATION_DENIED: 'power/authorization-denied',
+  AUDIT_UNAVAILABLE: 'power/audit-unavailable',
 });
 
 /** Hard limits shared by all power profiles; widths never drive unbounded allocation. */
@@ -94,7 +100,6 @@ export const POWER_FILTER_REASONS = Object.freeze([
   'bad-tail',
   'bad-length',
   'bad-type',
-  'zero-voltage-glitch',
   'dirty-packet',
   'negative-value',
   'out-of-range',
