@@ -38,6 +38,13 @@ const PLOT_AXIS_R_W: f32 = 48.0;
 const PLOT_PAD_T: f32 = 6.0;
 const PLOT_PAD_B: f32 = 6.0;
 const PLOT_X_AXIS_H: f32 = 14.0;
+/// 波形区最小高度：plot_row(48) + x 轴(14) = 62，保证最小纵分栏 + 观测抽屉下仍不溢出。
+const STAGE_MIN_H: f32 = 62.0;
+/// 纵分栏受限高度下的单行观测抽屉高度（完整摘要 + 固件版本）。
+const OBSERVE_COMPACT_H: f32 = 22.0;
+/// 解锁确认文案：窄分栏允许两行换行，保证不截断。
+const UNLOCK_CONFIRM_TEXT: &str =
+    "确认解锁只读锁？解锁后可改压、启停输出、切采样率；0x5F 停止始终可用。";
 const DEFAULT_VOLT_LO: f32 = 9.42;
 const DEFAULT_VOLT_HI: f32 = 9.72;
 
@@ -1807,7 +1814,7 @@ fn chip_button(
         .child(text(text_str).font(tokens::UI_11).color(fg).max_lines(1))
 }
 
-fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
+fn header_row(p: &PowerPanel, t: &tokens::Tokens, narrow: bool) -> El {
     let mock_tag = if p.is_mock { " · Mock" } else { "" };
     let sub = format!(
         "{} · {} · {} Hz{mock_tag}",
@@ -1871,13 +1878,16 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
     };
     let stop_disabled = matches!(p.link_state, LinkState::Disconnected | LinkState::Closed);
     let mut header = row()
-        .key("power-header")
+        .key(if narrow { "power-header-main" } else { "power-header" })
         .w_full()
         .h(26.0)
+        .min_h(26.0)
+        .max_h(26.0)
         .px(8.0)
         .gap(6.0)
         .items_center()
         .fill(t.bg0)
+        .shrink_by(0.0)
         .child(
             row()
                 .grow(1.0)
@@ -1889,7 +1899,8 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         .font(tokens::UI_12_MED)
                         .color(t.text1)
                         .max_lines(1)
-                        .truncate(),
+                        .truncate()
+                        .shrink_by(0.0),
                 )
                 .child(
                     text(sub)
@@ -1899,17 +1910,21 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         .truncate(),
                 ),
         );
+    // 窄分栏（横向分栏半宽）下 notice 单独占第二行，避免被停止/锁定按钮挤出截断。
     if let Some(notice) = p.status_notice.as_deref() {
-        header = header.child(
-            text(notice)
-                .key("power-notice")
-                .font(tokens::UI_11)
-                .color(t.accent_ink)
-                .max_lines(1)
-                .truncate(),
-        );
+        if !narrow {
+            header = header.child(
+                text(notice)
+                    .key("power-notice")
+                    .font(tokens::UI_11)
+                    .color(t.accent_ink)
+                    .max_lines(1)
+                    .truncate()
+                    .shrink_by(0.0),
+            );
+        }
     }
-    header
+    header = header
         // Fail-safe 停止输出 0x5F：始终常驻，不受只读锁限制，单次明确操作即可。
         .child(
             row()
@@ -1934,6 +1949,7 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                     let _ = s.power.try_stop_output();
                 })
+                .shrink_by(0.0)
                 .child(
                     text("停止 0x5F")
                         .font(tokens::UI_11)
@@ -1963,9 +1979,44 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         s.power.lock();
                     }
                 })
+                .shrink_by(0.0)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(pill_dot))
                 .child(text(pill_text).font(tokens::UI_11).color(pill_fg).max_lines(1)),
-        )
+        );
+    if narrow {
+        let mut outer = col()
+            .key("power-header")
+            .w_full()
+            .shrink_by(0.0)
+            .child(header);
+        if let Some(notice) = p.status_notice.as_deref() {
+            outer = outer.child(
+                row()
+                    .key("power-notice-row")
+                    .w_full()
+                    .h(18.0)
+                    .min_h(18.0)
+                    .max_h(18.0)
+                    .px(8.0)
+                    .items_center()
+                    .clip_rounded(0.0)
+                    .shrink_by(0.0)
+                    .child(
+                        text(notice)
+                            .key("power-notice")
+                            .font(tokens::UI_11)
+                            .color(t.accent_ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .truncate(),
+                    ),
+            );
+        }
+        outer
+    } else {
+        header
+    }
 }
 
 fn lock_banner(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
@@ -1974,20 +2025,23 @@ fn lock_banner(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
             row()
                 .key("power-unlock-confirm")
                 .w_full()
-                .h(30.0)
+                .h(32.0)
+                .min_h(32.0)
+                .max_h(32.0)
                 .px(10.0)
                 .fill(t.warn_soft)
                 .border_sides([0.0, 0.0, 0.5, 0.0], t.border1.mix(t.warn, 0.45))
                 .items_center()
                 .gap(6.0)
+                .shrink_by(0.0)
                 .child(
-                    text("确认解锁供电只读锁？解锁后将允许改压、启动输出与切采样率（停止输出 0x5F 始终可用）。")
+                    text(UNLOCK_CONFIRM_TEXT)
+                        .key("power-unlock-confirm-text")
                         .font(tokens::UI_11)
                         .color(t.warn_ink)
                         .grow(1.0)
                         .min_w(0.0)
-                        .max_lines(1)
-                        .truncate(),
+                        .max_lines(2),
                 )
                 .child(
                     row()
@@ -2003,6 +2057,7 @@ fn lock_banner(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
                         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                             let _ = s.power.confirm_unlock();
                         })
+                        .shrink_by(0.0)
                         .child(
                             text("确认解锁")
                                 .font(tokens::UI_11)
@@ -2023,6 +2078,7 @@ fn lock_banner(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
                         .role("button")
                         .label("取消解锁")
                         .on_press(|s: &mut State, _tx: &mut rune::Tx| s.power.cancel_unlock())
+                        .shrink_by(0.0)
                         .child(text("取消").font(tokens::UI_11).color(t.text2).max_lines(1)),
                 ),
         );
@@ -2033,11 +2089,14 @@ fn lock_banner(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
                 .key("power-control-bar")
                 .w_full()
                 .h(30.0)
+                .min_h(30.0)
+                .max_h(30.0)
                 .px(10.0)
                 .fill(t.warn_soft)
                 .border_sides([0.0, 0.0, 0.5, 0.0], t.border1.mix(t.warn, 0.40))
                 .items_center()
                 .gap(6.0)
+                .shrink_by(0.0)
                 .child(
                     text("电压(V)")
                         .font(tokens::UI_11)
@@ -2156,6 +2215,7 @@ fn pane_actions_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .gap(4.0)
         .items_center()
         .clip_rounded(0.0)
+        .shrink_by(0.0)
         .child(
             row()
                 .grow(1.0)
@@ -2264,7 +2324,7 @@ fn pane_actions_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
         )
 }
 
-fn observe_drawer(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
+fn observe_drawer(p: &PowerPanel, t: &tokens::Tokens, compact: bool) -> Option<El> {
     if !p.observe_open {
         return None;
     }
@@ -2277,10 +2337,50 @@ fn observe_drawer(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
         p.dirty_packet_count,
         p.filtered_invalid_samples
     );
+    let firmware = format!("固件 {}", p.meta.firmware_version);
+    if compact {
+        // 纵向分栏受限高度：保留单行可读摘要（完整摘要文本在 label / 观测块中可见），
+        // 事件明细仍由底部 3 行操作留痕展示，避免固定区总和超过 power pane 导致遮挡。
+        return Some(
+            row()
+                .key("power-obs-block")
+                .w_full()
+                .h(OBSERVE_COMPACT_H)
+                .min_h(OBSERVE_COMPACT_H)
+                .max_h(OBSERVE_COMPACT_H)
+                .fill(t.bg2)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
+                .px(10.0)
+                .gap(8.0)
+                .items_center()
+                .clip_rounded(0.0)
+                .shrink_by(0.0)
+                .child(
+                    text(summary)
+                        .key("power-obs-summary")
+                        .font(tokens::UI_11)
+                        .color(t.text3)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(firmware)
+                        .key("power-obs-firmware")
+                        .font(tokens::MONO_11)
+                        .color(t.text3)
+                        .max_lines(1)
+                        .truncate()
+                        .shrink_by(0.0),
+                ),
+        );
+    }
     let mut drawer = col()
         .key("power-obs-block")
         .w_full()
         .max_h(88.0)
+        .shrink_by(0.0)
         .fill(t.bg2)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
         .px(10.0)
@@ -2294,6 +2394,7 @@ fn observe_drawer(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
                 .items_center()
                 .child(
                     text(summary)
+                        .key("power-obs-summary")
                         .font(tokens::UI_11)
                         .color(t.text3)
                         .grow(1.0)
@@ -2302,7 +2403,8 @@ fn observe_drawer(p: &PowerPanel, t: &tokens::Tokens) -> Option<El> {
                         .truncate(),
                 )
                 .child(
-                    text(format!("固件 {}", p.meta.firmware_version))
+                    text(firmware)
+                        .key("power-obs-firmware")
                         .font(tokens::MONO_11)
                         .color(t.text3)
                         .max_lines(1)
@@ -2353,7 +2455,7 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .key("power-wave-stage")
         .w_full()
         .grow(1.0)
-        .min_h(84.0)
+        .min_h(STAGE_MIN_H)
         .min_w(0.0)
         .fill(t.bg0)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
@@ -2457,6 +2559,11 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
             }
         })
         .on_wheel(|s: &mut State, ev: WheelEvent, _tx: &mut rune::Tx| {
+            // 横向滚轮/触控板横向滑动交给子树里的 marker strip 横向滚动视口，
+            // 不让父级 plot 的缩放吞掉 dx；仅纵向主导滚轮缩放波形。
+            if ev.dy == 0.0 || ev.dx.abs() > ev.dy.abs() {
+                return false;
+            }
             let pivot = s
                 .power
                 .hover_t_s
@@ -2567,7 +2674,8 @@ fn audit_trail(p: &PowerPanel, t: &tokens::Tokens, compact: bool) -> El {
         .py(2.0)
         .gap(1.0)
         .fill(t.bg0)
-        .clip_rounded(0.0);
+        .clip_rounded(0.0)
+        .shrink_by(0.0);
     for (offset, ev) in p.audit_events.iter().skip(start).enumerate() {
         let idx = start + offset;
         let active = p.active_audit_idx == Some(idx);
@@ -2657,6 +2765,7 @@ fn bottom_selection_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
         .items_center()
         .clip_rounded(0.0)
+        .shrink_by(0.0)
         .child(
             text(stats_text)
                 .font(tokens::MONO_11)
@@ -2685,6 +2794,7 @@ fn bottom_selection_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                             s.power.add_manual_marker(None);
                         })
+                        .shrink_by(0.0)
                         .child(text("标点").font(tokens::UI_11).color(t.text2).max_lines(1)),
                 )
                 .child(
@@ -2703,6 +2813,7 @@ fn bottom_selection_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
                             tx.copy(summary);
                             s.power.status_notice = Some("已复制选区摘要".into());
                         })
+                        .shrink_by(0.0)
                         .child(
                             text("复制")
                                 .font(tokens::UI_11)
@@ -2717,6 +2828,7 @@ fn bottom_selection_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
 pub(crate) fn view(s: &State, t: &tokens::Tokens) -> El {
     let p = &s.power;
     let compact = s.host_split.is_some() && s.host_split_vertical;
+    let narrow_split = s.host_split.is_some() && !s.host_split_vertical;
     let mut pane = col()
         .key("power-pane")
         .grow(1.0)
@@ -2725,12 +2837,12 @@ pub(crate) fn view(s: &State, t: &tokens::Tokens) -> El {
         .min_h(0.0)
         .fill(t.bg0)
         .clip_rounded(0.0)
-        .child(header_row(p, t));
+        .child(header_row(p, t, narrow_split));
     if let Some(banner) = lock_banner(p, t) {
         pane = pane.child(banner);
     }
     pane = pane.child(pane_actions_bar(p, t));
-    if let Some(obs) = observe_drawer(p, t) {
+    if let Some(obs) = observe_drawer(p, t, compact) {
         pane = pane.child(obs);
     }
     pane.child(waveform_stage(p, t))
@@ -3050,25 +3162,112 @@ mod tests {
         let p_spike = PowerPanel::from_source(&spike_src);
         let t = tokens::dark();
         let b_base = aggregate_buckets(&p_base.samples.make_contiguous().to_vec(), true, 0.0, 10.0, 360.0);
-        let b_spike = aggregate_buckets(
-            &spike_src.samples,
-            true,
-            0.0,
-            10.0,
-            360.0,
-        );
+        let b_spike = aggregate_buckets(&spike_src.samples, true, 0.0, 10.0, 360.0);
         let max_base = b_base.iter().map(|b| b.max_ma).fold(0.0_f32, f32::max);
         let max_spike = b_spike.iter().map(|b| b.max_ma).fold(0.0_f32, f32::max);
         let min_spike = b_spike.iter().map(|b| b.min_ma).fold(f32::INFINITY, f32::min);
         assert!((max_base - 46.50).abs() < 1e-2, "奇数索引 345 的 46.5mA 尖峰必须保留");
         assert!((max_spike - 1000.0).abs() < 1e-2, "奇数索引 1 的 1000mA 尖峰必须保留");
         assert!((min_spike - 0.001).abs() < 1e-4, "奇数索引 3 的 0.001mA 下界谷值必须保留");
-        // 确认每桶 min <= avg <= max（防止 min 错误聚合自 max）
         for b in &b_spike {
             let avg = (b.avg_sum / b.avg_count.max(1) as f64) as f32;
             assert!(b.min_ma <= avg + 1e-3, "桶 min={} 不得高于 avg={}", b.min_ma, avg);
             assert!(b.max_ma >= avg - 1e-3, "桶 max={} 不得低于 avg={}", b.max_ma, avg);
         }
+
+        // 独立逐桶 oracle：逐桶校验 x、min、max、avg_sum/avg_count、volt、baseline，
+        // 直接钉住 avg_sum 误累加 max_ma（或任何字段错位）的变异。
+        #[derive(Clone, Copy)]
+        struct Oracle {
+            x: f32,
+            min_ma: f32,
+            max_ma: f32,
+            avg_sum: f64,
+            avg_count: usize,
+            volt_sum: f64,
+            volt_count: usize,
+            base_sum: f64,
+            base_count: usize,
+        }
+        let oracle = |samples: &[PowerSample],
+                      monotonic: bool,
+                      view_start: f64,
+                      view_end: f64,
+                      plot_w: f32|
+         -> Vec<Oracle> {
+            let max_buckets = (plot_w.round() as usize).clamp(40, 600);
+            let span = view_end - view_start;
+            let mut out: Vec<Option<Oracle>> = vec![None; max_buckets];
+            for smp in samples {
+                if monotonic && (smp.t_s < view_start || smp.t_s > view_end) {
+                    continue;
+                }
+                if !monotonic && (smp.t_s < view_start || smp.t_s > view_end) {
+                    continue;
+                }
+                if !smp.t_s.is_finite()
+                    || !smp.avg_ma.is_finite()
+                    || !smp.min_ma.is_finite()
+                    || !smp.max_ma.is_finite()
+                {
+                    continue;
+                }
+                let ratio = ((smp.t_s - view_start) / span).clamp(0.0, 1.0);
+                let bi = ((ratio * (max_buckets - 1) as f64).round() as usize).min(max_buckets - 1);
+                let x = (bi as f32 / (max_buckets.saturating_sub(1).max(1) as f32)) * plot_w;
+                let e = out[bi].get_or_insert(Oracle {
+                    x,
+                    min_ma: smp.min_ma,
+                    max_ma: smp.max_ma,
+                    avg_sum: 0.0,
+                    avg_count: 0,
+                    volt_sum: 0.0,
+                    volt_count: 0,
+                    base_sum: 0.0,
+                    base_count: 0,
+                });
+                e.min_ma = e.min_ma.min(smp.min_ma);
+                e.max_ma = e.max_ma.max(smp.max_ma);
+                e.avg_sum += smp.avg_ma as f64;
+                e.avg_count += 1;
+                if smp.voltage_v.is_finite() {
+                    e.volt_sum += smp.voltage_v as f64;
+                    e.volt_count += 1;
+                }
+                if let Some(bm) = smp.baseline_ma.filter(|b| b.is_finite()) {
+                    e.base_sum += bm as f64;
+                    e.base_count += 1;
+                }
+            }
+            out.into_iter().flatten().collect()
+        };
+        let mut saw_avg_ne_max = false;
+        for w in [40.0_f32, 243.0, 360.0, 471.0, 704.0, 960.0] {
+            for monotonic in [false, true] {
+                let got = aggregate_buckets(&spike_src.samples, monotonic, 0.0, 10.0, w);
+                let exp = oracle(&spike_src.samples, monotonic, 0.0, 10.0, w);
+                assert_eq!(got.len(), exp.len(), "w={w} monotonic={monotonic}: 桶数量必须一致");
+                for (g, e) in got.iter().zip(exp.iter()) {
+                    assert!((g.x - e.x).abs() < 1e-4, "w={w}: x={} exp={}", g.x, e.x);
+                    assert!((g.min_ma - e.min_ma).abs() < 1e-5, "w={w}: min={} exp={}", g.min_ma, e.min_ma);
+                    assert!((g.max_ma - e.max_ma).abs() < 1e-5, "w={w}: max={} exp={}", g.max_ma, e.max_ma);
+                    assert_eq!(g.avg_count, e.avg_count, "w={w}: avg_count");
+                    assert!((g.avg_sum - e.avg_sum).abs() < 1e-6, "w={w}: avg_sum={} exp={}", g.avg_sum, e.avg_sum);
+                    let got_avg = (g.avg_sum / g.avg_count.max(1) as f64) as f32;
+                    let exp_avg = (e.avg_sum / e.avg_count.max(1) as f64) as f32;
+                    assert!((got_avg - exp_avg).abs() < 1e-4, "w={w}: avg={got_avg} exp={exp_avg}");
+                    if (got_avg - g.max_ma).abs() > 0.5 {
+                        saw_avg_ne_max = true;
+                    }
+                    assert_eq!(g.volt_count, e.volt_count, "w={w}: volt_count");
+                    assert!((g.volt_sum - e.volt_sum).abs() < 1e-5, "w={w}: volt_sum");
+                    assert_eq!(g.base_count, e.base_count, "w={w}: base_count");
+                    assert!((g.base_sum - e.base_sum).abs() < 1e-5, "w={w}: base_sum");
+                }
+            }
+        }
+        assert!(saw_avg_ne_max, "oracle 数据必须存在 avg 与 max 显著不同的桶，才能拦截 avg_sum 错累加 max");
+
         let s_base = build_waveform_shape(&p_base, 360.0, 200.0, &t);
         let s_spike = build_waveform_shape(&p_spike, 360.0, 200.0, &t);
         assert_ne!(s_base.retained_bytes(), s_spike.retained_bytes());
@@ -3138,6 +3337,57 @@ mod tests {
             .find(|e| !e.exiting && e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing element key={key}"))
             .rect
+    }
+
+    fn info_of<'a>(els: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+        els.iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element key={key}"))
+    }
+
+    fn assert_rect_inside(tag: &str, key: &str, r: [f32; 4], pane: [f32; 4]) {
+        assert!(
+            r[0] >= pane[0] - 0.5
+                && r[1] >= pane[1] - 0.5
+                && r[0] + r[2] <= pane[0] + pane[2] + 0.5
+                && r[1] + r[3] <= pane[1] + pane[3] + 0.5,
+            "{tag}: {key} rect={r:?} overflows pane={pane:?}"
+        );
+    }
+
+    fn assert_visible_both_axes(tag: &str, key: &str, info: &rune::ElementInfo) {
+        let (r, v) = (info.rect, info.visible);
+        assert!(
+            r[2] > 0.5 && r[3] > 0.5,
+            "{tag}: {key} collapsed rect={r:?}"
+        );
+        assert!(
+            v[2] > 0.5 && v[3] > 0.5,
+            "{tag}: {key} zero visible axis visible={v:?} rect={r:?}"
+        );
+        assert!(
+            v[2] >= r[2] - 1.0 && v[3] >= r[3] - 1.0,
+            "{tag}: {key} clipped visible={v:?} rect={r:?}"
+        );
+    }
+
+    fn render_app_rt(s: State, w: f32, h: f32) -> rune::Runtime<State> {
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = rune::AppSpec::<State> {
+            on_key: Some(crate::escape_dropdown),
+            ..rune::AppSpec::new(
+                "skylight-power-test",
+                (w, h),
+                State::default,
+                crate::display::view,
+            )
+        };
+        let mut rt = rune::App::new(spec).headless_runtime((w, h), rune::Env::new(true, 1.0));
+        rt.state = s;
+        rt.frame(0.0);
+        rt
     }
 
     fn test_session(id: &str, name: &str, path: &str, kind: &str) -> crate::host_source::SessionInfo {
@@ -3237,33 +3487,104 @@ mod tests {
             "power-stop-output",
             "power-lock-pill",
         ];
-        let assert_controls_visible = |els: &[rune::ElementInfo], pane: [f32; 4], tag: &str| {
+        let notice_text = "只读锁已开启，已拒绝写命令";
+
+        // 真实子矩形双轴断言辅助：控件/固定栏/audit 行/pane 内全部区域 + 与 serial 不重叠。
+        let assert_layout = |els: &[rune::ElementInfo],
+                             pane: [f32; 4],
+                             serial: Option<[f32; 4]>,
+                             vertical: bool,
+                             observe: bool,
+                             mode: &str,
+                             tag: &str| {
+            // 1) 任何带 power-* key 的元素 rect 都不得越出 power pane（marker chip 在横向滚动
+            //    视口内可位于滚动内容坐标，单列校验其滚动容器即可）。
+            for info in els.iter().filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("power-") && !k.starts_with("power-marker-"))
+            }) {
+                let key = info.key.as_deref().unwrap();
+                assert_rect_inside(tag, key, info.rect, pane);
+            }
+            // 2) 9 个交互控件 + 固定栏/按钮双轴完整可见。
+            let mut critical: Vec<&str> = action_keys.to_vec();
+            critical.extend([
+                "power-header",
+                "power-pane-actions",
+                "power-wave-stage",
+                "power-waveform-viewport",
+                "power-axis-left",
+                "power-axis-bottom",
+                "power-marker-strip",
+                "power-audit-trail",
+                "power-bottom-bar",
+                "power-pin-marker",
+                "power-copy-summary",
+            ]);
+            if observe {
+                critical.extend(["power-obs-block", "power-obs-summary", "power-obs-firmware"]);
+            }
+            match mode {
+                "unlocked" => critical.extend([
+                    "power-control-bar",
+                    "power-voltage-input",
+                    "power-apply-voltage",
+                    "power-start-output",
+                    "power-relock",
+                ]),
+                "confirm" => critical.extend([
+                    "power-unlock-confirm",
+                    "power-unlock-confirm-text",
+                    "power-unlock-confirm-btn",
+                    "power-unlock-cancel-btn",
+                ]),
+                _ => {}
+            }
+            for key in critical {
+                let info = info_of(els, key);
+                assert_visible_both_axes(tag, key, info);
+                assert_rect_inside(tag, key, info.rect, pane);
+            }
             for key in action_keys {
-                let info = els
-                    .iter()
-                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("{tag}: missing control {key}"));
-                let r = info.rect;
-                assert!(
-                    r[0] >= pane[0] - 0.5 && r[0] + r[2] <= pane[0] + pane[2] + 0.5,
-                    "{tag}: control {key} rect={r:?} overflows pane={pane:?}"
-                );
+                let r = rect_of(els, key);
                 assert!(
                     r[2] >= 18.0 && r[3] >= 18.0,
                     "{tag}: control {key} collapsed rect={r:?}"
                 );
-                let vis = info.visible;
-                assert!(
-                    vis[2] >= r[2] - 1.0,
-                    "{tag}: control {key} clipped horizontally visible={vis:?} rect={r:?}"
-                );
             }
-            let axis_r = rect_of(els, "power-axis-right");
+            let rules = [
+                ("power-pane-actions", 34.0),
+                ("power-bottom-bar", 36.0),
+                ("power-pin-marker", 24.0),
+                ("power-copy-summary", 24.0),
+                ("power-wave-stage", STAGE_MIN_H),
+            ];
+            for (key, min_h) in rules {
+                let info = info_of(els, key);
+                assert!(
+                    info.rect[3] >= min_h - 1.0,
+                    "{tag}: {key} height={} < {min_h}",
+                    info.rect[3]
+                );
+                if key == "power-pane-actions" || key == "power-bottom-bar" {
+                    assert!(
+                        (info.rect[3] - min_h).abs() <= 1.0,
+                        "{tag}: {key} fixed height={} expected {min_h}",
+                        info.rect[3]
+                    );
+                }
+            }
+            let bottom = info_of(els, "power-bottom-bar");
             assert!(
-                axis_r[0] + axis_r[2] <= pane[0] + pane[2] + 0.5,
-                "{tag}: power-axis-right={axis_r:?} overflows pane={pane:?}"
+                bottom.visible[3] >= bottom.rect[3] - 1.0 && bottom.visible[3] >= 35.0,
+                "{tag}: bottom bar visible={:?} rect={:?}",
+                bottom.visible,
+                bottom.rect
             );
-            let audit_rows = els
+            // 3) audit 保留 3 行且逐行双轴可见、rect 在 pane 内。
+            let audit_rows: Vec<&rune::ElementInfo> = els
                 .iter()
                 .filter(|e| {
                     !e.exiting
@@ -3271,8 +3592,149 @@ mod tests {
                             .as_deref()
                             .is_some_and(|k| k.starts_with("power-audit-row-"))
                 })
-                .count();
-            assert!(audit_rows >= 3, "{tag}: audit trail must show >=3 rows, got {audit_rows}");
+                .collect();
+            assert!(
+                audit_rows.len() >= 3,
+                "{tag}: audit trail must show >=3 rows, got {}",
+                audit_rows.len()
+            );
+            for row in &audit_rows {
+                assert_visible_both_axes(tag, row.key.as_deref().unwrap(), row);
+                assert_rect_inside(tag, row.key.as_deref().unwrap(), row.rect, pane);
+                assert!(
+                    row.visible[3] >= 14.0,
+                    "{tag}: audit row {} visible height={}",
+                    row.key.as_deref().unwrap(),
+                    row.visible[3]
+                );
+            }
+            let audit = info_of(els, "power-audit-trail");
+            assert!(
+                audit.rect[3] >= 3.0 * 14.0,
+                "{tag}: audit trail too short: {}",
+                audit.rect[3]
+            );
+            // 4) 纵向固定区顺序无重叠（header/banner/control/actions/obs/stage/audit/bottom）。
+            let stage = rect_of(els, "power-wave-stage");
+            let header_r = rect_of(els, "power-header");
+            let mut prev_bottom = header_r[1] + header_r[3];
+            if mode == "confirm" {
+                let r = rect_of(els, "power-unlock-confirm");
+                assert!(
+                    prev_bottom <= r[1] + 0.5,
+                    "{tag}: header bottom {prev_bottom} overlaps unlock confirm top {}",
+                    r[1]
+                );
+                prev_bottom = r[1] + r[3];
+            } else if mode == "unlocked" {
+                let r = rect_of(els, "power-control-bar");
+                assert!(
+                    prev_bottom <= r[1] + 0.5,
+                    "{tag}: header bottom {prev_bottom} overlaps control bar top {}",
+                    r[1]
+                );
+                prev_bottom = r[1] + r[3];
+            }
+            let actions_r = rect_of(els, "power-pane-actions");
+            assert!(
+                prev_bottom <= actions_r[1] + 0.5,
+                "{tag}: banner/header bottom {prev_bottom} overlaps actions top {}",
+                actions_r[1]
+            );
+            prev_bottom = actions_r[1] + actions_r[3];
+            if observe {
+                let o = rect_of(els, "power-obs-block");
+                assert!(
+                    prev_bottom <= o[1] + 0.5,
+                    "{tag}: actions bottom {prev_bottom} overlaps observe top {}",
+                    o[1]
+                );
+                assert!(
+                    o[3] >= OBSERVE_COMPACT_H - 1.0 || !vertical,
+                    "{tag}: observe block collapsed h={}",
+                    o[3]
+                );
+                prev_bottom = o[1] + o[3];
+            }
+            assert!(
+                prev_bottom <= stage[1] + 0.5,
+                "{tag}: observe/actions bottom {prev_bottom} overlaps stage top {}",
+                stage[1]
+            );
+            assert!(
+                stage[1] + stage[3] <= audit.rect[1] + 0.5,
+                "{tag}: stage bottom {} overlaps audit top {}",
+                stage[1] + stage[3],
+                audit.rect[1]
+            );
+            assert!(
+                audit.rect[1] + audit.rect[3] <= bottom.rect[1] + 0.5,
+                "{tag}: audit bottom {} overlaps bottom bar top {}",
+                audit.rect[1] + audit.rect[3],
+                bottom.rect[1]
+            );
+            assert!(
+                bottom.rect[1] + bottom.rect[3] <= pane[1] + pane[3] + 0.5,
+                "{tag}: bottom bar {bottom:?} overflows pane bottom {}",
+                pane[1] + pane[3]
+            );
+            if observe && vertical {
+                let summary = info_of(els, "power-obs-summary");
+                assert!(
+                    summary.text.as_deref().is_some_and(|t| t.starts_with("只读观测")),
+                    "{tag}: compact observe summary text missing"
+                );
+                assert!(
+                    !summary.text_cut,
+                    "{tag}: compact observe summary truncated rect={:?}",
+                    summary.rect
+                );
+            }
+            // 5) 与 serial pane 真矩形不重叠。
+            if let Some(sp) = serial {
+                if vertical {
+                    for key in ["power-header", "power-obs-block", "power-wave-stage", "power-audit-trail", "power-bottom-bar"] {
+                        if key == "power-obs-block" && !observe {
+                            continue;
+                        }
+                        let r = rect_of(els, key);
+                        assert!(
+                            r[1] + r[3] <= sp[1] + 0.5,
+                            "{tag}: {key} rect={r:?} overlaps serial={sp:?}"
+                        );
+                    }
+                    assert!(
+                        pane[1] + pane[3] <= sp[1] + 0.5,
+                        "{tag}: power pane={pane:?} overlaps serial={sp:?}"
+                    );
+                } else {
+                    assert!(
+                        pane[0] + pane[2] <= sp[0] + 0.5,
+                        "{tag}: power pane={pane:?} overlaps serial={sp:?}"
+                    );
+                }
+            }
+            // 6) notice 必须完整可见（无截断），窄分栏走第二行但仍在此断言。
+            let notice = info_of(els, "power-notice");
+            assert_eq!(notice.text.as_deref(), Some(notice_text));
+            assert!(
+                !notice.text_cut,
+                "{tag}: power-notice truncated rect={:?}",
+                notice.rect
+            );
+            assert_visible_both_axes(tag, "power-notice", notice);
+            assert_rect_inside(tag, "power-notice", notice.rect, pane);
+            // 7) 解锁确认长文案不得截断。
+            if mode == "confirm" {
+                let confirm = info_of(els, "power-unlock-confirm-text");
+                assert_eq!(confirm.text.as_deref(), Some(UNLOCK_CONFIRM_TEXT));
+                assert!(
+                    !confirm.text_cut,
+                    "{tag}: unlock confirm text truncated rect={:?} visible={:?}",
+                    confirm.rect,
+                    confirm.visible
+                );
+            }
         };
 
         // 1) 1280x820 单栏：34/36 固定高、78–80% 主波形区、所有按钮可见、status_notice 可见
@@ -3291,10 +3753,7 @@ mod tests {
         let bottom = rect_of(&els, "power-bottom-bar");
         let stage = rect_of(&els, "power-wave-stage");
         let vp = rect_of(&els, "power-waveform-viewport");
-        let notice = els
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("power-notice"))
-            .expect("status_notice must render as power-notice");
+        let notice = info_of(&els, "power-notice");
         assert_eq!(notice.text.as_deref(), Some("NOTICE_VISIBLE_TEST"));
         assert!((actions[3] - 34.0).abs() <= 1.0, "actions 高={}", actions[3]);
         assert!((bottom[3] - 36.0).abs() <= 1.0, "bottom 高={}", bottom[3]);
@@ -3313,7 +3772,14 @@ mod tests {
             vp[3] / pane[3] * 100.0
         );
         assert!(bottom[1] + bottom[3] <= pane[1] + pane[3] + 1.0);
-        assert_controls_visible(&els, pane, "1280x820 single");
+        for key in action_keys {
+            let info = info_of(&els, key);
+            assert_visible_both_axes("1280x820 single", key, info);
+            assert_rect_inside("1280x820 single", key, info.rect, pane);
+        }
+        assert_visible_both_axes("1280x820 single", "power-bottom-bar", info_of(&els, "power-bottom-bar"));
+        assert_visible_both_axes("1280x820 single", "power-pin-marker", info_of(&els, "power-pin-marker"));
+        assert_visible_both_axes("1280x820 single", "power-copy-summary", info_of(&els, "power-copy-summary"));
 
         // 2) 1024x640 单栏：固定高、无溢出、所有按钮可见、3 行审计
         let mut s_min = State::default();
@@ -3330,36 +3796,90 @@ mod tests {
         let bot_min = rect_of(&els_min, "power-bottom-bar");
         assert!((act_min[3] - 34.0).abs() <= 1.0);
         assert!((bot_min[3] - 36.0).abs() <= 1.0);
-        assert_controls_visible(&els_min, pane_min, "1024x640 single");
+        for key in action_keys {
+            let info = info_of(&els_min, key);
+            assert_visible_both_axes("1024x640 single", key, info);
+            assert_rect_inside("1024x640 single", key, info.rect, pane_min);
+        }
 
-        // 3) 横向与纵向分栏在 1024x640 与 1280x820 下均不重叠、按钮不裁切、3 行审计可见
+        // 3) 横向/纵向分栏 × 观测抽屉开/关 × 锁定/解锁确认/已解锁 × 1024x640/1280x820：
+        //    真双轴可见、pane 内、固定区互不重叠、与 serial 不重叠、3 行 audit 完整。
         for (w, h, vert) in [
             (1280.0, 820.0, false),
             (1024.0, 640.0, false),
             (1280.0, 820.0, true),
             (1024.0, 640.0, true),
         ] {
-            let rt_sp = render_rt(split_state(vert), w, h);
-            let els_sp = rt_sp.elements();
-            let pp = rect_of(&els_sp, "power-pane");
-            let sp = rect_of(&els_sp, "split-pane-serial-1");
-            let bot = rect_of(&els_sp, "power-bottom-bar");
-            let act = rect_of(&els_sp, "power-pane-actions");
-            let tag = format!("{w}x{h} vert={vert}");
-            assert!((act[3] - 34.0).abs() <= 1.0, "{tag} act_h={}", act[3]);
-            assert!((bot[3] - 36.0).abs() <= 1.0, "{tag} bot_h={}", bot[3]);
-            if vert {
-                assert!(
-                    bot[1] + bot[3] <= sp[1] + 1.0,
-                    "{tag} 纵向分栏 bottom({bot:?}) 不得遮挡 serial({sp:?})"
-                );
-            } else {
-                assert!(
-                    pp[0] + pp[2] <= sp[0] + 1.0,
-                    "{tag} 横向分栏 power({pp:?}) 不得溢出到 serial({sp:?})"
-                );
+            for observe in [false, true] {
+                for mode in ["locked", "confirm", "unlocked"] {
+                    let mut st = split_state(vert);
+                    if observe {
+                        st.power.toggle_observe();
+                        assert!(st.power.observe_open);
+                    }
+                    match mode {
+                        "confirm" => st.power.request_unlock(),
+                        "unlocked" => {
+                            st.power.request_unlock();
+                            assert!(st.power.confirm_unlock().is_ok());
+                        }
+                        _ => {}
+                    }
+                    st.power.status_notice = Some(notice_text.into());
+                    let rt_sp = render_rt(st, w, h);
+                    let els_sp = rt_sp.elements();
+                    let pp = rect_of(&els_sp, "power-pane");
+                    let sp = rect_of(&els_sp, "split-pane-serial-1");
+                    let tag = format!("{w}x{h} vert={vert} obs={observe} mode={mode}");
+                    assert_layout(&els_sp, pp, Some(sp), vert, observe, mode, &tag);
+                    if vert {
+                        let bot = rect_of(&els_sp, "power-bottom-bar");
+                        assert!(
+                            bot[1] + bot[3] <= sp[1] + 0.5,
+                            "{tag}: 纵向分栏 bottom({bot:?}) 不得遮挡 serial({sp:?})"
+                        );
+                    } else {
+                        assert!(
+                            pp[0] + pp[2] <= sp[0] + 0.5,
+                            "{tag}: 横向分栏 power({pp:?}) 不得溢出到 serial({sp:?})"
+                        );
+                    }
+                    // 窄横向分栏 notice 应为独立第二行（完整可见），不挤占主行。
+                    if !vert {
+                        let header = info_of(&els_sp, "power-header");
+                        assert!(
+                            header.rect[3] >= 26.0 + 18.0 - 1.0,
+                            "{tag}: narrow notice row missing header_h={}",
+                            header.rect[3]
+                        );
+                        let notice_row = info_of(&els_sp, "power-notice-row");
+                        assert_visible_both_axes(&tag, "power-notice-row", notice_row);
+                    }
+                }
             }
-            assert_controls_visible(&els_sp, pp, &tag);
+        }
+    }
+
+    #[test]
+    fn split_view_has_unique_element_keys_including_origin_badges() {
+        for vert in [false, true] {
+            let rt = render_rt(split_state(vert), 1024.0, 640.0);
+            let els = rt.elements();
+            let mut seen = std::collections::HashSet::new();
+            let mut dups = Vec::new();
+            for e in els.iter().filter(|e| !e.exiting) {
+                if let Some(k) = e.key.as_deref() {
+                    if !seen.insert(k.to_string()) {
+                        dups.push(k.to_string());
+                    }
+                }
+            }
+            dups.sort();
+            dups.dedup();
+            assert!(
+                dups.is_empty(),
+                "vert={vert}: split view has duplicate element keys: {dups:?}"
+            );
         }
     }
 
@@ -3387,7 +3907,7 @@ mod tests {
         s.appearance_choice = crate::theme::MODE_DARK;
         s.selected = true;
         s.tab_open = true;
-        let mut rt = render_rt(s, 1280.0, 820.0);
+        let mut rt = render_app_rt(s, 1280.0, 820.0);
         let vp = rect_of(&rt.elements(), "power-waveform-viewport");
         let y_mid = vp[1] + vp[3] * 0.5;
         let x25 = vp[0] + vp[2] * 0.25;
@@ -3433,11 +3953,148 @@ mod tests {
             "before={before_span} after={after_span}"
         );
 
-        // 锁定态点击解锁 -> Escape 取消
+        // 锁定态点击解锁 -> 经真实 Runtime Key::Escape（AppSpec::on_key=escape_dropdown）取消
         rt.try_click("power-lock-pill").expect("lock pill 可点击");
         assert!(rt.state.power.unlock_confirm_open);
-        assert!(rt.state.power.cancel_pending_confirm());
-        assert!(!rt.state.power.unlock_confirm_open);
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.power.unlock_confirm_open,
+            "Runtime Key::Escape 必须经 AppSpec::on_key 取消解锁确认"
+        );
+        assert!(rt.state.power.locked);
+    }
+
+    #[test]
+    fn stop_output_button_ui_path_works_while_locked_and_unlocked() {
+        let mut s = State::default();
+        s.host_mode = false;
+        s.scene = crate::Scene::PowerAnalyzer;
+        s.dark = true;
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.selected = true;
+        s.tab_open = true;
+        let mut rt = render_rt(s, 1024.0, 640.0);
+        assert!(rt.state.power.locked);
+        assert_eq!(rt.state.power.output_state, OutputState::On);
+
+        // 锁定态真实点击 header 停止输出按钮必须下发 fail-safe 停止（0x5F）且保持只读锁。
+        rt.try_click("power-stop-output")
+            .expect("锁定态 power-stop-output 必须可真实点击");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.power.output_state,
+            OutputState::Off,
+            "锁定态点击停止按钮必须把输出置为 Off"
+        );
+        assert!(rt.state.power.locked, "停止输出后仍保持只读锁");
+
+        // 解锁确认 -> 启动输出 -> 解锁态停止输出，全部经真实 UI 控件路径。
+        rt.try_click("power-lock-pill").expect("lock pill 可点击");
+        assert!(rt.state.power.unlock_confirm_open);
+        rt.try_click("power-unlock-confirm-btn")
+            .expect("确认解锁按钮可点击");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.power.locked);
+        rt.try_click("power-start-output")
+            .expect("解锁态启动输出按钮可点击");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.power.output_state, OutputState::On);
+        rt.try_click("power-stop-output")
+            .expect("解锁态 power-stop-output 可点击");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.power.output_state, OutputState::Off);
+        assert!(!rt.state.power.locked);
+    }
+
+    #[test]
+    fn marker_strip_horizontal_wheel_scrolls_without_zooming_plot() {
+        // 1024x640 横分栏（最窄 power pane）下：默认 5 marker 与 16 marker 均需
+        // 支持横向滚轮滚动，把最右 marker 带入可见区并可真实点击；横向滚轮不得缩放波形。
+        for (extra, last_idx) in [(0_usize, 4_usize), (11_usize, 15_usize)] {
+            let mut s = split_state(false);
+            for i in 0..extra {
+                s.power.append_audit(
+                    AuditActor::Human,
+                    AuditKind::Marker,
+                    Some(0.6 + i as f64 * 0.45),
+                    format!("追加标点 {i}"),
+                );
+            }
+            let mut rt = render_rt(s, 1024.0, 640.0);
+            let els = rt.elements();
+            let strip = info_of(&els, "power-marker-strip");
+            assert_eq!(
+                strip.scroll_axes,
+                [true, false],
+                "marker strip 必须启用横向滚动 scroll_x()"
+            );
+            let (max_x, _) = rt.scroll_max_f64("power-marker-strip").unwrap_or((0.0, 0.0));
+            assert!(
+                max_x > 1.0,
+                "markers={} 在窄横分栏必须产生横向溢出 max_x={max_x}",
+                extra + 5
+            );
+            let (cx, cy) = (
+                strip.rect[0] + strip.rect[2] * 0.5,
+                strip.rect[1] + strip.rect[3] * 0.5,
+            );
+            let span_before = rt.state.power.view_end_s - rt.state.power.view_start_s;
+            // 横向滚轮（触控板/横向滚轮 dx 主导、dy=0）优先滚动 marker strip。
+            rt.wheel_event(WheelEvent::new(-10000.0, 0.0).at(cx, cy));
+            for _ in 0..24 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (offset_x, _) = rt
+                .scroll_offset_f64("power-marker-strip")
+                .expect("marker strip 必须有滚动偏移状态");
+            assert!(
+                offset_x > 1.0,
+                "横向滚轮必须真正滚动 marker strip 而不是被父级 on_wheel 吞掉: offset_x={offset_x}"
+            );
+            assert!(
+                offset_x >= max_x - 1.0,
+                "应能滚动到最右端: offset_x={offset_x} max_x={max_x}"
+            );
+            let span_after = rt.state.power.view_end_s - rt.state.power.view_start_s;
+            assert!(
+                (span_after - span_before).abs() < 1e-6,
+                "strip 横向滚轮不得缩放波形: before={span_before} after={span_after}"
+            );
+            let last_key = format!("power-marker-{last_idx}");
+            let els2 = rt.elements();
+            let last = info_of(&els2, &last_key);
+            assert!(
+                last.visible[2] > 1.0 && last.visible[3] > 1.0,
+                "{last_key} 滚动后必须进入可见区 visible={:?} rect={:?}",
+                last.visible,
+                last.rect
+            );
+            rt.try_click(&last_key)
+                .expect("滚动后最后 marker 必须可真实点击");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state.power.active_audit_idx,
+                Some(last_idx),
+                "点击最后 marker 必须聚焦对应审计事件"
+            );
+        }
+
+        // 竖直滚轮落在 strip 上时仍走 plot 缩放（纵向/横向路由互不冲突）。
+        let mut rt = render_rt(split_state(false), 1024.0, 640.0);
+        let els = rt.elements();
+        let vp = rect_of(&els, "power-waveform-viewport");
+        let strip = rect_of(&els, "power-marker-strip");
+        let before = rt.state.power.view_end_s - rt.state.power.view_start_s;
+        let _ = rt.wheel_event(
+            WheelEvent::new(0.0, -120.0).at(vp[0] + vp[2] * 0.5, strip[1] + strip[3] * 0.5),
+        );
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.power.view_end_s - rt.state.power.view_start_s;
+        assert!(
+            (after / before - 0.72).abs() < 0.05,
+            "竖直滚轮在 strip 上仍应缩放波形: before={before} after={after}"
+        );
     }
 
     #[test]

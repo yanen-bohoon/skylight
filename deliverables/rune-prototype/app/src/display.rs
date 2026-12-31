@@ -2467,7 +2467,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .items_center()
         .gap(6.0)
         .child(
-            el().key("origin-badge")
+            el().key(format!("origin-badge-{}", session.id))
                 .h(16.0)
                 .min_w(16.0)
                 .px(5.0)
@@ -2611,7 +2611,7 @@ fn host_debug_session_row(s: &State, session: &host_source::SessionInfo, t: &tok
                 .items_center()
                 .gap(6.0)
                 .child(
-                    el().key("origin-badge")
+                    el().key(format!("origin-badge-{}", session.id))
                         .h(16.0)
                         .min_w(16.0)
                         .px(5.0)
@@ -2703,7 +2703,7 @@ fn host_cleanup_failure_row(
                 .items_center()
                 .gap(6.0)
                 .child(
-                    el().key("origin-badge")
+                    el().key(format!("origin-badge-{}", failure.session_id))
                         .h(16.0)
                         .min_w(16.0)
                         .px(5.0)
