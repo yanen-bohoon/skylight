@@ -22,6 +22,7 @@ import { PowerAnalyzerService } from '../host/power-service.js';
 import { createEmk850Adapter, EMK850_PROFILE } from '../host/power-emk850-adapter.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 import { TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
+import { createHostLiveness } from '../host/host-liveness.js';
 import { createFakeTransport, emkResponder, fakeDevice } from './power-test-helpers.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -147,14 +148,26 @@ function makePowerService({ eventsCapacity = 32 } = {}) {
   });
 }
 
-async function startHost(t, { powerMcp = false, withPower = false, eventsCapacity = 32 } = {}) {
+async function startHost(t, {
+  powerMcp = false,
+  withPower = false,
+  eventsCapacity = 32,
+  powerProfile = null,
+  liveness = null,
+} = {}) {
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const granted = clients.register({ kind: 'mcp', projectKey: PROJECT });
   const services = {};
   const power = withPower ? makePowerService({ eventsCapacity }) : null;
   if (power !== null) services.power = power;
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services });
-  const server = createHostServer({ dispatcher, clientRegistry: clients, powerMcp });
+  const server = createHostServer({
+    dispatcher,
+    clientRegistry: clients,
+    powerMcp,
+    powerProfile,
+    ...(liveness === null ? {} : { liveness }),
+  });
   const port = await server.listen();
   t.after(async () => {
     await server.close();
@@ -429,4 +442,103 @@ test('HTTP /mcp/power: power_events cursor continuation, time filter, expiry and
   }, other.token);
   assert.equal(foreign.ok, false);
   assert.equal(foreign.error.code, 'power/session-unknown');
+});
+
+
+test('HTTP /rpc: disabled power 404s from root cli/mcp clients leave no phantom liveness occupancy', async (t) => {
+  const liveness = createHostLiveness({ now: () => 1_000 });
+  const { port } = await startHost(t, { withPower: true, powerMcp: false, liveness });
+  for (const kind of ['cli', 'mcp']) {
+    for (let index = 0; index < 3; index += 1) {
+      const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [TOKEN_HEADER]: ROOT_TOKEN },
+        body: JSON.stringify({
+          action: 'power.session',
+          params: { action: 'list' },
+          client: { kind },
+        }),
+      });
+      assert.equal(response.status, 404);
+      const body = await response.json();
+      assert.equal(body.ok, false);
+      assert.equal(body.error.details.reason, 'power-module-disabled');
+      assert.equal('sessionId' in body, false);
+    }
+  }
+  const snapshot = liveness.snapshot({});
+  assert.equal(snapshot.clients.length, 0, 'disabled power requests must not leak transient ops');
+  assert.equal(snapshot.exclusive, true);
+  assert.deepEqual(snapshot.reasons, []);
+  const stop = liveness.beginStop({});
+  assert.equal(stop.ok, true, JSON.stringify(stop));
+  assert.equal(liveness.gateClosed, true);
+  liveness.cancelStop();
+  assert.equal(liveness.gateClosed, false);
+  assert.equal(liveness.snapshot({}).exclusive, true, 'liveness releases normally after the disabled requests');
+});
+
+test('HTTP /mcp/power: injected powerProfile drives tools/list schema and argument validation', async (t) => {
+  const benchProfile = Object.freeze({
+    id: 'bench-vi',
+    displayName: 'Bench V/I',
+    channels: Object.freeze([
+      Object.freeze({ id: 'i', role: 'primary', unit: 'A', scale: 1000, decimals: 3 }),
+      Object.freeze({ id: 'v', role: 'secondary', unit: 'V', scale: 1000, decimals: 3 }),
+    ]),
+    power: Object.freeze({ unit: 'W', from: Object.freeze(['v', 'i']), decimals: 3 }),
+    safety: Object.freeze({
+      rateHz: Object.freeze({ min: 1, max: 50, default: 50 }),
+      voltageSet: Object.freeze({ unit: 'V', scale: 100, precision: 2, minRaw: 0, maxRaw: 500, minV: 0, maxV: 5 }),
+    }),
+    filterReasons: Object.freeze(['bench-glitch']),
+  });
+  const { port, token } = await startHost(t, {
+    powerMcp: true,
+    withPower: true,
+    powerProfile: benchProfile,
+  });
+  const url = `http://127.0.0.1:${port}/mcp/power`;
+  const postMcp = async (message) => {
+    const response = await post(url, message, token);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const list = await postMcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const toolsText = JSON.stringify(list.result.tools);
+  assert.equal(toolsText.includes('1..50'), true, 'rate range comes from injected profile');
+  assert.equal(toolsText.includes('0..5 V'), true, 'voltage range comes from injected profile');
+  assert.equal(toolsText.includes('0.01 V resolution'), true);
+  assert.equal(toolsText.includes('bench-glitch'), true, 'profile filter reasons included');
+  assert.equal(toolsText.includes('1..10000'), false, 'must not fall back to EMK schema');
+  assert.equal(toolsText.includes('0..20 V'), false, 'must not fall back to EMK voltage range');
+  const sessionTool = list.result.tools.find((tool) => tool.name === 'power_session');
+  assert.equal(sessionTool.inputSchema.properties.rateHz.minimum, 1);
+  assert.equal(sessionTool.inputSchema.properties.rateHz.maximum, 50);
+
+  const openedBody = await postMcp({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'power_session',
+      arguments: { project: PROJECT, action: 'open', path: 'COM_TEST_A' },
+    },
+  });
+  const opened = JSON.parse(openedBody.result.content[0].text);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const rejectedBody = await postMcp({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: {
+      name: 'power_session',
+      arguments: { project: PROJECT, action: 'set_rate', sessionId: opened.sessionId, rateHz: 51 },
+    },
+  });
+  assert.equal(rejectedBody.result.isError, true);
+  const rejected = JSON.parse(rejectedBody.result.content[0].text);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'tool/invalid-arguments');
+  assert.equal(rejected.error.message.includes('50'), true, 'profile max rejects before dispatch');
 });

@@ -508,15 +508,6 @@ export function createHostServer({
       if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
         return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
       }
-      // 先确认令牌能解析出作用域，再登记占用；非法令牌交给分派器回 401，不留下占用。
-      const callerScope = scopeOfToken(token);
-      if (callerScope !== null) touchClient(token, { claimedKind: body?.client?.kind });
-      const transientId = operation.operationId ?? `req:${++transientSeq}`;
-      const tracksTransient = callerScope?.level === 'global'
-        && !isAppShellRequest(token, body?.client?.kind);
-      if (tracksTransient) {
-        beginTransientOperation({ token, operationId: transientId, claimedKind: body?.client?.kind });
-      }
       // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
       // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
       // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
@@ -530,10 +521,21 @@ export function createHostServer({
         && typeof dispatcher.handlesPower === 'function'
         && dispatcher.handlesPower(body.action) === true
         && typeof dispatcher.dispatchPower === 'function';
+      // Disabled power actions must reject before any transient liveness operation
+      // is registered; otherwise a root cli/mcp client leaks an unreleased op.
       if (powerAction && powerMcp !== true) {
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, '低功耗分析仪模块未启用', {
           details: { reason: 'power-module-disabled' },
         }));
+      }
+      // 先确认令牌能解析出作用域，再登记占用；非法令牌交给分派器回 401，不留下占用。
+      const callerScope = scopeOfToken(token);
+      if (callerScope !== null) touchClient(token, { claimedKind: body?.client?.kind });
+      const transientId = operation.operationId ?? `req:${++transientSeq}`;
+      const tracksTransient = callerScope?.level === 'global'
+        && !isAppShellRequest(token, body?.client?.kind);
+      if (tracksTransient) {
+        beginTransientOperation({ token, operationId: transientId, claimedKind: body?.client?.kind });
       }
       const run = shellAction
         ? dispatcher.dispatchShell

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HostAuditLog } from '../host/host-audit.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
-import { createEmk850Adapter, normalizePowerDevice } from '../host/power-emk850-adapter.js';
+import { createEmk850Adapter, EMK850_PROFILE, normalizePowerDevice } from '../host/power-emk850-adapter.js';
 import { createPowerAnalyzerService } from '../host/power-service.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -689,4 +689,22 @@ test('service: non-EMK v/i profile works end-to-end through session, service, st
   } finally {
     await service.dispose();
   }
+});
+
+
+test('service: reserved profile channel id is rejected structurally before transport', async () => {
+  const badProfile = {
+    ...EMK850_PROFILE,
+    channels: [{ ...EMK850_PROFILE.channels[0], id: 'power' }],
+  };
+  const adapter = createEmk850Adapter({ profile: badProfile });
+  const { service, transports } = makeService({ adapter });
+  const listed = await service.sessionAction(PROJECT_A, { action: 'list' });
+  assert.equal(listed.ok, false);
+  assert.equal(listed.error.code, 'power/unsupported');
+  assert.equal(listed.error.details.reason, 'invalid-profile-channel-id');
+  const opened = await service.sessionAction(PROJECT_A, { action: 'open', path: 'COM_TEST_A' });
+  assert.equal(opened.ok, false);
+  assert.equal(opened.error.code, 'power/unsupported');
+  assert.equal(transports.length, 0);
 });

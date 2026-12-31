@@ -414,3 +414,20 @@ test('stream: non-EMK v/i profile drives channels, pairing, units, rate range an
   assert.equal(noRate.setRate(1).ok, false);
   assert.equal(noRate.setRate(1).error.code, 'power/unsupported');
 });
+
+
+test('stream: profile channel ids colliding with reserved bucket fields are rejected', () => {
+  for (const id of ['power', 'first', 'last', 'index', 'startMs', 'endMs', 'widthMs', 'sampleCount', 'pairedCount', 'gaps', 'filtered']) {
+    assert.throws(
+      () => createPowerAnalyzerStream({
+        profile: {
+          ...EMK850_PROFILE,
+          channels: [{ ...EMK850_PROFILE.channels[0], id }],
+        },
+        now: () => 0,
+      }),
+      /reserved bucket field/,
+      `channel id ${id} must be rejected`,
+    );
+  }
+});

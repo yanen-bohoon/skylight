@@ -19,6 +19,7 @@ import {
 } from './power-contract.js';
 import { createPowerEventRing } from './power-event-ring.js';
 import { PowerSession } from './power-session.js';
+import { validatePowerProfileChannels } from './power-analyzer-stream.js';
 import { physicalPortResourceKeys } from './physical-port-lock.js';
 import { authorizeHostAction } from './actions.js';
 
@@ -111,7 +112,18 @@ export class PowerAnalyzerService {
   get profile() { return this.#adapter?.profile ?? null; }
 
   #profileProblem() {
-    if (this.#adapter !== null && this.profile !== null && typeof this.profile === 'object') return null;
+    if (this.#adapter !== null && this.profile !== null && typeof this.profile === 'object') {
+      try {
+        validatePowerProfileChannels(this.profile);
+      } catch (error) {
+        return powerError(
+          POWER_ERROR_CODES.UNSUPPORTED,
+          error instanceof Error ? error.message : 'power profile channel configuration is invalid',
+          { reason: 'invalid-profile-channel-id' },
+        );
+      }
+      return null;
+    }
     return powerError(POWER_ERROR_CODES.UNSUPPORTED, 'no power profile adapter is configured', {
       reason: 'profile-unavailable',
     });

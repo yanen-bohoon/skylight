@@ -25,7 +25,26 @@ const DEFAULT_MONOTONIC = (() => {
   };
 })();
 
+export const POWER_BUCKET_RESERVED_IDS = Object.freeze([
+  'index', 'startMs', 'endMs', 'widthMs', 'power', 'first', 'last',
+  'sampleCount', 'pairedCount', 'gaps', 'filtered',
+]);
+
+const RESERVED_BUCKET_ID_SET = new Set(POWER_BUCKET_RESERVED_IDS);
+
+/** Reject profile channel ids that would overwrite reserved bucket fields. */
+export function validatePowerProfileChannels(profile) {
+  const channels = Array.isArray(profile?.channels) ? profile.channels : [];
+  for (const channel of channels) {
+    if (channel === null || typeof channel !== 'object') continue;
+    if (typeof channel.id === 'string' && RESERVED_BUCKET_ID_SET.has(channel.id)) {
+      throw new TypeError(`power profile channel id ${channel.id} conflicts with a reserved bucket field`);
+    }
+  }
+}
+
 function normalizeChannelConfig(profile) {
+  validatePowerProfileChannels(profile);
   const channels = Array.isArray(profile?.channels) ? profile.channels : [];
   const map = new Map();
   for (const channel of channels) {

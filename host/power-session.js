@@ -73,7 +73,6 @@ export class PowerSession {
   #lastQueriedAt = null;
   #lastSetVoltage = null;
   #lastCommand = null;
-  #auditFailure = null;
   #closed = false;
   #disposed = false;
   #lockToken = null;
@@ -384,8 +383,7 @@ export class PowerSession {
         ...(resultOutcome === undefined ? {} : { resultOutcome }),
       });
       return true;
-    } catch (error) {
-      this.#auditFailure = error;
+    } catch {
       return false;
     }
   }
