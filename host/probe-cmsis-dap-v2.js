@@ -52,6 +52,20 @@ const upperOfText = (value) => (typeof value === 'string' && value.trim() !== ''
 const PATH_FIELDS = Object.freeze(['path', 'devicePath', 'deviceInterfacePath', 'locator']);
 const SERIAL_FIELDS = Object.freeze(['serial', 'serialNumber']);
 const SERIAL_SOURCE_USB_DESCRIPTOR = 'usb-device-descriptor';
+const CMSIS_DAP_V2_READER_SPEED_ERRORS = Object.freeze([
+  'device-speed-query-failed',
+  'device-speed-length-invalid',
+  'device-speed-value-invalid',
+  'device-speed-buffer-invalid',
+]);
+const CMSIS_DAP_V2_READER_ERRORS = Object.freeze([
+  'open-failed',
+  'winusb-init-failed',
+  'query-failed',
+  ...CMSIS_DAP_V2_READER_SPEED_ERRORS,
+]);
+const CMSIS_DAP_V2_READER_ERROR_SET = new Set(CMSIS_DAP_V2_READER_ERRORS);
+const CMSIS_DAP_V2_READER_SPEED_ERROR_SET = new Set(CMSIS_DAP_V2_READER_SPEED_ERRORS);
 const CMSIS_CANDIDATE_ALLOWED_FIELDS = Object.freeze([
   ...PATH_FIELDS,
   ...SERIAL_FIELDS,
@@ -69,7 +83,40 @@ const CMSIS_CANDIDATE_ALLOWED_FIELDS = Object.freeze([
   'verifiedCapabilities',
   'capabilitySource',
   'capabilityVerification',
+  'error',
+  'diagnostics',
 ]);
+
+/**
+ * 仅接受受限的 reader 诊断字段（speedOk/speedLen/speedValue），其余字段忽略；
+ * 类型或值域非法时返回 null，避免任意对象/高字节污染进入 provider 错误详情。
+ */
+function normalizeCmsisDapV2ReaderDiagnostics(value) {
+  if (!isPlainObject(value)) return null;
+  const diagnostics = {};
+  for (const key of ['speedOk', 'speedLen', 'speedValue']) {
+    if (!hasOwn(value, key)) continue;
+    let raw;
+    try {
+      raw = value[key];
+    } catch {
+      return null;
+    }
+    if (key === 'speedOk') {
+      if (typeof raw !== 'boolean') return null;
+      diagnostics.speedOk = raw;
+    } else if (key === 'speedLen') {
+      if (!Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) return null;
+      diagnostics.speedLen = raw;
+    } else if (raw === null) {
+      diagnostics.speedValue = null;
+    } else {
+      if (!Number.isInteger(raw) || raw < 0 || raw > 0xff) return null;
+      diagnostics.speedValue = raw;
+    }
+  }
+  return Object.keys(diagnostics).length > 0 ? diagnostics : null;
+}
 
 /** 模块私有证据封存：token -> 字段安全快照；只有本模块 provider 能创建可绑定 token。 */
 const SEALED_CANDIDATES = new WeakMap();
@@ -386,6 +433,45 @@ function collectSerialEvidenceMeta(readField, profile) {
     }
   }
   return { serialSource: sourceField.ok && sourceField.present ? sourceField.value : null, error };
+}
+
+function collectReaderFailure(readField) {
+  const errorField = readField('error');
+  if (!errorField.ok || !errorField.present) return { error: null };
+  const readerError = errorField.value;
+  if (typeof readerError !== 'string' || !CMSIS_DAP_V2_READER_ERROR_SET.has(readerError)) {
+    return {
+      error: probeBindingError('probe/invalid', 'invalid-reader-error',
+        'CMSIS-DAP v2 candidate reader error is invalid', { field: 'error' }),
+    };
+  }
+  const diagnosticsField = readField('diagnostics');
+  if (!diagnosticsField.ok) return { error: null };
+  const diagnostics = diagnosticsField.present
+    ? normalizeCmsisDapV2ReaderDiagnostics(diagnosticsField.value)
+    : null;
+  if (diagnosticsField.present && diagnostics === null) {
+    return {
+      error: probeBindingError('probe/invalid', 'invalid-reader-diagnostics',
+        'CMSIS-DAP v2 candidate reader diagnostics are invalid',
+        { field: 'diagnostics', readerError }),
+    };
+  }
+  const details = {
+    error: readerError,
+    readerError,
+    ...(diagnostics === null ? {} : { diagnostics, ...diagnostics }),
+  };
+  if (CMSIS_DAP_V2_READER_SPEED_ERROR_SET.has(readerError)) {
+    return {
+      error: probeBindingError('probe/hardware-facts-mismatch', readerError,
+        `CMSIS-DAP v2 DEVICE_SPEED validation failed: ${readerError}`, details),
+    };
+  }
+  return {
+    error: probeBindingError('probe/reader-failed', readerError,
+      `CMSIS-DAP v2 WinUSB reader failed: ${readerError}`, details),
+  };
 }
 
 function validateCandidateIdentityFields(readField, pathInfos) {
@@ -902,6 +988,7 @@ function analyzeCandidate(candidate, profile) {
   entry.serialKeys = serialOutcome.serialKeys;
   const serialMeta = collectSerialEvidenceMeta(readField, profile);
   entry.serialSource = serialMeta.serialSource;
+  const readerFailure = collectReaderFailure(readField);
   const usbFactsError = validateUsbFacts(readField, profile);
   const capabilityOutcome = collectCapabilityEvidence(readField, profile);
   entry.verifiedCapabilities = capabilityOutcome.verifiedCapabilities;
@@ -920,6 +1007,8 @@ function analyzeCandidate(candidate, profile) {
   } else if (!trusted) {
     entry.primaryError = probeBindingError('probe/evidence-untrusted', 'provider-evidence-untrusted',
       'probe candidate must carry sealed evidence from trusted WinUSB provider');
+  } else if (readerFailure.error !== null) {
+    entry.primaryError = readerFailure.error;
   } else if (pathOutcome.error !== null) {
     entry.primaryError = pathOutcome.error;
   } else if (identityFieldError !== null) {
