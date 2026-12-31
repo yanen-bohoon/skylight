@@ -172,12 +172,14 @@ function chipFamily(chip) {
   const normalized = normalizeChipName(chip);
   if (normalized === 'esp32' || normalized === 'esp32s2' || normalized === 'esp32s3') return 'xtensa';
   if (/^esp32(?:c|h|p)/.test(normalized)) return 'riscv';
+  if (normalized === 'stm32u5a5') return 'arm';
   return null;
 }
 
 function elfMachineFamily(machine) {
   if (machine === 94) return 'xtensa';
   if (machine === 243) return 'riscv';
+  if (machine === 40) return 'arm';
   return null;
 }
 
@@ -188,7 +190,7 @@ function validateElfMachineForChip(machine, chip, label = 'ELF') {
     return {
       ok: false,
       code: 'flash/chip-mismatch',
-      message: `${label} machine ${machine} is not a supported ESP32 architecture (expected xtensa=94 or riscv=243)`,
+      message: `${label} machine ${machine} is not a supported architecture (expected xtensa=94, riscv=243 or arm=40)`,
     };
   }
   if (typeof chip === 'string' && chip.trim() !== '') {
@@ -1167,7 +1169,11 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
     seenFiles.add(fileKey);
     flashFiles.push({ offset: entry.offset, offsetHex: formatOffsetHex(entry.offset), file: entry.file });
   }
-  if (!allowSubArgs && !isSupportedEsp32Chip(parsed.chip)) {
+  // 显式 skylight-flash-config.json 允许 U5（OpenOCD SWD 烧录绑定）；其余 ESP-IDF/espflash
+  // 配置仍只接受 ESP32 系列，避免把普通构建配置误当 ARM 目标。
+  const explicitArmChip = configName === 'skylight-flash-config.json'
+    && normalizeChipName(parsed.chip) === 'stm32u5a5';
+  if (!allowSubArgs && !isSupportedEsp32Chip(parsed.chip) && !explicitArmChip) {
     return { ok: false, unsupported: true, message: `chip ${parsed.chip} is not a supported ESP32 series chip` };
   }
   const flashSizeBytes = parseFlashSizeBytes(parsed.flashSize);

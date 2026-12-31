@@ -151,6 +151,8 @@ function makeHarness(t, {
     now: () => T0,
     platform,
     listSerialPorts: async () => (typeof ports === 'function' ? ports() : ports),
+    // OS/WinUSB 边界注入：避免默认 CMSIS-DAP v2 provider 在单测中触达真实 PowerShell/WinUSB。
+    readCmsisDapV2Devices: async () => [],
     pnpQuery: async (interfaceIds, queryOptions) => {
       pnpCalls.push([...interfaceIds]);
       return typeof pnpQuery === 'function' ? pnpQuery(interfaceIds, queryOptions) : clone(FIXTURE_RECORDS);

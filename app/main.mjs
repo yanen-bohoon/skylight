@@ -555,6 +555,8 @@ export async function createMainHost({
   hello,
   /** 空闲保活（毫秒）：无客户端且无活跃任务时 Host 等待多久自行退出；默认 45s（30–60s 区间）。 */
   idleKeepAliveMs = IDLE_KEEP_ALIVE_MS,
+  /** 测试可注入的 service 构造边界参数（生产不传；不替换默认 createHostServices）。 */
+  debugServiceOptions = null,
   warn = (message) => console.warn(message),
 } = {}) {
   if (shellMode !== 'never' && shellMode !== 'auto') {
@@ -793,9 +795,11 @@ export async function createMainHost({
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
     ? services({
+      ...(debugServiceOptions !== null && typeof debugServiceOptions === 'object' ? debugServiceOptions : {}),
       warn,
       now,
       env,
+      platform,
       dataDir: resolvedDataDir,
       logsDir: resolvedLogsDir,
       events: host.events,
@@ -823,6 +827,8 @@ export async function createMainHost({
       liveness,
       projects: wired?.projects ?? null,
       occupancyContext: () => ({ protectedWork: protectedWork() }),
+      powerMcp: wired?.powerMcpEnabled === true,
+      powerProfile: wired?.power?.profile ?? null,
       log: warn,
     })
     : createServer({ clientRegistry: clients, events: host.events, now });

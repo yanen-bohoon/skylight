@@ -212,8 +212,8 @@ export function createCmsisDapV2Provider(options) {
     throw providerConfigError('invalid-read-devices', 'CMSIS-DAP v2 provider requires a readDevices function');
   }
   const readDevices = snapshot.readDevices;
-  const listDevices = function listDevices() {
-    const result = readDevices();
+  const listDevices = function listDevices(...args) {
+    const result = readDevices(...args);
     let thenable = false;
     try {
       thenable = result !== null && typeof result === 'object' && typeof result.then === 'function';
@@ -733,14 +733,14 @@ function resolveDeviceProvider({ listDevices, provider }) {
       return { error: enumerationFailure('probe/enumeration-invalid', 'winusb-enumeration-provider-untrusted',
         'listDevices 必须来自 createCmsisDapV2Provider，裸候选函数不被信任') };
     }
-    return { invoke: () => listDevices() };
+    return { invoke: (...args) => listDevices(...args) };
   }
   if (typeof provider === 'function') {
     if (!TRUSTED_PROVIDERS.has(provider)) {
       return { error: enumerationFailure('probe/enumeration-invalid', 'winusb-enumeration-provider-untrusted',
         'provider 函数必须来自 createCmsisDapV2Provider，裸候选函数不被信任') };
     }
-    return { invoke: () => provider() };
+    return { invoke: (...args) => provider(...args) };
   }
   if (isPlainObject(provider)) {
     if (!TRUSTED_PROVIDERS.has(provider)) {
@@ -757,7 +757,7 @@ function resolveDeviceProvider({ listDevices, provider }) {
       return { error: enumerationFailure('probe/enumeration-invalid', 'winusb-enumeration-provider-untrusted',
         'provider.listDevices 必须是受信封存入口') };
     }
-    return { invoke: () => listFn() };
+    return { invoke: (...args) => listFn(...args) };
   }
   return { error: enumerationFailure('probe/enumeration-invalid', 'winusb-enumeration-provider-invalid',
     'provider 必须是受信 provider 对象或函数') };
@@ -792,19 +792,27 @@ export async function enumerateCmsisDapV2Probes(options = {}) {
   const listDevices = snapshot.listDevices ?? null;
   const provider = snapshot.provider ?? null;
   const profile = snapshot.profile ?? CMSIS_DAP_V2_PROBE_PROFILE;
+  const signal = snapshot.signal ?? null;
   const resolved = resolveDeviceProvider({ listDevices, provider });
   if (resolved.error !== undefined) return resolved.error;
   let rawDevices;
   try {
-    rawDevices = await resolved.invoke();
+    rawDevices = await resolved.invoke(signal === null || signal === undefined ? undefined : { signal });
   } catch (error) {
     const message = typeof error?.message === 'string' && error.message !== ''
       ? error.message.slice(0, 200)
       : 'unknown error';
+    const reason = typeof error?.reason === 'string' && error.reason !== ''
+      ? error.reason
+      : 'winusb-enumeration-failed';
+    const code = typeof error?.code === 'string' && error.code !== ''
+      ? error.code
+      : 'probe/enumeration-failed';
     return enumerationFailure(
-      'probe/enumeration-failed',
-      'winusb-enumeration-failed',
+      code,
+      reason,
       `CMSIS-DAP v2 设备 provider 失败：${message}`,
+      isPlainObject(error?.details) ? error.details : {},
     );
   }
   if (!Array.isArray(rawDevices)) {

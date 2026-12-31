@@ -18,6 +18,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createFlashCapability } from '../host/flash-capability.js';
+import { flashBackendNotExecuted } from '../host/flash-backend-contract.js';
 import { createOpenOcdFlashBackend } from '../host/flash-openocd-backend.js';
 import { createFlashRecordStore } from '../host/flash-records.js';
 import { createDeviceTimelineStore } from '../host/device-timeline.js';
@@ -28,9 +29,15 @@ import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import {
   DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
   DEBUG_OPENOCD_PROFILE_SWD,
+  DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY,
+  DEBUG_OPENOCD_STM32U5_TARGET_CHIP,
+  DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+  DEBUG_OPENOCD_STM32U5_TARGET_NAME,
   openOcdScriptsDirFor,
 } from '../host/debug-openocd-adapter.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createCmsisDapV2Provider } from '../host/probe-cmsis-dap-v2.js';
+import { createDefaultCmsisDapV2Provider } from '../host/cmsis-dap-winusb-reader.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
@@ -48,6 +55,9 @@ import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js'
 import { ProjectRegistry } from '../host/project-registry.js';
 import { createDeviceClaimStore } from '../host/device-claim-store.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
+import { createPowerAnalyzerService } from '../host/power-service.js';
+import { createEmk850Adapter } from '../host/power-emk850-adapter.js';
+import { createPowerSerialTransportFactory } from '../host/power-serial-transport.js';
 
 /**
  * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
@@ -65,6 +75,16 @@ function createProductionPortCatalog() {
       return listPorts({ list: () => SerialPort.list() });
     },
   });
+}
+
+/**
+ * Low-power analyzer production device enumeration. Lazy-loads serialport only
+ * when the power module asks; raw rows retain description / VID / PID fields
+ * needed by the profile's exact identity match.
+ */
+async function listPowerSerialDevices() {
+  const { SerialPort } = await import('serialport');
+  return SerialPort.list();
 }
 
 /**
@@ -99,7 +119,7 @@ function createActiveSessionTable() {
  * 只构造对象，不启动进程；真实适配器在 launch 按需烧录提交前才创建。测试可通过
  * `debugFlashAdapterFactory` 替换底层适配器，仍走同一条生产组合路径。
  */
-function createProductionDebugFlashCapability({
+export function createProductionDebugFlashCapability({
   env,
   flashRecords,
   now,
@@ -121,9 +141,50 @@ function createProductionDebugFlashCapability({
     ...(adapterFactory === null ? {} : { adapterFactory }),
     ...(fileSystem === null ? {} : { fileSystem }),
   };
+  const swdDefault = createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_SWD, ...sharedOptions });
+  const swdStm32U5 = createOpenOcdFlashBackend({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    targetName: DEBUG_OPENOCD_STM32U5_TARGET_NAME,
+    targetConfig: DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+    targetChip: DEBUG_OPENOCD_STM32U5_TARGET_CHIP,
+    chipIdentity: DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY,
+    ...sharedOptions,
+  });
+  const swdRouted = Object.freeze({
+    id: swdDefault.id,
+    transport: swdDefault.transport,
+    profile: swdDefault.profile,
+    capabilities: swdDefault.capabilities,
+    execute(request, context) {
+      const chip = typeof request?.expectedChip === 'string'
+        ? request.expectedChip.trim().toLowerCase().replace(/[\s_-]+/g, '')
+        : '';
+      if (chip === '') {
+        // 直接 Flash 请求缺 expectedChip 时绝不隐式假设 U5 或 f4 目标：fail-closed。
+        return flashBackendNotExecuted(
+          'flash/invalid-plan',
+          'SWD Flash 请求必须显式提供 expectedChip，拒绝隐式回退到默认目标芯片',
+          {
+            reason: 'expected-chip-required',
+            backend: swdDefault.id,
+            transport: swdDefault.transport,
+            action: typeof request?.action === 'string' ? request.action : null,
+          },
+          {
+            backend: swdDefault.id,
+            transport: swdDefault.transport,
+            profile: swdDefault.profile,
+            action: typeof request?.action === 'string' ? request.action : null,
+          },
+        );
+      }
+      const delegate = chip === 'stm32u5a5' ? swdStm32U5 : swdDefault;
+      return delegate.execute(request, context);
+    },
+  });
   const backends = [
     createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG, ...sharedOptions }),
-    createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_SWD, ...sharedOptions }),
+    swdRouted,
   ];
   return createFlashCapability({
     backends,
@@ -185,7 +246,12 @@ export function createHostServices({
   clientRegistry = null,
   debugAdapterFactory = null,
   debugEnumerateProbes = null,
+  debugCmsisDapV2Provider = null,
+  debugCmsisDapProvider = null,
+  debugReadCmsisDapV2Devices = null,
+  debugCmsisDapV2Run = null,
   debugListSerialPorts = null,
+  platform = process.platform,
   debugPnpQuery = null,
   debugPnpQueryTimeoutMs = null,
   debugFlashCapability = null,
@@ -201,6 +267,11 @@ export function createHostServices({
   flashToolOptions = null,
   sshTransportFactory = undefined,
   presenceScheduler = null,
+  powerAdapter = null,
+  powerEnumerateDevices = null,
+  powerTransportFactory = null,
+  powerStableInstanceIds = null,
+  powerMcpEnabled = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -414,6 +485,15 @@ export function createHostServices({
   // 零人工审批：Host 自持项目作用域/设备/动作/有效期/撤权记录，不读人工台账与 grant 文件。
   const controlAuthorizer = createControlAuthorizer({ now });
   serial.controlAuthorizer = controlAuthorizer;
+  const resolvedCmsisProvider = debugCmsisDapV2Provider ?? debugCmsisDapProvider ?? (
+    typeof debugReadCmsisDapV2Devices === 'function'
+      ? createCmsisDapV2Provider({ readDevices: debugReadCmsisDapV2Devices })
+      : createDefaultCmsisDapV2Provider({
+        platform,
+        env,
+        ...(typeof debugCmsisDapV2Run === 'function' ? { run: debugCmsisDapV2Run } : {}),
+      })
+  );
   const debugTools = createDebugToolService({
     enabled,
     deferLedger: true,
@@ -431,6 +511,11 @@ export function createHostServices({
     persistentSessions,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
+    ...(resolvedCmsisProvider === null || resolvedCmsisProvider === undefined
+      ? {}
+      : { cmsisDapV2Provider: resolvedCmsisProvider }),
+    ...(typeof debugCmsisDapV2Run === 'function' ? { cmsisDapV2Run: debugCmsisDapV2Run } : {}),
+    platform,
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
     ...typeof debugPnpQuery === 'function' ? { pnpQuery: debugPnpQuery } : {},
     ...(debugPnpQueryTimeoutMs === null || debugPnpQueryTimeoutMs === undefined
@@ -445,6 +530,29 @@ export function createHostServices({
   });
   // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
   if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);
+
+  // ⑨ item 321：可选低功耗分析仪模块。共享同一物理端口互斥实例与主机审计；
+  //    枚举/传输均延迟到真正使用时，未插设备不加载原生串口模块。默认不挂 MCP 命名空间。
+  const stableIds = Array.isArray(powerStableInstanceIds)
+    ? powerStableInstanceIds
+    : (typeof env?.SKYLIGHT_POWER_STABLE_IDS === 'string' && env.SKYLIGHT_POWER_STABLE_IDS.trim() !== ''
+      ? env.SKYLIGHT_POWER_STABLE_IDS.split(',').map((value) => value.trim()).filter((value) => value !== '')
+      : null);
+  const resolvedPowerAdapter = powerAdapter ?? createEmk850Adapter(stableIds === null ? {} : { stableInstanceIds: stableIds });
+  const power = createPowerAnalyzerService({
+    adapter: resolvedPowerAdapter,
+    physicalPortLock,
+    enumerateDevices: typeof powerEnumerateDevices === 'function' ? powerEnumerateDevices : listPowerSerialDevices,
+    transportFactory: typeof powerTransportFactory === 'function'
+      ? powerTransportFactory
+      : createPowerSerialTransportFactory(),
+    audit: hostAudit,
+    controlAuthorizer,
+    now,
+  });
+  const resolvedPowerMcp = powerMcpEnabled !== undefined && powerMcpEnabled !== null
+    ? powerMcpEnabled === true
+    : env?.SKYLIGHT_POWER_MCP === '1';
 
   return {
     controlAuthorizer,
@@ -463,10 +571,13 @@ export function createHostServices({
     projects,
     deviceClaims,
     debugTools,
+    power,
+    powerMcpEnabled: resolvedPowerMcp,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await power.dispose?.();
       await debugTools.dispose?.();
       devices.dispose?.();
       await serial.dispose();
