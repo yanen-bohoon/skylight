@@ -8,14 +8,25 @@
  * 注册表按 profile 校验描述符，不预造其它硬件或空适配器。probeRef 与物理身份
  * （vid/pid/serial）都必须严格唯一：重复注册直接抛结构化 TypeError，不静默覆盖、
  * 不选首个；VID/PID 白名单只做候选筛选，不参与也不降低唯一性判定。
+ * CMSIS descriptor 不变量由注册表统一强制：严格 WinUSB locator、vid/pid/mi 一致、
+ * probeRef 与 VID/PID/序列号推导一致，能力字段只能来自 profile。
  */
 
 import { failure } from './operation-result.js';
+import {
+  WINUSB_STANDARD_INTERFACE_GUID,
+  WINUSB_STANDARD_INTERFACE_NUMBER,
+  parseWinUsbInterfacePath,
+} from './winusb-device-path.js';
 
 export const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
 const USB_VID_PID_PATTERN = /^[0-9A-Fa-f]{4}$/;
 const USB_JTAG_LOCATOR_PATTERN = /^usb-jtag:\/\/([0-9A-Fa-f]{4}):([0-9A-Fa-f]{4})\/([^/?#\s]+)$/i;
 const PROBE_REF_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const INTERFACE_NUMBER_PATTERN = /^[0-9A-Fa-f]{2}$/;
+const HASH_HEX_PATTERN = /^[0-9A-Fa-f]{4}$/;
+const SERIAL_SOURCE_USB_DESCRIPTOR = 'usb-device-descriptor';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
@@ -23,6 +34,8 @@ const upperOf = (value) => {
   const text = textOf(value);
   return text === null ? null : text.toUpperCase();
 };
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+const present = (object, key) => hasOwn(object, key) && object[key] !== undefined;
 
 export const CMSIS_DAP_V2_TRANSPORT = 'winusb';
 export const CMSIS_DAP_V2_PROTOCOL = 'cmsis-dap-v2';
@@ -43,6 +56,33 @@ export const INJECTED_PROBE_CAPABILITY_FIELDS = Object.freeze([
   'features',
   'protocolVersion',
 ]);
+const CMSIS_DESCRIPTOR_ALLOWED_FIELDS = Object.freeze([
+  'probeRef',
+  'transport',
+  'protocol',
+  'vid',
+  'vendorId',
+  'pid',
+  'productId',
+  'serial',
+  'serialNumber',
+  'locator',
+  'devicePath',
+  'interfaceNumber',
+  'capabilities',
+  'physicalId',
+  'identitySource',
+]);
+const PROFILE_CONFIG_KEYS = Object.freeze([
+  'vendorId',
+  'productId',
+  'vid',
+  'pid',
+  'vidPidWhitelist',
+  'interfaceNumbers',
+  'interfaceGuids',
+  'requiredUsbFacts',
+]);
 
 /** 当前唯一 ESP32-S3 真实探针 profile；通用校验只按 profile，不硬编码在类内部。 */
 export const ESP32S3_PROBE_PROFILE = Object.freeze({
@@ -57,12 +97,13 @@ export const ESP32S3_PROBE_PROFILE = Object.freeze({
   capabilities: Object.freeze({ serial: true, jtag: true }),
 });
 
+export function injectedCapabilityFieldsOf(input) {
+  if (!isPlainObject(input)) return [];
+  return INJECTED_PROBE_CAPABILITY_FIELDS.filter((field) => present(input, field));
+}
+
 export function injectedCapabilityFieldOf(input) {
-  if (!isPlainObject(input)) return null;
-  for (const field of INJECTED_PROBE_CAPABILITY_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(input, field) && input[field] !== undefined) return field;
-  }
-  return null;
+  return injectedCapabilityFieldsOf(input)[0] ?? null;
 }
 
 function sameCapabilities(left, right) {
@@ -73,28 +114,80 @@ function sameCapabilities(left, right) {
   return leftKeys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key]);
 }
 
-function normalizeVidPidPair(pair, { field = 'vidPidWhitelist' } = {}) {
-  let vendorId = null;
-  let productId = null;
+function profileConfigError(reason, message, details = {}) {
+  const error = new TypeError(message);
+  error.code = 'probe/invalid-profile-config';
+  error.reason = reason;
+  error.details = { ...details, reason };
+  return error;
+}
+
+function profileInvariantError(reason, message, details = {}) {
+  const error = new TypeError(message);
+  error.code = 'probe/invalid-profile';
+  error.reason = reason;
+  error.details = { ...details, reason };
+  return error;
+}
+
+function strictHex4(value, field) {
+  if (typeof value !== 'string' || !HASH_HEX_PATTERN.test(value)) {
+    throw profileConfigError('invalid-vid-pid', `${field} must be exactly 4 hex digits without whitespace`, { field });
+  }
+  return value.toUpperCase();
+}
+
+function resolveSinglePair(object, field = 'profile') {
+  const vendorLong = present(object, 'vendorId');
+  const vendorShort = present(object, 'vid');
+  const productLong = present(object, 'productId');
+  const productShort = present(object, 'pid');
+  if (vendorLong && vendorShort) {
+    throw profileConfigError('alias-conflict', `${field} must not provide both vendorId and vid`, { field });
+  }
+  if (productLong && productShort) {
+    throw profileConfigError('alias-conflict', `${field} must not provide both productId and pid`, { field });
+  }
+  const vendorPresent = vendorLong || vendorShort;
+  const productPresent = productLong || productShort;
+  if (vendorPresent !== productPresent) {
+    throw profileConfigError('incomplete-vid-pid', `${field} requires both vid and pid`, { field });
+  }
+  if (!vendorPresent) return null;
+  if (vendorLong !== productLong) {
+    throw profileConfigError('alias-conflict', `${field} must not mix vendorId/vid alias styles`, { field });
+  }
+  const vendorId = strictHex4(vendorLong ? object.vendorId : object.vid, 'vid');
+  const productId = strictHex4(productLong ? object.productId : object.pid, 'pid');
+  return Object.freeze({ vendorId, productId });
+}
+
+function normalizeVidPidPair(pair, field = 'vidPidWhitelist') {
+  let normalized;
   if (typeof pair === 'string') {
-    const match = /^([0-9A-Fa-f]{4}):([0-9A-Fa-f]{4})$/.exec(pair.trim());
-    if (match === null) throw new TypeError(`${field} entry must be a 4-hex VID:PID pair`);
-    vendorId = match[1].toUpperCase();
-    productId = match[2].toUpperCase();
+    const match = /^([0-9A-Fa-f]{4}):([0-9A-Fa-f]{4})$/.exec(pair);
+    if (match === null) {
+      throw profileConfigError('invalid-vid-pid', `${field} entry must be an exact 4-hex VID:PID pair`, { field });
+    }
+    normalized = Object.freeze({ vendorId: match[1].toUpperCase(), productId: match[2].toUpperCase() });
   } else if (isPlainObject(pair)) {
-    vendorId = upperOf(pair.vendorId ?? pair.vid);
-    productId = upperOf(pair.productId ?? pair.pid);
+    const unknown = Object.keys(pair).filter((key) => !['vendorId', 'productId', 'vid', 'pid'].includes(key) && pair[key] !== undefined);
+    if (unknown.length > 0) {
+      throw profileConfigError('invalid-vid-pid', `${field} entry has unknown fields`, { field, unknown });
+    }
+    normalized = resolveSinglePair(pair, field);
+    if (normalized === null) {
+      throw profileConfigError('invalid-vid-pid', `${field} entry requires vid and pid`, { field });
+    }
+  } else {
+    throw profileConfigError('invalid-vid-pid', `${field} entry must be a VID:PID string or plain object`, { field });
   }
-  if (vendorId === null || productId === null
-    || !USB_VID_PID_PATTERN.test(vendorId) || !USB_VID_PID_PATTERN.test(productId)) {
-    throw new TypeError(`${field} entry requires 4-hex-digit vid and pid`);
-  }
-  return { vendorId, productId };
+  return normalized;
 }
 
 function normalizeVidPidWhitelist(list) {
   if (!Array.isArray(list) || list.length === 0) {
-    throw new TypeError('vidPidWhitelist must be a non-empty array');
+    throw profileConfigError('invalid-whitelist', 'vidPidWhitelist must be a non-empty array');
   }
   const unique = [];
   const seen = new Set();
@@ -103,28 +196,114 @@ function normalizeVidPidWhitelist(list) {
     const key = `${pair.vendorId}:${pair.productId}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    unique.push(Object.freeze(pair));
+    unique.push(pair);
   }
   return Object.freeze(unique);
+}
+
+function normalizeInterfaceNumbers(list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw profileConfigError('invalid-interface-numbers', 'interfaceNumbers must be a non-empty array');
+  }
+  const result = [];
+  for (const value of list) {
+    let normalized;
+    if (typeof value === 'number') {
+      if (!Number.isInteger(value) || value < 0 || value > 255) {
+        throw profileConfigError('invalid-interface-numbers', 'interfaceNumbers entries must be 2-hex strings or integers 0..255');
+      }
+      normalized = value.toString(16).toUpperCase().padStart(2, '0');
+    } else if (typeof value === 'string' && INTERFACE_NUMBER_PATTERN.test(value)) {
+      normalized = value.toUpperCase();
+    } else {
+      throw profileConfigError('invalid-interface-numbers', 'interfaceNumbers entries must be exact 2-hex strings without whitespace');
+    }
+    if (!result.includes(normalized)) result.push(normalized);
+  }
+  return Object.freeze(result);
+}
+
+function normalizeInterfaceGuids(list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw profileConfigError('invalid-interface-guids', 'interfaceGuids must be a non-empty array');
+  }
+  const result = [];
+  for (const value of list) {
+    if (typeof value !== 'string') {
+      throw profileConfigError('invalid-interface-guids', 'interfaceGuids entries must be UUID strings');
+    }
+    const normalized = value.toLowerCase();
+    if (!GUID_PATTERN.test(normalized)) {
+      throw profileConfigError('invalid-interface-guids', 'interfaceGuids entries must be bare hyphenated UUIDs');
+    }
+    if (!result.includes(normalized)) result.push(normalized);
+  }
+  return Object.freeze(result);
+}
+
+function normalizeRequiredUsbFacts(value) {
+  if (!isPlainObject(value)) {
+    throw profileConfigError('invalid-usb-facts', 'requiredUsbFacts must be a plain object with speed and maxPacketSize');
+  }
+  const unknown = Object.keys(value).filter((key) => !['speed', 'maxPacketSize'].includes(key) && value[key] !== undefined);
+  if (unknown.length > 0) {
+    throw profileConfigError('invalid-usb-facts', 'requiredUsbFacts has unknown fields', { unknown });
+  }
+  const { speed, maxPacketSize } = value;
+  if (!Number.isInteger(speed) || speed < 0) {
+    throw profileConfigError('invalid-usb-facts', 'requiredUsbFacts.speed must be a non-negative integer');
+  }
+  if (!Number.isInteger(maxPacketSize) || maxPacketSize <= 0) {
+    throw profileConfigError('invalid-usb-facts', 'requiredUsbFacts.maxPacketSize must be a positive integer');
+  }
+  return Object.freeze({ speed, maxPacketSize });
 }
 
 /**
  * 构造 CMSIS-DAP v2 (WinUSB) profile。默认标准 1209:0001；可用 `vendorId/productId`
  * 覆盖单对，或用 `vidPidWhitelist` 配置多对（字符串 "VVVV:PPPP" 或 {vid,pid}/{vendorId,productId}）。
+ * 只接受 plain object，拒绝别名冲突/混用/空白/非法值；配置错误抛结构化 TypeError。
  * 白名单只用于候选筛选，物理唯一性仍由序列号 + 路径冲突统计决定。
  */
-export function createCmsisDapV2ProbeProfile({
-  vendorId = CMSIS_DAP_V2_STANDARD_VENDOR_ID,
-  productId = CMSIS_DAP_V2_STANDARD_PRODUCT_ID,
-  vidPidWhitelist = undefined,
-} = {}) {
-  let whitelist;
-  if (vidPidWhitelist !== undefined) {
-    whitelist = normalizeVidPidWhitelist(vidPidWhitelist);
-  } else {
-    const pair = normalizeVidPidPair({ vendorId, productId }, { field: 'vendorId/productId' });
-    whitelist = Object.freeze([Object.freeze(pair)]);
+export function createCmsisDapV2ProbeProfile(options) {
+  if (options === undefined) options = {};
+  if (!isPlainObject(options)) {
+    throw profileConfigError('invalid-options', 'CMSIS-DAP v2 profile options must be a plain object');
   }
+  const unknownOptions = Object.keys(options).filter((key) => !PROFILE_CONFIG_KEYS.includes(key) && options[key] !== undefined);
+  if (unknownOptions.length > 0) {
+    throw profileConfigError('unknown-option', 'CMSIS-DAP v2 profile options contain unknown fields', { unknown: unknownOptions });
+  }
+  const whitelistProvided = present(options, 'vidPidWhitelist');
+  const singleKeysPresent = ['vendorId', 'vid', 'productId', 'pid'].some((key) => present(options, key));
+  if (whitelistProvided && singleKeysPresent) {
+    throw profileConfigError('mixed-vid-pid-config', 'vidPidWhitelist must not be mixed with single-pair VID/PID fields');
+  }
+  let whitelist;
+  if (whitelistProvided) {
+    whitelist = normalizeVidPidWhitelist(options.vidPidWhitelist);
+  } else {
+    const pair = resolveSinglePair(options, 'profile');
+    whitelist = Object.freeze([pair ?? Object.freeze({
+      vendorId: CMSIS_DAP_V2_STANDARD_VENDOR_ID,
+      productId: CMSIS_DAP_V2_STANDARD_PRODUCT_ID,
+    })]);
+  }
+  const interfaceNumbers = normalizeInterfaceNumbers(
+    present(options, 'interfaceNumbers')
+      ? options.interfaceNumbers
+      : [WINUSB_STANDARD_INTERFACE_NUMBER],
+  );
+  const interfaceGuids = normalizeInterfaceGuids(
+    present(options, 'interfaceGuids')
+      ? options.interfaceGuids
+      : [WINUSB_STANDARD_INTERFACE_GUID],
+  );
+  const requiredUsbFacts = normalizeRequiredUsbFacts(
+    present(options, 'requiredUsbFacts')
+      ? options.requiredUsbFacts
+      : { speed: 3, maxPacketSize: 512 },
+  );
   return Object.freeze({
     id: 'cmsis-dap-v2-winusb',
     transport: CMSIS_DAP_V2_TRANSPORT,
@@ -133,20 +312,55 @@ export function createCmsisDapV2ProbeProfile({
     productId: whitelist[0].productId,
     vidPidWhitelist: whitelist,
     serialPattern: CMSIS_DAP_V2_SERIAL_PATTERN,
-    identitySources: Object.freeze(['winusb-serial-number', 'winusb-device-path']),
+    identitySources: Object.freeze([SERIAL_SOURCE_USB_DESCRIPTOR, 'winusb-device-path']),
     capabilities: Object.freeze({ swd: true, jtag: true }),
     rejectInjectedCapabilities: true,
+    requireStableSerial: true,
+    serialSources: Object.freeze([SERIAL_SOURCE_USB_DESCRIPTOR]),
+    interfaceNumbers,
+    interfaceGuids,
+    requiredUsbFacts,
   });
 }
 
-/** 通用 CMSIS-DAP v2 (WinUSB) 标准 profile（1209:0001）。 */
+/** 通用 CMSIS-DAP v2 (WinUSB) 标准 profile（1209:0001、MI_00、USB 设备接口 GUID、High Speed MPS=512）。 */
 export const CMSIS_DAP_V2_PROBE_PROFILE = createCmsisDapV2ProbeProfile();
 
 export function probeProfileVidPidWhitelist(profile) {
-  if (Array.isArray(profile?.vidPidWhitelist) && profile.vidPidWhitelist.length > 0) {
-    return profile.vidPidWhitelist;
+  const raw = Array.isArray(profile?.vidPidWhitelist) && profile.vidPidWhitelist.length > 0
+    ? profile.vidPidWhitelist
+    : [{ vendorId: profile?.vendorId, productId: profile?.productId }];
+  return raw.map((pair) => ({
+    vendorId: upperOf(pair?.vendorId ?? pair?.vid),
+    productId: upperOf(pair?.productId ?? pair?.pid),
+  }));
+}
+
+function strictProfileWhitelist(profile) {
+  const raw = Array.isArray(profile?.vidPidWhitelist) ? profile.vidPidWhitelist : null;
+  const entries = raw !== null
+    ? raw
+    : [{ vendorId: profile?.vendorId, productId: profile?.productId }];
+  if (entries.length === 0) return null;
+  const result = [];
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) return null;
+    const unknown = Object.keys(entry).filter((key) => !['vendorId', 'productId', 'vid', 'pid'].includes(key) && entry[key] !== undefined);
+    if (unknown.length > 0) return null;
+    const vendorLong = present(entry, 'vendorId');
+    const vendorShort = present(entry, 'vid');
+    const productLong = present(entry, 'productId');
+    const productShort = present(entry, 'pid');
+    if ((vendorLong && vendorShort) || (productLong && productShort)) return null;
+    if ((vendorLong || vendorShort) !== (productLong || productShort)) return null;
+    if (vendorLong !== productLong) return null;
+    const vendorId = vendorLong ? entry.vendorId : entry.vid;
+    const productId = productLong ? entry.productId : entry.pid;
+    if (typeof vendorId !== 'string' || !HASH_HEX_PATTERN.test(vendorId)
+      || typeof productId !== 'string' || !HASH_HEX_PATTERN.test(productId)) return null;
+    result.push({ vendorId: vendorId.toUpperCase(), productId: productId.toUpperCase() });
   }
-  return [{ vendorId: upperOf(profile?.vendorId), productId: upperOf(profile?.productId) }];
+  return result;
 }
 
 export function probeProfileAllowsVidPid(profile, vid, pid) {
@@ -154,7 +368,59 @@ export function probeProfileAllowsVidPid(profile, vid, pid) {
   const product = upperOf(pid);
   if (vendor === null || product === null) return false;
   return probeProfileVidPidWhitelist(profile)
-    .some((pair) => upperOf(pair.vendorId ?? pair.vid) === vendor && upperOf(pair.productId ?? pair.pid) === product);
+    .some((pair) => pair.vendorId === vendor && pair.productId === product);
+}
+
+function isCmsisProfileContext(profile) {
+  return isPlainObject(profile) && (
+    profile.transport === CMSIS_DAP_V2_TRANSPORT
+    || profile.protocol === CMSIS_DAP_V2_PROTOCOL
+    || profile.id === 'cmsis-dap-v2-winusb'
+  );
+}
+
+/** 校验并返回可安全用于 CMSIS-DAP v2 绑定的 profile；错配或关闭安全开关一律结构化拒绝。 */
+export function assertCmsisDapV2Profile(profile) {
+  if (!isPlainObject(profile)
+    || profile.transport !== CMSIS_DAP_V2_TRANSPORT
+    || profile.protocol !== CMSIS_DAP_V2_PROTOCOL) {
+    throw profileInvariantError('cmsis-profile-required', 'CMSIS-DAP v2 requires a winusb/cmsis-dap-v2 profile', {
+      transport: isPlainObject(profile) ? profile.transport ?? null : null,
+      protocol: isPlainObject(profile) ? profile.protocol ?? null : null,
+    });
+  }
+  if (profile.rejectInjectedCapabilities !== true) {
+    throw profileInvariantError('cmsis-profile-unsafe', 'CMSIS-DAP v2 profile must reject injected capability fields');
+  }
+  if (!(profile.serialPattern instanceof RegExp)) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires a serialPattern RegExp');
+  }
+  if (strictProfileWhitelist(profile) === null) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile has an invalid VID/PID whitelist');
+  }
+  if (!Array.isArray(profile.interfaceNumbers) || profile.interfaceNumbers.length === 0
+    || profile.interfaceNumbers.some((value) => typeof value !== 'string' || !INTERFACE_NUMBER_PATTERN.test(value))) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires explicit interfaceNumbers allowlist');
+  }
+  if (!Array.isArray(profile.interfaceGuids) || profile.interfaceGuids.length === 0
+    || profile.interfaceGuids.some((value) => typeof value !== 'string' || !GUID_PATTERN.test(value.toLowerCase()))) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires explicit interface GUID allowlist');
+  }
+  if (!isPlainObject(profile.requiredUsbFacts)
+    || !Number.isInteger(profile.requiredUsbFacts.speed)
+    || !Number.isInteger(profile.requiredUsbFacts.maxPacketSize)
+    || profile.requiredUsbFacts.maxPacketSize <= 0) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires requiredUsbFacts speed/maxPacketSize');
+  }
+  if (profile.requireStableSerial !== true
+    || !Array.isArray(profile.serialSources)
+    || !profile.serialSources.includes(SERIAL_SOURCE_USB_DESCRIPTOR)) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires stable usb-device-descriptor serial source');
+  }
+  if (!isPlainObject(profile.capabilities)) {
+    throw profileInvariantError('cmsis-profile-invalid', 'CMSIS-DAP v2 profile requires frozen capabilities');
+  }
+  return profile;
 }
 
 function contractFailure(code, reason, message, details = {}) {
@@ -174,7 +440,18 @@ function descriptorError(code, reason, message, details = {}) {
   return error;
 }
 
-/** 物理身份键：vid/pid/serial 三者齐全才生成；serial 统一大写 MAC。 */
+/** CMSIS-DAP v2 稳定 probeRef：只由规范化 VID/PID/序列号推导，不接受调用方自造。 */
+export function cmsisDapV2ProbeRefOf({ vid = null, pid = null, serial = null } = {}) {
+  const vendor = upperOf(vid);
+  const product = upperOf(pid);
+  const serialText = upperOf(serial);
+  if (vendor === null || product === null || serialText === null) return null;
+  if (!HASH_HEX_PATTERN.test(vendor) || !HASH_HEX_PATTERN.test(product)) return null;
+  if (!CMSIS_DAP_V2_SERIAL_PATTERN.test(serialText)) return null;
+  return `winusb:${vendor}:${product}:${serialText}`;
+}
+
+/** 物理身份键：vid/pid/serial 三者齐全才生成；serial 统一大写 MAC/序列号。 */
 export function physicalIdOf({
   vid = null,
   pid = null,
@@ -194,20 +471,59 @@ function validateProbeDescriptor(input, profile) {
   if (!isPlainObject(input)) {
     return { ok: false, code: 'probe/invalid', reason: 'invalid-descriptor', message: 'probe descriptor must be an object' };
   }
-  if (profile.rejectInjectedCapabilities === true) {
-    const field = injectedCapabilityFieldOf(input);
-    // 归一化后的描述符自带 profile 冻结能力；仅允许与 profile 完全一致的 capabilities 透传，
-    // 任何试图改写/新增能力字段的输入（含 caps/dapInfo/protocolVersion）一律拒绝。
-    const exactProfileCapabilities = field === 'capabilities'
+  const cmsisContext = isCmsisProfileContext(profile);
+  if (cmsisContext) {
+    try {
+      assertCmsisDapV2Profile(profile);
+    } catch (error) {
+      return { ok: false, code: error.code ?? 'probe/invalid-profile', reason: error.reason ?? 'cmsis-profile-invalid', message: error.message, details: error.details ?? {} };
+    }
+  }
+  if (profile.rejectInjectedCapabilities === true || cmsisContext) {
+    const fields = injectedCapabilityFieldsOf(input);
+    // 归一化后的描述符自带 profile 冻结能力；仅允许“唯一且与 profile 完全一致”的
+    // capabilities 透传，任何额外能力字段（caps/dapInfo/protocolVersion 等）一律拒绝。
+    const exactProfileCapabilitiesOnly = fields.length === 1
+      && fields[0] === 'capabilities'
       && sameCapabilities(input.capabilities, profile.capabilities);
-    if (field !== null && !exactProfileCapabilities) {
+    if (fields.length > 0 && !exactProfileCapabilitiesOnly) {
       return {
         ok: false,
         code: 'probe/capability-injected',
         reason: 'injected-probe-capability',
-        message: `probe descriptor must not inject capability field ${field}`,
-        details: { field },
+        message: `probe descriptor must not inject capability field ${fields[0]}`,
+        details: { field: fields[0], fields },
       };
+    }
+  }
+  if (cmsisContext) {
+    const unknownFields = Object.keys(input).filter((key) => input[key] !== undefined && !CMSIS_DESCRIPTOR_ALLOWED_FIELDS.includes(key));
+    if (unknownFields.length > 0) {
+      return {
+        ok: false,
+        code: 'probe/invalid',
+        reason: 'invalid-descriptor-field',
+        message: `probe descriptor contains unsupported field ${unknownFields[0]}`,
+        details: { field: unknownFields[0], fields: unknownFields },
+      };
+    }
+  }
+  if (cmsisContext) {
+    for (const [primary, alias, normalize] of [
+      ['vid', 'vendorId', upperOf],
+      ['pid', 'productId', upperOf],
+      ['serial', 'serialNumber', upperOf],
+    ]) {
+      if (present(input, primary) && present(input, alias)
+        && normalize(input[primary]) !== normalize(input[alias])) {
+        return {
+          ok: false,
+          code: 'probe/identity-mismatch',
+          reason: 'descriptor-alias-conflict',
+          message: `probe descriptor ${primary} conflicts with alias ${alias}`,
+          details: { fields: [primary, alias] },
+        };
+      }
     }
   }
   const probeRef = textOf(input.probeRef);
@@ -300,29 +616,108 @@ function validateProbeDescriptor(input, profile) {
       },
     };
   }
-  const rawSerial = input.serial ?? input.serialNumber ?? input.mac;
+  const rawSerial = input.serial ?? input.serialNumber ?? (cmsisContext ? null : input.mac);
   const serial = upperOf(rawSerial);
-  const paddedSerial = typeof rawSerial === 'string' && rawSerial !== rawSerial.trim();
+  const paddedSerial = cmsisContext && typeof rawSerial === 'string' && rawSerial !== rawSerial.trim();
   if (serial === null || paddedSerial || !profile.serialPattern.test(serial)) {
     return {
       ok: false,
       code: 'probe/identity-incomplete',
       reason: 'probe-identity-incomplete',
-      message: profile.protocol === CMSIS_DAP_V2_PROTOCOL
+      message: cmsisContext
         ? 'probe descriptor serial must be a non-empty CMSIS-DAP serial number'
         : 'probe descriptor serial must be a colon-separated MAC address',
       details: { field: 'serial', probeRef, protocol },
     };
   }
-  const locator = textOf(input.locator);
-  if (locator !== null && PROBE_REF_CONTROL_PATTERN.test(locator)) {
-    return {
-      ok: false,
-      code: 'probe/invalid-path',
-      reason: 'probe-locator-invalid',
-      message: 'probe descriptor locator contains control characters',
-      details: { field: 'locator', probeRef, protocol },
-    };
+  let cmsisLocator = null;
+  let cmsisInterfaceNumber = null;
+  if (cmsisContext) {
+    const rawLocator = input.locator;
+    if (typeof rawLocator !== 'string') {
+      return {
+        ok: false,
+        code: 'probe/invalid-path',
+        reason: 'winusb-path-missing',
+        message: 'CMSIS-DAP v2 descriptor requires a WinUSB device path locator',
+        details: { field: 'locator', probeRef, protocol },
+      };
+    }
+    const parsed = parseWinUsbInterfacePath(rawLocator, {
+      interfaceGuids: profile.interfaceGuids,
+      interfaceNumbers: profile.interfaceNumbers,
+    });
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: parsed.error.code,
+        reason: parsed.error.reason,
+        message: parsed.error.message,
+        details: { ...parsed.error.details, field: 'locator', probeRef, protocol },
+      };
+    }
+    if (parsed.value.vendorId !== vid || parsed.value.productId !== pid) {
+      return {
+        ok: false,
+        code: 'probe/identity-mismatch',
+        reason: 'locator-identity-mismatch',
+        message: 'CMSIS-DAP v2 descriptor locator VID/PID does not match descriptor identity',
+        details: { field: 'locator', probeRef, vid, pid, locatorVid: parsed.value.vendorId, locatorPid: parsed.value.productId },
+      };
+    }
+    if (present(input, 'devicePath')) {
+      if (typeof input.devicePath !== 'string' || input.devicePath !== rawLocator) {
+        return {
+          ok: false,
+          code: 'probe/invalid-path',
+          reason: 'winusb-path-conflict',
+          message: 'CMSIS-DAP v2 descriptor devicePath must equal locator',
+          details: { field: 'devicePath', probeRef },
+        };
+      }
+    }
+    if (present(input, 'interfaceNumber')) {
+      if (typeof input.interfaceNumber !== 'string' || input.interfaceNumber.toUpperCase() !== parsed.value.interfaceNumber) {
+        return {
+          ok: false,
+          code: 'probe/identity-mismatch',
+          reason: 'winusb-interface-mismatch',
+          message: 'CMSIS-DAP v2 descriptor interfaceNumber does not match locator MI',
+          details: { field: 'interfaceNumber', probeRef },
+        };
+      }
+    }
+    const expectedRef = cmsisDapV2ProbeRefOf({ vid, pid, serial });
+    if (probeRef !== expectedRef) {
+      return {
+        ok: false,
+        code: 'probe/identity-invalid',
+        reason: 'probe-ref-mismatch',
+        message: `CMSIS-DAP v2 probeRef must be derived as ${expectedRef}`,
+        details: { field: 'probeRef', probeRef, expectedRef },
+      };
+    }
+    const physicalId = physicalIdOf({ vid, pid, serial, profile });
+    if (present(input, 'physicalId') && input.physicalId !== physicalId) {
+      return {
+        ok: false,
+        code: 'probe/identity-mismatch',
+        reason: 'physical-id-mismatch',
+        message: 'CMSIS-DAP v2 descriptor physicalId does not match identity',
+        details: { field: 'physicalId', physicalId: input.physicalId, expected: physicalId },
+      };
+    }
+    if (present(input, 'identitySource') && !profile.identitySources.includes(input.identitySource)) {
+      return {
+        ok: false,
+        code: 'probe/identity-invalid',
+        reason: 'identity-source-invalid',
+        message: 'CMSIS-DAP v2 descriptor identitySource is not allowed by profile',
+        details: { field: 'identitySource', identitySource: input.identitySource },
+      };
+    }
+    cmsisLocator = rawLocator;
+    cmsisInterfaceNumber = parsed.value.interfaceNumber;
   }
   return {
     ok: true,
@@ -335,7 +730,8 @@ function validateProbeDescriptor(input, profile) {
       serial,
       physicalId: physicalIdOf({ vid, pid, serial, profile }),
       capabilities: profile.capabilities,
-      ...(locator === null ? {} : { locator }),
+      ...(cmsisLocator === null ? {} : { locator: cmsisLocator }),
+      ...(cmsisInterfaceNumber === null ? {} : { interfaceNumber: cmsisInterfaceNumber }),
     }),
   };
 }
@@ -418,6 +814,7 @@ export class ProbeRegistry {
       || !isPlainObject(profile.capabilities)) {
       throw new TypeError('probe registry requires a valid named probe profile');
     }
+    if (isCmsisProfileContext(profile)) assertCmsisDapV2Profile(profile);
     this.#profile = profile;
     for (const probe of initialProbes) this.register(probe);
   }
