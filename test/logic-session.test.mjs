@@ -1,0 +1,426 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { LogicSession } from '../host/logic-session.js';
+import { normalizeLogicDevice } from '../host/logic-sky-adapter.js';
+import { encodeSkylFrame } from '../host/logic-codec.js';
+import {
+  LA_STATE,
+  LA_STAT_FLAGS,
+  LOGIC_ERROR_CODES,
+  SKY_OPCODES,
+  SKY_STATUS,
+} from '../host/logic-contract.js';
+import {
+  createFakeProbeTransport,
+  fixtureBytes,
+  sampleDevice,
+} from './logic-test-helpers.mjs';
+
+const CONFIG_8 = { width: 8, clkSrc: 1, sampleCount: 64 };
+
+async function makeSession(fakeOptions = {}, sessionOptions = {}) {
+  const fake = createFakeProbeTransport(fakeOptions);
+  const normalized = normalizeLogicDevice(sampleDevice());
+  assert.equal(normalized.ok, true);
+  const session = new LogicSession({
+    sessionId: 'test-session',
+    device: normalized.device,
+    transport: fake.transport,
+    readPollMs: 2,
+    ...sessionOptions,
+  });
+  const opened = await session.initialize();
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  return { fake, session };
+}
+
+test('open handshake sends HELLO, CAPABILITIES, STATUS and exposes firmware/caps/control status', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    assert.deepEqual(fake.requests.map((r) => r.opcode), [SKY_OPCODES.HELLO, SKY_OPCODES.CAPABILITIES, SKY_OPCODES.STATUS]);
+    assert.equal(session.linkState, 'open');
+    assert.equal(session.captureState, 'idle');
+    assert.equal(session.firmware.features, 7);
+    assert.equal(session.capabilities.maxControlPayload, 4096);
+    assert.equal(session.controlStatus.accepted, 3);
+    assert.equal(session.snapshot().deviceRef, 'skylight-probe:0123456789ABCDEF01234567');
+    assert.equal(session.snapshot().endpoints.length, 2);
+  } finally {
+    await session.close();
+  }
+});
+
+test('every START re-sends a full CONFIG immediately before START_BURST/START_STREAM', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    const first = await session.startBurst({ config: CONFIG_8 });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.value.complete, true);
+    assert.equal(first.value.integrity.ok, true);
+    assert.equal(first.value.sampleCount, 64);
+    const stream = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 32 } });
+    assert.equal(stream.ok, true, JSON.stringify(stream));
+    const opcodes = fake.requests.map((r) => r.opcode);
+    assert.deepEqual(opcodes, [
+      SKY_OPCODES.HELLO, SKY_OPCODES.CAPABILITIES, SKY_OPCODES.STATUS,
+      SKY_OPCODES.LA_CONFIG, SKY_OPCODES.LA_START_BURST, SKY_OPCODES.LA_READ_BURST,
+      SKY_OPCODES.LA_CONFIG, SKY_OPCODES.LA_START_STREAM,
+    ]);
+    assert.notEqual(fake.requests[3].seq, fake.requests[6].seq);
+    assert.equal(fake.requests[3].payload.length, 20);
+    assert.equal(fake.requests[6].payload.length, 20);
+  } finally {
+    await session.close();
+  }
+});
+
+test('short burst capture is readable with complete:false and explicit truncation integrity reason', async () => {
+  const { session } = await makeSession({ sampleData: Uint8Array.from(fixtureBytes(40)) });
+  try {
+    const result = await session.startBurst({ config: CONFIG_8 });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.complete, false);
+    assert.equal(result.value.bytesCaptured, 40);
+    assert.equal(result.value.bytesReceived, 40);
+    assert.equal(result.value.integrity.ok, false);
+    assert.ok(result.value.integrity.reasons.includes('truncated'));
+    assert.equal(result.value.integrity.truncatedBytes, 24);
+    const page = session.readSamples({ limit: 100 });
+    assert.equal(page.ok, true);
+    assert.equal(page.value.sampleCount, 40);
+    assert.equal(page.value.complete, false);
+    assert.equal(page.value.final, true);
+  } finally {
+    await session.close();
+  }
+});
+
+test('16-bit burst reads LE samples and exposes odd captured-byte truncation', async () => {
+  const { session } = await makeSession({ sampleData: Uint8Array.from(fixtureBytes(15)) });
+  try {
+    const result = await session.startBurst({ config: { width: 16, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.width, 16);
+    assert.equal(result.value.complete, false);
+    assert.ok(result.value.integrity.reasons.includes('truncated'));
+    assert.equal(result.value.integrity.truncatedBytes, 1);
+    const page = session.readSamples({ limit: 16 });
+    assert.equal(page.ok, true);
+    assert.equal(page.value.sampleCount, 7);
+    assert.equal(page.value.leftoverBytes, 1);
+    assert.equal(page.value.eof, true);
+    assert.equal(page.value.nextCursor, null);
+    assert.equal(session.readSamples({ offsetBytes: 1, limit: 2 }).ok, false);
+    assert.equal(session.readSamples({ offsetBytes: 1, limit: 2 }).error.details.reason, 'unaligned-16bit');
+  } finally {
+    await session.close();
+  }
+});
+
+test('bad frames during READ_BURST are counted/isolated and never enter sample data', async () => {
+  let injected = false;
+  const { fake, session } = await makeSession({
+    sampleData: Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]),
+    injectReadBurst(fakeApi) {
+      if (injected) return;
+      injected = true;
+      const bad = encodeSkylFrame(0x7777, Uint8Array.from([0xaa, 0xbb, 0xcc]));
+      bad[8] ^= 0xff; // header CRC fault
+      fakeApi.transport.pushRaw(bad);
+      fakeApi.transport.pushRaw(Uint8Array.from([0x01, 0x02, 0x03])); // stray garbage
+    },
+  });
+  try {
+    const result = await session.startBurst({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.complete, false);
+    assert.equal(result.value.bytesReceived, 8);
+    assert.ok(result.value.integrity.reasons.includes('bad-frame'));
+    assert.ok(result.value.integrity.reasons.includes('bad-header-crc'));
+    assert.ok(result.value.integrity.badFrames >= 1);
+    const page = session.readSamples({ limit: 64 });
+    assert.equal(page.ok, true);
+    assert.deepEqual(page.value.samples, [1, 2, 3, 4, 5, 6, 7, 8]);
+  } finally {
+    await session.close();
+  }
+});
+
+test('stream capture: boundary seq gap and bounded host ring overwrite are conservative integrity failures', async () => {
+  const { fake, session } = await makeSession({}, { ringCapacityBytes: 8 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    assert.equal(started.value.final, false);
+    // Seq 10 then 12 (missing 11) with 4-byte payloads: 12 bytes into an 8-byte ring.
+    fake.transport.pushRaw(encodeSkylFrame(10, Uint8Array.from([1, 2, 3, 4])));
+    fake.transport.pushRaw(encodeSkylFrame(12, Uint8Array.from([5, 6, 7, 8])));
+    fake.transport.pushRaw(encodeSkylFrame(13, Uint8Array.from([9, 10, 11, 12])));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.captureState, 'stream_stopped');
+    assert.equal(stopped.value.complete, false);
+    assert.ok(stopped.value.integrity.reasons.includes('seq-gap'));
+    assert.ok(stopped.value.integrity.reasons.includes('host-ring-overwritten'));
+    assert.equal(stopped.value.integrity.seqGaps, 1);
+    assert.equal(stopped.value.integrity.hostRingOverwritten, 4);
+    const oldRead = session.readSamples({ offsetBytes: 0, limit: 4 });
+    assert.equal(oldRead.ok, false);
+    assert.equal(oldRead.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    const samples = session.readSamples({ offsetBytes: 4, limit: 8 });
+    assert.equal(samples.ok, true);
+    assert.deepEqual(samples.value.samples, [5, 6, 7, 8, 9, 10, 11, 12]);
+    const events = session.readEvents({ afterCursor: 0, limit: 50 });
+    assert.equal(events.ok, true);
+    assert.ok(events.value.events.some((event) => event.type === 'host-ring-overwritten'));
+    assert.ok(events.value.events.some((event) => event.type === 'seq-gap'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('seq wrap 0xffff -> 0 is accepted without a false gap', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    fake.transport.pushRaw(encodeSkylFrame(0xffff, Uint8Array.from([1, 2])));
+    fake.transport.pushRaw(encodeSkylFrame(0x0000, Uint8Array.from([3, 4])));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.integrity.seqGaps, 0);
+    assert.equal(stopped.value.complete, true);
+    assert.equal(stopped.value.capture.bytesReceived, 4);
+  } finally {
+    await session.close();
+  }
+});
+
+test('stream STOP keeps pumping SKYL frames that are drained before the STOP response', async () => {
+  let drained = 0;
+  const { fake, session } = await makeSession({
+    onRequest({ opcode, fake: fakeApi }) {
+      if (opcode === SKY_OPCODES.LA_STOP && drained === 0) {
+        drained = 1;
+        fakeApi.emitStream(fixtureBytes(100));
+      }
+      return false;
+    },
+  });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true);
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.complete, true);
+    assert.equal(stopped.value.integrity.reasons.includes('truncated'), false);
+    assert.equal(stopped.value.capture.bytesReceived, 100);
+    assert.equal(stopped.value.integrity.bytes_captured, 100);
+    assert.equal(stopped.value.integrity.stream_bytes_sent, 100);
+    const samples = session.readSamples({ limit: 100 });
+    assert.equal(samples.ok, true);
+    assert.equal(samples.value.sampleCount, 100);
+    assert.deepEqual(samples.value.samples, Array.from(fixtureBytes(100)));
+  } finally {
+    await session.close();
+  }
+});
+
+test('STOP timeout marks captureState unknown/dirty, blocks writes, never retries, and read-only STATUS reconciles', async () => {
+  const { fake, session } = await makeSession({ stopBehavior: 'timeout' }, { stopTimeoutMs: 40, commandTimeoutMs: 80 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true);
+    fake.emitStream(fixtureBytes(20));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal(stopped.executed, true);
+    assert.equal(stopped.outcome, 'unknown');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.equal(session.writeBlocked, true);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 1);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_START_STREAM), 1);
+    // Writes are rejected while dirty; no blind STOP/START resend.
+    const blocked = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 32 } });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+    assert.equal(blocked.error.details.reason, 'state-unknown-dirty');
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_START_STREAM), 1);
+    const configBlocked = await session.config({ width: 8, clkSrc: 1, sampleCount: 32 });
+    assert.equal(configBlocked.ok, false);
+    assert.equal(configBlocked.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+
+    // Reconcile only via read-only LA_STATUS after the firmware reports non-running.
+    const snapshot = await session.queryStatus({ refresh: false });
+    assert.equal(snapshot.ok, true);
+    assert.equal(snapshot.value.refreshed, false);
+    assert.equal(session.dirty, true);
+    const beforeStatus = fake.countRequests(SKY_OPCODES.LA_STATUS);
+    fake.respondDeferredStop();
+    const reconciled = await session.queryStatus({ refresh: true });
+    assert.equal(reconciled.ok, true, JSON.stringify(reconciled));
+    assert.equal(reconciled.value.reconciled, true);
+    assert.equal(session.dirty, false);
+    assert.equal(session.writeBlocked, false);
+    assert.equal(session.captureState, 'stream_stopped');
+    assert.equal(reconciled.value.complete, true);
+    assert.equal(reconciled.value.capture.bytesReceived, 20);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STATUS), beforeStatus + 1);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 1, 'STOP was never blindly resent');
+    const nextStart = await session.startBurst({ config: CONFIG_8 });
+    assert.equal(nextStart.ok, true, JSON.stringify(nextStart));
+  } finally {
+    await session.close();
+  }
+});
+
+test('disconnect during capture marks unknown/dirty and close does not pretend stopped', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    fake.transport.fail(Object.assign(new Error('usb gone'), { code: 'LOGIC_DISCONNECTED' }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(session.linkState, 'disconnected');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.equal(session.writeBlocked, true);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 0);
+    const closed = await session.close();
+    assert.equal(closed.ok, true);
+    assert.equal(closed.value.closed, true);
+    assert.equal(closed.value.stopAttempted, false);
+    assert.equal(session.captureState, 'unknown');
+  } finally {
+    await session.close();
+  }
+});
+
+test('read paging, cursor expiry across captures/generations and bounded events cursor', async () => {
+  const { session } = await makeSession();
+  try {
+    assert.equal((await session.startBurst({ config: CONFIG_8 })).ok, true);
+    const page1 = session.readSamples({ limit: 16 });
+    assert.equal(page1.ok, true);
+    assert.equal(page1.value.sampleCount, 16);
+    assert.equal(page1.value.eof, false);
+    assert.equal(page1.value.offsetBytes, 0);
+    assert.equal(typeof page1.value.nextCursor, 'string');
+    assert.equal(typeof page1.value.dataBase64, 'string');
+    assert.equal(page1.value.encoding, 'base64');
+    const page2 = session.readSamples({ cursor: page1.value.nextCursor, limit: 16 });
+    assert.equal(page2.ok, true);
+    assert.equal(page2.value.sampleStart, 16);
+    assert.equal(page2.value.sampleCount, 16);
+    assert.equal(session.readSamples({ limit: 16385 }).ok, false);
+    assert.equal(session.readSamples({ limit: 16385 }).error.details.reason, 'invalid-limit');
+    assert.equal(session.readSamples({ cursor: 'not-a-cursor' }).ok, false);
+    const badLimit = session.readSamples({ limit: 0 });
+    assert.equal(badLimit.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    const capture1 = page1.value.captureId;
+    const generation1 = page1.value.generation;
+    const oldCursor = page1.value.nextCursor;
+    const eventsBefore = session.readEvents({ limit: 50 });
+    assert.equal(eventsBefore.ok, true);
+    // New capture increments generation and invalidates old cursor/capture binding.
+    assert.equal((await session.startBurst({ config: CONFIG_8 })).ok, true);
+    const expired = session.readSamples({ cursor: oldCursor, limit: 16 });
+    assert.equal(expired.ok, false);
+    assert.equal(expired.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(expired.error.details.reason, 'capture-changed');
+    const expiredGen = session.readSamples({ captureId: page1.value.captureId, generation: generation1, limit: 4 });
+    assert.equal(expiredGen.ok, false);
+    assert.equal(expiredGen.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    const eventsOld = session.readEvents({ captureId: capture1, generation: generation1, limit: 10 });
+    assert.equal(eventsOld.ok, false);
+    assert.equal(eventsOld.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    const afterGeneration = session.readEvents({ afterCursor: eventsBefore.value.nextCursor, limit: 10 });
+    if (eventsBefore.value.nextCursor > 0) {
+      assert.equal(afterGeneration.ok, false);
+      assert.equal(afterGeneration.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    }
+    assert.equal(session.readEvents({ limit: 513 }).ok, false);
+    assert.equal(session.readEvents({ limit: 513 }).error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+  } finally {
+    await session.close();
+  }
+});
+
+test('samples remain readable while integrity is incomplete for hardware OVR/DMA/drop flags', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    const result = await session.startBurst({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+    assert.equal(result.ok, true);
+    // Mutate lastDeviceStatus is immutable snapshot; verify via buildIntegrity unit coverage
+    // plus fake stream status carrying OVR counters.
+    await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    fake.setDeviceStatus({
+      pssi_ovr_count: 3,
+      dma_error_count: 1,
+      stream_dropped_bytes: 7,
+      flags: LA_STAT_FLAGS.OVR | LA_STAT_FLAGS.DMA_ERR,
+    });
+    fake.emitStream(fixtureBytes(32));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.complete, false);
+    for (const reason of ['pssi-ovr', 'dma-error', 'stream-dropped', 'flags-ovr', 'flags-dma-err']) {
+      assert.ok(stopped.value.integrity.reasons.includes(reason), reason);
+    }
+    const samples = session.readSamples({ limit: 100 });
+    assert.equal(samples.ok, true);
+    assert.equal(samples.value.sampleCount, 32);
+    assert.equal(samples.value.complete, false);
+  } finally {
+    await session.close();
+  }
+});
+
+test('command timeout is single-flight, never retried, and explicit about executed/outcome', async () => {
+  const { fake, session } = await makeSession({
+    onRequest({ opcode }) {
+      return opcode === SKY_OPCODES.LA_CONFIG; // swallow config response
+    },
+  }, { commandTimeoutMs: 40 });
+  try {
+    const result = await session.config({ width: 8, clkSrc: 1, sampleCount: 32 });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_CONFIG), 1);
+  } finally {
+    await session.close();
+  }
+});
+
+test('startStream rejects clkSrc=2 before sending any device command; start failure surfaces firmware status', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    const rejected = await session.startStream({ config: { width: 8, clkSrc: 2, sampleCount: 8 } });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(rejected.error.details.reason, 'clk-src-unsupported-for-stream');
+    assert.equal(rejected.executed, false);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_CONFIG), 0);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_START_STREAM), 0);
+  } finally {
+    await session.close();
+  }
+  const failed = await makeSession({ startErrorStatus: SKY_STATUS.BAD_STATE });
+  try {
+    const result = await failed.session.startBurst({ config: CONFIG_8 });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.error.details.reason, 'firmware-bad-state');
+    assert.equal(failed.session.currentCapture, null);
+  } finally {
+    await failed.session.close();
+  }
+});

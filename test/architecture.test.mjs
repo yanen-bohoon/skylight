@@ -26,6 +26,14 @@ import {
 import { ACTION_LIST, ACTION_NAMES, EVENT_NAMES } from '../host/protocol.js';
 import { DEBUG_ACTION_LIST, DEBUG_ACTIONS, DEBUG_TOOL_ACTIONS } from '../host/debug-tools-contract.js';
 import { DEBUG_ROWS } from '../host/debug-tool-actions.js';
+import {
+  LOGIC_ACTION_LIST,
+  LOGIC_CAPTURE_ACTIONS,
+  LOGIC_EDGES_ACTIONS,
+  LOGIC_READ_ACTIONS,
+  LOGIC_SESSION_ACTIONS,
+  LOGIC_TOOL_ACTIONS,
+} from '../host/logic-contract.js';
 import { INTERNAL_ACTION_NAMES } from '../host/device-actions.js';
 import { RAW_BIN_FILE } from '../host/raw-log.js';
 import { ACTION_PARAMS } from '../host/actions.js';
@@ -601,9 +609,17 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
     RAW_BIN_FILE,
     ...NON_ACTION_LITERALS,
   ];
+  const logicSubActions = [
+    [LOGIC_TOOL_ACTIONS.logic_session, LOGIC_SESSION_ACTIONS],
+    [LOGIC_TOOL_ACTIONS.logic_capture, LOGIC_CAPTURE_ACTIONS],
+    [LOGIC_TOOL_ACTIONS.logic_read, LOGIC_READ_ACTIONS],
+    [LOGIC_TOOL_ACTIONS.logic_edges, LOGIC_EDGES_ACTIONS],
+  ].flatMap(([toolAction, verbs]) => verbs.map((verb) => `${toolAction}.${verb}`));
   const knownActions = [
     ...ACTION_LIST,
     ...DEBUG_ACTION_LIST,
+    ...LOGIC_ACTION_LIST,
+    ...logicSubActions,
     ...debugSubActions,
     `experiment.${DEBUG_ACTIONS.debug_experiment[1]}`,
     ...DEBUG_ROWS.map((row) => row.action),

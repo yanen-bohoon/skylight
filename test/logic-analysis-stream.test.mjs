@@ -1,0 +1,290 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeCaptureCycles,
+  buildIntegrity,
+  buildTimeAxis,
+  extractEdges,
+  getRateInfo,
+  measureChannels,
+  sampleTime,
+  unpackSamples,
+} from '../host/logic-analysis.js';
+import {
+  createBurstStore,
+  createLogicEventRing,
+  createStreamRing,
+} from '../host/logic-stream.js';
+import {
+  LA_CLK_EXTERNAL,
+  LA_CLK_GPDMA,
+  LA_CLK_SW_TOGGLE,
+  LA_CLK_TIM4_PWM,
+  LA_STATE,
+  LA_STAT_FLAGS,
+  LA_WIDTH_16,
+  LA_WIDTH_8,
+  LOGIC_CORE_HZ,
+  LOGIC_DWT_WRAP_SECONDS,
+  LOGIC_ERROR_CODES,
+  LOGIC_LIMITS,
+} from '../host/logic-contract.js';
+
+const TIM4_STATUS = {
+  state: LA_STATE.BURST_DONE, width: 8, clk_src: LA_CLK_TIM4_PWM,
+  sample_count_req: 8, samples_captured: 8, bytes_captured: 8, capture_cycles: 40,
+  pssi_ovr_count: 0, dma_error_count: 0, stream_bytes_sent: 0, stream_chunks: 0,
+  stream_dropped_bytes: 0, dma_ht_count: 0, dma_tc_count: 0,
+  flags: LA_STAT_FLAGS.COMPLETE, pattern_mask: 0, clk_actual_hz: 80, read_bytes_sent: 8,
+};
+
+function baseIntegrity(overrides = {}) {
+  return buildIntegrity({
+    mode: 'burst',
+    status: TIM4_STATUS,
+    host: { seqGaps: 0, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 8, expectedBytes: 8 },
+    config: { width: 8, clkSrc: LA_CLK_TIM4_PWM },
+    expectedState: LA_STATE.BURST_DONE,
+    ...overrides,
+  });
+}
+
+test('rate info and time axis: seconds only for TIM4 or calibrated external; self-clock stays samples', () => {
+  const tim4 = getRateInfo(TIM4_STATUS);
+  assert.equal(tim4.source, 'tim4');
+  assert.equal(tim4.hz, 80);
+  assert.equal(tim4.known, true);
+  assert.equal(sampleTime(4, tim4).seconds, 0.05);
+  assert.deepEqual(sampleTime(4, tim4).secondsRational, { numerator: 4, denominator: 80 });
+
+  const external = getRateInfo({ clk_src: LA_CLK_EXTERNAL, clk_actual_hz: 0 });
+  assert.equal(external.known, false);
+  assert.equal(sampleTime(4, external).seconds, null);
+  const calibrated = getRateInfo({ clk_src: LA_CLK_EXTERNAL }, { calibratedExternalHz: 1_000_000 });
+  assert.equal(calibrated.known, true);
+  assert.equal(calibrated.calibrated, true);
+  assert.equal(sampleTime(8, calibrated).seconds, 0.000008);
+
+  for (const clkSrc of [LA_CLK_SW_TOGGLE, LA_CLK_GPDMA]) {
+    const rate = getRateInfo({ clk_src: clkSrc, clk_actual_hz: 0 });
+    assert.equal(rate.source, 'self-clock');
+    assert.equal(rate.known, false);
+    assert.equal(sampleTime(8, rate).seconds, null);
+  }
+  const axis = buildTimeAxis({ ...TIM4_STATUS, clk_src: LA_CLK_SW_TOGGLE, clk_actual_hz: 0 });
+  assert.equal(axis.unit, 'sample');
+  assert.equal(axis.duration.seconds, null);
+  assert.equal(axis.approximate.approximately, true);
+  assert.equal(axis.approximate.includesSoftwareOverhead, true);
+  assert.equal(axis.absoluteTimeAvailable, false);
+});
+
+test('capture_cycles is approximate 160 MHz DWT with ~26.84s wrap risk', () => {
+  const small = analyzeCaptureCycles({ captureCycles: 1600, samplesCaptured: 80, rate: { known: true, hz: 80 } });
+  assert.equal(small.assumedCoreHz, LOGIC_CORE_HZ);
+  assert.equal(small.wrapSeconds, LOGIC_DWT_WRAP_SECONDS);
+  assert.ok(Math.abs(small.wrapSeconds - 26.84354559375) < 1e-9);
+  assert.equal(small.cyclesPerSample, 20);
+  assert.equal(small.approximate, true);
+  assert.equal(small.includesSoftwareOverhead, true);
+  assert.equal(small.possibleWrap, false);
+  assert.equal(analyzeCaptureCycles({ captureCycles: 1600, samplesCaptured: 80, hostDurationMs: 30_000 }).possibleWrap, true);
+  assert.equal(analyzeCaptureCycles({ captureCycles: 0xffffffff, samplesCaptured: 2_000_000_000, rate: { known: true, hz: 50_000_000 } }).possibleWrap, true);
+});
+
+test('conservative integrity requires zero loss counters, expected state and zero flags', () => {
+  assert.equal(baseIntegrity().ok, true);
+  assert.deepEqual(baseIntegrity().reasons, []);
+  const cases = [
+    [{ status: { ...TIM4_STATUS, pssi_ovr_count: 1 } }, 'pssi-ovr'],
+    [{ status: { ...TIM4_STATUS, dma_error_count: 1 } }, 'dma-error'],
+    [{ status: { ...TIM4_STATUS, stream_dropped_bytes: 1 } }, 'stream-dropped'],
+    [{ status: { ...TIM4_STATUS, flags: LA_STAT_FLAGS.OVR } }, 'flags-ovr'],
+    [{ status: { ...TIM4_STATUS, flags: LA_STAT_FLAGS.TIMEOUT } }, 'flags-timeout'],
+    [{ status: { ...TIM4_STATUS, flags: LA_STAT_FLAGS.DMA_ERR } }, 'flags-dma-err'],
+    [{ status: { ...TIM4_STATUS, state: LA_STATE.ERROR } }, 'state-mismatch'],
+    [{ host: { seqGaps: 1, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 8, expectedBytes: 8 } }, 'seq-gap'],
+    [{ host: { seqGaps: 0, badFrames: 1, badMagic: 1, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 8, expectedBytes: 8 } }, 'bad-frame'],
+    [{ host: { seqGaps: 0, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 4, receivedBytes: 8, expectedBytes: 8 } }, 'host-ring-overwritten'],
+    [{ host: { seqGaps: 0, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 4, expectedBytes: 8 } }, 'truncated'],
+  ];
+  for (const [override, reason] of cases) {
+    const result = baseIntegrity(override);
+    assert.equal(result.ok, false, reason);
+    assert.equal(result.complete, false, reason);
+    assert.ok(result.reasons.includes(reason), `${reason} -> ${JSON.stringify(result.reasons)}`);
+  }
+  const both = buildIntegrity({
+    mode: 'stream',
+    status: { ...TIM4_STATUS, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE | LA_STAT_FLAGS.OVR },
+    host: { seqGaps: 1, badMagic: 1, badLength: 1, badHeaderCrc: 1, shortFrames: 1, badFrames: 4, truncatedBytes: 2 },
+    expectedState: LA_STATE.STREAM_STOPPED,
+  });
+  for (const reason of ['flags-ovr', 'seq-gap', 'bad-frame', 'bad-magic', 'bad-length', 'bad-header-crc', 'short-frame', 'truncated']) {
+    assert.ok(both.reasons.includes(reason), reason);
+  }
+  const extra = baseIntegrity({ extraReasons: ['capture-in-progress'] });
+  assert.equal(extra.ok, false);
+  assert.ok(extra.reasons.includes('capture-in-progress'));
+});
+
+test('sample unpacking handles 8-bit/16-bit little-endian with odd-byte truncation', () => {
+  const bytes = Uint8Array.from([0x34, 0x12, 0x78, 0x56, 0xaa]);
+  const eight = unpackSamples(bytes, LA_WIDTH_8);
+  assert.deepEqual(eight.samples, [0x34, 0x12, 0x78, 0x56, 0xaa]);
+  assert.equal(eight.truncatedBytes, 0);
+  const sixteen = unpackSamples(bytes, LA_WIDTH_16);
+  assert.deepEqual(sixteen.samples, [0x1234, 0x5678]);
+  assert.equal(sixteen.truncatedBytes, 1);
+});
+
+test('edge extraction reports exact integer sample indices and paging cursor', () => {
+  const bytes = Uint8Array.from([0, 1, 1, 0, 0, 1, 1, 0]);
+  const rate = getRateInfo(TIM4_STATUS);
+  const rising = extractEdges({ bytes, width: 8, channels: [0], edge: 'rising', rate, limit: 10 });
+  assert.equal(rising.ok, true);
+  assert.deepEqual(rising.value.edges.map((edge) => edge.sampleIndex), [1, 5]);
+  assert.deepEqual(rising.value.edges.map((edge) => edge.direction), ['rising', 'rising']);
+  assert.equal(rising.value.edges[0].time.seconds, 1 / 80);
+  assert.equal(rising.value.precision, 'sample');
+  assert.equal(rising.value.uncertaintySamples, 1);
+  const falling = extractEdges({ bytes, width: 8, channelMask: 1, edge: 'falling', rate, limit: 10 });
+  assert.deepEqual(falling.value.edges.map((edge) => edge.sampleIndex), [3, 7]);
+  const both = extractEdges({ bytes, width: 8, channels: [0], edge: 'both', rate, limit: 10 });
+  assert.deepEqual(both.value.edges.map((edge) => edge.sampleIndex), [1, 3, 5, 7]);
+  assert.equal(both.value.edges.length <= LOGIC_LIMITS.maxEdgesPage, true);
+  const page = extractEdges({ bytes, width: 8, channels: [0], edge: 'both', limit: 2 });
+  assert.equal(page.value.edges.length, 2);
+  assert.equal(page.value.hasMore, true);
+  assert.equal(page.value.nextCursor, 5);
+  const next = extractEdges({ bytes, width: 8, channels: [0], edge: 'both', cursor: page.value.nextCursor, limit: 10 });
+  assert.deepEqual(next.value.edges.map((edge) => edge.sampleIndex), [5, 7]);
+  const selfClock = extractEdges({ bytes, width: 8, channels: [0], edge: 'rising', rate: getRateInfo({ clk_src: 2 }), limit: 10 });
+  assert.equal(selfClock.value.edges[0].time.seconds, null);
+  assert.equal(extractEdges({ bytes, width: 8, channels: [8], edge: 'rising' }).error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+  assert.equal(extractEdges({ bytes, width: 8, channels: [0], limit: 1025 }).error.details.reason, 'invalid-limit');
+});
+
+test('16-bit channel 8+ edges and measurements use LE samples', () => {
+  const bytes = Uint8Array.from([0, 0, 0, 1, 0, 1, 0, 0]);
+  const rate = getRateInfo(TIM4_STATUS);
+  const rising = extractEdges({ bytes, width: 16, channels: [8], edge: 'rising', rate, limit: 10 });
+  assert.equal(rising.ok, true);
+  assert.deepEqual(rising.value.edges.map((edge) => edge.sampleIndex), [1]);
+  const measure = measureChannels({ bytes, width: 16, channels: [8], rate });
+  assert.equal(measure.ok, true);
+  assert.equal(measure.value.channels[0].pulseWidth.high.firstSamples, 2);
+  assert.equal(measure.value.rate.source, 'tim4');
+  assert.equal(measure.value.precision, 'sample');
+});
+
+test('measurement oracle: pulse high/low, period, duty exact in samples and TIM4 seconds', () => {
+  const bytes = Uint8Array.from([0, 1, 1, 0, 0, 1, 1, 0]);
+  const rate = getRateInfo(TIM4_STATUS);
+  const result = measureChannels({ bytes, width: 8, channels: [0], rate });
+  assert.equal(result.ok, true);
+  const channel = result.value.channels[0];
+  assert.equal(channel.edgeCount, 4);
+  assert.equal(channel.risingCount, 2);
+  assert.equal(channel.fallingCount, 2);
+  assert.equal(channel.pulseWidth.high.firstSamples, 2);
+  assert.equal(channel.pulseWidth.high.minSamples, 2);
+  assert.equal(channel.pulseWidth.high.maxSamples, 2);
+  assert.equal(channel.pulseWidth.low.firstSamples, 2);
+  assert.equal(channel.period.firstSamples, 4);
+  assert.equal(channel.dutyCycle.first, 0.5);
+  assert.ok(Math.abs(channel.period.minSeconds - 0.05) < 1e-12);
+  assert.ok(Math.abs(channel.pulseWidth.high.minSeconds - 0.025) < 1e-12);
+  assert.equal(result.value.precision, 'sample');
+  // Window starts low and ends low: low phases are open at both boundaries.
+  assert.equal(channel.truncated.start, true);
+  assert.equal(channel.truncated.end, true);
+  assert.equal(channel.incomplete.highPulseOpenAtStart, false);
+  assert.equal(channel.incomplete.highPulseOpenAtEnd, false);
+  assert.equal(channel.incomplete.lowPulseOpenAtStart, true);
+  assert.equal(channel.incomplete.lowPulseOpenAtEnd, true);
+
+  const self = measureChannels({ bytes, width: 8, channels: [0], rate: getRateInfo({ clk_src: 3 }) });
+  assert.equal(self.value.channels[0].period.firstSamples, 4);
+  assert.equal(self.value.channels[0].period.minSeconds, null);
+  assert.equal(self.value.channels[0].period.seconds, null);
+
+  const flat = measureChannels({ bytes: Uint8Array.from([0, 0, 0, 0]), width: 8, channels: [0], rate });
+  assert.equal(flat.value.channels[0].flat, true);
+  assert.equal(flat.value.channels[0].edgeCount, 0);
+
+  const truncatedWindow = measureChannels({ bytes, width: 8, channels: [0], rate, offsetSamples: 1, sampleCount: 3 });
+  assert.equal(truncatedWindow.value.channels[0].incomplete.highPulseOpenAtStart, true);
+  assert.equal(truncatedWindow.value.channels[0].incomplete.highPulseOpenAtEnd, false);
+  assert.equal(truncatedWindow.value.channels[0].incomplete.lowPulseOpenAtEnd, true);
+  assert.equal(truncatedWindow.value.channels[0].truncated.any, true);
+  assert.equal(measureChannels({ bytes, width: 8, channels: [0], sampleCount: LOGIC_LIMITS.maxMeasureSamples + 1 }).error.details.reason, 'sample-count-limit');
+});
+
+test('bounded stream ring evicts sample-aligned bytes, counts overwrite and expires old cursor', () => {
+  const ring = createStreamRing({ capacityBytes: 8, sampleBytes: 2 });
+  assert.equal(ring.append(Uint8Array.from([0, 1, 2, 3])), 4);
+  assert.equal(ring.append(Uint8Array.from([4, 5, 6, 7])), 4);
+  assert.equal(ring.append(Uint8Array.from([8, 9, 10, 11])), 4);
+  const stats = ring.stats();
+  assert.equal(stats.totalBytes, 12);
+  assert.equal(stats.bufferedBytes, 8);
+  assert.equal(stats.oldestOffset, 4);
+  assert.equal(stats.newestOffset, 12);
+  assert.equal(stats.overwrittenBytes, 4);
+  const old = ring.read(0, 4);
+  assert.equal(old.ok, false);
+  assert.equal(old.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+  assert.equal(old.oldestOffset, 4);
+  const current = ring.read(4, 8);
+  assert.equal(current.ok, true);
+  assert.deepEqual([...current.bytes], [4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.equal(current.eof, true);
+  assert.deepEqual([...ring.allBytes()], [4, 5, 6, 7, 8, 9, 10, 11]);
+  // Large chunk larger than ring evicts everything earlier and stays aligned.
+  ring.append(Uint8Array.from([20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]));
+  assert.equal(ring.stats().bufferedBytes, 8);
+  assert.equal(ring.stats().oldestOffset, 18);
+  assert.deepEqual([...ring.allBytes()], [26, 27, 28, 29, 30, 31, 32, 33]);
+  assert.equal(createBurstStore({ maxBytes: 4 }).append(Uint8Array.from([1, 2, 3, 4, 5, 6])), 4);
+  const burst = createBurstStore({ maxBytes: 4 });
+  burst.append(Uint8Array.from([1, 2, 3, 4, 5, 6]));
+  assert.equal(burst.stats().totalBytes, 4);
+  assert.equal(burst.stats().overflowBytes, 2);
+  assert.deepEqual([...burst.allBytes()], [1, 2, 3, 4]);
+});
+
+test('event ring caps at 4096, pages by integer cursor and expires old/old-generation cursors', () => {
+  let clock = 100;
+  const ring = createLogicEventRing({ capacity: 4, now: () => clock });
+  assert.equal(ring.capacity, 4);
+  for (let index = 0; index < 6; index += 1) {
+    clock += 10;
+    ring.append(`event-${index}`, { index }, { captureId: 'cap-a', generation: 2 });
+  }
+  assert.equal(ring.stats().dropped, 2);
+  assert.equal(ring.stats().oldestSeq, 3);
+  assert.equal(ring.stats().newestSeq, 6);
+  const page = ring.read({ afterCursor: 2, limit: 2, captureId: 'cap-a', generation: 2 });
+  assert.equal(page.ok, true);
+  assert.deepEqual(page.events.map((event) => event.seq), [3, 4]);
+  assert.equal(page.nextCursor, 4);
+  assert.equal(page.hasMore, true);
+  const next = ring.read({ afterCursor: 4, limit: 2, captureId: 'cap-a', generation: 2 });
+  assert.deepEqual(next.events.map((event) => event.seq), [5, 6]);
+  assert.equal(next.hasMore, false);
+  const ahead = ring.read({ afterCursor: 99, captureId: 'cap-a', generation: 2 });
+  assert.equal(ahead.ok, false);
+  assert.equal(ahead.reason, 'cursor-ahead');
+  const tooOld = ring.read({ afterCursor: 1, captureId: 'cap-a', generation: 2 });
+  assert.equal(tooOld.ok, false);
+  assert.equal(tooOld.reason, 'cursor-too-old');
+  const gen = ring.read({ afterCursor: 5, captureId: 'cap-a', generation: 3 });
+  assert.equal(gen.ok, false);
+  assert.equal(gen.reason, 'generation-changed');
+  const ranged = ring.read({ afterCursor: 2, captureId: 'cap-a', generation: 2, fromMs: 130, toMs: 150 });
+  assert.deepEqual(ranged.events.map((event) => event.seq), [3, 4]);
+  assert.equal(ring.read({ limit: 513 }).reason, 'invalid-limit');
+  const maxRing = createLogicEventRing({ capacity: 9999 });
+  assert.equal(maxRing.capacity, LOGIC_LIMITS.maxEventsRing);
+});

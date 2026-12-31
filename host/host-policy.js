@@ -25,4 +25,7 @@ export const ACTION_IMPACTS = Object.freeze({
   probe: ['read'],
   'flash:hard-reset': ['write', 'reset'],
   erase: ['write'],
+  // Optional logic analyzer tools (item 326): session/capture control and reads
+  // stay inside the same Host authorization vocabulary.
+  logic: ['read', 'control'],
 });
