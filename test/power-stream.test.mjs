@@ -1,8 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EMK850_PROFILE, createEmk850Adapter } from '../host/power-emk850-adapter.js';
+import { EMK850_PROFILE, createEmk850Adapter, normalizePowerDevice } from '../host/power-emk850-adapter.js';
 import { createPowerAnalyzerStream } from '../host/power-analyzer-stream.js';
 import { createPowerEventRing } from '../host/power-event-ring.js';
+import { PowerSession } from '../host/power-session.js';
+import {
+  concatBytes,
+  createFakeTransport,
+  currentFrame,
+  emkResponder,
+  fakeDevice,
+  voltageFrame,
+} from './power-test-helpers.mjs';
 
 const adapter = createEmk850Adapter();
 
@@ -24,6 +33,37 @@ function makeStream(options = {}) {
     advance(ms) { nowMs += ms; },
     set(ms) { nowMs = ms; },
     get nowMs() { return nowMs; },
+  };
+}
+
+function makePowerSession({
+  responder = emkResponder(),
+  commandTimeoutMs = 50,
+  handshakeTimeoutMs = 50,
+  projectKey = 'project-power-stream-test',
+  rawCapacity = 64,
+} = {}) {
+  const transport = createFakeTransport({ responder });
+  let mono = 0;
+  const session = new PowerSession({
+    sessionId: 'power-stream-test-session',
+    scope: { level: 'project', projectKey },
+    projectKey,
+    device: normalizePowerDevice(fakeDevice()),
+    adapter,
+    transport,
+    commandTimeoutMs,
+    handshakeTimeoutMs,
+    monotonicNow: () => mono,
+    rawCapacity,
+    maxEvents: 64,
+    now: () => 1_700_000_000_000,
+  });
+  return {
+    session,
+    transport,
+    advance(ms) { mono += ms; },
+    setMono(ms) { mono = ms; },
   };
 }
 
@@ -1190,7 +1230,8 @@ test('stream: deterministic random differential maintains missing-samples gap mo
           expectedRaw.push({ channel, raw: rawValue, slot: hole.slot, tMs: hole.tMs, sourceIndex: 0 });
           slotValues[channel].set(hole.slot, rawValue);
         }
-        if (entries.every((entry) => entry.valid) && nextRandom() < 0.5) {
+        const hasDistinctValues = new Set(raws).size > 1;
+        if (entries.every((entry) => entry.valid) && hasDistinctValues && nextRandom() < 0.5) {
           const duplicate = stream.ingestSamples(channel, raws, at);
           assert.equal(duplicate.accepted.length, 0);
           assert.equal(duplicate.rejected.length, length);
@@ -1315,6 +1356,542 @@ test('stream: deterministic random differential maintains missing-samples gap mo
         assert.equal(bucket.power.count, paired);
         assert.ok(Math.abs(bucket.power.sum - powerSum) < 1e-9);
       }
+    }
+  }
+});
+
+test('session: same-chunk consecutive frames at frozen clock keep all samples, slots, pairing and power', async () => {
+  const { session, transport } = makePowerSession();
+  const opened = await session.initialize();
+  assert.equal(opened.ok, true);
+  // Mirror the review reproduction: current [100000,200000] + [300000,400000]
+  // and voltage [960,970] + [970,980] arrive in one chunk at the same
+  // monotonic timestamp. Base keeps all four samples per channel and pairs
+  // four slots; the second voltage 970 is a legal boundary sample, not a
+  // duplicate.
+  transport.emitData(concatBytes(
+    currentFrame([100000, 200000]),
+    currentFrame([300000, 400000]),
+    voltageFrame([960, 970]),
+    voltageFrame([970, 980]),
+  ));
+  const raw = session.readRaw({ limit: 100 });
+  assert.equal(raw.ok, true);
+  assert.equal(raw.value.samples.length, 8);
+  const currentSamples = raw.value.samples.filter((sample) => sample.channel === 'current');
+  const voltageSamples = raw.value.samples.filter((sample) => sample.channel === 'voltage');
+  assert.deepEqual(
+    currentSamples.map((sample) => [sample.slot, sample.tMs, sample.raw, sample.sourceIndex, sample.batchLength]),
+    [[0, 0, 100000, 0, 2], [1, 10, 200000, 1, 2], [2, 20, 300000, 0, 2], [3, 30, 400000, 1, 2]],
+  );
+  assert.deepEqual(
+    voltageSamples.map((sample) => [sample.slot, sample.tMs, sample.raw, sample.sourceIndex, sample.batchLength]),
+    [[0, 0, 960, 0, 2], [1, 10, 970, 1, 2], [2, 20, 970, 0, 2], [3, 30, 980, 1, 2]],
+  );
+  const buckets = session.readBuckets({ fromMs: 0, toMs: 100, bucketMs: 100 });
+  assert.equal(buckets.ok, true);
+  const bucket = buckets.value.buckets[0];
+  assert.equal(bucket.sampleCount, 8);
+  assert.equal(bucket.current.count, 4);
+  assert.equal(bucket.voltage.count, 4);
+  assert.equal(bucket.pairedCount, 4);
+  assert.equal(bucket.power.count, 4);
+  assert.equal(bucket.power.sum, 97.3);
+  assert.equal(
+    bucket.gaps.some((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples'),
+    false,
+  );
+  assert.equal(session.stream.stats().filtered['late-sample'], 0);
+  await session.close();
+});
+
+test('session: same-chunk constant single-sample and 14-sample frames are accepted as legal consecutive frames', async () => {
+  const single = makePowerSession();
+  assert.equal((await single.session.initialize()).ok, true);
+  single.transport.emitData(concatBytes(
+    currentFrame([100000]),
+    currentFrame([100000]),
+    voltageFrame([960]),
+    voltageFrame([960]),
+  ));
+  const singleRaw = single.session.readRaw({ limit: 100 });
+  assert.equal(singleRaw.ok, true);
+  assert.equal(singleRaw.value.samples.length, 4);
+  assert.deepEqual(
+    singleRaw.value.samples.filter((sample) => sample.channel === 'current')
+      .map((sample) => [sample.slot, sample.tMs, sample.raw, sample.batchLength]),
+    [[0, 0, 100000, 1], [1, 10, 100000, 1]],
+  );
+  assert.deepEqual(
+    singleRaw.value.samples.filter((sample) => sample.channel === 'voltage')
+      .map((sample) => [sample.slot, sample.tMs, sample.raw, sample.batchLength]),
+    [[0, 0, 960, 1], [1, 10, 960, 1]],
+  );
+  const singleBuckets = single.session.readBuckets({ fromMs: 0, toMs: 100, bucketMs: 100 });
+  assert.equal(singleBuckets.ok, true);
+  assert.equal(singleBuckets.value.buckets[0].sampleCount, 4);
+  assert.equal(singleBuckets.value.buckets[0].pairedCount, 2);
+  assert.equal(singleBuckets.value.buckets[0].power.sum, 19.2);
+  await single.session.close();
+
+  const batch = makePowerSession();
+  assert.equal((await batch.session.initialize()).ok, true);
+  const current14 = Array(14).fill(100000);
+  const voltage14 = Array(14).fill(960);
+  batch.transport.emitData(concatBytes(
+    currentFrame(current14),
+    currentFrame(current14),
+    voltageFrame(voltage14),
+    voltageFrame(voltage14),
+  ));
+  const batchRaw = batch.session.readRaw({ limit: 200 });
+  assert.equal(batchRaw.ok, true);
+  assert.equal(batchRaw.value.samples.length, 56);
+  const currentBatch = batchRaw.value.samples.filter((sample) => sample.channel === 'current');
+  assert.equal(currentBatch.length, 28);
+  assert.deepEqual(currentBatch.map((sample) => sample.slot), Array.from({ length: 28 }, (_, index) => index));
+  assert.equal(currentBatch.every((sample) => sample.batchLength === 14), true);
+  assert.equal(currentBatch.some((sample) => sample.raw !== 100000), false);
+  const batchBuckets = batch.session.readBuckets({ fromMs: 0, toMs: 300, bucketMs: 300 });
+  assert.equal(batchBuckets.ok, true);
+  assert.equal(batchBuckets.value.buckets[0].sampleCount, 56);
+  assert.equal(batchBuckets.value.buckets[0].pairedCount, 28);
+  assert.equal(batchBuckets.value.buckets[0].power.count, 28);
+  assert.equal(batchBuckets.value.buckets[0].power.sum, 268.8);
+  await batch.session.close();
+});
+
+test('stream: non-integer rate late fills keep canonical slot gaps without duplicates or float fragments', () => {
+  const { stream } = makeStream({ lateWindowSlots: 20 });
+  assert.equal(stream.setRate(300, 0).ok, true);
+  const period = 1000 / 300;
+  const missing = () => stream.gaps()
+    .filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples' && gap.channel === 'current')
+    .map((gap) => [gap.startMs, gap.endMs, gap.durationMs]);
+
+  assert.equal(stream.ingestSamples('current', [100000], 0.1).accepted[0].slot, 0);
+  assert.equal(stream.ingestSamples('current', [200000], 30.1).accepted[0].slot, 9);
+  const fill = stream.ingestSamples('current', [300000, 400000, 500000], 23.4);
+  assert.deepEqual(fill.accepted.map((sample) => sample.slot), [5, 6, 7]);
+  assert.deepEqual(missing(), [
+    [1 * period, 5 * period, 5 * period - 1 * period],
+    [8 * period, 9 * period, 9 * period - 8 * period],
+  ]);
+  for (const gap of stream.gaps().filter((entry) => entry.reason === 'missing-samples')) {
+    assert.ok(gap.durationMs > 1e-9, `gap must not be a float fragment: ${gap.startMs}..${gap.endMs}`);
+  }
+
+  for (const slot of [1, 2, 3, 4, 8]) {
+    const late = stream.ingestSamples('current', [100000 + slot], slot * period + 0.05);
+    assert.equal(late.accepted.length, 1);
+    assert.equal(late.accepted[0].slot, slot);
+  }
+  assert.deepEqual(missing(), []);
+  const raw = stream.readRaw({ limit: 100 });
+  assert.equal(raw.ok, true);
+  assert.deepEqual(raw.value.samples.map((sample) => sample.slot).sort((left, right) => left - right),
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const buckets = stream.readBuckets({ fromMs: 0, toMs: 40, bucketMs: 100 });
+  assert.equal(buckets.ok, true);
+  assert.equal(buckets.value.buckets[0].current.count, 10);
+  assert.equal(buckets.value.buckets[0].sampleCount, 10);
+  assert.equal(
+    buckets.value.buckets[0].gaps.some((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples'),
+    false,
+  );
+});
+
+test('stream: fractional epoch base gap split leaves one canonical right segment', () => {
+  const { stream } = makeStream({ lateWindowSlots: 2 });
+  const base = 1 / 3;
+  stream.markDiscontinuity('pause', base);
+  const first = stream.ingestSamples('voltage', [960], base);
+  assert.equal(first.accepted.length, 1);
+  assert.equal(first.accepted[0].slot, 0);
+  assert.equal(first.accepted[0].tMs, base);
+  const last = stream.ingestSamples('voltage', [980], base + 30);
+  assert.equal(last.accepted.length, 1);
+  assert.equal(last.accepted[0].slot, 3);
+  assert.equal(last.accepted[0].tMs, base + 30);
+  const missing = () => stream.gaps()
+    .filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples' && gap.channel === 'voltage')
+    .map((gap) => [gap.startMs, gap.endMs, gap.durationMs]);
+  assert.deepEqual(missing(), [[base + 10, base + 30, 20]]);
+
+  const middle = stream.ingestSamples('voltage', [970], base + 10);
+  assert.equal(middle.accepted.length, 1);
+  assert.equal(middle.accepted[0].slot, 1);
+  assert.deepEqual(missing(), [[base + 20, base + 30, 10]]);
+
+  const right = stream.ingestSamples('voltage', [975], base + 20);
+  assert.equal(right.accepted.length, 1);
+  assert.equal(right.accepted[0].slot, 2);
+  assert.deepEqual(missing(), []);
+});
+
+test('stream: same-clock shorter and prefix replay stay on original slots and old batch replay is rejected', () => {
+  const { stream } = makeStream();
+  const first = stream.ingestSamples('current', [100000, 200000, 300000], 20);
+  assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 1, 2]);
+
+  const shorter = stream.ingestSamples('current', [100000, 200000], 20);
+  assert.equal(shorter.accepted.length, 0);
+  assert.deepEqual(
+    shorter.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[0, 'late-sample', 0, 0], [1, 'late-sample', 1, 10]],
+  );
+  const prefix = stream.ingestSamples('current', [100000], 20);
+  assert.equal(prefix.accepted.length, 0);
+  assert.deepEqual(
+    prefix.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[0, 'late-sample', 0, 0]],
+  );
+  assert.equal(stream.stats().rawSize, 3);
+  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2]);
+
+  const { stream: oldStream } = makeStream();
+  oldStream.ingestSamples('current', [100000, 200000], 10);
+  oldStream.ingestSamples('current', [300000, 400000], 20);
+  const replay = oldStream.ingestSamples('current', [100000, 200000], 20);
+  assert.equal(replay.accepted.length, 0);
+  assert.deepEqual(
+    replay.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[0, 'late-sample', 0, 0], [1, 'late-sample', 1, 10]],
+  );
+  assert.equal(oldStream.stats().rawSize, 4);
+  const next = oldStream.ingestSamples('current', [500000], 30);
+  assert.equal(next.accepted.length, 1);
+  assert.equal(next.accepted[0].slot, 4);
+});
+
+test('stream: old batch replay matching an occupied raw run is rejected while a fresh different value continues', () => {
+  const { stream } = makeStream();
+  stream.ingestSamples('current', [100000, 200000], 10);
+  stream.ingestSamples('current', [300000, 400000], 20);
+  // Fresh sample at the occupied desired slot with a different raw value must
+  // not be mistaken for a duplicate just because the slot is occupied.
+  const fresh = stream.ingestSamples('current', [500000], 20);
+  assert.equal(fresh.accepted.length, 1);
+  assert.equal(fresh.accepted[0].slot, 4);
+  assert.equal(fresh.accepted[0].raw, 500000);
+
+  const { stream: replayStream } = makeStream();
+  replayStream.ingestSamples('current', [100000, 200000], 10);
+  replayStream.ingestSamples('current', [300000, 400000], 20);
+  const replay = replayStream.ingestSamples('current', [100000, 200000], 20);
+  assert.equal(replay.accepted.length, 0);
+  assert.deepEqual(replay.rejected.map((entry) => entry.slot), [0, 1]);
+  assert.equal(replayStream.stats().rawSize, 4);
+
+  // A batch sharing only the first occupied raw value must not be treated as
+  // an old-batch replay: every element must match the occupied raw run.
+  const nearMatch = replayStream.ingestSamples('current', [100000, 999999], 20);
+  assert.equal(nearMatch.accepted.length, 2);
+  assert.deepEqual(nearMatch.accepted.map((sample) => [sample.slot, sample.raw]), [[4, 100000], [5, 999999]]);
+  assert.equal(replayStream.stats().filtered['late-sample'], 2);
+});
+
+test('stream: lastBatch state ignores backdated fills and advances after all-filtered batches', () => {
+  const { stream } = makeStream({ lateWindowSlots: 2 });
+  const first = stream.ingestSamples('current', [100000, -1, 300000], 20);
+  assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 2]);
+  const fill = stream.ingestSamples('current', [200000], 10);
+  assert.equal(fill.accepted.length, 1);
+  assert.equal(fill.accepted[0].slot, 1);
+
+  const replay = stream.ingestSamples('current', [100000, -1, 300000], 20);
+  assert.equal(replay.accepted.length, 0);
+  assert.deepEqual(
+    replay.rejected.map((entry) => [entry.index, entry.reason, entry.slot]),
+    [[0, 'late-sample', 0], [1, 'negative-value', 1], [2, 'late-sample', 2]],
+  );
+  assert.equal(stream.stats().rawSize, 3);
+
+  const { stream: filteredStream } = makeStream();
+  filteredStream.ingestSamples('current', [100000, 200000], 10);
+  const allFiltered = filteredStream.ingestSamples('current', [-1, -2], 20);
+  assert.equal(allFiltered.accepted.length, 0);
+  assert.deepEqual(allFiltered.rejected.map((entry) => [entry.slot, entry.tMs]), [[2, 20], [3, 30]]);
+  const repeat = filteredStream.ingestSamples('current', [-1, -2], 20);
+  assert.equal(repeat.accepted.length, 0);
+  assert.deepEqual(
+    repeat.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[0, 'negative-value', 2, 20], [1, 'negative-value', 3, 30]],
+  );
+});
+
+test('stream: accepted samples retain original batchLength and overflow filter gaps use canonical slot time', () => {
+  const { stream } = makeStream();
+  const result = stream.ingestSamples('current', [100000, -1, 200000, 300000], 0);
+  assert.equal(result.accepted.length, 3);
+  assert.deepEqual(
+    result.accepted.map((sample) => [sample.sourceIndex, sample.batchLength, sample.slot]),
+    [[0, 4, 0], [2, 4, 2], [3, 4, 3]],
+  );
+  assert.deepEqual(
+    result.rejected.map((entry) => [entry.index, entry.reason, entry.slot]),
+    [[1, 'negative-value', 1]],
+  );
+
+  const profile = {
+    ...EMK850_PROFILE,
+    limits: { ...EMK850_PROFILE.limits, maxPendingFrames: 1 },
+  };
+  const { stream: overflowStream } = makeStream({ profile });
+  const oversized = overflowStream.ingestSamples(
+    'current',
+    Array.from({ length: 16 }, (_, index) => 100000 + index),
+    0,
+  );
+  assert.equal(oversized.accepted.length, 14);
+  assert.deepEqual(
+    oversized.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[14, 'overflow', 14, 140], [15, 'overflow', 15, 150]],
+  );
+  const overflowGaps = overflowStream.gaps()
+    .filter((gap) => gap.kind === 'filter' && gap.reason === 'overflow' && gap.channel === 'current');
+  assert.deepEqual(
+    overflowGaps.map((gap) => [gap.atMs, gap.startMs, gap.endMs]),
+    [[140, 140, 150], [150, 150, 160]],
+  );
+  assert.equal(overflowStream.stats().filtered.overflow, 2);
+});
+
+test('stream: epoch-scoped missing gaps are isolated when canonical times coincide', () => {
+  const { stream } = makeStream({ lateWindowSlots: 2 });
+  stream.ingestSamples('voltage', [960], 0);
+  stream.ingestSamples('voltage', [980], 20);
+  const epoch0Missing = () => stream.gaps()
+    .filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples' && gap.channel === 'voltage')
+    .map((gap) => [gap.startMs, gap.endMs]);
+  assert.deepEqual(epoch0Missing(), [[10, 20]]);
+
+  // New epoch with the same canonical base (0) recreates the same [10,20]
+  // interval; filling it must not retract the epoch-0 gap.
+  stream.markDiscontinuity('pause', 0);
+  stream.ingestSamples('voltage', [961], 0);
+  stream.ingestSamples('voltage', [981], 20);
+  assert.deepEqual(epoch0Missing(), [[10, 20], [10, 20]]);
+  const fill = stream.ingestSamples('voltage', [971], 10);
+  assert.equal(fill.accepted.length, 1);
+  assert.equal(fill.accepted[0].slot, 1);
+  assert.equal(fill.accepted[0].epoch, 1);
+  assert.deepEqual(epoch0Missing(), [[10, 20]]);
+});
+
+test('stream: deterministic random differential covers fractional periods, same-chunk frames, prefix replays and late mixed fills', () => {
+  let seed = 349;
+  const nextRandom = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x1_0000_0000;
+  };
+  const period = 1000 / 300;
+  const lateWindowSlots = 8;
+
+  for (let iteration = 0; iteration < 12; iteration += 1) {
+    const { stream } = makeStream({
+      lateWindowSlots,
+      maxEvents: 512,
+      rawCapacity: 512,
+    });
+    assert.equal(stream.setRate(300, 0).ok, true);
+
+    let nextValue = 100000;
+    const freshValue = () => {
+      nextValue += 1 + Math.floor(nextRandom() * 5);
+      return nextValue;
+    };
+    const invalidEntry = () => {
+      const roll = nextRandom();
+      if (roll < 0.34) return { raw: -1, reason: 'negative-value' };
+      if (roll < 0.67) return { raw: Number.NaN, reason: 'nan' };
+      return { raw: 2_000_000_000, reason: 'out-of-range' };
+    };
+    const validEntry = () => ({ raw: freshValue(), reason: null });
+    const mixedEntries = (length, { trailingInvalid = false, invalidChance = 0.25 } = {}) => {
+      const entries = [];
+      for (let index = 0; index < length; index += 1) {
+        entries.push(nextRandom() < invalidChance ? invalidEntry() : validEntry());
+      }
+      if (trailingInvalid) entries[length - 1] = invalidEntry();
+      return entries;
+    };
+
+    const occupied = new Map();
+    const expectedAccepted = [];
+    const expectedFiltered = {
+      'negative-value': 0,
+      nan: 0,
+      'out-of-range': 0,
+      'late-sample': 0,
+    };
+    let consumedEnd = -1;
+    let lastArrivalTime = null;
+    let lastBatch = null;
+
+    const modelBatch = (entries, batchStart, at, { backdated = false } = {}) => {
+      const batchLength = entries.length;
+      const batchEnd = batchStart + batchLength - 1;
+      const prevConsumed = consumedEnd;
+      const prevArrival = lastArrivalTime;
+      const acceptedDetails = [];
+      const rejectedDetails = [];
+      for (let index = 0; index < batchLength; index += 1) {
+        const slot = batchStart + index;
+        const entry = entries[index];
+        if (entry.reason !== null) {
+          expectedFiltered[entry.reason] += 1;
+          rejectedDetails.push([index, entry.reason, slot, slot * period]);
+          continue;
+        }
+        if (occupied.has(slot)) {
+          expectedFiltered['late-sample'] += 1;
+          rejectedDetails.push([index, 'late-sample', slot, slot * period]);
+          continue;
+        }
+        occupied.set(slot, entry.raw);
+        const detail = {
+          slot,
+          tMs: slot * period,
+          raw: entry.raw,
+          sourceIndex: index,
+          batchLength,
+        };
+        expectedAccepted.push(detail);
+        acceptedDetails.push(detail);
+      }
+      consumedEnd = Math.max(prevConsumed, batchEnd);
+      lastArrivalTime = prevArrival === null ? at : Math.max(prevArrival, at);
+      if (!backdated && (acceptedDetails.length > 0 || batchEnd > prevConsumed)) {
+        lastBatch = {
+          startSlot: batchStart,
+          endSlot: batchEnd,
+          raws: entries.map((entry) => entry.raw),
+          allValid: entries.every((entry) => entry.reason === null),
+        };
+      }
+      return { acceptedDetails, rejectedDetails };
+    };
+
+    const runModeledBatch = (entries, batchStart, at, options = {}) => {
+      const model = modelBatch(entries, batchStart, at, options);
+      const result = stream.ingestSamples('current', entries.map((entry) => entry.raw), at);
+      assert.deepEqual(
+        result.accepted.map((sample) => ({
+          slot: sample.slot,
+          tMs: sample.tMs,
+          raw: sample.raw,
+          sourceIndex: sample.sourceIndex,
+          batchLength: sample.batchLength,
+        })),
+        model.acceptedDetails,
+      );
+      assert.deepEqual(
+        result.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+        model.rejectedDetails,
+      );
+    };
+
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      // On-time all-valid batch establishes a fresh previous batch.
+      const seedLength = 2 + Math.floor(nextRandom() * 3);
+      const seedStart = consumedEnd + 1;
+      const seedEnd = seedStart + seedLength - 1;
+      const seedAt = (seedEnd + 0.5) * period;
+      const seedEntries = mixedEntries(seedLength, { invalidChance: 0 });
+      runModeledBatch(seedEntries, seedStart, seedAt);
+      const lastRaw = seedEntries[seedEntries.length - 1].raw;
+
+      // Same-chunk consecutive legal frame at the frozen clock with a shared
+      // boundary sample and fresh tail samples.
+      const sameLength = 2 + Math.floor(nextRandom() * 2);
+      const sameEntries = [{ raw: lastRaw, reason: null }];
+      for (let index = 1; index < sameLength; index += 1) sameEntries.push(validEntry());
+      const sameStart = Math.max(0, Math.floor(seedAt / period) - (sameLength - 1));
+      const sameExpectedStart = Math.max(sameStart, consumedEnd + 1);
+      runModeledBatch(sameEntries, sameExpectedStart, seedAt);
+
+      // Same-clock shorter prefix replay is rejected on its original slots.
+      const prefixLength = 1 + Math.floor(nextRandom() * (sameLength - 1));
+      const prefixEntries = sameEntries.slice(0, prefixLength);
+      runModeledBatch(prefixEntries, lastBatch.startSlot, seedAt);
+
+      // On-time batch after a skipped gap, with mixed filters and a trailing
+      // hole; the trailing filtered slot still consumes its nominal slot.
+      const gapSlots = 1 + Math.floor(nextRandom() * 2);
+      const gapLength = 2 + Math.floor(nextRandom() * 3);
+      const gapStart = consumedEnd + 1 + gapSlots;
+      const gapEnd = gapStart + gapLength - 1;
+      const gapAt = (gapEnd + 0.5) * period;
+      const gapEntries = mixedEntries(gapLength, { trailingInvalid: true, invalidChance: 0.3 });
+      runModeledBatch(gapEntries, gapStart, gapAt);
+
+      // Backdated late batch inside the window fills holes / trailing holes
+      // and mixes filtered entries with valid late samples.
+      const holes = [];
+      for (let slot = Math.max(0, consumedEnd - lateWindowSlots); slot < consumedEnd; slot += 1) {
+        if (!occupied.has(slot)) holes.push(slot);
+      }
+      if (holes.length > 0) {
+        const targetEndSlot = holes[Math.floor(nextRandom() * holes.length)];
+        const lateLength = 1 + Math.floor(nextRandom() * 3);
+        const lateStart = Math.max(0, targetEndSlot - (lateLength - 1));
+        const lateAt = (targetEndSlot + 0.5) * period;
+        const lateEntries = mixedEntries(lateLength, { invalidChance: 0.35 });
+        runModeledBatch(lateEntries, lateStart, lateAt, { backdated: true });
+      }
+
+      // Same-chunk consecutive frame after the late fill, frozen again at the
+      // latest arrival clock; mixed filters incl. trailing holes.
+      const tailLength = 1 + Math.floor(nextRandom() * 3);
+      const tailStart = Math.max(
+        0,
+        Math.floor(lastArrivalTime / period) - (tailLength - 1),
+      );
+      const tailExpectedStart = Math.max(tailStart, consumedEnd + 1);
+      const tailEntries = mixedEntries(tailLength, { invalidChance: 0.25 });
+      runModeledBatch(tailEntries, tailExpectedStart, lastArrivalTime);
+    }
+
+    const raw = stream.readRaw({ limit: 1000 });
+    assert.equal(raw.ok, true);
+    assert.deepEqual(
+      raw.value.samples.map((sample) => ({
+        slot: sample.slot,
+        tMs: sample.tMs,
+        raw: sample.raw,
+        sourceIndex: sample.sourceIndex,
+        batchLength: sample.batchLength,
+      })),
+      expectedAccepted,
+    );
+
+    const acceptedSlots = [...occupied.keys()].sort((left, right) => left - right);
+    const expectedGaps = [];
+    for (let index = 0; index < acceptedSlots.length - 1; index += 1) {
+      if (acceptedSlots[index + 1] > acceptedSlots[index] + 1) {
+        const startSlot = acceptedSlots[index] + 1;
+        const endSlot = acceptedSlots[index + 1];
+        expectedGaps.push([
+          startSlot * period,
+          endSlot * period,
+          endSlot * period - startSlot * period,
+        ]);
+      }
+    }
+    const actualMissing = stream.gaps()
+      .filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples' && gap.channel === 'current')
+      .map((gap) => [gap.startMs, gap.endMs, gap.durationMs])
+      .sort((left, right) => (left[0] - right[0]) || (left[1] - right[1]));
+    expectedGaps.sort((left, right) => (left[0] - right[0]) || (left[1] - right[1]));
+    assert.deepEqual(actualMissing, expectedGaps);
+    for (const gap of actualMissing) {
+      assert.ok(gap[2] > period / 2, `no float-fragment gap expected: ${gap[0]}..${gap[1]}`);
+    }
+
+    const filtered = stream.stats().filtered;
+    for (const reason of Object.keys(expectedFiltered)) {
+      assert.equal(filtered[reason], expectedFiltered[reason], `filtered ${reason}`);
     }
   }
 });
