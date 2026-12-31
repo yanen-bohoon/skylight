@@ -831,8 +831,8 @@ export function registerNameHasSideEffect(name) {
   return typeof name === 'string' && SIDE_EFFECT_PATTERN.test(name);
 }
 
-/** 地址/长度/对齐与区域检查；返回原因或 null。 */
-export function memoryRangeProblem(address, length) {
+/** 地址/长度/对齐与区域检查；返回原因或 null；ranges 缺省为 ESP32-S3 可读区。 */
+export function memoryRangeProblem(address, length, ranges = DEBUG_READ_RANGES) {
   if (typeof address !== 'string' || !/^0x[0-9a-fA-F]+$/.test(address)) return 'address must be a hex string (0x...)';
   if (!Number.isInteger(length) || length <= 0 || length > DEBUG_LIMITS.maxMemoryBytesPerItem) {
     return `length must be an integer between 1 and ${DEBUG_LIMITS.maxMemoryBytesPerItem}`;
@@ -843,7 +843,8 @@ export function memoryRangeProblem(address, length) {
   if (start % 4 !== 0) return 'address must be 4-byte aligned';
   const end = start + length;
   if (!Number.isSafeInteger(end)) return 'address range overflows';
-  const inRange = DEBUG_READ_RANGES.some((range) => start >= range.start && end <= range.end);
+  const allowedRanges = Array.isArray(ranges) && ranges.length > 0 ? ranges : DEBUG_READ_RANGES;
+  const inRange = allowedRanges.some((range) => start >= range.start && end <= range.end);
   return inRange ? null : 'address is outside the declared readable SRAM ranges';
 }
 

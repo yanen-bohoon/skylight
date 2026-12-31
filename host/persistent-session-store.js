@@ -485,14 +485,18 @@ export function persistentSessionFilePath({ logsDir } = {}) {
  *  - 身份不明 → 每次打开的独立临时键（ephemeral），不猜测合并、不跨读。
  */
 const ESP32S3_TARGET_PATTERN = /^esp32s3:([0-9a-f]{2}(?::[0-9a-f]{2}){5})$/i;
+const SERIAL_TARGET_PATTERN = /^(stm32u5a5|arm-cortex-m):([A-Za-z0-9._:-]{1,128})$/i;
 
-/** 已证实逻辑目标身份归一：拒绝定位符形态，但保持已有显式 target 原值（ESP32-S3 MAC 大写归一）。 */
+/** 已证实逻辑目标身份归一：拒绝定位符形态；profile 前缀小写、MAC/序列号统一大写。 */
 function normalizeTrustedTargetDeviceId(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (trimmed === '' || targetDeviceIdProblem(trimmed) !== null) return null;
   const mac = ESP32S3_TARGET_PATTERN.exec(trimmed);
-  return mac === null ? trimmed : `esp32s3:${mac[1].toUpperCase()}`;
+  if (mac !== null) return `esp32s3:${mac[1].toUpperCase()}`;
+  const serial = SERIAL_TARGET_PATTERN.exec(trimmed);
+  if (serial !== null) return `${serial[1].toLowerCase()}:${serial[2].toUpperCase()}`;
+  return trimmed;
 }
 
 /**

@@ -40,7 +40,9 @@ import {
   MAC_PATTERN,
   createProbeRegistry,
   discoveryProbeDescriptorOf,
+  probeTargetCompatibilityProblem,
 } from './probe-registry.js';
+import { createCmsisDapV2Provider, enumerateCmsisDapV2Probes } from './probe-cmsis-dap-v2.js';
 import {
   TARGET_PROFILE_ESP32S3,
   TARGET_PROFILE_STM32U5A5,
@@ -125,18 +127,43 @@ const TARGET_PROFILE_REGISTRY = createDefaultTargetProfileRegistry();
 const DEFAULT_TARGET_PROFILE = TARGET_PROFILE_REGISTRY.get(TARGET_PROFILE_ESP32S3);
 const PROBE_PROFILE = ESP32S3_PROBE_PROFILE;
 
-/** 按请求 profileRef 解析目标 profile；未指定时保持 ESP32-S3 默认，不再全局钉死适配器目标。 */
+/**
+ * 按请求 profileRef 解析目标 profile；未指定时保持 ESP32-S3 默认，不再全局钉死适配器目标。
+ * 显式给出未知 profileRef 时必须 fail-closed 返回 null，绝不静默回退到 ESP32-S3。
+ */
 function targetProfileOfParams(params = {}) {
   const ref = textOf(params.profileRef);
   if (ref === null) return DEFAULT_TARGET_PROFILE;
   const resolved = TARGET_PROFILE_REGISTRY.resolve(ref);
-  return resolved.ok === true ? resolved.profile : DEFAULT_TARGET_PROFILE;
+  return resolved.ok === true ? resolved.profile : null;
+}
+
+function unsupportedProfileFailure(ref) {
+  return debugEnvelopeError('unsupported', `不支持的调试配置 ${typeof ref === 'string' && ref.trim() !== '' ? ref.trim() : '<missing>'}`, {
+    stage: 'preflight',
+    executed: false,
+    next: 'set profileRef:"esp32s3" or "stm32u5a5" (supported profiles)',
+    details: {
+      reason: 'profile-unsupported',
+      argument: 'profileRef',
+      allowed: [...DEBUG_GATE_REQUIREMENTS.refs.profileRef.enum],
+    },
+  });
 }
 
 function probeProfileForTargetProfile(targetProfile) {
   return targetProfile?.profileRef === TARGET_PROFILE_STM32U5A5
     ? CMSIS_DAP_V2_PROBE_PROFILE
     : ESP32S3_PROBE_PROFILE;
+}
+
+function targetProfileOfRecord(record) {
+  const ref = textOf(record?.targetProfileRef);
+  if (ref !== null) {
+    const profile = TARGET_PROFILE_REGISTRY.get(ref);
+    if (profile !== null && profile !== undefined) return profile;
+  }
+  return DEFAULT_TARGET_PROFILE;
 }
 
 /**
@@ -483,6 +510,11 @@ export function createDebugToolService({
   now = Date.now,
   adapterFactory = null,
   enumerateProbes = null,
+  cmsisDapProvider = null,
+  cmsisDapV2Provider = null,
+  debugCmsisDapProvider = null,
+  debugCmsisDapV2Provider = null,
+  readCmsisDapV2Devices = null,
   listSerialPorts = null,
   platform = process.platform,
   pnpQuery = null,
@@ -523,6 +555,11 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
+  let resolvedCmsisProvider = cmsisDapV2Provider ?? cmsisDapProvider ?? debugCmsisDapV2Provider ?? debugCmsisDapProvider ?? null;
+  if (resolvedCmsisProvider === null && typeof readCmsisDapV2Devices === 'function') {
+    resolvedCmsisProvider = createCmsisDapV2Provider({ readDevices: readCmsisDapV2Devices });
+  }
+  const cmsisProviderConfigured = resolvedCmsisProvider !== null;
   let eventBus = events !== null && typeof events === 'object' && typeof events.publish === 'function' ? events : null;
   const positiveBudget = (value) => {
     if (Number.isInteger(value) && value > 0) return value;
@@ -2516,7 +2553,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   /** trace 来源能力：serial_event 真实可用；RTT/SWO 按当前 OpenOCD/板卡/固件如实标 unknown/unsupported。 */
-  function traceSourceTable() {
+  function traceSourceTable(profile = DEFAULT_TARGET_PROFILE) {
     return [
       {
         source: 'serial_event',
@@ -2531,12 +2568,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       {
         source: 'swo',
         status: 'unsupported',
-        reason: 'ESP32-S3 Xtensa does not expose SWO in this setup',
+        reason: profile.arch === 'arm-cortex-m'
+          ? `SWO trace for ${profile.chip.model ?? profile.profileRef} is not implemented in this unit`
+          : 'ESP32-S3 Xtensa does not expose SWO in this setup',
       },
     ];
   }
 
   function capabilityTable({ measured = false, record = null } = {}) {
+    const profile = targetProfileOfRecord(record);
     const callable = active ? 'available' : 'unsupported';
     const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
     const core0Actions = {
@@ -2556,7 +2596,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       capturedAt: now(),
       gate: DEBUG_GATE_REQUIREMENTS,
       dimensions: {
-        hardware: { status: 'declared', detail: 'ESP32-S3 CPU0 via OpenOCD; no dual-core claim' },
+        hardware: {
+          status: 'declared',
+          detail: profile.arch === 'arm-cortex-m'
+            ? `${profile.chip.model ?? profile.profileRef} CPU0 via OpenOCD; no dual-core claim`
+            : 'ESP32-S3 CPU0 via OpenOCD; no dual-core claim',
+        },
         driver: { status: 'implemented', detail: 'OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected' },
         device: { status: measured ? 'observed' : 'unverified', detail: measured ? 'this session' : 'open a session to measure' },
         callable: { status: callable, reason: active ? null : gateReason },
@@ -2567,7 +2612,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           status: active ? 'available' : 'unsupported',
           reason: active ? null : gateReason,
           actions: core0Actions,
-          readRanges: DEFAULT_TARGET_PROFILE.memoryRegions.map((range) => ({ ...range, start: `0x${range.start.toString(16)}`, end: `0x${range.end.toString(16)}` })),
+          readRanges: profile.memoryRegions.map((range) => ({ ...range, start: `0x${range.start.toString(16)}`, end: `0x${range.end.toString(16)}` })),
           breakpointSlots: {
             used: record?.breakpoints?.size ?? 0,
             total: 'unknown',
@@ -2580,20 +2625,22 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             observedAccepted: 2,
             note: 'observed 2 hardware watchpoints accepted on S3; a third failed',
           },
-          faultRegisters: [...DEFAULT_TARGET_PROFILE.registerSchema.faultRegisters],
+          faultRegisters: [...profile.registerSchema.faultRegisters],
           resetTypes: ['halt', 'run', 'init'],
           sampling: 'push events only; no polling/halt-resume sampling',
         },
         {
           core: 1,
           status: 'unknown',
-          reason: record?.evidence?.cpu1Examination === 'succeeded'
-            ? 'examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core'
-            : 'not examined (S3 first-pass evidence only proves CPU0)',
+          reason: profile.arch === 'arm-cortex-m'
+            ? 'single Cortex-M core target; no CPU1 claim'
+            : (record?.evidence?.cpu1Examination === 'succeeded'
+              ? 'examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core'
+              : 'not examined (S3 first-pass evidence only proves CPU0)'),
           actions: {},
         },
       ],
-      traceSources: traceSourceTable(),
+      traceSources: traceSourceTable(profile),
       // S12：与 tools/list 同一份嵌套参数形状（完整枚举/上下限/必填在 /mcp schema）。
       parameters: {
         items: {
@@ -2781,6 +2828,57 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return SerialPort.list();
   }
 
+  function cmsisProbeView(probe, serial) {
+    return {
+      ...probe,
+      kind: 'winusb',
+      serial: probe.serial ?? serial,
+      serialNumber: probe.serialNumber ?? serial,
+      present: true,
+      recognized: true,
+    };
+  }
+
+  async function enumerateCmsisProbesDefault(authorizedCtx) {
+    const result = await enumerateCmsisDapV2Probes(
+      resolvedCmsisProvider === null ? {} : { provider: resolvedCmsisProvider },
+    );
+    if (result?.ok !== true) {
+      return {
+        matched: [],
+        authorized: [],
+        unauthorized: [],
+        unrecognized: result?.unrecognized ?? 0,
+        errors: Array.isArray(result?.errors) ? result.errors : [],
+        failed: result?.failed === true,
+        providerConfigured: cmsisProviderConfigured,
+      };
+    }
+    const matched = [];
+    const authorized = [];
+    const unauthorized = [];
+    for (const descriptor of Array.isArray(result.probes) ? result.probes : []) {
+      if (!isPlainObject(descriptor)) continue;
+      const serial = textOf(descriptor.serial)?.toUpperCase() ?? null;
+      if (serial === null) continue;
+      const probe = cmsisProbeView(descriptor, serial);
+      matched.push(probe);
+      const allowed = authorizeHostAction(authorizedCtx, {
+        action: 'connect', impacts: ['control'], deviceId: `${TARGET_PROFILE_STM32U5A5}:${serial}`, aliases: ['open'],
+      }).ok === true;
+      (allowed ? authorized : unauthorized).push(probe);
+    }
+    return {
+      matched,
+      authorized,
+      unauthorized,
+      unrecognized: result.unrecognized ?? 0,
+      errors: Array.isArray(result.errors) ? result.errors : [],
+      failed: result.failed === true,
+      providerConfigured: cmsisProviderConfigured,
+    };
+  }
+
   async function defaultEnumerateProbes({ scope, ctx: authCtx }) {
     if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
     // 默认枚举入口必须拿到已认证请求上下文；绝不静默降级为猜测的 scope。
@@ -2799,6 +2897,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         errors: [resolvedPnpQueryTimeoutMs.configProblem],
       };
     }
+    const cmsis = await enumerateCmsisProbesDefault(authorizedCtx);
+    let esp;
     try {
       const ports = await listSystemSerialPorts();
       const authorize = (mac) => authorizeHostAction(authorizedCtx, {
@@ -2820,6 +2920,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           const composite = entry.composite;
           const probe = {
             probeRef: `usb-serial:${port.path}`,
+            id: PROBE_PROFILE.id,
+            transport: PROBE_PROFILE.transport,
+            protocol: PROBE_PROFILE.protocol,
+            capabilities: PROBE_PROFILE.capabilities,
             kind: 'usb-serial-function',
             locator: port.path,
             vendorId: port.vendorId ?? null,
@@ -2851,7 +2955,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           const kept = byRef.get(descriptor.probeRef);
           (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
         }
-        return {
+        esp = {
           matched,
           authorized,
           unauthorized,
@@ -2859,82 +2963,99 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           errors: plan.errors,
           ...(plan.failed ? { failed: true } : {}),
         };
-      }
-      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === PROBE_PROFILE.vendorId
-        && String(port.productId) === PROBE_PROFILE.productId && textOf(port.path) !== null);
-      const toProbe = (port) => ({
-        probeRef: `usb-serial:${port.path}`,
-        kind: 'usb-serial-function',
-        locator: port.path,
-        vendorId: port.vendorId ?? null,
-        productId: port.productId ?? null,
-        serialNumber: port.serialNumber ?? null,
-        recognized: true,
-        identitySource: 'usb-serial-number',
-      });
-      const registry = createProbeRegistry();
-      const byRef = new Map();
-      const conflicted = new Set();
-      const pathCounts = new Map();
-      for (const port of candidates) {
-        const path = textOf(port.path);
-        pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
-      }
-      const normalizedCandidates = [];
-      for (const port of candidates) {
-        const mac = textOf(port.serialNumber)?.toUpperCase();
-        if (!mac || !MAC_PATTERN.test(mac)) continue;
-        const probe = toProbe(port);
-        const descriptor = discoveryProbeDescriptorOf(probe);
-        if (!descriptor.ok) continue;
-        normalizedCandidates.push({ probe, mac, descriptor: descriptor.value });
-      }
-      // 唯一性必须按完整候选集统计：重复路径或物理身份的任何一项都排除全部相关候选，
-      // 不能只依赖注册成功项（先注册者会遮住后注册者，导致结果依赖遍历顺序）。
-      const refCounts = new Map();
-      const physicalCounts = new Map();
-      for (const { descriptor } of normalizedCandidates) {
-        refCounts.set(descriptor.probeRef, (refCounts.get(descriptor.probeRef) ?? 0) + 1);
-        physicalCounts.set(descriptor.physicalId, (physicalCounts.get(descriptor.physicalId) ?? 0) + 1);
-      }
-      for (const { probe, mac, descriptor } of normalizedCandidates) {
-        try {
-          registry.register(descriptor);
-          byRef.set(descriptor.probeRef, { probe, mac });
-        } catch (error) {
-          if (error?.code === 'probe/duplicate') {
-            conflicted.add(error.details?.probeRef);
-            conflicted.add(error.details?.existingProbeRef);
+      } else {
+        const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === PROBE_PROFILE.vendorId
+          && String(port.productId) === PROBE_PROFILE.productId && textOf(port.path) !== null);
+        const toProbe = (port) => ({
+          probeRef: `usb-serial:${port.path}`,
+          id: PROBE_PROFILE.id,
+          transport: PROBE_PROFILE.transport,
+          protocol: PROBE_PROFILE.protocol,
+          capabilities: PROBE_PROFILE.capabilities,
+          kind: 'usb-serial-function',
+          locator: port.path,
+          vendorId: port.vendorId ?? null,
+          productId: port.productId ?? null,
+          serialNumber: port.serialNumber ?? null,
+          recognized: true,
+          identitySource: 'usb-serial-number',
+        });
+        const registry = createProbeRegistry();
+        const byRef = new Map();
+        const conflicted = new Set();
+        const pathCounts = new Map();
+        for (const port of candidates) {
+          const path = textOf(port.path);
+          pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
+        }
+        const normalizedCandidates = [];
+        for (const port of candidates) {
+          const mac = textOf(port.serialNumber)?.toUpperCase();
+          if (!mac || !MAC_PATTERN.test(mac)) continue;
+          const probe = toProbe(port);
+          const descriptor = discoveryProbeDescriptorOf(probe);
+          if (!descriptor.ok) continue;
+          normalizedCandidates.push({ probe, mac, descriptor: descriptor.value });
+        }
+        const refCounts = new Map();
+        const physicalCounts = new Map();
+        for (const { descriptor } of normalizedCandidates) {
+          refCounts.set(descriptor.probeRef, (refCounts.get(descriptor.probeRef) ?? 0) + 1);
+          physicalCounts.set(descriptor.physicalId, (physicalCounts.get(descriptor.physicalId) ?? 0) + 1);
+        }
+        for (const { probe, mac, descriptor } of normalizedCandidates) {
+          try {
+            registry.register(descriptor);
+            byRef.set(descriptor.probeRef, { probe, mac });
+          } catch (error) {
+            if (error?.code === 'probe/duplicate') {
+              conflicted.add(error.details?.probeRef);
+              conflicted.add(error.details?.existingProbeRef);
+            }
           }
         }
+        const authorized = [];
+        const unauthorized = [];
+        const usableDescriptor = (descriptor) => {
+          const kept = byRef.get(descriptor.probeRef);
+          if (kept === undefined) return false;
+          return !conflicted.has(descriptor.probeRef)
+            && (refCounts.get(descriptor.probeRef) ?? 0) === 1
+            && (physicalCounts.get(descriptor.physicalId) ?? 0) === 1
+            && (pathCounts.get(textOf(kept.probe.locator)) ?? 0) === 1;
+        };
+        const matchedProbes = registry.list()
+          .filter(usableDescriptor)
+          .map((descriptor) => byRef.get(descriptor.probeRef).probe);
+        for (const descriptor of registry.list()) {
+          if (!usableDescriptor(descriptor)) continue;
+          const kept = byRef.get(descriptor.probeRef);
+          (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
+        }
+        esp = {
+          matched: matchedProbes,
+          authorized,
+          unauthorized,
+          unrecognized: candidates.length - matchedProbes.length,
+        };
       }
-      const authorized = [];
-      const unauthorized = [];
-      const usableDescriptor = (descriptor) => {
-        const kept = byRef.get(descriptor.probeRef);
-        if (kept === undefined) return false;
-        return !conflicted.has(descriptor.probeRef)
-          && (refCounts.get(descriptor.probeRef) ?? 0) === 1
-          && (physicalCounts.get(descriptor.physicalId) ?? 0) === 1
-          && (pathCounts.get(textOf(kept.probe.locator)) ?? 0) === 1;
-      };
-      const matchedProbes = registry.list()
-        .filter(usableDescriptor)
-        .map((descriptor) => byRef.get(descriptor.probeRef).probe);
-      for (const descriptor of registry.list()) {
-        if (!usableDescriptor(descriptor)) continue;
-        const kept = byRef.get(descriptor.probeRef);
-        (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
-      }
-      return {
-        matched: matchedProbes,
-        authorized,
-        unauthorized,
-        unrecognized: candidates.length - matchedProbes.length,
-      };
     } catch {
-      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
+      esp = { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
     }
+    const cmsisErrors = cmsis.providerConfigured === false && (esp.matched?.length > 0 || (esp.errors?.length ?? 0) > 0)
+      ? []
+      : (cmsis.errors ?? []);
+    const errors = [...cmsisErrors, ...(esp.errors ?? [])];
+    const bothFailed = cmsis.failed === true && esp.failed === true;
+    return {
+      matched: [...esp.matched, ...cmsis.matched],
+      authorized: [...esp.authorized, ...cmsis.authorized],
+      unauthorized: [...esp.unauthorized, ...cmsis.unauthorized],
+      unrecognized: (esp.unrecognized ?? 0) + (cmsis.unrecognized ?? 0),
+      ...(errors.length === 0 ? {} : { errors }),
+      ...(bothFailed ? { failed: true } : {}),
+      ...(cmsis.providerConfigured ? {} : { cmsisProviderConfigured: false }),
+    };
   }
 
   /** 已知 ESP32-S3 目标会话当前离线/深睡：用串口会话状态把「目标离线」与「无探针」分开。 */
@@ -3314,8 +3435,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
 
-  /** 只从受控 ELF 配置表读取 ELF 事实；不接任意路径，解析失败在连接/烧录前拒绝。 */
-  function loadControlledElfForOpen(ctx, params, scope) {
+  /** 只从受控 ELF 配置表读取 ELF 事实；不接任意路径，解析失败/架构不符在连接/烧录前拒绝。 */
+  function loadControlledElfForOpen(ctx, params, scope, profile = targetProfileOfParams(params)) {
+    if (profile === null) return { failure: unsupportedProfileFailure(params.profileRef) };
     if (params.elfRef === undefined) return { loadedElf: null };
     const elfRef = textOf(params.elfRef);
     const elfPath = elfRef === null ? null : textOf(elfRegistry[elfRef]);
@@ -3341,6 +3463,23 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     try {
       const parsed = loadElfFile(resolve(elfPath));
+      const expectedMachine = profile.arch === 'arm-cortex-m' ? 'arm' : 'xtensa';
+      if (parsed.machineName !== expectedMachine) {
+        return {
+          failure: debugEnvelopeError('unsupported', `ELF 架构 ${parsed.machineName} 与目标 profile ${profile.profileRef} (${profile.arch}) 不一致`, {
+            stage: 'preflight',
+            executed: false,
+            details: {
+              reason: 'elf-architecture-mismatch',
+              elfRef,
+              expectedArchitecture: profile.arch,
+              expectedMachine,
+              actualMachine: parsed.machineName,
+              actualEMachine: parsed.machine,
+            },
+          }),
+        };
+      }
       const symbols = new Map();
       for (const symbol of parsed.symbols) {
         if (!symbols.has(symbol.name)) symbols.set(symbol.name, symbol);
@@ -3381,13 +3520,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 芯片必须与 esp32s3 profile 一致；显式探针序列号必须匹配已绑定探针；
    * 串口会话必须属于同项目且目标 MAC 一致。任何一项无法证明都拒绝在烧录前。
    */
-  function launchFlashTargetProblem(flashRequest, { target, probe, scope, workspaceId = null }) {
+  function launchFlashTargetProblem(flashRequest, { target, probe, scope, workspaceId = null, targetProfile = DEFAULT_TARGET_PROFILE }) {
     if (flashRequest.expectedChip !== null) {
-      if (flashChipKey(flashRequest.expectedChip) !== DEFAULT_TARGET_PROFILE.profileRef) {
+      if (flashChipKey(flashRequest.expectedChip) !== targetProfile.profileRef) {
         return {
           code: 'invalid_argument',
           reason: 'flash-target-chip-mismatch',
-          message: 'launch flash expectedChip 与 debug profile esp32s3 不一致',
+          message: `launch flash expectedChip 与 debug profile ${targetProfile.profileRef} 不一致`,
           argument: 'flash',
         };
       }
@@ -3542,9 +3681,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    *   避免后端配置里的旧序列号把烧录打到另一块板；请求显式给了不同序列号则由
    *   launchFlashTargetProblem 在硬件前拒绝。
    */
-  function effectiveLaunchFlashRequest(flashRequest, { target, probe }) {
+  function effectiveLaunchFlashRequest(flashRequest, { target, probe, targetProfile = DEFAULT_TARGET_PROFILE }) {
     const next = { ...flashRequest };
-    if (next.expectedChip === null) next.expectedChip = DEFAULT_TARGET_PROFILE.profileRef;
+    if (next.expectedChip === null) next.expectedChip = targetProfile.profileRef;
     let resolvedTransport = next.transport;
     if (resolvedTransport === null && launchFlashCapability !== null
       && typeof launchFlashCapability.resolve === 'function') {
@@ -3576,10 +3715,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function prepareLaunchAttachPreOpen({
     ctx, params, scope, target, probe, rawProbe, reservation, workspaceId, loadedElf, mode, normalized, state,
   }) {
+    const activeProfile = targetProfileOfParams({ ...params, ...(isPlainObject(normalized) ? normalized : {}) });
+    if (activeProfile === null) return { failure: unsupportedProfileFailure(params.profileRef) };
     const flashSpec = normalized.flash;
     const planRequest = flashSpec === null
       ? null
-      : effectiveLaunchFlashRequest(flashSpec.planRequest, { target, probe });
+      : effectiveLaunchFlashRequest(flashSpec.planRequest, { target, probe, targetProfile: activeProfile });
     let plannedImageSha = null;
     let plannedImageSize = null;
     let plannedOffset = null;
@@ -3605,7 +3746,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           }),
         };
       }
-      const bindingProblem = launchFlashTargetProblem(planRequest, { target, probe, scope, workspaceId });
+      const bindingProblem = launchFlashTargetProblem(planRequest, { target, probe, scope, workspaceId, targetProfile: activeProfile });
       if (bindingProblem !== null) {
         return {
           failure: debugEnvelopeError(bindingProblem.code, bindingProblem.message, {
@@ -4157,8 +4298,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 没有枚举命中、重复候选、身份无法无损确认、与 deviceRef 不一致或目标不唯一时，
    * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
    */
+  function probeTargetProfileId(probe) {
+    const explicit = textOf(probe?.id) ?? textOf(probe?.probeProfileId) ?? textOf(probe?.probeProfileRef);
+    if (explicit !== null) return explicit;
+    if (textOf(probe?.protocol) === CMSIS_DAP_V2_PROBE_PROFILE.protocol
+      || textOf(probe?.transport) === CMSIS_DAP_V2_PROBE_PROFILE.transport) return CMSIS_DAP_V2_PROBE_PROFILE.id;
+    return ESP32S3_PROBE_PROFILE.id;
+  }
+
   async function resolveProbeBinding(ctx, params, scope, target, phase = 'probe-check') {
     const activeProfile = targetProfileOfParams(params);
+    if (activeProfile === null) return { failure: unsupportedProfileFailure(params.profileRef) };
+    const targetIdentityKind = activeProfile.chip?.deviceRefIdKind ?? 'mac';
+    const presenceMac = targetIdentityKind === 'serial' ? null : target.mac;
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
@@ -4180,12 +4332,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       : list.filter((entry) => canonicalProbeRefOf(entry?.probeRef) === canonicalRequestedProbeRef);
     if (matches.length === 0) {
       const presence = probePresenceOfParts(parts, {
-        probeRef, mac: target.mac, failed, errors, scope, ctx, profile: activeProfile,
+        probeRef, mac: presenceMac, failed, errors, scope, ctx, profile: activeProfile,
       });
       // 请求的 probeRef 未在已授权枚举中命中时，身份不一致仍按未命中脱敏拒绝；
       // 但设备身份已知且确认缺席（含 PnP 明确 interface-not-present）统一走 F2 离线拒绝。
-      if (presence.offline && presence.reason !== 'identity-changed') {
-        invalidateProbeSelectionForAbsence(ctx, scope, { mac: target.mac, probeRef });
+      if (targetIdentityKind !== 'serial' && presence.offline && presence.reason !== 'identity-changed') {
+        invalidateProbeSelectionForAbsence(ctx, scope, { mac: presenceMac, probeRef });
         return { failure: offlineProbeFailure(presence) };
       }
       return {
@@ -4210,7 +4362,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const probe = matches[0];
     if (probe.present === false) {
-      const basePresence = probePresenceOfParts(parts, { probeRef, mac: target.mac, failed, errors, scope, ctx, profile: activeProfile });
+      const basePresence = probePresenceOfParts(parts, { probeRef, mac: presenceMac, failed, errors, scope, ctx, profile: activeProfile });
       const presence = {
         ...basePresence,
         offline: true,
@@ -4218,7 +4370,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         probePresent: false,
       };
       if (presence.identityChanged !== true) {
-        invalidateProbeSelectionForAbsence(ctx, scope, { mac: target.mac, probeRef });
+        invalidateProbeSelectionForAbsence(ctx, scope, { mac: presenceMac, probeRef });
       }
       return { failure: offlineProbeFailure(presence) };
     }
@@ -4228,6 +4380,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-identity-unverified', probeRef },
+        }),
+      };
+    }
+    const compatibility = probeTargetCompatibilityProblem(probe, activeProfile);
+    if (compatibility !== null) {
+      return {
+        failure: debugEnvelopeError(compatibility.code, compatibility.message, {
+          stage: 'preflight', executed: false,
+          details: { ...(compatibility.details ?? {}), probeRef },
         }),
       };
     }
@@ -4249,7 +4410,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
-    const sameTarget = list.filter((entry) => {
+    const sameTarget = targetIdentityKind === 'serial' ? [] : list.filter((entry) => {
       const identity = probeMacOf(entry, activeProfile);
       return identity !== null && identity.toUpperCase() === String(target.mac).toUpperCase();
     });
@@ -4288,6 +4449,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         availableProbes: list.length,
         availablePortGroups,
         rawProbe: probe,
+        probeProfileId: probeTargetProfileId(probe),
       },
     };
   }
@@ -5168,6 +5330,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   async function openSession(ctx, params, scope, internal = null) {
     const openTargetProfile = targetProfileOfParams(params);
+    if (openTargetProfile === null) return unsupportedProfileFailure(params.profileRef);
     const target = parseDeviceRefOf(params.deviceRef, openTargetProfile);
     if (target === null) {
       return debugEnvelopeError('invalid_argument', `deviceRef 必须是 ${openTargetProfile.chip.deviceIdPrefix}:<${openTargetProfile.chip.deviceRefIdKind === 'mac' ? 'MAC' : 'serial'}>`, {
@@ -5436,6 +5599,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const scriptsDir = textOf(env?.SKYLIGHT_OPENOCD_SCRIPTS)
       ?? (toolPath === null ? null : openOcdScriptsDirFor(toolPath));
     const adapterTargetProfile = targetProfileOfParams(params);
+    if (adapterTargetProfile === null) return unsupportedProfileFailure(params.profileRef);
     const adapterProbeProfile = probeProfileForTargetProfile(adapterTargetProfile);
     try {
       adapter = typeof adapterFactory === 'function'
@@ -5454,6 +5618,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           scriptsDir,
           targetProfile: adapterTargetProfile,
           probeProfile: adapterProbeProfile,
+          probe: rawProbe ?? probe.rawProbe ?? probe,
           env,
           now,
           requestTimeoutMs,
@@ -5533,12 +5698,32 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const evidence = opened.value ?? {};
     const activeProfile = targetProfileOfParams(params);
-    const mac = textOf(evidence.mac);
-    const macIdentity = activeProfile.profileRef === TARGET_PROFILE_ESP32S3
-      ? mac?.toUpperCase() ?? null
-      : mac;
-    const deviceId = macIdentity === null ? null : `${activeProfile.chip.deviceIdPrefix}:${macIdentity}`;
-    if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
+    if (activeProfile === null) {
+      await closeFailedOpen(session, reservation, 'open-cancelled');
+      return unsupportedProfileFailure(params.profileRef);
+    }
+    const probeSerial = textOf(evidence.probeSerial ?? evidence.mac);
+    const targetIdentityKind = activeProfile.chip?.deviceRefIdKind ?? 'mac';
+    let deviceId = null;
+    if (targetIdentityKind === 'serial') {
+      const reportedTarget = textOf(evidence.targetDeviceId ?? evidence.deviceId);
+      if (reportedTarget !== null) {
+        const prefix = `${activeProfile.chip.deviceIdPrefix}:`;
+        if (reportedTarget.toUpperCase().startsWith(prefix.toUpperCase())) {
+          deviceId = `${activeProfile.chip.deviceIdPrefix}:${reportedTarget.slice(prefix.length).toUpperCase()}`;
+        }
+      }
+    } else {
+      const macIdentity = probeSerial?.toUpperCase() ?? null;
+      deviceId = macIdentity === null ? null : `${activeProfile.chip.deviceIdPrefix}:${macIdentity}`;
+    }
+    const targetEvidenceValid = activeProfile.profileRef !== TARGET_PROFILE_STM32U5A5
+      || (textOf(evidence.chip) === TARGET_PROFILE_STM32U5A5
+        && isPlainObject(evidence.identity)
+        && /^[0-9A-F]{24}$/.test(String(evidence.identity.uid ?? ''))
+        && isPlainObject(evidence.securityState)
+        && textOf(evidence.identity.uid) === deviceId?.split(':')[1]);
+    if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true || !targetEvidenceValid) {
       const cleanup = await closeFailedOpen(session, reservation, 'evidence-invalid');
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
         stage: 'connect',
@@ -5549,22 +5734,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return failed;
     }
     const expectedDevice = target.deviceId;
-    const expectedSerialMatches = expectedDevice.toUpperCase() === deviceId.toUpperCase()
-      && mac.toUpperCase() === String(probe.mac).toUpperCase();
+    const probeSerialMatches = probeSerial !== null && probeSerial.toUpperCase() === String(probe.mac).toUpperCase();
+    const expectedDeviceMatches = expectedDevice.toUpperCase() === deviceId.toUpperCase();
+    const expectedSerialMatches = expectedDeviceMatches && probeSerialMatches;
     if (!expectedSerialMatches) {
       const cleanup = await closeFailedOpen(session, reservation, 'device-mismatch');
-      const mismatchReason = mac.toUpperCase() === String(probe.mac).toUpperCase() ? 'device-mismatch' : 'probe-serial-mismatch';
+      const mismatchReason = probeSerialMatches ? 'device-mismatch' : 'probe-serial-mismatch';
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
         details: {
           reason: mismatchReason,
-          expected: expectedDevice, actual: deviceId, expectedSerial: probe.mac, actualSerial: mac,
+          expected: expectedDevice, actual: deviceId, expectedSerial: probe.mac, actualSerial: probeSerial,
         },
       }), cleanup, 'connect', { reason: mismatchReason });
       recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
       return failed;
     }
+    const targetToken = deviceId.slice(activeProfile.chip.deviceIdPrefix.length + 1).toUpperCase();
     let registered;
     try {
       registered = await registerDevice(scope, evidence, deviceId, probe, rawProbe, activeProfile);
@@ -5779,11 +5966,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serial: probe.mac,
         locator: probe.locator,
         selectedBy: 'adapter-serial',
-        verified: mac.toUpperCase() === String(probe.mac).toUpperCase(),
+        verified: probeSerial !== null && probeSerial.toUpperCase() === String(probe.mac).toUpperCase(),
       },
       target: {
-        mac,
-        ...(activeProfile.profileRef === TARGET_PROFILE_ESP32S3 ? {} : { serial: mac }),
+        mac: targetToken,
+        ...(activeProfile.profileRef === TARGET_PROFILE_ESP32S3 ? {} : { serial: targetToken }),
+        ...(activeProfile.profileRef === TARGET_PROFILE_STM32U5A5 ? {
+          uid: targetToken,
+          ...(isPlainObject(evidence.securityState) ? { security: { ...evidence.securityState } } : {}),
+        } : {}),
         deviceId,
         endpointLocator: evidence.endpointLocator,
         targets: Array.isArray(evidence.targets) ? [...evidence.targets] : [],
@@ -5827,14 +6018,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   async function registerDevice(scope, evidence, deviceId, probe, rawProbe, profile = DEFAULT_TARGET_PROFILE) {
-    const rawSerial = textOf(evidence.mac ?? evidence.probeSerial);
-    const mac = rawSerial?.toUpperCase() ?? null;
+    const identityPrefix = profile.chip.deviceIdPrefix;
+    const probeSerialRaw = textOf(evidence.probeSerial ?? evidence.mac);
+    const probeSerial = probeSerialRaw?.toUpperCase() ?? null;
     const serialPattern = profile.profileRef === TARGET_PROFILE_ESP32S3
       ? MAC_PATTERN
       : (profile.chip.serialPattern instanceof RegExp ? profile.chip.serialPattern : null);
-    const identityPrefix = profile.chip.deviceIdPrefix;
-    if (mac === null || serialPattern === null || !serialPattern.test(mac)
-      || deviceId.toUpperCase() !== `${identityPrefix}:${mac}`.toUpperCase()) {
+    const prefixWithColon = `${identityPrefix}:`;
+    const targetToken = deviceId.toUpperCase().startsWith(prefixWithColon.toUpperCase())
+      ? deviceId.slice(prefixWithColon.length).toUpperCase()
+      : null;
+    const mac = targetToken;
+    if (targetToken === null || serialPattern === null || !serialPattern.test(targetToken)
+      || deviceId !== `${identityPrefix}:${targetToken}`
+      || probeSerial === null || !serialPattern.test(probeSerial)
+      || probeSerial.toUpperCase() !== String(probe.mac).toUpperCase()) {
       return {
         failure: debugEnvelopeError('permission_denied', '打开证据的设备身份不完整，不能建立设备归属', {
           stage: 'connect',
@@ -5842,7 +6040,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           details: {
             reason: 'identity-changed',
             expected: deviceId,
-            actual: mac === null ? null : `${identityPrefix}:${mac}`,
+            actual: targetToken === null ? null : `${identityPrefix}:${targetToken}`,
           },
         }),
       };
@@ -6612,7 +6810,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stopId: stop?.stopId ?? null,
       core: capture.core ?? 0,
       source: 'real',
-      hardware: { deviceId: record.deviceId, endpointId: record.endpointId, target: 'esp32s3.cpu0' },
+      targetProfileRef: record.targetProfileRef ?? DEFAULT_TARGET_PROFILE.profileRef,
+      hardware: {
+        deviceId: record.deviceId,
+        endpointId: record.endpointId,
+        target: textOf(record.evidence?.target)
+          ?? (targetProfileOfRecord(record).arch === 'arm-cortex-m'
+            ? targetProfileOfRecord(record).debugBackend?.targetName
+            : 'esp32s3.cpu0'),
+      },
       before: capture.before ?? null,
       after: capture.after ?? null,
       elf: record.elf === null || record.elf === undefined
@@ -6666,14 +6872,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return null;
   }
 
-  const TASK_SYMBOL_NAMES = DEFAULT_TARGET_PROFILE.chip.taskSymbolNames;
-
   function hex32(value) {
     return `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
   }
 
   /** 把 ELF 符号解析成有界内存读取；不证明与设备固件匹配时 metadata 明确标 unverified。 */
   function resolveSymbolRead(record, kind, { name = null, frame = 0 } = {}) {
+    const profile = targetProfileOfRecord(record);
     if (record?.elf === null || record?.elf === undefined) {
       return { ok: false, reason: 'elf-not-loaded', suggestion: 'open the session with a controlled elfRef before capturing variables/tasks' };
     }
@@ -6690,9 +6895,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const size = symbol.size > 0 ? Math.min(symbol.size, 256) : 4;
       const length = Math.min(256, Math.max(4, Math.ceil(size / 4) * 4));
       const address = hex32(symbol.address);
-      const problem = memoryRangeProblem(address, length);
+      const problem = memoryRangeProblem(address, length, profile.memoryRegions);
       if (problem !== null) {
-        return { ok: false, reason: 'unsafe-memory', detail: problem, suggestion: 'symbol address is outside the declared readable SRAM ranges' };
+        return { ok: false, reason: 'unsafe-memory', detail: problem, suggestion: 'symbol address is outside the declared readable memory ranges' };
       }
       const symbolInfo = {
         name: symbol.name,
@@ -6710,17 +6915,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       };
     }
     if (kind === 'tasks') {
-      const symbol = TASK_SYMBOL_NAMES.map((name) => record.elf.symbols.get(name)).find((item) => item !== undefined);
+      const symbol = profile.chip.taskSymbolNames.map((name) => record.elf.symbols.get(name)).find((item) => item !== undefined);
       if (symbol === undefined) {
-        return { ok: false, reason: 'symbol-not-found', suggestion: `ELF ${record.elf.ref} has no pxCurrentTCBs/pxCurrentTCB symbol` };
+        return { ok: false, reason: 'symbol-not-found', suggestion: `ELF ${record.elf.ref} has no task symbol (${profile.chip.taskSymbolNames.join('/')})` };
       }
       // ESP32-S3 FreeRTOS 暴露 pxCurrentTCBs[portNUM_PROCESSORS]（8 字节，CPU0 在偏移 0）；
       // 单核固件可能只有 pxCurrentTCB（4 字节）。只取 CPU0 指针，不解 TCB 布局。
       const length = symbol.name === 'pxCurrentTCBs' ? 8 : 4;
       const address = hex32(symbol.address);
-      const problem = memoryRangeProblem(address, length);
+      const problem = memoryRangeProblem(address, length, profile.memoryRegions);
       if (problem !== null) {
-        return { ok: false, reason: 'unsafe-memory', detail: problem, suggestion: 'task symbol address is outside readable SRAM' };
+        return { ok: false, reason: 'unsafe-memory', detail: problem, suggestion: 'task symbol address is outside declared readable memory ranges' };
       }
       const symbolInfo = {
         name: symbol.name,
@@ -6841,7 +7046,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
-  function normalizeItems(items) {
+  function normalizeItems(items, profile = DEFAULT_TARGET_PROFILE) {
+    const registerSchema = profile.registerSchema;
     if (!Array.isArray(items) || items.length === 0) return { failure: debugEnvelopeError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
     if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugEnvelopeError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
     const normalized = [];
@@ -6851,16 +7057,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       if (item.kind === 'registers' || item.kind === 'fault') {
         const names = item.kind === 'fault'
-          ? [...DEFAULT_TARGET_PROFILE.registerSchema.faultRegisters]
+          ? [...registerSchema.faultRegisters]
           : (Array.isArray(item.names) ? item.names : []);
         if (names.length === 0 || names.length > DEBUG_LIMITS.maxRegistersPerItem) {
           return { failure: debugEnvelopeError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
         }
         for (const name of names) {
-          if (typeof name !== 'string' || !DEFAULT_TARGET_PROFILE.registerSchema.names.includes(name)) {
+          if (typeof name !== 'string' || !registerSchema.names.includes(name)) {
             return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
           }
-          if (DEFAULT_TARGET_PROFILE.registerSchema.hasSideEffect(name)) {
+          if (registerSchema.hasSideEffect(name)) {
             return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
         }
@@ -6868,7 +7074,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         continue;
       }
       if (item.kind === 'memory') {
-        const problem = memoryRangeProblem(item.address, item.length);
+        const problem = memoryRangeProblem(item.address, item.length, profile.memoryRegions);
         if (problem !== null) {
           return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
         }
@@ -6987,8 +7193,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function actionInspectRead(ctx, params, scope) {
     const problem = fiveToolProblemOf('debug_inspect', { action: 'read', ...params });
     if (problem !== null) return problem;
-    const normalized = normalizeItems(params.items);
-    if (normalized.failure !== undefined) return normalized.failure;
     const snapshotId = textOf(params.snapshotId);
     if (snapshotId !== null) {
       if (params.devSessionId !== undefined || params.live === true) {
@@ -6997,6 +7201,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const snapshot = snapshots.get(snapshotId) ?? null;
       const problem = snapshotProblem(snapshot, scope.projectKey);
       if (problem !== null) return problem;
+      const normalized = normalizeItems(params.items, targetProfileOfRecord(snapshot));
+      if (normalized.failure !== undefined) return normalized.failure;
       const items = normalized.items.map((item) => readSnapshotItem(snapshot, item));
       const okCount = items.filter((item) => item.status === 'ok').length;
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
@@ -7031,6 +7237,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
+    const normalized = normalizeItems(params.items, targetProfileOfRecord(record));
+    if (normalized.failure !== undefined) return normalized.failure;
     if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
     const inspectClosing = closingProblem(record);
     if (inspectClosing !== null) return inspectClosing;
@@ -7140,6 +7348,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   /* ───────────────────────── debug_control ───────────────────────── */
 
   function normalizeInclude(params, record) {
+    const profile = targetProfileOfRecord(record);
+    const registerSchema = profile.registerSchema;
+    const defaultRegisterNames = profile.arch === 'arm-cortex-m' ? ['pc', 'lr', 'sp', 'psr'] : ['pc', 'ps', 'a1'];
     if (!Array.isArray(params.include) || params.include.length === 0) {
       return { failure: debugEnvelopeError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
     }
@@ -7162,14 +7373,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       const required = entry.required === true;
       if (entry.kind === 'registers' || entry.kind === 'fault') {
-        const names = entry.kind === 'fault' ? [...DEFAULT_TARGET_PROFILE.registerSchema.faultRegisters] : (Array.isArray(entry.names) ? entry.names : ['pc', 'ps', 'a1']);
+        const names = entry.kind === 'fault' ? [...registerSchema.faultRegisters] : (Array.isArray(entry.names) ? entry.names : defaultRegisterNames);
         for (const name of names) {
-          if (typeof name !== 'string' || !DEFAULT_TARGET_PROFILE.registerSchema.names.includes(name)) {
+          if (typeof name !== 'string' || !registerSchema.names.includes(name)) {
             if (required) return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
             optional.push({ kind: 'register', name, reason: 'register-unsupported' });
             continue;
           }
-          if (DEFAULT_TARGET_PROFILE.registerSchema.hasSideEffect(name)) {
+          if (registerSchema.hasSideEffect(name)) {
             return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
           registers.add(name);
@@ -7177,7 +7388,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         continue;
       }
       if (entry.kind === 'memory') {
-        const problem = memoryRangeProblem(entry.address, entry.length);
+        const problem = memoryRangeProblem(entry.address, entry.length, profile.memoryRegions);
         if (problem !== null) {
           return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
         }

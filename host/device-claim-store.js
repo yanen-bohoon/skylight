@@ -31,14 +31,27 @@ const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? va
 const MAC_RE = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
 const SERIAL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
-const macOfDeviceId = (deviceId) => {
+const CLAIM_PROFILE_PREFIXES = new Set(['esp32s3', 'stm32u5a5', 'arm-cortex-m']);
+const deviceIdentityOf = (deviceId) => {
   const text = textOf(deviceId);
   if (text === null) return null;
-  const match = /^esp32s3:([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$/i.exec(text);
-  if (match !== null) return match[1].toUpperCase();
-  const serialMatch = /^stm32u5a5:([A-Za-z0-9._:-]{1,128})$/i.exec(text);
-  return serialMatch === null ? null : serialMatch[1].toUpperCase();
+  const colon = text.indexOf(':');
+  if (colon <= 0 || colon === text.length - 1) return null;
+  const prefix = text.slice(0, colon).toLowerCase();
+  const rawToken = text.slice(colon + 1);
+  if (!CLAIM_PROFILE_PREFIXES.has(prefix)) return null;
+  if (prefix === 'esp32s3') {
+    if (!MAC_RE.test(rawToken)) return null;
+    const token = rawToken.toUpperCase();
+    return { deviceId: `${prefix}:${token}`, stableIdentity: token, prefix };
+  }
+  if (!SERIAL_ID_RE.test(rawToken)) return null;
+  const token = rawToken.toUpperCase();
+  return { deviceId: `${prefix}:${token}`, stableIdentity: token, prefix };
 };
+
+const canonicalDeviceIdOf = (deviceId) => deviceIdentityOf(deviceId)?.deviceId ?? null;
+const macOfDeviceId = (deviceId) => deviceIdentityOf(deviceId)?.stableIdentity ?? null;
 
 const emptyDocument = () => ({ version: DEVICE_CLAIMS_VERSION, nextClaimSeq: 1, projects: {}, pending: [] });
 
@@ -62,10 +75,12 @@ function normalizeStoredEndpoint(endpoint) {
 }
 
 function normalizeStoredClaim(projectKey, deviceId, raw) {
-  if (!isPlainObject(raw) || raw.projectKey !== projectKey || raw.deviceId !== deviceId) {
+  const canonical = canonicalDeviceIdOf(deviceId);
+  if (!isPlainObject(raw) || raw.projectKey !== projectKey
+    || canonical === null || raw.deviceId !== deviceId && canonicalDeviceIdOf(raw.deviceId) !== canonical) {
     throw new DeviceClaimError('host/internal', 'device-claims.json 格式损坏');
   }
-  const mac = macOfDeviceId(deviceId);
+  const mac = macOfDeviceId(canonical);
   const stableIdentity = textOf(raw.stableIdentity)?.toUpperCase() ?? null;
   if (mac === null || stableIdentity === null || stableIdentity !== mac) {
     throw new DeviceClaimError('host/internal', 'device-claims.json 含非法设备身份');
@@ -82,7 +97,7 @@ function normalizeStoredClaim(projectKey, deviceId, raw) {
   }
   return {
     projectKey,
-    deviceId,
+    deviceId: canonical,
     stableIdentity,
     claimSeq: Number.isInteger(raw.claimSeq) && raw.claimSeq > 0 ? raw.claimSeq : 1,
     firstClaimedAt: raw.firstClaimedAt,
@@ -105,7 +120,7 @@ function normalizeStoredClaim(projectKey, deviceId, raw) {
 function normalizePendingEntry(raw) {
   if (!isPlainObject(raw)) return null;
   const projectKey = textOf(raw.projectKey);
-  const deviceId = textOf(raw.deviceId);
+  const deviceId = canonicalDeviceIdOf(raw.deviceId);
   const mac = macOfDeviceId(deviceId);
   const stableIdentity = textOf(raw.stableIdentity)?.toUpperCase() ?? null;
   const probeRef = textOf(raw.probeRef);
@@ -143,8 +158,11 @@ function normalizeDocument(raw) {
     projects[projectKey] = {};
     for (const [deviceId, entry] of Object.entries(devices)) {
       const claim = normalizeStoredClaim(projectKey, deviceId, entry);
+      if (Object.hasOwn(projects[projectKey], claim.deviceId)) {
+        throw new DeviceClaimError('host/internal', 'device-claims.json 含重复设备身份');
+      }
       nextSeq = Math.max(nextSeq, claim.claimSeq + 1);
-      projects[projectKey][deviceId] = claim;
+      projects[projectKey][claim.deviceId] = claim;
     }
   }
   const pending = [];
@@ -285,7 +303,7 @@ export class DeviceClaimStore {
 
   async get(projectKey, deviceId) {
     const project = textOf(projectKey);
-    const device = textOf(deviceId);
+    const device = canonicalDeviceIdOf(deviceId);
     if (project === null || device === null) return null;
     return this.#enqueue(async () => {
       const document = await this.#load();
@@ -316,8 +334,9 @@ export class DeviceClaimStore {
    * 绝不写 firstClaimedAt/source=host:first-connect。下一次使用新设备身份显式重试
    * 时按新对象继续，实际 open 成功后才由 claimDevice 登记首次连接（不是授权门）。
    */
-  checkProbeIdentity({ projectKey, deviceId, probe, at = undefined } = {}) {
+  checkProbeIdentity({ projectKey, deviceId: rawDeviceId, probe, at = undefined } = {}) {
     const project = textOf(projectKey);
+    const deviceId = canonicalDeviceIdOf(rawDeviceId);
     const mac = macOfDeviceId(deviceId);
     if (project === null || mac === null) {
       return Promise.reject(new DeviceClaimError('session/validation-failed', '项目键或稳定设备身份无效'));
@@ -391,20 +410,39 @@ export class DeviceClaimStore {
    * open 拿到真实设备证据后建立/更新认领。设备身份由证据 MAC 决定；同项目同设备
    * 重复连接只更新端点和最后出现时间，不覆盖首次认领时间。
    */
-  claimDevice({ projectKey, deviceId, probe, evidence = null, at = undefined } = {}) {
+  claimDevice({ projectKey, deviceId: rawDeviceId, probe, evidence = null, at = undefined } = {}) {
     const project = textOf(projectKey);
-    const mac = macOfDeviceId(deviceId);
+    const identity = deviceIdentityOf(rawDeviceId);
+    const deviceId = identity?.deviceId ?? null;
+    const mac = identity?.stableIdentity ?? null;
     if (project === null || mac === null) {
       return Promise.reject(new DeviceClaimError('session/validation-failed', '项目键或稳定设备身份无效'));
     }
-    const evidenceMac = textOf(evidence?.mac)?.toUpperCase() ?? null;
-    if (evidenceMac !== null && evidenceMac !== mac) {
-      const devicePrefix = deviceId.slice(0, deviceId.indexOf(':'));
-      return Promise.reject(new DeviceClaimError('device/identity-changed', '连接证据的设备身份与目标不一致', {
-        reason: 'identity-changed',
-        expected: deviceId,
-        actual: `${devicePrefix}:${evidenceMac}`,
-      }));
+    if (isPlainObject(evidence)) {
+      const reportedTargetRaw = textOf(evidence.targetDeviceId)
+        ?? textOf(evidence.targetIdentity?.deviceId)
+        ?? (identity.prefix === 'stm32u5a5' ? textOf(evidence.identity?.uid) : null)
+        ?? textOf(evidence.uid);
+      if (reportedTargetRaw !== null) {
+        const reportedCanonical = canonicalDeviceIdOf(reportedTargetRaw)
+          ?? (reportedTargetRaw.includes(':') ? null : canonicalDeviceIdOf(`${identity.prefix}:${reportedTargetRaw}`));
+        if (reportedCanonical !== deviceId) {
+          return Promise.reject(new DeviceClaimError('device/identity-changed', '连接证据的目标身份与 deviceId 不一致', {
+            reason: 'identity-changed',
+            expected: deviceId,
+            actual: reportedTargetRaw,
+          }));
+        }
+      } else if (identity.prefix === 'esp32s3') {
+        const evidenceMac = textOf(evidence.mac)?.toUpperCase() ?? null;
+        if (evidenceMac !== null && evidenceMac !== mac) {
+          return Promise.reject(new DeviceClaimError('device/identity-changed', '连接证据的设备身份与目标不一致', {
+            reason: 'identity-changed',
+            expected: deviceId,
+            actual: `${identity.prefix}:${evidenceMac}`,
+          }));
+        }
+      }
     }
     const moment = at === undefined ? this.#now() : at;
     let endpoint;

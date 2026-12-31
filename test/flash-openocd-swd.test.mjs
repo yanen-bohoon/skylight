@@ -530,10 +530,11 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     interfaceConfig: 'interface/cmsis-dap-custom.cfg',
     targetConfig: 'target/custom.cfg',
     targetName: 'custom.cpu',
+    targetChip: 'stm32f4x',
     chipIdentity: {
       register: '0xE0042000',
       mask: '0xfff',
-      ids: { '0x413': 'custom' },
+      ids: { '0x413': 'stm32f4x' },
     },
     env: {
       FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap-custom.cfg',
@@ -545,16 +546,16 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     action: 'plan',
     firmwarePath: FIRMWARE_PATH,
     offset: '0x08000000',
-    expectedChip: 'custom',
+    expectedChip: 'stm32f4x',
   }, {});
   assert.equal(planned.ok, true, JSON.stringify(planned));
   const probed = await fixture.backend.execute({
     action: 'probe',
-    expectedChip: 'custom',
+    expectedChip: 'stm32f4x',
     timeoutMs: 3000,
   }, { beforeHardware: allowHardware() });
   assert.equal(probed.ok, true, JSON.stringify(probed));
-  assert.equal(probed.chip, 'custom');
+  assert.equal(probed.chip, 'stm32f4x');
   assert.equal(probed.target, 'custom.cpu');
   assert.equal(probed.targetType, 'cortex_m');
   assert.equal(probed.probeSerial, SWD_SERIAL);
@@ -571,11 +572,11 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     interfaceConfig: 'interface/cmsis-dap-custom.cfg',
     targetConfig: 'target/custom.cfg',
     targetName: 'custom.cpu',
-    targetChip: 'customchip',
+    targetChip: 'stm32f4x',
     chipIdentity: {
       register: '0xe0042000',
       mask: '0xfff',
-      ids: { '0x413': 'customchip' },
+      ids: { '0x413': 'stm32f4x' },
     },
     env: {
       FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap-custom.cfg',
@@ -587,18 +588,19 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     action: 'flash',
     firmwarePath: FIRMWARE_PATH,
     offset: '0x08000000',
-    expectedChip: 'customchip',
+    expectedChip: 'stm32f4x',
     timeoutMs: 3000,
   }, { beforeHardware: allowHardware() });
   assert.equal(flashed.ok, true, JSON.stringify(flashed));
-  assert.equal(flashed.chip, 'customchip');
+  assert.equal(flashed.chip, 'stm32f4x');
+  assert.equal(flashFixture.factoryOptions[0].targetName, 'custom.cpu');
   assert.equal(flashed.verification, 'passed');
   assert.equal(flashed.outcome, 'succeeded');
   assert.match(flashed.stderr, /cmd flash write_image erase "<firmware>" 0x8000000 bin/);
   assert.match(flashed.stdout, /verified \d+ bytes from file <firmware>/);
   assert.equal(flashFixture.created[0].stats().processes, 0);
 
-  const unconfiguredFixture = swdFixtureBackend({
+  const unknownFixture = swdFixtureBackend({
     mode: 'normal',
     interfaceConfig: 'interface/cmsis-dap-custom.cfg',
     targetConfig: 'target/custom.cfg',
@@ -610,22 +612,21 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
       FAKE_SWD_TARGET_NAME: 'custom.cpu',
     },
   });
-  const unconfigured = await unconfiguredFixture.backend.execute({
+  const unknown = await unknownFixture.backend.execute({
     action: 'flash',
     firmwarePath: FIRMWARE_PATH,
     offset: '0x08000000',
     expectedChip: 'customchip',
     timeoutMs: 3000,
   }, { beforeHardware: allowHardware() });
-  assert.equal(unconfigured.ok, false);
-  assert.equal(unconfigured.error.code, 'device/unverified');
-  assert.equal(unconfigured.error.details.reason, 'chip-identity-unconfigured');
-  assert.equal(unconfigured.executed, false);
-  assert.equal(unconfigured.outcome, 'not-executed');
-  assert.equal(unconfigured.device, 'unverified');
-  assert.equal(/cmd flash/.test(unconfigured.stderr ?? ''), false);
-  assert.equal(/cmd read_memory/.test(unconfigured.stderr ?? ''), false, '无硬件识别描述时不得猜读或自证');
-  assert.equal(unconfiguredFixture.created[0].stats().processes, 0);
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error.code, 'device/unsupported');
+  assert.equal(unknown.error.details.reason, 'openocd-target-unsupported');
+  assert.equal(unknown.executed, false);
+  assert.equal(unknown.outcome, 'not-executed');
+  assert.equal(unknown.device, 'unverified');
+  assert.equal(/cmd flash/.test(unknown.stderr ?? ''), false);
+  assert.equal(unknownFixture.created[0]?.stats().processes ?? 0, 0);
 });
 
 test('SWD 独立硬件识别：同探针/通用 DPIDR、配置仍为 stm32f4x 但实际器件不同，在写擦复位前拒绝', async () => {

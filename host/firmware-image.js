@@ -172,12 +172,14 @@ function chipFamily(chip) {
   const normalized = normalizeChipName(chip);
   if (normalized === 'esp32' || normalized === 'esp32s2' || normalized === 'esp32s3') return 'xtensa';
   if (/^esp32(?:c|h|p)/.test(normalized)) return 'riscv';
+  if (normalized === 'stm32u5a5') return 'arm';
   return null;
 }
 
 function elfMachineFamily(machine) {
   if (machine === 94) return 'xtensa';
   if (machine === 243) return 'riscv';
+  if (machine === 40) return 'arm';
   return null;
 }
 
@@ -188,7 +190,7 @@ function validateElfMachineForChip(machine, chip, label = 'ELF') {
     return {
       ok: false,
       code: 'flash/chip-mismatch',
-      message: `${label} machine ${machine} is not a supported ESP32 architecture (expected xtensa=94 or riscv=243)`,
+      message: `${label} machine ${machine} is not a supported architecture (expected xtensa=94, riscv=243 or arm=40)`,
     };
   }
   if (typeof chip === 'string' && chip.trim() !== '') {

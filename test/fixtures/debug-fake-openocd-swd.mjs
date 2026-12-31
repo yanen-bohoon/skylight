@@ -29,6 +29,11 @@ const expectedTarget = process.env.FAKE_SWD_EXPECT_TARGET ?? 'target/stm32f4x.cf
 const targetName = process.env.FAKE_SWD_TARGET_NAME ?? 'stm32f4x.cpu';
 const chipIdcode = process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036413';
 const identityRegister = process.env.FAKE_SWD_IDENTITY_REGISTER ?? '0xe0042000';
+const optrRegister = '0x40022040';
+const uidBase = 0x0bfa0700;
+const optrWord = process.env.FAKE_SWD_OPTR ?? '0x000000aa';
+const uidWords = (process.env.FAKE_SWD_UID ?? '0x01234567,0x89abcdef,0x01234567')
+  .split(/[,\s]+/).filter(Boolean).map((word) => word.toLowerCase());
 const FRAME = '\x1a';
 const say = (line) => process.stderr.write(`${line}\n`);
 
@@ -245,22 +250,44 @@ async function executeCommand(inner) {
   }
   if (inner.startsWith('read_memory ')) {
     if (currentTarget === null) return { ok: false, error: 'no target selected for read_memory' };
-    const match = /^read_memory (0x[0-9a-fA-F]+) 32 1$/.exec(inner);
+    const match = /^read_memory (0x[0-9a-fA-F]+) 32 ([0-9]+)$/.exec(inner);
     if (match === null) return { ok: false, error: 'invalid read_memory arguments' };
+    const address = Number.parseInt(match[1].slice(2), 16) >>> 0;
+    const count = Number.parseInt(match[2], 10);
     const parsedRegister = Number.parseInt(identityRegister, 16) >>> 0;
-    if ((Number.parseInt(match[1].slice(2), 16) >>> 0) !== parsedRegister) {
-      return { ok: false, error: `unexpected read_memory address ${match[1]}` };
+    if (address === parsedRegister && count === 1) {
+      if (mode === 'chip-id-read-fail') {
+        return { ok: false, error: `Failed to read memory at ${identityRegister} (fake SWD)` };
+      }
+      if (mode === 'chip-id-missing') return { ok: true, value: '' };
+      if (mode === 'chip-id-malformed') return { ok: true, value: 'not-a-hex-word' };
+      if (mode === 'chip-id-zero') return { ok: true, value: '0x00000000' };
+      if (mode === 'chip-id-mismatch') {
+        return { ok: true, value: process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036410' };
+      }
+      return { ok: true, value: chipIdcode };
     }
-    if (mode === 'chip-id-read-fail') {
-      return { ok: false, error: `Failed to read memory at ${identityRegister} (fake SWD)` };
+    if (address === Number.parseInt(optrRegister, 16) && count === 1) {
+      if (mode === 'security-state-read-fail') return { ok: false, error: `Failed to read memory at ${optrRegister} (fake SWD)` };
+      if (mode === 'security-state-malformed') return { ok: true, value: 'not-a-hex-word' };
+      return { ok: true, value: optrWord };
     }
-    if (mode === 'chip-id-missing') return { ok: true, value: '' };
-    if (mode === 'chip-id-malformed') return { ok: true, value: 'not-a-hex-word' };
-    if (mode === 'chip-id-zero') return { ok: true, value: '0x00000000' };
-    if (mode === 'chip-id-mismatch') {
-      return { ok: true, value: process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036410' };
+    if (address >= uidBase && address < uidBase + 12 && count === 1) {
+      if (mode === 'uid-read-fail') return { ok: false, error: `Failed to read memory at ${match[1]} (fake SWD)` };
+      return { ok: true, value: uidWords[(address - uidBase) / 4] ?? '0x00000000' };
     }
-    return { ok: true, value: chipIdcode };
+    if (address === uidBase && count === 3) {
+      if (mode === 'uid-read-fail') return { ok: false, error: `Failed to read memory at ${uidBase} (fake SWD)` };
+      if (mode === 'uid-missing') return { ok: true, value: '' };
+      if (mode === 'uid-malformed') return { ok: true, value: '0x01234567' };
+      if (mode === 'uid-zero') return { ok: true, value: '0x00000000 0x00000000 0x00000000' };
+      return { ok: true, value: uidWords.slice(0, 3).join(' ') };
+    }
+    if (Number.isSafeInteger(address) && count > 0 && count <= 1024) {
+      const word = address >= 0x20000000 && address < 0x20100000 ? '0x20002000' : '0x00000000';
+      return { ok: true, value: Array.from({ length: count }, () => word).join(' ') };
+    }
+    return { ok: false, error: `unexpected read_memory address ${match[1]} count ${count}` };
   }
   if (inner === 'targets') {
     const state = halted ? 'halted' : 'running';
@@ -283,6 +310,34 @@ async function executeCommand(inner) {
   }
   if (inner === `${targetName} curstate`) {
     return { ok: true, value: halted ? 'halted' : 'running' };
+  }
+  if (inner === 'halt') {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for halt' };
+    halted = true;
+    say(`Info : [${targetName}] Target halted due to debug-request, PC=0x08000000`);
+    return { ok: true, value: '' };
+  }
+  if (inner === 'resume') {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for resume' };
+    halted = false;
+    return { ok: true, value: '' };
+  }
+  if (inner === 'step') {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for step' };
+    halted = true;
+    say(`Info : [${targetName}] Target halted due to debug-request, PC=0x08000004`);
+    return { ok: true, value: '' };
+  }
+  if (inner.startsWith('reg ')) {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for reg' };
+    const name = inner.slice('reg '.length).trim();
+    const values = {
+      pc: '0x08000000', lr: '0x08000101', sp: '0x20002000', psr: '0x01000000', xpsr: '0x01000000',
+      ps: '0x00000000', a1: '0x20002000', a0: '0x00000000',
+    };
+    for (let index = 0; index <= 12; index += 1) values[`r${index}`] = `0x${(0x20000000 + index * 4).toString(16)}`;
+    if (!Object.hasOwn(values, name)) return { ok: false, error: `invalid register ${name}` };
+    return { ok: true, value: values[name] };
   }
   if (inner.startsWith('flash write_image')) {
     const parsed = parseImageCommand(inner, { allowEraseFlags: true });

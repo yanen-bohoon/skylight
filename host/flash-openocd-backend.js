@@ -50,6 +50,11 @@ import {
   parseOffsetValue,
 } from './firmware-image.js';
 import {
+  TARGET_PROFILE_STM32U5A5,
+  validateStm32U5A5AccessPolicy,
+  validateStm32U5A5FlashRange,
+} from './target-profile-registry.js';
+import {
   FLASH_BACKEND_CAPABILITIES,
   FLASH_BACKEND_OUTPUT_LIMIT_CHARS,
   boundFlashBackendOutput,
@@ -58,6 +63,8 @@ import {
   normalizeFlashBackendRequest,
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 import { resolveTrustedImageBinding } from './firmware-image.js';
 
 export const FLASH_OPENOCD_BACKEND_ID = 'openocd';
@@ -291,6 +298,22 @@ function validateOpenOcdFirmware({ request, meta, profileContext }) {
   }
   const chipCheck = validateProfileChip({ request, profileContext });
   if (!chipCheck.ok) return chipCheck;
+  if (profileContext.isStm32U5) {
+    const rangeCheck = validateStm32U5A5FlashRange({
+      offset: offsetValue,
+      size: meta.size,
+      mode: 'flash',
+      requirePageAlignment: false,
+    });
+    if (rangeCheck.ok !== true) {
+      return {
+        ok: false,
+        code: rangeCheck.error.code === 'target/access-denied' ? rangeCheck.error.code : 'flash/invalid-plan',
+        message: rangeCheck.error.message,
+        details: { ...(rangeCheck.error.details ?? {}), reason: rangeCheck.error.reason ?? 'stm32u5a5-flash-range-invalid' },
+      };
+    }
+  }
   if (offsetValue + meta.size > 0x100000000) {
     return {
       ok: false,
@@ -479,9 +502,27 @@ function verifySwdHardwareIdentity({ openValue, spec, configuredChip }) {
       },
     };
   }
+  const mappedChipNormalized = normalizeChipName(mappedChip);
+  let expectedTargetDeviceId = deviceId;
+  if (mappedChipNormalized === TARGET_PROFILE_STM32U5A5) {
+    const uid = typeof identity.uid === 'string' ? identity.uid.trim().toUpperCase() : '';
+    if (!/^[0-9A-F]{24}$/.test(uid) || /^0+$/.test(uid)) {
+      return {
+        ok: false,
+        code: 'device/unverified',
+        message: 'OpenOCD 回执缺少有效的 STM32U5A5 目标 UID，拒绝继续',
+        details: {
+          reason: 'target-uid-invalid',
+          rawIdcode,
+          observedDeviceId: deviceId,
+        },
+      };
+    }
+    expectedTargetDeviceId = `${TARGET_PROFILE_STM32U5A5}:${uid}`;
+  }
   if (typeof identity.deviceId === 'string') {
     const suppliedDeviceId = identity.deviceId.trim().toLowerCase();
-    if (suppliedDeviceId !== deviceId) {
+    if (suppliedDeviceId !== expectedTargetDeviceId.toLowerCase()) {
       return {
         ok: false,
         code: 'device/unverified',
@@ -490,12 +531,12 @@ function verifySwdHardwareIdentity({ openValue, spec, configuredChip }) {
           reason: 'chip-identity-inconsistent',
           rawIdcode,
           derivedDeviceId: deviceId,
+          expectedTargetDeviceId,
           suppliedDeviceId: suppliedDeviceId === '' ? null : suppliedDeviceId,
         },
       };
     }
   }
-  const mappedChipNormalized = normalizeChipName(mappedChip);
   for (const [label, candidate] of [['identity-chip', identity.chip], ['open-chip', openValue.chip]]) {
     if (candidate === undefined || candidate === null) continue;
     if (typeof candidate !== 'string' || candidate.trim() === ''
@@ -699,11 +740,13 @@ export function createOpenOcdFlashBackend({
     ? targetChip.trim()
     : (isSwd ? (targetNameChip !== '' ? targetNameChip : DEBUG_OPENOCD_SWD_TARGET_CHIP) : 'esp32s3');
   const activeTarget = isSwd ? resolvedTargetName : DEBUG_OPENOCD_CPU0;
+  const isStm32U5 = isSwd && normalizeChipName(resolvedTargetChip) === TARGET_PROFILE_STM32U5A5;
   const resolvedChipIdentity = isSwd
     ? resolveOpenOcdChipIdentity({ chipIdentity, profile: requestedProfile, targetChip: resolvedTargetChip })
     : null;
   const profileContext = Object.freeze({
     isSwd,
+    isStm32U5,
     profile: requestedProfile,
     backendId,
     transport,
@@ -1015,6 +1058,11 @@ export function createOpenOcdFlashBackend({
         adapter: null,
         adapterCreated: false,
         launchError: error instanceof Error ? error.message : String(error),
+        launchErrorCode: typeof error?.code === 'string' ? error.code : null,
+        launchErrorReason: typeof error?.reason === 'string' ? error.reason : null,
+        launchErrorDetails: error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+          ? { ...error.details }
+          : null,
       };
     }
     if (adapter === null || typeof adapter !== 'object'
@@ -1072,6 +1120,44 @@ export function createOpenOcdFlashBackend({
         openValue: openReply.value,
         preCommandFailure: bindingCheck,
       };
+    }
+    if (isStm32U5) {
+      const securityState = openReply.value?.securityState;
+      if (securityState === null || typeof securityState !== 'object'
+        || !isPlainObject(securityState)) {
+        return {
+          ok: false,
+          adapter,
+          adapterCreated: true,
+          openValue: openReply.value,
+          preCommandFailure: {
+            ok: false,
+            code: 'device/unverified',
+            message: 'STM32U5A5 烧录前缺少硬件 FLASH_OPTR/RDP/TZ 安全状态证据，拒绝继续',
+            details: { reason: 'security-state-missing' },
+          },
+        };
+      }
+      const policyCheck = validateStm32U5A5AccessPolicy({
+        operation: request.action === 'erase' ? 'erase' : (request.action === 'flash' ? 'flash' : 'debug'),
+        rdpLevel: securityState.rdpLevel,
+        trustZone: securityState.trustZone,
+        accessDomain: securityState.accessDomain,
+      });
+      if (policyCheck.ok !== true) {
+        return {
+          ok: false,
+          adapter,
+          adapterCreated: true,
+          openValue: openReply.value,
+          preCommandFailure: {
+            ok: false,
+            code: policyCheck.error.code,
+            message: policyCheck.error.message,
+            details: { ...(policyCheck.error.details ?? {}), securityState: { ...securityState } },
+          },
+        };
+      }
     }
     return {
       ok: true,
@@ -1226,14 +1312,21 @@ export function createOpenOcdFlashBackend({
       ? raw.openReply.error ?? null
       : raw.openError ?? null;
     const launchError = typeof raw.launchError === 'string' ? raw.launchError : null;
-    const code = launchError !== null ? 'flash/unsupported' : (openError?.code ?? 'device/outcome-unknown');
+    const code = launchError !== null
+      ? (typeof raw.launchErrorCode === 'string' && raw.launchErrorCode !== '' ? raw.launchErrorCode : 'flash/unsupported')
+      : (openError?.code ?? 'device/outcome-unknown');
     const message = launchError !== null
       ? `OpenOCD 适配器创建失败：${launchError}`
       : (openError?.message ?? 'OpenOCD 会话打开失败');
     const details = {
       ...(openError?.details ?? {}),
+      ...(raw.launchErrorDetails !== null && typeof raw.launchErrorDetails === 'object' ? raw.launchErrorDetails : {}),
       ...(launchError !== null
-        ? { reason: launchError === 'adapter-invalid' ? 'adapter-invalid' : 'adapter-create-failed' }
+        ? {
+          reason: typeof raw.launchErrorReason === 'string' && raw.launchErrorReason !== ''
+            ? raw.launchErrorReason
+            : launchError === 'adapter-invalid' ? 'adapter-invalid' : 'adapter-create-failed',
+        }
         : {}),
       backend: backendId,
       transport,
@@ -2097,9 +2190,30 @@ export function createOpenOcdFlashBackend({
       return flashBackendNotExecuted(
         chipCheck.code,
         chipCheck.message,
-        { ...(chipCheck.details ?? {}), backend: backendId, transport, action: 'erase' },
+        { ...(chipCheck.details ?? {}), backend: backendId, transport, profile: requestedProfile, action: 'erase' },
         { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
       );
+    }
+    if (isStm32U5) {
+      const rangeCheck = validateStm32U5A5FlashRange({
+        offset: offsetValue,
+        size: request.size,
+        mode: 'erase',
+      });
+      if (rangeCheck.ok !== true) {
+        return flashBackendNotExecuted(
+          'flash/invalid-plan',
+          rangeCheck.error.message,
+          {
+            ...(rangeCheck.error.details ?? {}),
+            reason: rangeCheck.error.reason ?? 'stm32u5a5-erase-range-invalid',
+            backend: backendId,
+            transport,
+            action: 'erase',
+          },
+          { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
+        );
+      }
     }
     if (!isSwd && request.expectedChip !== null) {
       const chipLimit = ESP32_FLASH_LIMITS[normalizeChipName(request.expectedChip)];

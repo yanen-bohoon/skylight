@@ -28,6 +28,10 @@ import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import {
   DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
   DEBUG_OPENOCD_PROFILE_SWD,
+  DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY,
+  DEBUG_OPENOCD_STM32U5_TARGET_CHIP,
+  DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+  DEBUG_OPENOCD_STM32U5_TARGET_NAME,
   openOcdScriptsDirFor,
 } from '../host/debug-openocd-adapter.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
@@ -121,9 +125,31 @@ function createProductionDebugFlashCapability({
     ...(adapterFactory === null ? {} : { adapterFactory }),
     ...(fileSystem === null ? {} : { fileSystem }),
   };
+  const swdDefault = createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_SWD, ...sharedOptions });
+  const swdStm32U5 = createOpenOcdFlashBackend({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    targetName: DEBUG_OPENOCD_STM32U5_TARGET_NAME,
+    targetConfig: DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+    targetChip: DEBUG_OPENOCD_STM32U5_TARGET_CHIP,
+    chipIdentity: DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY,
+    ...sharedOptions,
+  });
+  const swdRouted = Object.freeze({
+    id: swdDefault.id,
+    transport: swdDefault.transport,
+    profile: swdDefault.profile,
+    capabilities: swdDefault.capabilities,
+    execute(request, context) {
+      const chip = typeof request?.expectedChip === 'string'
+        ? request.expectedChip.trim().toLowerCase().replace(/[\s_-]+/g, '')
+        : '';
+      const delegate = chip === 'stm32u5a5' ? swdStm32U5 : swdDefault;
+      return delegate.execute(request, context);
+    },
+  });
   const backends = [
     createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG, ...sharedOptions }),
-    createOpenOcdFlashBackend({ profile: DEBUG_OPENOCD_PROFILE_SWD, ...sharedOptions }),
+    swdRouted,
   ];
   return createFlashCapability({
     backends,
@@ -185,6 +211,9 @@ export function createHostServices({
   clientRegistry = null,
   debugAdapterFactory = null,
   debugEnumerateProbes = null,
+  debugCmsisDapV2Provider = null,
+  debugCmsisDapProvider = null,
+  debugReadCmsisDapV2Devices = null,
   debugListSerialPorts = null,
   debugPnpQuery = null,
   debugPnpQueryTimeoutMs = null,
@@ -431,6 +460,9 @@ export function createHostServices({
     persistentSessions,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
+    ...(debugCmsisDapV2Provider === null || debugCmsisDapV2Provider === undefined ? {} : { cmsisDapV2Provider: debugCmsisDapV2Provider }),
+    ...(debugCmsisDapProvider === null || debugCmsisDapProvider === undefined ? {} : { cmsisDapProvider: debugCmsisDapProvider }),
+    ...(typeof debugReadCmsisDapV2Devices === 'function' ? { readCmsisDapV2Devices: debugReadCmsisDapV2Devices } : {}),
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
     ...typeof debugPnpQuery === 'function' ? { pnpQuery: debugPnpQuery } : {},
     ...(debugPnpQueryTimeoutMs === null || debugPnpQueryTimeoutMs === undefined

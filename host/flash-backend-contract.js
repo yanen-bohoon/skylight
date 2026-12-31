@@ -642,9 +642,12 @@ export function boundFlashBackendOutput(result, limit = FLASH_BACKEND_OUTPUT_LIM
   return next;
 }
 
-/** 校验芯片名是否属于当前支持的 ESP32 系列（后端实现与测试共用同一判据）。 */
+/** 校验芯片名是否属于当前支持的 ESP32 系列或已注册 SWD 目标 profile（后端与测试共用）。 */
 export function isFlashChipSupported(chip) {
-  return chip === null || isSupportedEsp32Chip(chip);
+  if (chip === null || chip === undefined) return true;
+  if (isSupportedEsp32Chip(chip)) return true;
+  const normalized = typeof chip === 'string' ? chip.trim().toLowerCase().replace(/[\s_-]+/g, '') : '';
+  return normalized === 'stm32u5a5';
 }
 
 /** 归一化芯片比较键（与固件校验/记录口径一致）。 */

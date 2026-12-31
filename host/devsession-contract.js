@@ -134,10 +134,14 @@ const LOCATOR_LIKE_PATTERNS = Object.freeze([
   /^ssh-\d+$/i,
 ]);
 
+const LOGICAL_PROFILE_TARGET_PATTERN = /^(?:esp32s3|stm32u5a5|arm-cortex-m):([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[A-Za-z0-9._:-]{1,128})$/;
+
 export function targetDeviceIdProblem(value) {
   if (value === null) return null; // 未确认前允许 null（绑定 candidate/ambiguous）
   const base = idProblem(value, 'targetDeviceId');
   if (base !== null) return base;
+  // 已知 profile 前缀的逻辑设备身份（含纯数字 U5/ARM UID 序列号）不是 host:port 定位符。
+  if (LOGICAL_PROFILE_TARGET_PATTERN.test(value)) return null;
   for (const pattern of LOCATOR_LIKE_PATTERNS) {
     if (pattern.test(value)) return `targetDeviceId must not be a transport locator (${value})`;
   }
