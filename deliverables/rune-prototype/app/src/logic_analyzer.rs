@@ -38,6 +38,7 @@ pub const LABEL_COL_W_COMPACT: f32 = 72.0;
 pub const MAX_DECODE_BUBBLES: usize = 256;
 const MAX_RENDERED_BUBBLES: usize = 64;
 const MAX_BUBBLE_LABEL_CHARS: usize = 32;
+const MAX_CHANNEL_NAME_CHARS: usize = 48;
 /// Maximum ruler grid ticks rendered in one viewport pass.
 const MAX_RULER_TICKS: usize = 24;
 /// Maximum vertices emitted per channel step trace.
@@ -197,21 +198,30 @@ pub struct RateInfo {
     pub known: bool,
     pub hz: Option<f64>,
     pub calibrated: bool,
+    pub precise: bool,
     pub self_clock: bool,
     pub source: String,
     pub note: String,
 }
 
 impl RateInfo {
+    /// TIM4 timer clock: known exact rate with `calibrated: false, precise: true` (matches item 326 `getRateInfo`).
     pub fn tim4(hz: f64) -> Self {
         if hz.is_finite() && hz > 0.0 {
+            let dt = 1_000_000.0 / hz;
+            let exact = dt.is_finite() && dt > 0.0 && dt <= MAX_TIME_US;
             Self {
-                known: true,
-                hz: Some(hz),
-                calibrated: true,
+                known: exact,
+                hz: exact.then_some(hz),
+                calibrated: false,
+                precise: exact,
                 self_clock: false,
                 source: "TIM4".to_string(),
-                note: format!("TIM4 已知速率 ({:.2} MSPS 精确)", hz / 1_000_000.0),
+                note: if exact {
+                    format!("TIM4 已知速率 ({:.2} MSPS 精确)", hz / 1_000_000.0)
+                } else {
+                    "TIM4 速率超出安全显示范围；仅样本索引精确".to_string()
+                },
             }
         } else {
             Self::unknown("TIM4 速率无效；仅样本索引精确")
@@ -220,13 +230,20 @@ impl RateInfo {
 
     pub fn external_calibrated(hz: f64) -> Self {
         if hz.is_finite() && hz > 0.0 {
+            let dt = 1_000_000.0 / hz;
+            let exact = dt.is_finite() && dt > 0.0 && dt <= MAX_TIME_US;
             Self {
-                known: true,
-                hz: Some(hz),
-                calibrated: true,
+                known: exact,
+                hz: exact.then_some(hz),
+                calibrated: exact,
+                precise: exact,
                 self_clock: false,
                 source: "external-calibrated".to_string(),
-                note: format!("外置时钟已标定 ({:.2} MSPS)", hz / 1_000_000.0),
+                note: if exact {
+                    format!("外置时钟已标定 ({:.2} MSPS)", hz / 1_000_000.0)
+                } else {
+                    "外置标定速率超出安全显示范围；仅样本索引精确".to_string()
+                },
             }
         } else {
             Self::external_uncalibrated()
@@ -238,6 +255,7 @@ impl RateInfo {
             known: false,
             hz: None,
             calibrated: false,
+            precise: false,
             self_clock: false,
             source: "external-uncalibrated".to_string(),
             note: "外置时钟未标定；仅样本索引精确，不推算秒值".to_string(),
@@ -249,6 +267,7 @@ impl RateInfo {
             known: false,
             hz: None,
             calibrated: false,
+            precise: false,
             self_clock: true,
             source: "self-clock".to_string(),
             note: note.into(),
@@ -260,20 +279,25 @@ impl RateInfo {
             known: false,
             hz: None,
             calibrated: false,
+            precise: false,
             self_clock: false,
             source: "unknown".to_string(),
             note: note.into(),
         }
     }
 
-    /// True only when exact seconds/dt may be derived from integer sample indices.
+    /// True only when exact seconds/dt may be derived from integer sample indices AND `dt_us <= MAX_TIME_US`.
     pub fn is_exact(&self) -> bool {
         !self.self_clock
             && self.known
-            && self.calibrated
-            && self
-                .hz
-                .is_some_and(|hz| hz.is_finite() && hz > 0.0 && (1_000_000.0 / hz).is_finite())
+            && (self.precise || self.calibrated)
+            && self.hz.is_some_and(|hz| {
+                if !hz.is_finite() || hz <= 0.0 {
+                    return false;
+                }
+                let dt = 1_000_000.0 / hz;
+                dt.is_finite() && dt > 0.0 && dt <= MAX_TIME_US
+            })
     }
 
     /// Exact sample period in microseconds, or `None` when unknown / self-clock.
@@ -557,10 +581,18 @@ pub struct LogicCaptureRequest {
     pub capture_seq: u64,
 }
 
-/// Replaceable data source boundary for future backend integration (item 326).
+/// Replaceable **synchronous snapshot** data source boundary (Mock-only / preview phase).
+///
+/// NOTE: This trait does NOT perform live streaming, subscription, or background cancellation.
+/// Connecting the merged item 326 backend (`host/logic-session.js` / `host/logic-stream.js`)
+/// requires extending this boundary with async capture handles, incremental frame cursors,
+/// and generation/cancel semantics.
 pub trait LogicDataSource {
     fn source_label(&self) -> &str;
     fn is_mock(&self) -> bool {
+        false
+    }
+    fn is_streaming(&self) -> bool {
         false
     }
     fn max_samples(&self) -> usize {
@@ -838,13 +870,18 @@ pub struct MeasurementSummary {
     pub rising_edges: u64,
     pub falling_edges: u64,
     pub high_count: usize,
+    /// Window high ratio (`high_count / sample_count * 100.0`).
     pub duty_pct: Option<f64>,
+    /// Average duty cycle across complete rising-to-rising periods (matches item 326 `dutyCycle.avg`).
+    pub period_duty_pct: Option<f64>,
     pub pulse_high_avg_samples: Option<f64>,
     pub pulse_low_avg_samples: Option<f64>,
     pub period_avg_samples: Option<f64>,
     pub signal_freq_label: Option<String>,
     pub truncated_start: bool,
     pub truncated_end: bool,
+    pub low_pulse_open_at_start: bool,
+    pub low_pulse_open_at_end: bool,
 }
 
 /// Safely format a microsecond timestamp with bounded unit scaling.
@@ -944,12 +981,15 @@ pub fn measure_sample_window(
             falling_edges: 0,
             high_count: 0,
             duty_pct: None,
+            period_duty_pct: None,
             pulse_high_avg_samples: None,
             pulse_low_avg_samples: None,
             period_avg_samples: None,
             signal_freq_label: None,
             truncated_start: false,
             truncated_end: false,
+            low_pulse_open_at_start: false,
+            low_pulse_open_at_end: false,
         };
     }
 
@@ -957,53 +997,64 @@ pub fn measure_sample_window(
     let first_bit = bit_at(i0);
     let last_bit = bit_at(i1 - 1);
 
-    let mut high_count = 0usize;
+    // Matches item 326 `host/logic-analysis.js::measureChannel` exactly.
+    let mut previous = first_bit;
+    let mut high_count = if first_bit { 1usize } else { 0usize };
     let mut rising_edges = 0u64;
     let mut falling_edges = 0u64;
-    let mut rising_positions: Vec<usize> = Vec::new();
+    let mut edges = 0u64;
+    let mut first_edge_rising: Option<bool> = None;
+    let mut last_rising: Option<usize> = None;
+    let mut last_falling: Option<usize> = None;
+    let mut current_high_samples: Option<usize> = None;
     let mut high_runs: Vec<usize> = Vec::new();
     let mut low_runs: Vec<usize> = Vec::new();
+    let mut periods: Vec<usize> = Vec::new();
+    let mut duties: Vec<f64> = Vec::new();
 
-    let mut run_bit = first_bit;
-    let mut run_len = 0usize;
-    let mut first_run_closed = false;
-
-    for idx in i0..i1 {
+    for idx in (i0 + 1)..i1 {
         let cur = bit_at(idx);
         if cur {
             high_count += 1;
         }
-        if idx == i0 {
-            run_bit = cur;
-            run_len = 1;
-            continue;
-        }
-        if cur == run_bit {
-            run_len += 1;
-        } else {
-            if first_run_closed {
-                if run_bit {
-                    high_runs.push(run_len);
-                } else {
-                    low_runs.push(run_len);
-                }
-            } else {
-                first_run_closed = true;
+        if cur != previous {
+            edges += 1;
+            if first_edge_rising.is_none() {
+                first_edge_rising = Some(cur);
             }
-            if !run_bit && cur {
+            if cur {
                 rising_edges += 1;
-                rising_positions.push(idx);
-            } else if run_bit && !cur {
+                if let Some(lf) = last_falling {
+                    low_runs.push(idx - lf);
+                }
+                if let Some(lr) = last_rising {
+                    let period = idx - lr;
+                    periods.push(period);
+                    if let Some(h) = current_high_samples {
+                        if h > 0 {
+                            duties.push(h as f64 / period as f64);
+                        }
+                    }
+                }
+                last_rising = Some(idx);
+                current_high_samples = None;
+            } else {
                 falling_edges += 1;
+                if let Some(lr) = last_rising {
+                    let width = idx - lr;
+                    high_runs.push(width);
+                    current_high_samples = Some(width);
+                }
+                last_falling = Some(idx);
             }
-            run_bit = cur;
-            run_len = 1;
         }
+        previous = cur;
     }
 
-    // Pulse truncation: window starts/ends inside an ongoing level without observing both edges.
-    let truncated_start = first_bit && (i0 == 0 || bit_at(i0 - 1) == first_bit);
-    let truncated_end = last_bit && (i1 == len || bit_at(i1) == last_bit);
+    let low_pulse_open_at_start = edges > 0 && first_edge_rising == Some(true);
+    let low_pulse_open_at_end = edges > 0 && !previous && first_edge_rising.is_some();
+    let truncated_start = first_bit || low_pulse_open_at_start;
+    let truncated_end = last_bit || (edges > 0 && !previous);
 
     let avg = |xs: &[usize]| -> Option<f64> {
         if xs.is_empty() {
@@ -1014,11 +1065,11 @@ pub fn measure_sample_window(
     };
     let pulse_high_avg_samples = avg(&high_runs);
     let pulse_low_avg_samples = avg(&low_runs);
-    let period_avg_samples = if rising_positions.len() >= 2 {
-        let total = (rising_positions.last().unwrap() - rising_positions[0]) as f64;
-        Some(total / (rising_positions.len() - 1) as f64)
-    } else {
+    let period_avg_samples = avg(&periods);
+    let period_duty_pct = if duties.is_empty() {
         None
+    } else {
+        Some((duties.iter().sum::<f64>() / duties.len() as f64) * 100.0)
     };
 
     let duty_pct = Some(((high_count as f64 / sample_count as f64) * 100.0).clamp(0.0, 100.0));
@@ -1041,12 +1092,15 @@ pub fn measure_sample_window(
         falling_edges,
         high_count,
         duty_pct,
+        period_duty_pct,
         pulse_high_avg_samples,
         pulse_low_avg_samples,
         period_avg_samples,
         signal_freq_label,
         truncated_start,
         truncated_end,
+        low_pulse_open_at_start,
+        low_pulse_open_at_end,
     }
 }
 
@@ -1195,36 +1249,61 @@ pub fn export_csv(
         return out;
     }
 
-    // Glitch-preserving envelope decimation: at most 2 rows per bucket (low/or-high)
-    // and strictly <= MAX_CSV_ROWS total, always including the final sample `ve - 1`.
+    // Real-sample decimation: EVERY emitted row carries a genuine `sample_index` AND its
+    // exact unmodified sample value `capture.samples[idx] & mask` (never synthetic OR/AND).
+    // Preserves a differing sample inside each mixed bucket (catching glitches) and ALWAYS
+    // emits the genuine final sample `ve - 1` within `<= MAX_CSV_ROWS`.
     let max_buckets = (MAX_CSV_ROWS / 2).max(1);
     let bucket_size = (span_rows + max_buckets - 1) / max_buckets; // ceil_div
     let mut emitted = 0usize;
+    let mut last_emitted_idx: Option<usize> = None;
     let mut start = vs;
     while start < ve && emitted < MAX_CSV_ROWS {
         let end = (start + bucket_size).min(ve);
-        let mut acc_or: u16 = 0;
-        let mut acc_and: u16 = mask;
-        for &raw in &capture.samples[start..end] {
-            let w = raw & mask;
-            acc_or |= w;
-            acc_and &= w;
+        let is_last_bucket = end == ve;
+        let first_val = capture.samples[start] & mask;
+        let mut diff_idx: Option<usize> = None;
+        let mut max_val = first_val;
+        for idx in (start + 1)..end {
+            let w = capture.samples[idx] & mask;
+            if w != first_val && (diff_idx.is_none() || w > max_val) {
+                diff_idx = Some(idx);
+                max_val = w;
+            }
         }
-        if acc_or == acc_and {
-            let idx = if end == ve { ve - 1 } else { start };
-            write_row(&mut out, idx, acc_and);
-            emitted += 1;
-        } else if emitted + 2 <= MAX_CSV_ROWS {
-            write_row(&mut out, start, acc_and);
-            let hi_idx = if end == ve { ve - 1 } else { end - 1 };
-            write_row(&mut out, hi_idx, acc_or);
-            emitted += 2;
+        if is_last_bucket {
+            let final_idx = ve - 1;
+            if let Some(d_idx) = diff_idx {
+                if d_idx < final_idx && emitted + 2 <= MAX_CSV_ROWS {
+                    write_row(&mut out, d_idx, capture.samples[d_idx]);
+                    emitted += 1;
+                    last_emitted_idx = Some(d_idx);
+                } else if emitted + 2 <= MAX_CSV_ROWS && start < final_idx {
+                    write_row(&mut out, start, capture.samples[start]);
+                    emitted += 1;
+                    last_emitted_idx = Some(start);
+                }
+            }
+            if last_emitted_idx != Some(final_idx) && emitted < MAX_CSV_ROWS {
+                write_row(&mut out, final_idx, capture.samples[final_idx]);
+                emitted += 1;
+                last_emitted_idx = Some(final_idx);
+            }
         } else {
-            write_row(&mut out, ve - 1, capture.samples[ve - 1]);
+            write_row(&mut out, start, capture.samples[start]);
             emitted += 1;
+            last_emitted_idx = Some(start);
+            if let Some(d_idx) = diff_idx {
+                if emitted + 1 < MAX_CSV_ROWS {
+                    write_row(&mut out, d_idx, capture.samples[d_idx]);
+                    emitted += 1;
+                    last_emitted_idx = Some(d_idx);
+                }
+            }
         }
         start = end;
     }
+    let _ = last_emitted_idx;
     out
 }
 
@@ -1266,10 +1345,41 @@ pub struct LogicAnalyzerState {
     pub source_is_mock: bool,
     pub trace_truncated: bool,
     /// Cached measurement summary keyed by `(capture_id, cursor_a, cursor_b, measure_channel)`.
-    meas_cache: Option<((u64, usize, usize, usize), MeasurementSummary)>,
-    /// Actual viewport plot width/height captured from last geometry pass (for pointer math).
-    last_geom: WaveformGeometry,
+    /// Uses `RefCell` so read-only render passes populate and reuse the cache.
+    meas_cache: std::cell::RefCell<Option<((u64, usize, usize, usize), MeasurementSummary)>>,
+    meas_recompute_count: std::cell::Cell<u64>,
+    /// Live viewport geometry updated on every layout pass (used by wheel zoom/pan and hover).
+    last_geom: std::cell::Cell<WaveformGeometry>,
     source: Box<dyn LogicDataSource>,
+}
+
+fn sanitize_capture(cap: &mut LogicCapture, max_samples: usize) {
+    if cap.samples.len() > max_samples {
+        cap.samples.truncate(max_samples);
+        cap.complete = false;
+        cap.integrity_reasons
+            .push(format!("超过前端上限 {max_samples} 样本已截断"));
+    }
+    let mask = cap.width.mask();
+    for s in &mut cap.samples {
+        *s &= mask;
+    }
+    if cap.channel_names.len() > 16 {
+        cap.channel_names.truncate(16);
+    }
+    for name in &mut cap.channel_names {
+        if name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+            *name = name.chars().take(MAX_CHANNEL_NAME_CHARS).collect();
+        }
+    }
+    if cap.decode_bubbles.len() > MAX_DECODE_BUBBLES {
+        cap.decode_bubbles.truncate(MAX_DECODE_BUBBLES);
+    }
+    for b in &mut cap.decode_bubbles {
+        if b.label.chars().count() > MAX_BUBBLE_LABEL_CHARS {
+            b.label = b.label.chars().take(MAX_BUBBLE_LABEL_CHARS).collect();
+        }
+    }
 }
 
 impl LogicAnalyzerState {
@@ -1285,19 +1395,7 @@ impl LogicAnalyzerState {
         };
         let capture = match source.capture(&req) {
             Ok(mut cap) => {
-                if cap.samples.len() > max_samples {
-                    cap.samples.truncate(max_samples);
-                    cap.complete = false;
-                    cap.integrity_reasons
-                        .push(format!("超过前端上限 {max_samples} 样本已截断"));
-                }
-                let mask = cap.width.mask();
-                for s in &mut cap.samples {
-                    *s &= mask;
-                }
-                if cap.decode_bubbles.len() > MAX_DECODE_BUBBLES {
-                    cap.decode_bubbles.truncate(MAX_DECODE_BUBBLES);
-                }
+                sanitize_capture(&mut cap, max_samples);
                 cap
             }
             Err(err) => LogicCapture {
@@ -1352,8 +1450,9 @@ impl LogicAnalyzerState {
             source_label,
             source_is_mock,
             trace_truncated: false,
-            meas_cache: None,
-            last_geom: compute_waveform_geometry(640.0, 320.0, width),
+            meas_cache: std::cell::RefCell::new(None),
+            meas_recompute_count: std::cell::Cell::new(0),
+            last_geom: std::cell::Cell::new(compute_waveform_geometry(640.0, 320.0, width)),
             source,
         };
         state.record_capture_fact();
@@ -1422,6 +1521,7 @@ impl LogicAnalyzerState {
         }
         self.requested_width = width;
         self.measure_channel = self.measure_channel.min(width.channel_count().saturating_sub(1));
+        *self.meas_cache.borrow_mut() = None;
         self.push_fact(
             OpActor::Human,
             format!("配置请求宽度 width={}（不重解释旧样本）", width.short_label()),
@@ -1441,6 +1541,9 @@ impl LogicAnalyzerState {
             format!("LA_MODE mode={}", self.mode.meta_label()),
             OpTone::Command,
         );
+        if !self.can_capture() {
+            self.last_status = Some(format!("待重抓: 模式 {}", self.mode.chip_label()));
+        }
     }
 
     pub fn cycle_clock(&mut self) {
@@ -1452,20 +1555,22 @@ impl LogicAnalyzerState {
         );
         if self.can_capture() {
             let _ = self.trigger_capture();
+        } else {
+            self.last_status = Some(format!("待重抓: 时钟 {}", self.clock.chip_label()));
         }
     }
 
     pub fn cycle_measure_channel(&mut self) {
         let count = self.capture.width.channel_count().max(1);
         self.measure_channel = (self.measure_channel + 1) % count;
-        self.meas_cache = None;
+        *self.meas_cache.borrow_mut() = None;
     }
 
     pub fn step_measure_channel(&mut self, delta: isize) {
         let count = self.capture.width.channel_count().max(1) as isize;
         let next = (self.measure_channel as isize + delta).rem_euclid(count) as usize;
         self.measure_channel = next;
-        self.meas_cache = None;
+        *self.meas_cache.borrow_mut() = None;
     }
 
     pub fn toggle_decode(&mut self) {
@@ -1523,9 +1628,16 @@ impl LogicAnalyzerState {
             self.view_end_idx = len;
             return;
         }
-        let shift = (span as f64 * delta_ratio).round() as isize;
-        let max_start = (len - span) as isize;
-        let ns = (old_s as isize + shift).clamp(0, max_start) as usize;
+        let clamped_ratio = delta_ratio.clamp(-1.0e6, 1.0e6);
+        let shift_f = (span as f64 * clamped_ratio).round();
+        let max_start = len - span;
+        let ns = if shift_f <= -(old_s as f64) {
+            0
+        } else if shift_f >= (max_start - old_s) as f64 {
+            max_start
+        } else {
+            (old_s as isize).saturating_add(shift_f as isize).clamp(0, max_start as isize) as usize
+        };
         self.view_start_idx = ns;
         self.view_end_idx = ns + span;
     }
@@ -1534,7 +1646,7 @@ impl LogicAnalyzerState {
         let len = self.capture.samples.len();
         self.cursor_a_idx = a.min(len);
         self.cursor_b_idx = b.min(len);
-        self.meas_cache = None;
+        *self.meas_cache.borrow_mut() = None;
     }
 
     /// Map a viewport-local X coordinate to a sample index using the actual rendered width.
@@ -1596,7 +1708,7 @@ impl LogicAnalyzerState {
         let vw = if w.is_finite() && w > 20.0 {
             w
         } else {
-            self.last_geom.total_w
+            self.last_geom.get().total_w
         };
         let geom = compute_waveform_geometry(vw, h.max(80.0), self.capture.width);
         match phase {
@@ -1616,7 +1728,7 @@ impl LogicAnalyzerState {
                     let anchor = self.sample_idx_at_x(start_x, vw);
                     self.cursor_a_idx = anchor;
                     self.cursor_b_idx = anchor;
-                    self.meas_cache = None;
+                    *self.meas_cache.borrow_mut() = None;
                     self.drag_mode = DragMode::BoxSelect { anchor_idx: anchor };
                 }
             }
@@ -1629,18 +1741,18 @@ impl LogicAnalyzerState {
                     DragMode::Cursor0 => {
                         let idx = self.sample_idx_at_x(x, vw);
                         self.cursor_a_idx = idx;
-                        self.meas_cache = None;
+                        *self.meas_cache.borrow_mut() = None;
                     }
                     DragMode::Cursor1 => {
                         let idx = self.sample_idx_at_x(x, vw);
                         self.cursor_b_idx = idx;
-                        self.meas_cache = None;
+                        *self.meas_cache.borrow_mut() = None;
                     }
                     DragMode::BoxSelect { anchor_idx } => {
                         let cur = self.sample_idx_at_x(x, vw);
                         self.cursor_a_idx = anchor_idx;
                         self.cursor_b_idx = cur;
-                        self.meas_cache = None;
+                        *self.meas_cache.borrow_mut() = None;
                     }
                     DragMode::Pan {
                         start_view_start,
@@ -1683,21 +1795,15 @@ impl LogicAnalyzerState {
         if len == 0 {
             return false;
         }
-        let vw = self.last_geom.total_w.max(220.0);
-        let label_w = if vw < 520.0 {
-            LABEL_COL_W_COMPACT
-        } else {
-            LABEL_COL_W_WIDE
-        };
-        let plot_w = (vw - label_w - 10.0).max(1.0);
-        let pivot = ((x - label_w) / plot_w).clamp(0.0, 1.0) as f64;
+        let geom = self.last_geom.get();
+        let pivot = ((x - geom.plot_x0) / geom.plot_w.max(1.0)).clamp(0.0, 1.0) as f64;
         if dy.abs() > 0.01 {
             let factor = if dy < 0.0 { 0.72 } else { 1.38 };
             self.zoom_around(pivot, factor);
             return true;
         }
         if dx.abs() > 0.01 {
-            let delta = (dx / plot_w) as f64;
+            let delta = (dx / geom.plot_w.max(1.0)) as f64;
             self.pan_by_ratio(delta);
             return true;
         }
@@ -1797,19 +1903,7 @@ impl LogicAnalyzerState {
         self.capturing = false;
         match result {
             Ok(mut cap) => {
-                if cap.samples.len() > max_samples {
-                    cap.samples.truncate(max_samples);
-                    cap.complete = false;
-                    cap.integrity_reasons
-                        .push(format!("超过前端上限 {max_samples} 样本已截断"));
-                }
-                let mask = cap.width.mask();
-                for s in &mut cap.samples {
-                    *s &= mask;
-                }
-                if cap.decode_bubbles.len() > MAX_DECODE_BUBBLES {
-                    cap.decode_bubbles.truncate(MAX_DECODE_BUBBLES);
-                }
+                sanitize_capture(&mut cap, max_samples);
                 self.capture_count = next_seq;
                 self.capture = cap;
                 let len = self.capture.samples.len();
@@ -1821,7 +1915,7 @@ impl LogicAnalyzerState {
                 self.measure_channel = self
                     .measure_channel
                     .min(self.capture.width.channel_count().saturating_sub(1));
-                self.meas_cache = None;
+                *self.meas_cache.borrow_mut() = None;
                 // Clear stale facts from previous capture generation to keep stream factual.
                 self.op_logs.clear();
                 self.push_fact(
@@ -1854,39 +1948,25 @@ impl LogicAnalyzerState {
             self.cursor_b_idx,
             self.measure_channel,
         );
-        if let Some((cached_key, ref summary)) = self.meas_cache {
+        if let Some((cached_key, ref summary)) = *self.meas_cache.borrow() {
             if cached_key == key {
                 return summary.clone();
             }
         }
-        measure_sample_window(
-            &self.capture,
-            self.measure_channel,
-            self.cursor_a_idx,
-            self.cursor_b_idx,
-        )
-    }
-
-    pub fn measurement_cached(&mut self) -> MeasurementSummary {
-        let key = (
-            self.capture.capture_id,
-            self.cursor_a_idx,
-            self.cursor_b_idx,
-            self.measure_channel,
-        );
-        if let Some((cached_key, ref summary)) = self.meas_cache {
-            if cached_key == key {
-                return summary.clone();
-            }
-        }
+        self.meas_recompute_count
+            .set(self.meas_recompute_count.get().saturating_add(1));
         let summary = measure_sample_window(
             &self.capture,
             self.measure_channel,
             self.cursor_a_idx,
             self.cursor_b_idx,
         );
-        self.meas_cache = Some((key, summary.clone()));
+        *self.meas_cache.borrow_mut() = Some((key, summary.clone()));
         summary
+    }
+
+    pub fn measurement_cached(&mut self) -> MeasurementSummary {
+        self.measurement()
     }
 
     pub fn pin_measurement(&mut self) {
@@ -2015,6 +2095,24 @@ fn nice_index_step(span: usize) -> usize {
     (nice * pow10).max(1.0) as usize
 }
 
+fn build_ruler_ticks(vs: usize, ve: usize, step: usize) -> Vec<usize> {
+    let safe_step = step.max(1);
+    let mut ticks = Vec::new();
+    let first = ((vs + safe_step - 1) / safe_step) * safe_step;
+    let mut idx = first;
+    let mut count = 0usize;
+    while idx <= ve && count < MAX_RULER_TICKS {
+        ticks.push(idx);
+        match idx.checked_add(safe_step) {
+            Some(next) if next > idx => idx = next,
+            _ => break,
+        }
+        count += 1;
+    }
+    ticks
+}
+
+/// Returns `(shape, ruler_labels, decode_overlays, trace_truncated, channel_path_sigs)`.
 fn build_waveform_shape(
     la: &LogicAnalyzerState,
     geom: WaveformGeometry,
@@ -2057,11 +2155,8 @@ fn build_waveform_shape(
     // Ruler ticks (always driven by integer sample indices; seconds shown only when rate is exact!)
     if span > 0 {
         let step = nice_index_step(span);
-        let first = ((vs + step - 1) / step) * step;
         let span_us = la.capture.rate.dt_us().map(|dt| span as f64 * dt).unwrap_or(1.0);
-        let mut idx = first;
-        let mut count = 0usize;
-        while idx <= ve && count < MAX_RULER_TICKS {
+        for idx in build_ruler_ticks(vs, ve, step) {
             let x = x_of(idx);
             if x >= geom.plot_x0 && x <= geom.plot_x1 {
                 shape = shape.line(
@@ -2077,11 +2172,6 @@ fn build_waveform_shape(
                 };
                 ruler_labels.push((x, label));
             }
-            match idx.checked_add(step) {
-                Some(next) if next > idx => idx = next,
-                _ => break,
-            }
-            count += 1;
         }
     }
 
@@ -2616,12 +2706,14 @@ fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens, obs_h: f32) -
     } else {
         status.reasons().join("；")
     };
+    let compact_obs = obs_h <= 38.0;
+    let line_h = if compact_obs { 15.0 } else { 16.0 };
     col()
         .key("la-obs-drawer")
         .w_full()
         .h(obs_h)
         .px(12.0)
-        .py(3.0)
+        .py(if compact_obs { 2.0 } else { 3.0 })
         .gap(1.0)
         .fill(t.bg2)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
@@ -2629,7 +2721,7 @@ fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens, obs_h: f32) -
         .child(
             row()
                 .w_full()
-                .h(16.0)
+                .h(line_h)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -2666,7 +2758,7 @@ fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens, obs_h: f32) -
         .child(
             row()
                 .w_full()
-                .h(16.0)
+                .h(line_h)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -2765,13 +2857,18 @@ fn waveform_viewport(
         );
     }
 
-    // Channel labels: step label stride so adjacent rendered label rects never overlap vertically.
+    // Channel labels: step label stride AND drop any trailing label that would overlap
+    // the previous label or clip below `plot_y1` (never clamp a label back onto its neighbor!).
     let label_h = 13.0_f32;
     let label_step = ((label_h / geom.row_h.max(1.0)).ceil() as usize).max(1);
+    let mut last_bottom: f32 = geom.plot_y0 - 1.0;
     for ch in (0..geom.ch_count).step_by(label_step) {
         let y_top = geom.plot_y0 + ch as f32 * geom.row_h;
-        let lbl_y = (y_top + (geom.row_h - label_h).max(0.0) * 0.5)
-            .clamp(geom.plot_y0, (geom.plot_y1 - label_h).max(geom.plot_y0));
+        let lbl_y = y_top + (geom.row_h - label_h).max(0.0) * 0.5;
+        if lbl_y < last_bottom + 0.5 || lbl_y + label_h > geom.plot_y1 + 0.5 {
+            continue;
+        }
+        last_bottom = lbl_y + label_h;
         let lbl_text = if geom.label_w < 90.0 {
             format!("D{ch}")
         } else {
@@ -3078,7 +3175,7 @@ pub(crate) fn logic_pane(
     let safe_h = if avail_h.is_finite() { avail_h.max(180.0) } else { 560.0 };
     let header_h = if safe_h < 320.0 { 28.0 } else { 34.0 };
     let obs_h = if la.obs_open {
-        if safe_h < 320.0 { 34.0 } else { 44.0 }
+        if safe_h < 320.0 { 38.0 } else { 44.0 }
     } else {
         0.0
     };
@@ -3087,13 +3184,15 @@ pub(crate) fn logic_pane(
     } else if safe_h >= 320.0 {
         44.0
     } else if la.obs_open {
-        24.0
+        20.0
     } else {
         32.0
     };
     let fixed_h = header_h + PANE_ACTIONS_H + obs_h + op_h + BOTTOM_BAR_H;
     let wave_h = (safe_h - fixed_h).max(40.0);
     let geom = compute_waveform_geometry(avail_w, wave_h, la.capture.width);
+    // Keep live viewport geometry synced for wheel zoom/pan and hover coordinate math.
+    la.last_geom.set(geom);
 
     let mut pane = col()
         .key("la-primary-pane")
@@ -3577,6 +3676,29 @@ mod tests {
                 );
             }
         }
+
+        // 6) 1024x640 vertical split + obs drawer + 16ch (kills P2-2 label overlap)
+        let mut sv16o = la_state(LogicWidth::Bits16);
+        sv16o.host_split = Some("s2".into());
+        sv16o.host_split_vertical = true;
+        sv16o.logic_analyzer.as_mut().unwrap().toggle_obs();
+        let elsv16o = render_la(sv16o, 1024.0, 640.0);
+        assert_no_child_overlap_with_split(&elsv16o, "split-pane-s2");
+        let labels_o: Vec<&rune::ElementInfo> = (0..16)
+            .filter_map(|ch| find_el(&elsv16o, &format!("la-ch-label-{ch}")))
+            .collect();
+        for i in 0..labels_o.len() {
+            for j in (i + 1)..labels_o.len() {
+                assert!(
+                    !rects_overlap(labels_o[i], labels_o[j]),
+                    "obs+16ch label overlap {:?} ({:?}) vs {:?} ({:?})",
+                    labels_o[i].key,
+                    labels_o[i].rect,
+                    labels_o[j].key,
+                    labels_o[j].rect
+                );
+            }
+        }
     }
 
     #[test]
@@ -3619,6 +3741,214 @@ mod tests {
         s2.scene = crate::Scene::Idle; // switched away from LogicAnalyzer
         let els2 = render_la(s2, 1280.0, 820.0);
         assert!(find_el(&els2, "la-primary-pane").is_none(), "stale Mock must not render outside Scene::LogicAnalyzer");
+
+        // Switching selected tab to s2 (serial) hides logic panel even inside Scene::LogicAnalyzer (P3-4)
+        let mut s3 = la_state(LogicWidth::Bits8);
+        s3.host_selected = Some("s2".into());
+        let els3 = render_la(s3, 1280.0, 820.0);
+        assert!(find_el(&els3, "la-primary-pane").is_none(), "selecting serial tab must not render logic panel");
+    }
+
+    #[test]
+    fn wheel_zoom_uses_live_viewport_geometry_across_widths() {
+        // 1280x820 single pane => viewport width 960, label_w 108, plot_w 844
+        let s1280 = la_state(LogicWidth::Bits8);
+        let _ = render_la(s1280, 1280.0, 820.0);
+        let mut la_wide = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la_wide
+            .last_geom
+            .set(compute_waveform_geometry(960.0, 576.0, LogicWidth::Bits8));
+        assert_eq!(la_wide.last_geom.get().label_w, LABEL_COL_W_WIDE);
+        assert!(la_wide.handle_wheel_params(500.0, 0.0, -120.0));
+        // Expected pivot = (500 - 108) / 844 = 0.46445; new_span = 3600; start = 0.46445 * 1400 ~= 650
+        assert!(
+            (la_wide.view_start_idx as isize - 650).abs() <= 4,
+            "960px wheel start={} expected ~650",
+            la_wide.view_start_idx
+        );
+
+        // 1024x640 horizontal split => viewport width 345.5, compact label_w 72, plot_w 265.5
+        let mut la_narrow = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la_narrow
+            .last_geom
+            .set(compute_waveform_geometry(345.5, 384.0, LogicWidth::Bits8));
+        assert_eq!(la_narrow.last_geom.get().label_w, LABEL_COL_W_COMPACT);
+        assert!(la_narrow.handle_wheel_params(200.0, 0.0, -120.0));
+        // Expected pivot = (200 - 72) / 265.5 = 0.4821; start = 0.4821 * 1400 ~= 675
+        assert!(
+            (la_narrow.view_start_idx as isize - 675).abs() <= 5,
+            "345.5px wheel start={} expected ~675",
+            la_narrow.view_start_idx
+        );
+
+        // Extreme finite pan_by_ratio must not overflow/panic (P3-5)
+        la_narrow.pan_by_ratio(1.0e300);
+        assert_eq!(la_narrow.view_end_idx, la_narrow.capture.samples.len());
+        la_narrow.pan_by_ratio(-1.0e300);
+        assert_eq!(la_narrow.view_start_idx, 0);
+    }
+
+    #[test]
+    fn csv_decimation_keeps_genuine_sample_values_and_final_sample() {
+        let mut samples = vec![0u16; 6000];
+        samples[5997] = 1;
+        samples[5999] = 0; // final sample is 0 even though bucket contains 1
+        samples[1001] = 1; // odd glitch
+        let cap = LogicCapture {
+            capture_id: 1,
+            device_label: "RealIdx".to_string(),
+            width: LogicWidth::Bits8,
+            mode: CaptureMode::Burst1MiB,
+            clk_src: ClockSource::Tim4,
+            rate: RateInfo::tim4(10_000_000.0),
+            origin_us: 0.0,
+            reported_sample_count: samples.len() as u64,
+            samples: samples.clone(),
+            complete: true,
+            timeout: false,
+            integrity_reasons: Vec::new(),
+            counters: HardwareCounters::default(),
+            connection: ConnectionState::Ready,
+            channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            decode_bubbles: Vec::new(),
+        };
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS);
+        // Every single row's word_hex must equal the genuine sample at that sample_index!
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+        }
+        assert!(data_rows.last().unwrap().starts_with("5999,"), "must end at real final sample");
+        assert!(data_rows.last().unwrap().contains(",0x00,0,"), "final sample 5999 must be 0x00");
+        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "glitch sample must survive");
+    }
+
+    #[test]
+    fn measurement_matches_item326_pulse_avg_and_low_open_truncation() {
+        let make_cap = |samples: Vec<u16>| LogicCapture {
+            capture_id: 1,
+            device_label: "Oracle".to_string(),
+            width: LogicWidth::Bits8,
+            mode: CaptureMode::Burst1MiB,
+            clk_src: ClockSource::Tim4,
+            rate: RateInfo::tim4(1_000_000.0),
+            origin_us: 0.0,
+            reported_sample_count: samples.len() as u64,
+            samples,
+            complete: true,
+            timeout: false,
+            integrity_reasons: Vec::new(),
+            counters: HardwareCounters::default(),
+            connection: ConnectionState::Ready,
+            channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            decode_bubbles: Vec::new(),
+        };
+
+        // Two complete high pulses of width 4 and 2 => avg 3.0 (kills P2-1!)
+        let cap = make_cap(vec![0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0]);
+        let m = measure_sample_window(&cap, 0, 0, 11);
+        assert_eq!(m.pulse_high_avg_samples, Some(3.0));
+        assert_eq!(m.pulse_low_avg_samples, Some(2.0));
+        assert_eq!(m.period_avg_samples, Some(6.0));
+        assert!(m.low_pulse_open_at_start);
+        assert!(m.truncated_start);
+
+        // Low-start with rising edge => truncated_start true (matches item 326)
+        let cap2 = make_cap(vec![0, 0, 1, 1, 0]);
+        let m2 = measure_sample_window(&cap2, 0, 0, 5);
+        assert!(m2.low_pulse_open_at_start);
+        assert!(m2.truncated_start);
+        assert!(m2.truncated_end);
+
+        // TIM4 calibrated==false, precise==true (matches item 326) & slow rate not exact (P3-2)
+        let tim4 = RateInfo::tim4(1_000_000.0);
+        assert!(!tim4.calibrated);
+        assert!(tim4.precise);
+        assert!(tim4.is_exact());
+        let slow = RateInfo::external_calibrated(1.0e-7); // dt = 1e13 us > MAX_TIME_US
+        assert!(!slow.is_exact());
+        assert!(slow.dt_us().is_none());
+    }
+
+    #[test]
+    fn measurement_cache_is_populated_by_render_and_datasource_is_mock_snapshot() {
+        let la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        assert!(la.source_is_mock);
+        assert!(!la.source.is_streaming());
+        let _ = la.measurement();
+        let c1 = la.meas_recompute_count.get();
+        let _ = la.measurement();
+        let c2 = la.meas_recompute_count.get();
+        assert_eq!(c1, 1);
+        assert_eq!(c2, 1, "consecutive measurement() calls must reuse cache (P2-3)");
+
+        // Disconnected toggle_mode/cycle_clock sets pending recapture status (P3-3)
+        let mut disc = LogicAnalyzerState::from_source(
+            Box::new(MockLogicDataSource::default().with_disconnected()),
+            LogicWidth::Bits8,
+        );
+        disc.toggle_mode();
+        assert!(disc.last_status.as_deref().unwrap_or("").contains("待重抓"));
+        disc.cycle_clock();
+        assert!(disc.last_status.as_deref().unwrap_or("").contains("待重抓"));
+    }
+
+    #[test]
+    fn kills_mesc2_channel_bits_ruler_cap_and_bubble_cap() {
+        // 1) Ruler tick cap enforced (kills deleting MAX_RULER_TICKS)
+        let ticks = build_ruler_ticks(0, 10_000, 1);
+        assert_eq!(ticks.len(), MAX_RULER_TICKS);
+
+        // 2) Bubble render cap enforced (kills deleting MAX_RENDERED_BUBBLES)
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits16);
+        let mut bubbles = Vec::new();
+        for ch in 0..16usize {
+            for b in 0..8usize {
+                bubbles.push(ProtocolBubble {
+                    channel: ch,
+                    start_idx: b * 500,
+                    end_idx: b * 500 + 400,
+                    label: format!("B{ch}_{b}"),
+                });
+            }
+        }
+        la.capture.decode_bubbles = bubbles;
+        la.view_start_idx = 0;
+        la.view_end_idx = 4000;
+        let geom = compute_waveform_geometry(1600.0, 900.0, LogicWidth::Bits16);
+        assert!(geom.row_h >= 22.0);
+        let (_shape, _ticks, rendered_bubbles, _trunc) =
+            build_waveform_shape(&la, geom, &tokens::dark());
+        assert_eq!(rendered_bubbles.len(), MAX_RENDERED_BUBBLES);
+
+        // 3) Rendering MUST distinguish channel bit1 from bit0 in BOTH step and envelope modes
+        //    (kills bit0-only mutation!)
+        let mut s_ch0 = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        let mut s_ch1 = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        s_ch0.capture.samples = vec![0b01; 100]; // D0=1, D1=0
+        s_ch1.capture.samples = vec![0b10; 100]; // D0=0, D1=1
+        s_ch0.view_start_idx = 0;
+        s_ch0.view_end_idx = 100;
+        s_ch1.view_start_idx = 0;
+        s_ch1.view_end_idx = 100;
+        let g_step = compute_waveform_geometry(600.0, 300.0, LogicWidth::Bits8);
+        let (sh0, _, _, _) = build_waveform_shape(&s_ch0, g_step, &tokens::dark());
+        let (sh1, _, _, _) = build_waveform_shape(&s_ch1, g_step, &tokens::dark());
+        assert_ne!(format!("{sh0:?}"), format!("{sh1:?}"), "step trace must use channel bit");
+
+        // Envelope mode (span=4000 over plot_w=482 => samples_per_px > 2.5)
+        s_ch0.capture.samples = (0..4000).map(|i| if i % 2 == 0 { 0b01 } else { 0b00 }).collect();
+        s_ch1.capture.samples = (0..4000).map(|i| if i % 2 == 0 { 0b10 } else { 0b00 }).collect();
+        s_ch0.view_end_idx = 4000;
+        s_ch1.view_end_idx = 4000;
+        let (eh0, _, _, _) = build_waveform_shape(&s_ch0, g_step, &tokens::dark());
+        let (eh1, _, _, _) = build_waveform_shape(&s_ch1, g_step, &tokens::dark());
+        assert_ne!(format!("{eh0:?}"), format!("{eh1:?}"), "envelope must use channel bit");
     }
 
     #[test]

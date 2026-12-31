@@ -5082,7 +5082,10 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
-        if s.scene == Scene::LogicAnalyzer && s.logic_analyzer.is_some() {
+        if s.scene == Scene::LogicAnalyzer
+            && s.logic_analyzer.is_some()
+            && s.host_selected.as_deref() == Some("la-1")
+        {
             let (win_w, win_h) = s.layout_window.get();
             let narrow = crate::persistent::is_narrow(win_w);
             let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
