@@ -97,6 +97,7 @@ const PROFILE_CONFIG_KEYS = Object.freeze([
 export const ESP32S3_PROBE_PROFILE = Object.freeze({
   id: 'esp32s3-usb-jtag',
   targetProfileRef: 'esp32s3',
+  targetProfileRefs: Object.freeze(['esp32s3']),
   transport: 'usb-serial',
   protocol: 'esp-usb-jtag',
   vendorId: '303A',
@@ -105,6 +106,8 @@ export const ESP32S3_PROBE_PROFILE = Object.freeze({
   identitySources: Object.freeze(['usb-serial-number', 'windows-pnp-composite-parent-mac']),
   capabilities: Object.freeze({ serial: true, jtag: true }),
 });
+
+export const CMSIS_DAP_V2_OPENOCD_INTERFACE_CONFIG = 'interface/cmsis-dap.cfg';
 
 export function injectedCapabilityFieldsOf(input) {
   if (!isPlainObject(input)) return [];
@@ -353,6 +356,9 @@ export function createCmsisDapV2ProbeProfile(options) {
     interfaceNumbers,
     interfaceGuids,
     requiredUsbFacts,
+    targetProfileRefs: Object.freeze(['stm32u5a5']),
+    targetArchitectures: Object.freeze(['arm-cortex-m']),
+    openOcdInterfaceConfig: CMSIS_DAP_V2_OPENOCD_INTERFACE_CONFIG,
   });
 }
 
@@ -920,6 +926,180 @@ export function discoveryProbeDescriptorOf(raw, { profile = ESP32S3_PROBE_PROFIL
   const input = descriptorInputFromRaw(raw, profile);
   if (input === null) return contractFailure('probe/invalid', 'invalid-descriptor', 'probe candidate must be an object');
   return normalizeProbeDescriptor(input, { profile });
+}
+
+
+/**
+ * 探针 profile/描述符与目标 profile 的动态兼容校验（纯数据，不构造适配器）。
+ *
+ * 约束：
+ * - 目标 profile 在 debugBackend 声明所需探针 profile refs 与能力（如 U5 需要 SWD）；
+ * - 探针必须显式给出可识别的 profile/协议/传输/能力，未知探针 fail closed；
+ * - 不能因为旧版全局默认而把 ESP32-S3 USB-JTAG 探针放行给 STM32U5，反之亦然。
+ * 返回 null 表示兼容，否则返回结构化问题 `{ code, reason, message, details }`。
+ */
+export function probeTargetCompatibilityProblem(probe, targetProfile) {
+  const mismatch = (reason, message, details = {}) => ({
+    code: 'device/unsupported',
+    reason,
+    message,
+    details: { ...details, reason },
+  });
+  if (!isPlainObject(probe) || !isPlainObject(targetProfile)) {
+    return mismatch('probe-target-mismatch', 'probe and targetProfile are required for dynamic OpenOCD assembly');
+  }
+  const binding = targetProfile.debugBackend;
+  if (!isPlainObject(binding)) {
+    return mismatch('target-backend-unconfigured', `target profile ${String(targetProfile.profileRef)} has no debugBackend binding`, {
+      targetProfileRef: targetProfile.profileRef ?? null,
+    });
+  }
+  const declaredIds = [probe.id, probe.probeProfileId, probe.probeProfileRef]
+    .map((value) => textOf(value))
+    .filter((value) => value !== null);
+  if (new Set(declaredIds).size > 1) {
+    return mismatch('probe-profile-conflict', 'probe declares conflicting probe profile identifiers', {
+      probeProfileRefs: declaredIds,
+    });
+  }
+  const explicitProfileId = declaredIds[0] ?? null;
+  const transport = textOf(probe.transport) ?? textOf(probe.probeTransport);
+  const protocol = textOf(probe.protocol) ?? textOf(probe.probeProtocol);
+  const kind = textOf(probe.kind)?.toLowerCase() ?? null;
+  const locatorText = textOf(probe.locator)?.toLowerCase() ?? '';
+  const capabilities = isPlainObject(probe.capabilities) ? probe.capabilities : null;
+
+  // 从实际字段识别探针 profile，不允许仅凭可伪造的 id 合成能力。
+  const cmsisSignals = [
+    protocol === CMSIS_DAP_V2_PROTOCOL,
+    transport === CMSIS_DAP_V2_TRANSPORT,
+    kind === CMSIS_DAP_V2_PROTOCOL || kind === 'cmsis-dap',
+    locatorText.startsWith('winusb:'),
+  ];
+  const espSignals = [
+    protocol === ESP32S3_PROBE_PROFILE.protocol,
+    transport === ESP32S3_PROBE_PROFILE.transport,
+    kind === 'usb-jtag' || kind === 'usb-serial-function',
+    locatorText.startsWith('usb-jtag://'),
+  ];
+  const cmsisScore = cmsisSignals.filter(Boolean).length;
+  const espScore = espSignals.filter(Boolean).length;
+  let inferredProfileId = null;
+  if (cmsisScore > 0 && espScore > 0) {
+    return mismatch('probe-profile-conflict', 'probe mixes CMSIS-DAP and ESP32-S3 USB-JTAG transport/protocol fields', {
+      targetProfileRef: targetProfile.profileRef ?? null,
+      transport: transport ?? null,
+      protocol: protocol ?? null,
+      kind: kind ?? null,
+    });
+  }
+  if (cmsisScore > 0) inferredProfileId = CMSIS_DAP_V2_PROBE_PROFILE.id;
+  else if (espScore > 0) inferredProfileId = ESP32S3_PROBE_PROFILE.id;
+  if (inferredProfileId === null) {
+    return mismatch('probe-profile-unknown', 'probe does not declare a recognized probe profile/protocol for dynamic target assembly', {
+      targetProfileRef: targetProfile.profileRef ?? null,
+      transport: transport ?? null,
+      protocol: protocol ?? null,
+    });
+  }
+  if (explicitProfileId !== null && explicitProfileId !== inferredProfileId) {
+    return mismatch('probe-profile-conflict', `probe profile identifier ${explicitProfileId} conflicts with declared transport/protocol (${inferredProfileId})`, {
+      probeProfileRef: explicitProfileId,
+      inferredProbeProfileRef: inferredProfileId,
+      transport: transport ?? null,
+      protocol: protocol ?? null,
+    });
+  }
+  const targetRef = textOf(targetProfile.profileRef);
+  const profileId = inferredProfileId;
+  const expectedProfile = profileId === CMSIS_DAP_V2_PROBE_PROFILE.id
+    ? CMSIS_DAP_V2_PROBE_PROFILE
+    : ESP32S3_PROBE_PROFILE;
+  if ((transport !== null && transport !== expectedProfile.transport)
+    || (protocol !== null && protocol !== expectedProfile.protocol)) {
+    return mismatch('probe-profile-conflict', `probe ${profileId} requires transport ${expectedProfile.transport} and protocol ${expectedProfile.protocol}`, {
+      probeProfileRef: profileId,
+      transport: transport ?? null,
+      protocol: protocol ?? null,
+      expectedTransport: expectedProfile.transport,
+      expectedProtocol: expectedProfile.protocol,
+    });
+  }
+  const resolvedCapabilities = capabilities ?? (
+    targetRef === ESP32S3_PROBE_PROFILE.targetProfileRef ? expectedProfile.capabilities : null
+  );
+  if (expectedProfile.targetArchitectures !== undefined) {
+    const targetArch = textOf(targetProfile.arch);
+    const profileArchs = expectedProfile.targetArchitectures;
+    if (targetArch !== null && !profileArchs.includes(targetArch)) {
+      return mismatch('probe-target-mismatch', `probe profile ${profileId} supports architecture ${profileArchs.join(', ')}, not ${targetArch}`, {
+        probeProfileRef: profileId,
+        targetProfileRef: targetProfile.profileRef ?? null,
+        targetArchitecture: targetArch,
+        supportedArchitectures: [...profileArchs],
+      });
+    }
+  }
+  const requiredProfileRefs = Array.isArray(binding.probeProfileRefs) ? binding.probeProfileRefs : [];
+  if (requiredProfileRefs.length > 0 && !requiredProfileRefs.includes(profileId)) {
+    return mismatch('probe-target-mismatch', `target profile ${targetRef} requires probe profile ${requiredProfileRefs.join(', ')}, got ${profileId}`, {
+      probeProfileRef: profileId,
+      targetProfileRef: targetRef,
+      requiredProbeProfileRefs: [...requiredProfileRefs],
+      probeTransport: transport,
+      probeProtocol: protocol,
+    });
+  }
+  const targetProfileRefs = Array.isArray(probe.targetProfileRefs)
+    ? probe.targetProfileRefs.filter((ref) => typeof ref === 'string')
+    : (textOf(probe.targetProfileRef) === null ? null : [textOf(probe.targetProfileRef)]);
+  if (targetProfileRefs !== null && targetRef !== null && !targetProfileRefs.includes(targetRef)) {
+    return mismatch('probe-target-profile-mismatch', `probe ${profileId} is not declared for target profile ${targetRef}`, {
+      probeProfileRef: profileId,
+      targetProfileRef: targetRef,
+      declaredTargetProfileRefs: [...targetProfileRefs],
+    });
+  }
+  const requiredCaps = isPlainObject(binding.requiredProbeCapabilities) ? binding.requiredProbeCapabilities : null;
+  if (requiredCaps !== null) {
+    for (const [capability, required] of Object.entries(requiredCaps)) {
+      if (required !== true) continue;
+      if (!isPlainObject(resolvedCapabilities) || resolvedCapabilities[capability] !== true) {
+        return mismatch('probe-capability-missing', `probe ${profileId} does not provide required capability ${capability} for ${targetRef}`, {
+          probeProfileRef: profileId,
+          targetProfileRef: targetRef,
+          requiredCapability: capability,
+          probeCapabilities: isPlainObject(capabilities) ? { ...capabilities } : null,
+        });
+      }
+    }
+  }
+  if (capabilities !== null && expectedProfile.capabilities !== undefined
+    && Object.entries(expectedProfile.capabilities).some(([key, value]) => capabilities[key] !== value)) {
+    return mismatch('probe-capability-conflict', `probe ${profileId} capabilities conflict with its registered profile capabilities`, {
+      probeProfileRef: profileId,
+      targetProfileRef: targetRef,
+      probeCapabilities: { ...capabilities },
+      expectedCapabilities: { ...expectedProfile.capabilities },
+    });
+  }
+  return null;
+}
+
+export function probeProfileSupportsTarget(probe, targetProfile) {
+  return probeTargetCompatibilityProblem(probe, targetProfile) === null;
+}
+
+export function assertProbeTargetCompatibility(probe, targetProfile) {
+  const problem = probeTargetCompatibilityProblem(probe, targetProfile);
+  if (problem !== null) {
+    const error = new TypeError(problem.message);
+    error.code = problem.code;
+    error.reason = problem.reason;
+    error.details = problem.details;
+    throw error;
+  }
+  return true;
 }
 
 /**

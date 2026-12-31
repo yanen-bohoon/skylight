@@ -87,7 +87,7 @@ test('contract: DEBUG_GATE_REQUIREMENTS matches tools/list and stays within 18 K
   assert.match(debugSessionTool.description, /profileRef/);
   assert.match(debugSessionTool.description, /elfRef/);
   assert.equal(/grantRef/i.test(JSON.stringify(debugSessionTool)), false, 'TOOLS schema must not mention grantRef');
-  assert.deepEqual(debugSessionTool.inputSchema.properties.profileRef.enum, ['esp32s3']);
+  assert.deepEqual(debugSessionTool.inputSchema.properties.profileRef.enum, ['esp32s3', 'stm32u5a5']);
 
   assert.equal(DEBUG_GATE_REQUIREMENTS.enabledFlag, 'SKYLIGHT_DEBUG_OPENOCD');
   assert.equal(DEBUG_GATE_REQUIREMENTS.enabledValue, '1');
@@ -107,7 +107,7 @@ test('contract: DEBUG_GATE_REQUIREMENTS matches tools/list and stays within 18 K
   });
   assert.deepEqual(DEBUG_GATE_REQUIREMENTS.refs.profileRef, {
     requiredFor: ['open', 'launch', 'attach'],
-    enum: ['esp32s3'],
+    enum: ['esp32s3', 'stm32u5a5'],
   });
   assert.deepEqual(DEBUG_GATE_REQUIREMENTS.refs.elfRef, {
     requiredFor: ['launch', 'attach'],
@@ -210,7 +210,7 @@ test('errors: structured details for profileRef, elfRef, and grantRef', async ()
   assert.equal(missingProfileOpen.error.code, 'invalid_argument');
   assert.equal(missingProfileOpen.error.details.reason, 'profile-ref-required');
   assert.equal(missingProfileOpen.error.details.argument, 'profileRef');
-  assert.deepEqual(missingProfileOpen.error.details.allowed, ['esp32s3']);
+  assert.deepEqual(missingProfileOpen.error.details.allowed, ['esp32s3', 'stm32u5a5']);
   assert.deepEqual(missingProfileOpen.error.details.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls.open);
   assert.match(missingProfileOpen.error.message, /esp32s3/);
 
@@ -262,7 +262,7 @@ test('errors: structured details for profileRef, elfRef, and grantRef', async ()
   assert.equal(badProfile.error.code, 'unsupported');
   assert.equal(badProfile.error.details.reason, 'profile-unsupported');
   assert.equal(badProfile.error.details.argument, 'profileRef');
-  assert.deepEqual(badProfile.error.details.allowed, ['esp32s3']);
+  assert.deepEqual(badProfile.error.details.allowed, ['esp32s3', 'stm32u5a5']);
   assert.match(badProfile.error.next ?? '', /esp32s3/);
 
   // grantRef rejected as unknown-argument with explicit zero-approval guidance
@@ -310,21 +310,21 @@ test('errors: structured details for profileRef, elfRef, and grantRef', async ()
     const tableProblem = debugFiveToolActionProblem('debug_session', args);
     assert.equal(tableProblem?.code, 'unsupported', `${mode} table problem code`);
     assert.equal(tableProblem?.reason, 'profile-unsupported', `${mode} table problem reason`);
-    assert.deepEqual(tableProblem?.details?.allowed, ['esp32s3'], `${mode} allowed`);
+    assert.deepEqual(tableProblem?.details?.allowed, ['esp32s3', 'stm32u5a5'], `${mode} allowed`);
     assert.deepEqual(tableProblem?.details?.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls[mode], `${mode} minimalCall`);
 
     const normalized = normalizeDebugLaunchAttachRequest({ mode, ...Object.fromEntries(Object.entries(args).filter(([k]) => k !== 'action')) });
     assert.equal(normalized.ok, false, `${mode} normalize must reject stm32f4`);
     assert.equal(normalized.code, 'unsupported');
     assert.equal(normalized.reason, 'profile-unsupported');
-    assert.deepEqual(normalized.details?.allowed, ['esp32s3']);
+    assert.deepEqual(normalized.details?.allowed, ['esp32s3', 'stm32u5a5']);
 
     const res = await session(mode, Object.fromEntries(Object.entries(args).filter(([k]) => k !== 'action')));
     assert.equal(res.ok, false);
     assert.equal(res.error.code, 'unsupported');
     assert.equal(res.error.details.reason, 'profile-unsupported');
     assert.equal(res.error.details.argument, 'profileRef');
-    assert.deepEqual(res.error.details.allowed, ['esp32s3']);
+    assert.deepEqual(res.error.details.allowed, ['esp32s3', 'stm32u5a5']);
     assert.deepEqual(res.error.details.minimalCall, DEBUG_GATE_REQUIREMENTS.minimalCalls[mode]);
     assert.match(res.error.next ?? '', /esp32s3/);
 
@@ -477,7 +477,7 @@ test('three-path consistency: /mcp, stdio proxy, and service return structured e
     assert.equal(svcUnsupportedProfile.ok, false);
     assert.equal(svcUnsupportedProfile.error.code, 'unsupported');
     assert.equal(svcUnsupportedProfile.error.details.reason, 'profile-unsupported');
-    assert.deepEqual(svcUnsupportedProfile.error.details.allowed, ['esp32s3']);
+    assert.deepEqual(svcUnsupportedProfile.error.details.allowed, ['esp32s3', 'stm32u5a5']);
     // Non-string profileRef still fails schema type validation instead of delegating
     const badTypeProfile = { ...missingProjectOther, project: PROJECT, profileRef: 123 };
     assert.notEqual(toolArgumentProblem(debugSessionTool, badTypeProfile), null);

@@ -134,10 +134,52 @@ const LOCATOR_LIKE_PATTERNS = Object.freeze([
   /^ssh-\d+$/i,
 ]);
 
+const LOGICAL_PROFILE_PREFIXES = Object.freeze(['esp32s3', 'stm32u5a5', 'arm-cortex-m']);
+const U5_TARGET_ID_PATTERN = /^stm32u5a5:([0-9A-Fa-f]{24})$/i;
+const ESP32S3_TARGET_ID_PATTERN = /^esp32s3:([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$/i;
+// ARM 通用逻辑身份只接受无冒号的受限序列号，避免 host:port / MAC / 00:11 形态被误当逻辑 ID。
+const ARM_TARGET_ID_PATTERN = /^arm-cortex-m:([A-Za-z0-9._-]{1,128})$/i;
+
+/**
+ * 已知 profile 前缀的逻辑目标身份规范化：前缀大小写不敏感，先归一前缀再按 profile 规则校验。
+ * 返回规范化 deviceId 或 null（非法/定位符形态）。
+ */
+export function canonicalTargetDeviceId(value) {
+  if (value === null || value === undefined) return null;
+  if (targetDeviceIdProblem(value) !== null) return null;
+  const trimmed = String(value).trim();
+  const colon = trimmed.indexOf(':');
+  const prefix = colon > 0 ? trimmed.slice(0, colon).toLowerCase() : '';
+  if (!LOGICAL_PROFILE_PREFIXES.includes(prefix)) return trimmed;
+  const token = trimmed.slice(colon + 1);
+  if (prefix === 'stm32u5a5') return `stm32u5a5:${token.toUpperCase()}`;
+  if (prefix === 'esp32s3') return `esp32s3:${token.toUpperCase()}`;
+  return `arm-cortex-m:${token.toUpperCase()}`;
+}
+
 export function targetDeviceIdProblem(value) {
   if (value === null) return null; // 未确认前允许 null（绑定 candidate/ambiguous）
   const base = idProblem(value, 'targetDeviceId');
   if (base !== null) return base;
+  const trimmed = value.trim();
+  const colon = trimmed.indexOf(':');
+  const prefix = colon > 0 ? trimmed.slice(0, colon).toLowerCase() : '';
+  if (LOGICAL_PROFILE_PREFIXES.includes(prefix)) {
+    // 统一大小写不敏感前缀校验；每个 profile 的 token 规则必须钉死，不能回落到 transport locator 判定。
+    if (prefix === 'stm32u5a5') {
+      return U5_TARGET_ID_PATTERN.test(trimmed)
+        ? null
+        : `targetDeviceId must be stm32u5a5:<24-hex UID> (${value})`;
+    }
+    if (prefix === 'esp32s3') {
+      return ESP32S3_TARGET_ID_PATTERN.test(trimmed)
+        ? null
+        : `targetDeviceId must be esp32s3:<MAC> (${value})`;
+    }
+    return ARM_TARGET_ID_PATTERN.test(trimmed)
+      ? null
+      : `targetDeviceId must be arm-cortex-m:<serial-token> (${value})`;
+  }
   for (const pattern of LOCATOR_LIKE_PATTERNS) {
     if (pattern.test(value)) return `targetDeviceId must not be a transport locator (${value})`;
   }
