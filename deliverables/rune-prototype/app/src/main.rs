@@ -1617,6 +1617,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.pin_bottom = false;
     }),
     ("power-analyzer", |s| {
+        s.host_mode = false;
         s.scene = Scene::PowerAnalyzer;
         s.dark = true;
         s.appearance_choice = crate::theme::MODE_DARK;
@@ -1625,6 +1626,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.live = false;
     }),
     ("power-analyzer-light", |s| {
+        s.host_mode = false;
         s.scene = Scene::PowerAnalyzerLight;
         s.dark = false;
         s.appearance_choice = crate::theme::MODE_LIGHT;
@@ -2797,9 +2799,14 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
-    if ev.key == rune::Key::Escape && s.dropdown_open.is_some() {
-        s.dropdown_open = None;
-        return true;
+    if ev.key == rune::Key::Escape {
+        if s.dropdown_open.is_some() {
+            s.dropdown_open = None;
+            return true;
+        }
+        if s.power.cancel_pending_confirm() {
+            return true;
+        }
     }
     false
 }
