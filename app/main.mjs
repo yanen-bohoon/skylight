@@ -827,6 +827,7 @@ export async function createMainHost({
       liveness,
       projects: wired?.projects ?? null,
       occupancyContext: () => ({ protectedWork: protectedWork() }),
+      logicMcp: wired?.logicMcpEnabled === true,
       powerMcp: wired?.powerMcpEnabled === true,
       powerProfile: wired?.power?.profile ?? null,
       log: warn,
