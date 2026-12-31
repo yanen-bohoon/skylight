@@ -2498,6 +2498,7 @@ export function verifyRelease({
   }
   if (event === 'workflow_dispatch') {
     const overrideKeys = Object.keys(overrides).sort();
+    if (date !== null && date !== undefined) overrideKeys.push('date');
     if (overrideKeys.length > 0) {
       fail(
         'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
@@ -2505,21 +2506,33 @@ export function verifyRelease({
         { overrides: overrideKeys },
       );
     }
-    const dispatchRef = String(ref ?? '').trim();
+    const dispatchRef = ref === null || ref === undefined ? '' : String(ref);
     if (dispatchRef !== WORKFLOW_DISPATCH_REF) {
       fail(
         'WORKFLOW_DISPATCH_REF_REJECTED',
-        `workflow_dispatch 仅允许 ${WORKFLOW_DISPATCH_REF}，拒绝 ${dispatchRef || '(missing)'}`,
+        `workflow_dispatch 仅允许 ${WORKFLOW_DISPATCH_REF}（不做 trim），拒绝 ${dispatchRef || '(missing)'}`,
         { ref: dispatchRef || null, expectedRef: WORKFLOW_DISPATCH_REF },
       );
     }
-    const dispatchTag = String(tag ?? '').trim();
-    if (dispatchTag !== '' && dispatchTag !== MAIN_BRANCH) {
+    const dispatchTag = tag === null || tag === undefined ? '' : String(tag);
+    if (dispatchTag !== MAIN_BRANCH) {
       fail(
         'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
-        `workflow_dispatch 不接受 tag 覆盖（收到 ${dispatchTag}），固定映射为 nightly/sign-only`,
+        `workflow_dispatch 仅接受 tag=${MAIN_BRANCH}（缺失/空/空白/其他均拒绝），收到 ${dispatchTag || '(missing)'}，固定映射为 nightly/sign-only`,
         { tag: dispatchTag, expectedTag: MAIN_BRANCH },
       );
+    }
+    const dispatchSha = requireSha(sha, 'sha');
+    const dispatchMainSha = requireSha(mainSha, 'mainSha');
+    if (dispatchSha !== dispatchMainSha) {
+      const ancestor = isAncestor ?? defaultIsAncestor(path.resolve(repoRoot));
+      if (!ancestor(dispatchSha, dispatchMainSha)) {
+        fail(
+          'WORKFLOW_DISPATCH_SHA_REJECTED',
+          `workflow_dispatch 目标提交 ${dispatchSha} 必须等于 mainSha 或为 mainSha（${dispatchMainSha}）的祖先，拒绝`,
+          { sha: dispatchSha, mainSha: dispatchMainSha, expected: 'equal-or-ancestor-of-main' },
+        );
+      }
     }
   }
   if (event === 'pull_request') {
@@ -2662,6 +2675,7 @@ export function verifyRelease({
         sourceSha: targetSha,
         latestNightly: latest,
         ...dispatchFields,
+        ...(isManualDispatch ? { publish: false, bundleReady: false } : {}),
       };
     }
     assertRemoteTagTarget({
@@ -2677,6 +2691,23 @@ export function verifyRelease({
     const loaded = loadPackage(targetSha);
     try {
       const validated = assertValidatedPackage({ packageResult: loaded.packageResult, sha: targetSha });
+      const packageRunId = requireRunId(
+        loaded.packageResult.runId ?? loaded.packageResult.databaseId,
+        'packageResult.runId',
+      );
+      const packageRunAttempt = Number(loaded.packageResult.runAttempt ?? loaded.packageResult.attempt);
+      if (packageRunId !== String(ci.runId) || !Number.isInteger(packageRunAttempt) || packageRunAttempt !== ci.attempt) {
+        fail(
+          'CI_SOURCE_MISMATCH',
+          `main-push-ci 产物来源 run ${packageRunId}/attempt ${packageRunAttempt} 与已验证 run ${ci.runId}/attempt ${ci.attempt} 不一致，拒绝暂存`,
+          {
+            packageRunId,
+            packageRunAttempt,
+            verifiedRunId: ci.runId,
+            verifiedRunAttempt: ci.attempt,
+          },
+        );
+      }
       const version = nightlyVersion(validated.manifest.version, day);
       const releaseName = `Skylight Nightly ${version}`;
       const plan = planReleaseRecovery(releases, {
@@ -2735,7 +2766,7 @@ export function verifyRelease({
       return {
         ok: true,
         event,
-        publish: true,
+        publish: isManualDispatch ? false : true,
         channel: 'nightly',
         tag: plannedTag,
         version,
@@ -2750,6 +2781,7 @@ export function verifyRelease({
         ci,
         metadata,
         ...dispatchFields,
+        ...(isManualDispatch ? { bundleReady: true } : {}),
       };
     } finally {
       if (typeof loaded.cleanup === 'function') loaded.cleanup();
@@ -3209,6 +3241,8 @@ function main() {
       });
       writeGithubOutput({
         publish: result.publish ? 'true' : 'false',
+        bundle_ready: (result.bundleReady === true || result.publish === true) ? 'true' : 'false',
+        mode: result.mode ?? (result.publish ? 'publish' : 'none'),
         tag: result.tag ?? '',
         source_sha: result.sourceSha ?? '',
         channel: result.channel ?? '',

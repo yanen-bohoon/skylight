@@ -30,6 +30,8 @@ jobs:
       actions: read
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
+      bundle_ready: ${{ steps.plan.outputs.bundle_ready }}
+      mode: ${{ steps.plan.outputs.mode }}
       tag: ${{ steps.plan.outputs.tag }}
       source_sha: ${{ steps.plan.outputs.source_sha }}
       channel: ${{ steps.plan.outputs.channel }}
@@ -80,7 +82,7 @@ jobs:
           test -s test/release-automation.test.mjs
           node --test --test-isolation=none test/release-automation.test.mjs
       - name: Upload verified release bundle
-        if: steps.plan.outputs.publish == 'true'
+        if: steps.plan.outputs.bundle_ready == 'true'
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: skylight-release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
@@ -90,7 +92,7 @@ jobs:
 
   sign-only:
     needs: verify
-    if: needs.verify.outputs.publish == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    if: needs.verify.outputs.bundle_ready == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.verify.outputs.mode == 'sign-only'))
     runs-on: windows-latest
     timeout-minutes: 20
     environment: release
