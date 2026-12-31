@@ -12,7 +12,7 @@
  * L3：不 import 服务，只调用传入的 serial 小接口（listSessions/subscribe）。
  */
 
-import { traceEventSourceProblem } from './trace-event-source-contract.js';
+import { traceEventOf } from './trace-event-source-contract.js';
 
 export const SERIAL_EVENT_SOURCE = 'serial_event';
 
@@ -116,7 +116,7 @@ export function createSerialEventSource({
       scope, channelId: boundChannelId ?? null, structured: true,
     })
     : serial.subscribe(streamRef, receive, { scope });
-  const source = Object.freeze({
+  return Object.freeze({
     streamRef,
     close() {
       if (closed) return cleanupError;
@@ -133,9 +133,6 @@ export function createSerialEventSource({
     },
     get cleanupError() { return cleanupError; },
   });
-  const problem = traceEventSourceProblem(source);
-  if (problem !== null) throw new TypeError(problem);
-  return source;
 }
 
 /** 一行串口数据 → trace 事件视图；序号由调用方分配。 */
@@ -144,7 +141,7 @@ export function serialTraceEventOf(line, { streamRef, generation, runId, evidenc
     ? monotonic
     : (Number.isFinite(line?.hostMonotonic) ? line.hostMonotonic : null);
   // 时钟域与真实携带的时间一致：有单调时间才标 host-monotonic，否则如实标 host-observed 墙钟。
-  return {
+  return traceEventOf({
     source: SERIAL_EVENT_SOURCE,
     streamRef,
     generation,
@@ -155,5 +152,5 @@ export function serialTraceEventOf(line, { streamRef, generation, runId, evidenc
     deviceTime: null,
     evidenceRef,
     text: typeof line?.text === 'string' ? line.text : String(line?.text ?? ''),
-  };
+  });
 }

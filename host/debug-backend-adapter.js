@@ -1,138 +1,54 @@
 /**
  * 调试后端适配器契约（L1，围绕既有 DebugSession 适配器接口）。
  *
- * 既有 `DebugSession` 的适配器契约只有三个入口：
- *   request({ method, params, id, signal, timeoutMs }) -> Promise<{ ok, value?, error? }>
- *   close() -> Promise<void | { ok, ... }>
- *   stats() -> { timers, listeners, processes, ... }（可选）
- *
- * 本模块不重写 DebugSession、锁、取消/超时或错误码，只把当前真实 OpenOCD 适配器
- * 暴露为带稳定 id/能力集合的契约，并对未知方法/未知后端给出结构化拒绝；不预造
- * 其它调试后端，也不允许任意后端命令字符串透传（方法必须是能力集合里的稳定操作）。
+ * 只包装当前真实 OpenOCD 适配器；方法集合从 `debug-openocd-adapter.js` 单一导出，
+ * 能力的 profile/transport/targetChip 按实际构造参数（esp32-jtag 或 swd/stm32f4x）
+ * 参数化，不把 ESP32 固定写进通用能力表。不预造其它调试后端，也不允许任意命令串。
  */
 
 import { failure } from './operation-result.js';
-import { createOpenOcdAdapter } from './debug-openocd-adapter.js';
+import {
+  DEBUG_OPENOCD_ESP32_TARGET_CHIP,
+  DEBUG_OPENOCD_METHODS,
+  DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  DEBUG_OPENOCD_PROFILE_SWD,
+  DEBUG_OPENOCD_SWD_TARGET_CHIP,
+  DEBUG_OPENOCD_SWD_TRANSPORT,
+  createOpenOcdAdapter,
+} from './debug-openocd-adapter.js';
 
 export const DEBUG_BACKEND_IDS = Object.freeze(['openocd']);
-export const DEBUG_BACKEND_OPENOCD = 'openocd';
-
-/** 现有 OpenOCD 适配器已实现的稳定请求方法（与 debug-openocd-adapter METHODS 同源）。 */
-export const DEBUG_BACKEND_METHODS = Object.freeze([
-  'open',
-  'state',
-  'capture',
-  'live-read',
-  'halt',
-  'resume',
-  'step',
-  'reset',
-  'breakpoint-set',
-  'breakpoint-remove',
-  'watchpoint-set',
-  'watchpoint-remove',
-  'flash-program',
-  'flash-erase',
-]);
-
-export const DEBUG_BACKEND_CAPABILITIES = Object.freeze({
-  openocd: Object.freeze({
-    id: DEBUG_BACKEND_OPENOCD,
-    protocol: 'esp-usb-jtag',
-    transport: 'usb-serial',
-    profileRef: 'esp32s3',
-    methods: DEBUG_BACKEND_METHODS,
-    stableMethods: DEBUG_BACKEND_METHODS,
-    closeOnce: true,
-    singleInFlight: true,
-  }),
-});
+const DEBUG_BACKEND_OPENOCD = 'openocd';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
-export function debugBackendCapabilityProblem(backendId, { method = null } = {}) {
-  const id = textOf(backendId);
-  if (id === null || !DEBUG_BACKEND_IDS.includes(id)) {
-    return {
-      ok: false,
-      code: 'device/unsupported',
-      reason: 'backend-unavailable',
-      message: `unsupported debug backend ${String(backendId)}`,
-      details: { reason: 'backend-unavailable', backend: backendId ?? null, supported: [...DEBUG_BACKEND_IDS] },
-    };
-  }
-  if (method !== null && method !== undefined) {
-    const name = textOf(method);
-    const supported = DEBUG_BACKEND_CAPABILITIES[id].methods;
-    if (name === null || !supported.includes(name)) {
-      return {
-        ok: false,
-        code: 'device/unsupported',
-        reason: 'backend-unsupported-capability',
-        message: `debug backend ${id} does not support method ${String(method)}`,
-        details: {
-          reason: 'backend-unsupported-capability',
-          backend: id,
-          method: method ?? null,
-          supported: [...supported],
-        },
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * 校验适配器是否符合 DebugSession 契约。默认接受既有裸适配器（request/close），
- * `requireDescriptor` 时还要求 id/能力声明完整。
- */
-export function debugBackendAdapterProblem(adapter, { requireDescriptor = false } = {}) {
+/** 校验当前真实适配器契约（request/close 必需，stats 可选），返回错误文本或 null。 */
+function debugBackendAdapterProblem(adapter) {
   if (!isPlainObject(adapter)) return 'debug backend adapter must be an object';
   if (typeof adapter.request !== 'function') return 'debug backend adapter.request must be a function';
   if (typeof adapter.close !== 'function') return 'debug backend adapter.close must be a function';
   if (adapter.stats !== undefined && typeof adapter.stats !== 'function') {
     return 'debug backend adapter.stats must be a function when present';
   }
-  const id = adapter.id ?? adapter.backend ?? null;
-  if (id !== null && id !== undefined) {
-    const problem = debugBackendCapabilityProblem(id);
-    if (problem !== null) return problem.message;
-  }
-  if (requireDescriptor) {
-    if (textOf(id) === null) return 'debug backend adapter requires id';
-    const caps = adapter.capabilities;
-    if (!isPlainObject(caps)) return 'debug backend adapter.capabilities must be an object';
-    if (!Array.isArray(caps.methods) || caps.methods.length === 0
-      || caps.methods.some((method) => typeof method !== 'string' || method.trim() === '')) {
-      return 'debug backend adapter.capabilities.methods must be a non-empty string array';
-    }
-  }
   return null;
 }
 
-export function assertDebugBackendAdapter(adapter, options = {}) {
-  const problem = debugBackendAdapterProblem(adapter, options);
-  if (problem !== null) {
-    const error = new TypeError(problem);
-    error.code = 'device/unsupported';
-    error.reason = 'adapter-invalid';
-    error.details = { reason: 'adapter-invalid' };
-    throw error;
-  }
-  return adapter;
+function adapterInvalidError(message) {
+  const error = new TypeError(message);
+  error.code = 'device/unsupported';
+  error.reason = 'adapter-invalid';
+  error.details = { reason: 'adapter-invalid' };
+  return error;
 }
 
 function delegateOptional(target, adapter, name) {
-  if (typeof adapter[name] === 'function') {
-    target[name] = (...args) => adapter[name](...args);
-  }
+  if (typeof adapter[name] === 'function') target[name] = (...args) => adapter[name](...args);
 }
 
 /**
- * 给现有适配器套上稳定描述与能力集合。默认保留底层适配器的错误语义（不改变
- * OpenOCD 的 unknown-method 等既有行为）；显式传入 `capabilities` 或
- * `enforceCapabilities: true` 时，能力外的方法在到达底层前即结构化拒绝。
+ * 给真实适配器附上稳定 id 与参数化能力元数据。默认保持底层适配器的既有错误语义；
+ * `enforceCapabilities: true` 时在到达底层前按能力方法集合拒绝能力外方法。
  */
 export function createDebugBackendAdapter({
   id = DEBUG_BACKEND_OPENOCD,
@@ -140,54 +56,47 @@ export function createDebugBackendAdapter({
   capabilities = null,
   enforceCapabilities = false,
 } = {}) {
-  const backendProblem = debugBackendCapabilityProblem(id);
+  const backendProblem = DEBUG_BACKEND_IDS.includes(id)
+    ? null
+    : {
+      code: 'device/unsupported',
+      reason: 'backend-unavailable',
+      message: `unsupported debug backend ${String(id)}`,
+    };
   if (backendProblem !== null) {
-    const error = new TypeError(backendProblem.message);
+    const error = adapterInvalidError(backendProblem.message);
     error.code = backendProblem.code;
     error.reason = backendProblem.reason;
-    error.details = backendProblem.details;
+    error.details = { reason: backendProblem.reason, backend: id ?? null, supported: [...DEBUG_BACKEND_IDS] };
     throw error;
   }
-  const adapterProblem = debugBackendAdapterProblem(adapter);
-  if (adapterProblem !== null) {
-    const error = new TypeError(adapterProblem);
-    error.code = 'device/unsupported';
-    error.reason = 'adapter-invalid';
-    error.details = { reason: 'adapter-invalid' };
-    throw error;
-  }
-  const base = DEBUG_BACKEND_CAPABILITIES[id];
-  const resolvedCapabilities = Object.freeze({
-    ...base,
-    ...(isPlainObject(capabilities) ? capabilities : {}),
-  });
+  const problem = debugBackendAdapterProblem(adapter);
+  if (problem !== null) throw adapterInvalidError(problem);
+  const resolvedCapabilities = isPlainObject(capabilities) ? capabilities : {};
   const methods = Array.isArray(resolvedCapabilities.methods)
     ? Object.freeze([...resolvedCapabilities.methods])
-    : base.methods;
-  const strict = enforceCapabilities || capabilities !== null;
+    : DEBUG_OPENOCD_METHODS;
   const facade = {
     id,
-    protocol: resolvedCapabilities.protocol ?? base.protocol,
-    transport: resolvedCapabilities.transport ?? base.transport,
-    profileRef: resolvedCapabilities.profileRef ?? base.profileRef,
     capabilities: Object.freeze({
+      id,
       ...resolvedCapabilities,
       methods,
-      stableMethods: Object.freeze([...methods]),
+      closeOnce: resolvedCapabilities.closeOnce ?? true,
+      singleInFlight: resolvedCapabilities.singleInFlight ?? true,
     }),
     request(input = {}) {
-      const method = isPlainObject(input) ? input.method : null;
-      if (strict) {
-        const name = textOf(method);
-        if (name === null || !methods.includes(name)) {
+      if (enforceCapabilities === true) {
+        const method = isPlainObject(input) ? textOf(input.method) : null;
+        if (method === null || !methods.includes(method)) {
           return Promise.resolve(failure(
             'device/unsupported',
-            `debug backend ${id} does not support method ${String(method)}`,
+            `debug backend ${id} does not support method ${String(isPlainObject(input) ? input.method : null)}`,
             {
               details: {
                 reason: 'backend-unsupported-capability',
                 backend: id,
-                method: method ?? null,
+                method: isPlainObject(input) ? (input.method ?? null) : null,
                 supported: [...methods],
               },
             },
@@ -198,22 +107,28 @@ export function createDebugBackendAdapter({
     },
     close: () => adapter.close(),
   };
-  delegateOptional(facade, adapter, 'stats');
-  delegateOptional(facade, adapter, 'submit');
-  delegateOptional(facade, adapter, 'output');
-  delegateOptional(facade, adapter, 'diagnostics');
-  delegateOptional(facade, adapter, 'ownsPid');
+  for (const name of ['stats', 'submit', 'output', 'diagnostics', 'ownsPid']) {
+    delegateOptional(facade, adapter, name);
+  }
   return Object.freeze(facade);
 }
 
-/** 现有 OpenOCD 适配器迁入统一契约的构造入口（行为与 createOpenOcdAdapter 一致）。 */
+/** 现有 OpenOCD 适配器迁入契约的构造入口（行为与 createOpenOcdAdapter 一致）。 */
 export function createOpenOcdDebugBackendAdapter(options = {}) {
+  const adapter = createOpenOcdAdapter(options);
+  const profile = options.profile ?? DEBUG_OPENOCD_PROFILE_ESP32_JTAG;
+  const isSwd = profile === DEBUG_OPENOCD_PROFILE_SWD;
   return createDebugBackendAdapter({
     id: DEBUG_BACKEND_OPENOCD,
-    adapter: createOpenOcdAdapter(options),
+    adapter,
+    capabilities: {
+      profile,
+      transport: isSwd ? DEBUG_OPENOCD_SWD_TRANSPORT : 'jtag',
+      targetChip: isSwd
+        ? (textOf(options.targetChip) ?? DEBUG_OPENOCD_SWD_TARGET_CHIP)
+        : DEBUG_OPENOCD_ESP32_TARGET_CHIP,
+      methods: DEBUG_OPENOCD_METHODS,
+    },
+    enforceCapabilities: true,
   });
 }
-
-
-/** 契约命名别名：统一调试后端适配器工厂。 */
-export const DebugBackendAdapter = createDebugBackendAdapter;

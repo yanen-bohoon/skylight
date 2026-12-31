@@ -2,35 +2,30 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   FLASH_BACKEND_CAPABILITIES,
   FLASH_BACKEND_IDS,
-  assertFlashBackendAdapter,
-  createFlashBackendAdapter,
-  createFlashBackendRegistry as createAdapterRegistry,
-  flashBackendAdapterProblem,
-  flashBackendCapabilityProblem,
-} from '../host/flash-backend-adapter.js';
-import {
   createFlashBackendRegistry,
-  flashBackendProblem,
   normalizeFlashBackendRequest,
 } from '../host/flash-backend-contract.js';
+import { createFlashCapability } from '../host/flash-capability.js';
 import {
-  DEBUG_BACKEND_CAPABILITIES,
   DEBUG_BACKEND_IDS,
-  DEBUG_BACKEND_METHODS,
-  assertDebugBackendAdapter,
   createDebugBackendAdapter,
   createOpenOcdDebugBackendAdapter,
-  debugBackendAdapterProblem,
-  debugBackendCapabilityProblem,
 } from '../host/debug-backend-adapter.js';
 import {
   DEBUG_OPENOCD_BOARD_CONFIG,
   DEBUG_OPENOCD_EXPECTED_VERSION,
+  DEBUG_OPENOCD_METHODS,
+  DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  DEBUG_OPENOCD_PROFILE_SWD,
   DEBUG_OPENOCD_SOURCE,
+  DEBUG_OPENOCD_SWD_TARGET_CHIP,
+  DEBUG_OPENOCD_SWD_TRANSPORT,
   buildOpenOcdArgs,
   createOpenOcdAdapter,
   openOcdScriptsDirFor,
@@ -38,92 +33,176 @@ import {
 } from '../host/debug-openocd-adapter.js';
 import { createSerialEventSource, serialTraceEventOf } from '../host/debug-event-source.js';
 import {
-  TRACE_EVENT_SOURCE_IDS,
-  TRACE_EVENT_SOURCE_INTERFACE,
-  assertTraceEventSource,
-  normalizeTraceSourceEvent,
-  traceEventSourceProblem,
-  traceSourceLostFailure,
-  traceTimeoutFailure,
+  assignTraceEventSeq,
+  traceSourceLostStateOf,
 } from '../host/trace-event-source-contract.js';
 import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
+import { createDeviceService } from '../host/device-service.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
+import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const MAC = 'CC:68:C7:8D:B4:0C';
+const PROJECT = 'project-a';
+const T0 = 1_760_000_000_000;
 const adapters = new Set();
 after(async () => {
   for (const adapter of adapters) await adapter.close().catch(() => {});
 });
 
-test('FlashBackendAdapter 契约：薄门面沿用既有 flash-backend-contract 注册表与能力', () => {
-  assert.equal(createAdapterRegistry, createFlashBackendRegistry, '不得另起平行注册表');
-  assert.equal(flashBackendAdapterProblem, flashBackendProblem);
-  assert.deepEqual([...FLASH_BACKEND_IDS], ['esptool', 'openocd', 'openocd-jtag']);
-  assert.equal(Object.isFrozen(FLASH_BACKEND_CAPABILITIES.esptool), true);
-
-  const openocd = createFlashBackendAdapter({
-    id: 'openocd',
-    transport: 'swd',
-    capabilities: {
-      id: 'openocd',
-      transport: 'swd',
-      actions: ['probe', 'plan', 'flash', 'erase', 'reset'],
-      formats: ['bin'],
-    },
-    execute: async () => ({ ok: true }),
+function makeFakeOpenOcd(options = {}) {
+  const adapter = createOpenOcdAdapter({
+    command: process.execPath,
+    prefixArgs: [FIXTURE],
+    scriptsDir: process.cwd(),
+    env: { ...process.env, FAKE_OPENOCD_MODE: 'normal', FAKE_OPENOCD_MAC: options.expectedSerial ?? MAC },
+    expectedSerial: options.expectedSerial ?? MAC,
+    adapterSerial: options.adapterSerial ?? options.expectedSerial ?? MAC,
+    requestTimeoutMs: 1000,
+    startupTimeoutMs: 5000,
+    connectTimeoutMs: 1000,
+    connectionLogSettleMs: 50,
+    closeGraceMs: 300,
+    killWaitMs: 2000,
   });
-  assert.equal(Object.isFrozen(openocd), true);
-  assert.equal(Object.isFrozen(openocd.capabilities.actions), true);
-  assert.equal(Object.isFrozen(openocd.capabilities.formats), true);
-  assert.equal(assertFlashBackendAdapter(openocd), openocd);
-  assert.equal(flashBackendAdapterProblem(openocd), null);
+  adapters.add(adapter);
+  return {
+    request: (request) => adapter.request(request),
+    close: () => adapter.close(),
+    stats: () => adapter.stats(),
+    output: () => adapter.output(),
+    diagnostics: () => adapter.diagnostics(),
+  };
+}
 
-  const esptool = createFlashBackendAdapter({
+function makeTraceHarness(serial) {
+  const home = mkdtempSync(path.join(tmpdir(), 'skylight-trace-contract-'));
+  const devices = createDeviceService({ now: () => T0 });
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    serial,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => T0,
+    grants: [{
+      id: 'g-trace-contract',
+      projectKey: PROJECT,
+      deviceId: `esp32s3:${MAC}`,
+      actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
+      impact: ['all'],
+      scope: 'device',
+      issuedAt: T0,
+      expiresAt: T0 + 60 * 60 * 1000,
+    }],
+    enumerateProbes: async () => [{
+      probeRef: `usb-jtag:${MAC}`,
+      kind: 'usb-jtag',
+      locator: `usb-jtag://303A:1001/${MAC}`,
+      serial: MAC,
+      serialNumber: MAC,
+      mac: MAC,
+      present: true,
+      recognized: true,
+    }],
+    adapterFactory: makeFakeOpenOcd,
+    requestTimeoutMs: 500,
+    closeTimeoutMs: 500,
+  });
+  const harness = actionHarness({ services: { devices, debugTools }, now: () => T0 });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const call = (action, params = {}) => harness.dispatcher.dispatchDebug(
+    { action, params: { projectKey: PROJECT, ...params }, client: { kind: 'mcp', pid: 1 } },
+    { token },
+  );
+  return {
+    debugTools,
+    call,
+    dispose: async () => {
+      await debugTools.dispose().catch(() => {});
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+test('Flash 契约生产入口：沿用 flash-backend-contract 注册表，能力/格式限制走既有错误语义', async () => {
+  assert.equal(Object.isFrozen(FLASH_BACKEND_CAPABILITIES.esptool), true);
+  assert.deepEqual([...FLASH_BACKEND_IDS], ['esptool', 'openocd', 'openocd-jtag']);
+  assert.equal(normalizeFlashBackendRequest({ action: 'probe', backend: 'esptool' }).ok, true);
+  const backendEntry = {
+    id: 'esptool', transport: 'serial',
+    capabilities: { id: 'esptool', transport: 'serial', actions: ['probe'], formats: ['bin'] },
+    execute: async () => ({ ok: true }),
+  };
+  assert.throws(() => createFlashBackendRegistry([backendEntry, { ...backendEntry }]), /already registered/);
+
+  const records = {
+    list: async () => ({ records: [], total: 0, truncated: false }),
+    appendBestEffort: async () => {},
+  };
+  const backend = {
     id: 'esptool',
     transport: 'serial',
-    capabilities: {
-      id: 'esptool',
-      transport: 'serial',
-      actions: ['probe', 'plan', 'flash', 'erase', 'reset'],
-      formats: ['bin', 'elf'],
-    },
-    execute: async () => ({ ok: true }),
+    capabilities: { id: 'esptool', transport: 'serial', actions: ['probe'], formats: ['bin'] },
+    execute: async (request) => ({
+      ok: true,
+      action: request.action,
+      backend: request.backend,
+      transport: request.transport,
+      executed: false,
+      submitted: false,
+      exitCode: 0,
+      verification: 'skipped',
+      device: 'online',
+      processesStarted: 0,
+      outcome: 'not-executed',
+    }),
+  };
+  const capability = createFlashCapability({
+    backends: [backend],
+    records,
+    now: () => T0,
   });
-  assert.equal(flashBackendAdapterProblem(esptool), null);
-  assert.throws(() => createFlashBackendAdapter({ ...openocd, execute: null }), /execute must be a function/);
-  assert.throws(() => assertFlashBackendAdapter({ ...openocd, transport: 'serial' }), /transport/);
+  const scope = { level: 'project', projectKey: 'test-project' };
+  const beforeHardware = async () => ({ ok: true });
+  const probed = await capability.execute({ action: 'probe', backend: 'esptool' }, { scope, beforeHardware });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(probed.backend, 'esptool');
+  assert.equal(probed.retry.auto, false);
 
-  assert.equal(flashBackendCapabilityProblem('openocd', { action: 'probe', format: 'bin' }), null);
-  assert.equal(flashBackendCapabilityProblem('esptool', { action: 'flash', format: 'elf' }), null);
-  const unsupportedAction = flashBackendCapabilityProblem('openocd', { action: 'history' });
-  assert.equal(unsupportedAction.ok, false);
-  assert.equal(unsupportedAction.code, 'flash/unsupported');
-  assert.equal(unsupportedAction.reason, 'backend-unsupported-capability');
-  assert.equal(unsupportedAction.details.legacyReason, 'action-unsupported');
-  const unsupportedFormat = flashBackendCapabilityProblem('openocd', { format: 'elf' });
-  assert.equal(unsupportedFormat.reason, 'backend-unsupported-capability');
-  assert.equal(unsupportedFormat.details.capability, 'format');
-  assert.equal(flashBackendCapabilityProblem('missing').reason, 'backend-unavailable');
+  const unsupportedAction = await capability.execute(
+    { action: 'flash', backend: 'esptool', firmwarePath: 'C:\\firmware.bin', offset: '0x10000' },
+    { scope, beforeHardware },
+  );
+  assert.equal(unsupportedAction.ok, false, JSON.stringify(unsupportedAction));
+  assert.equal(unsupportedAction.error.code, 'flash/unsupported');
+  assert.equal(unsupportedAction.error.details.reason, 'action-unsupported');
 
-  const registry = createAdapterRegistry([openocd]);
-  assert.equal(registry.resolve({ backend: 'openocd' }).backend, openocd);
-  assert.equal(registry.resolve({ backend: 'missing' }).error.details.reason, 'backend-unavailable');
-  assert.equal(normalizeFlashBackendRequest({ action: 'probe', backend: 'openocd' }).ok, true);
+  const unsupportedFormat = await capability.execute(
+    { action: 'probe', backend: 'esptool', format: 'elf' },
+    { scope, beforeHardware },
+  );
+  assert.equal(unsupportedFormat.ok, false, JSON.stringify(unsupportedFormat));
+  assert.equal(unsupportedFormat.error.details.reason, 'format-unsupported');
+
+  const missingBackend = await capability.execute(
+    { action: 'probe', backend: 'missing' },
+    { scope, beforeHardware },
+  );
+  assert.equal(missingBackend.ok, false, JSON.stringify(missingBackend));
+  assert.equal(missingBackend.error.code, 'flash/unsupported');
+  assert.equal(missingBackend.error.details.reason, 'backend-unavailable');
 });
 
-test('DebugBackendAdapter 契约：OpenOCD 能力集合/方法校验/不透明命令拒绝', async () => {
+test('DebugBackendAdapter 契约：方法集合来自真实适配器，能力按实际 profile/transport 参数化', async () => {
   assert.deepEqual([...DEBUG_BACKEND_IDS], ['openocd']);
-  assert.equal(Object.isFrozen(DEBUG_BACKEND_CAPABILITIES.openocd), true);
-  assert.equal(DEBUG_BACKEND_CAPABILITIES.openocd.id, 'openocd');
-  assert.equal(DEBUG_BACKEND_CAPABILITIES.openocd.protocol, 'esp-usb-jtag');
-  for (const method of ['open', 'state', 'capture', 'live-read', 'halt', 'resume', 'step', 'reset', 'breakpoint-set', 'watchpoint-remove']) {
-    assert.equal(DEBUG_BACKEND_METHODS.includes(method), true, method);
+  assert.equal(Object.isFrozen(DEBUG_OPENOCD_METHODS), true);
+  for (const method of ['open', 'state', 'capture', 'live-read', 'halt', 'resume', 'step', 'reset', 'breakpoint-set', 'watchpoint-remove', 'flash-program', 'flash-erase']) {
+    assert.equal(DEBUG_OPENOCD_METHODS.includes(method), true, method);
   }
-  const unsupported = debugBackendCapabilityProblem('openocd', { method: 'rtt-start' });
-  assert.equal(unsupported.code, 'device/unsupported');
-  assert.equal(unsupported.details.reason, 'backend-unsupported-capability');
-  assert.equal(debugBackendCapabilityProblem('openocd', { method: 'halt' }), null);
-  assert.equal(debugBackendCapabilityProblem('stlink').details.reason, 'backend-unavailable');
 
   const calls = [];
   const raw = {
@@ -131,24 +210,27 @@ test('DebugBackendAdapter 契约：OpenOCD 能力集合/方法校验/不透明�
     close: async () => ({ ok: true }),
     stats: () => ({ timers: 0, listeners: 0, processes: 0, pending: 0 }),
   };
-  assert.equal(debugBackendAdapterProblem(raw), null);
-  assert.equal(assertDebugBackendAdapter(raw), raw);
-  assert.match(String(debugBackendAdapterProblem(null)), /must be an object/);
-  assert.match(String(debugBackendAdapterProblem({ request() {}, close: null })), /close must be a function/);
-  assert.match(String(debugBackendAdapterProblem({ ...raw, stats: 1 })), /stats must be a function/);
-
-  const facade = createDebugBackendAdapter({ id: 'openocd', adapter: raw });
+  const facade = createDebugBackendAdapter({
+    id: 'openocd',
+    adapter: raw,
+    capabilities: { profile: 'swd', transport: 'swd', targetChip: 'stm32f4x', methods: DEBUG_OPENOCD_METHODS },
+  });
   assert.equal(facade.id, 'openocd');
-  assert.equal(facade.protocol, 'esp-usb-jtag');
   assert.equal(Object.isFrozen(facade), true);
+  assert.equal(facade.protocol, undefined, '通用层不得写死探针协议');
+  assert.equal(facade.profileRef, undefined, '通用层不得写死目标 profile');
+  assert.equal(facade.capabilities.profile, 'swd');
+  assert.equal(facade.capabilities.transport, 'swd');
+  assert.equal(facade.capabilities.targetChip, 'stm32f4x');
+  assert.deepEqual(facade.capabilities.methods, DEBUG_OPENOCD_METHODS);
   assert.equal(await facade.request({ method: 'open' }).then((reply) => reply.ok), true);
   assert.equal(calls.length, 1);
   assert.deepEqual(facade.stats(), { timers: 0, listeners: 0, processes: 0, pending: 0 });
   assert.equal((await facade.close()).ok, true);
 
-  // 默认保持既有适配器错误语义；显式能力集合下能力外方法不会到达底层。
   await facade.request({ method: 'unknown-method' });
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 2, '默认保持底层适配器既有未知方法行为');
+
   const strictCalls = [];
   const strict = createDebugBackendAdapter({
     id: 'openocd',
@@ -157,6 +239,7 @@ test('DebugBackendAdapter 契约：OpenOCD 能力集合/方法校验/不透明�
       close: async () => ({ ok: true }),
     },
     capabilities: { methods: ['open', 'state'] },
+    enforceCapabilities: true,
   });
   const rejected = await strict.request({ method: 'halt' });
   assert.equal(rejected.ok, false);
@@ -164,6 +247,35 @@ test('DebugBackendAdapter 契约：OpenOCD 能力集合/方法校验/不透明�
   assert.equal(rejected.error.details.reason, 'backend-unsupported-capability');
   assert.equal(strictCalls.length, 0);
   assert.throws(() => createDebugBackendAdapter({ id: 'stlink', adapter: raw }), /unsupported debug backend/);
+  assert.throws(() => createDebugBackendAdapter({ id: 'openocd', adapter: { request() {}, close: null } }), /close must be a function/);
+
+  const esp32Adapter = createOpenOcdDebugBackendAdapter({
+    command: process.execPath,
+    prefixArgs: [FIXTURE],
+    scriptsDir: process.cwd(),
+    profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  });
+  adapters.add(esp32Adapter);
+  assert.equal(esp32Adapter.capabilities.profile, DEBUG_OPENOCD_PROFILE_ESP32_JTAG);
+  assert.equal(esp32Adapter.capabilities.transport, 'jtag');
+  assert.equal(esp32Adapter.capabilities.targetChip, 'esp32s3');
+  const unsupported = await esp32Adapter.request({ method: 'arbitrary-command' });
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.error.code, 'device/unsupported');
+  assert.equal(unsupported.error.details.reason, 'backend-unsupported-capability');
+
+  const swdAdapter = createOpenOcdDebugBackendAdapter({
+    command: process.execPath,
+    prefixArgs: [FIXTURE],
+    scriptsDir: process.cwd(),
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+  });
+  adapters.add(swdAdapter);
+  assert.equal(swdAdapter.capabilities.profile, DEBUG_OPENOCD_PROFILE_SWD);
+  assert.equal(swdAdapter.capabilities.transport, DEBUG_OPENOCD_SWD_TRANSPORT);
+  assert.equal(swdAdapter.capabilities.targetChip, DEBUG_OPENOCD_SWD_TARGET_CHIP);
+  assert.equal(swdAdapter.protocol, undefined);
+  assert.equal(swdAdapter.profileRef, undefined);
 });
 
 test('OpenOCD 适配器 characterization：外部参数、板级配置、版本固定与幂等关闭不变', async () => {
@@ -363,81 +475,85 @@ test('esptool characterization：外部工具名/参数预览/输出解析/超�
   assert.equal(missingResult.error.code, 'flash/esptool-missing');
 });
 
-test('Trace 事件源契约：字节/序号/时间/断流状态，现有 serialTraceEventOf 输出不变', async () => {
-  assert.deepEqual([...TRACE_EVENT_SOURCE_IDS], ['serial_event']);
-  assert.deepEqual([...TRACE_EVENT_SOURCE_INTERFACE.eventFields], ['bytes', 'seq', 'hostTime', 'hostMonotonic', 'clock', 'sourceLost']);
-
-  let receive = null;
+test('Trace 事件源生产入口：serial_event 输出形状不变，seq/断流状态由契约函数写入', async () => {
   let unsubscribed = 0;
+  const listeners = new Map();
   const serial = {
-    subscribe(streamRef, callback) {
-      receive = callback;
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
       return () => { unsubscribed += 1; return 'unsubscribe-failed'; };
     },
   };
-  const events = [];
-  const snapshots = [];
-  const lost = [];
-  const source = createSerialEventSource({
-    serial,
-    scope: { level: 'project', projectKey: 'p' },
-    streamRef: 'stream-1',
-    onEvent: (line) => events.push(line),
-    onSnapshot: (frame) => snapshots.push(frame),
-    onSourceLost: (state) => lost.push(state),
-  });
-  assert.equal(traceEventSourceProblem(source), null);
-  assert.equal(assertTraceEventSource(source), source);
-  assert.equal(traceEventSourceProblem({ streamRef: 'x' }), 'trace event source.close must be a function');
+  const harness = makeTraceHarness(serial);
+  try {
+    const open = await harness.call('debug.session', {
+      action: 'open',
+      requestId: 'trace-contract-open',
+      deviceRef: `esp32s3:${MAC}`,
+      probeRef: `usb-jtag:${MAC}`,
+      profileRef: 'esp32s3',
+    });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const started = await harness.call('debug.trace', {
+      action: 'start', devSessionId: sessionId, generation, requestId: 'trace-contract-start',
+      source: 'serial_event', streamRef: 'serial-1', maxEvents: 8, durationMs: 60_000,
+    });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const listener = listeners.get('serial-1');
+    listener({ type: 'data', lines: [{ text: 'hello', hostTime: 1000, hostMonotonic: 2000 }] });
+    const read = await harness.call('debug.trace', {
+      action: 'read', traceId: started.value.traceId, after: 0, limit: 8,
+    });
+    assert.equal(read.ok, true, JSON.stringify(read));
+    assert.equal(read.value.events.length, 1);
+    const event = read.value.events[0];
+    assert.deepEqual(Object.keys(event).sort(), [
+      'clock', 'deviceTime', 'evidenceRef', 'generation', 'hostMonotonic', 'hostTime', 'runId', 'seq', 'source', 'streamRef', 'text',
+    ]);
+    assert.equal(event.seq, 1);
+    assert.equal(event.clock, 'host-monotonic');
+    assert.equal(event.hostTime, 1000);
+    assert.equal(event.hostMonotonic, 2000);
+    assert.equal(read.value.lost.sourceLost, 'unknown');
 
-  receive({ type: 'snapshot', lines: [{ seq: 7, text: 'old' }] });
-  assert.equal(snapshots.length, 1);
-  assert.equal(events.length, 0, 'snapshot 历史行不进入 trace');
-  receive({ type: 'data', lines: [{ kind: 'tx', text: 'skip-tx' }, { source: 'agent', text: 'skip-agent' }, { source: 'flash', text: 'skip-flash' }] });
-  assert.equal(events.length, 0);
-  receive({ type: 'data', lines: [{ text: 'hello', hostTime: 1000, hostMonotonic: 2000 }] });
-  assert.equal(events.length, 1);
+    listener({ type: 'state', state: 'waiting-device' });
+    const status = await harness.call('debug.trace', { action: 'status', traceId: started.value.traceId });
+    assert.equal(status.ok, true, JSON.stringify(status));
+    assert.equal(status.value.state, 'stopped');
+    assert.equal(status.value.stopReason, 'source-lost');
+    assert.equal(status.value.lost.sourceLost, true);
+    assert.equal(unsubscribed, 1);
+  } finally {
+    await harness.dispose();
+  }
 
-  const existingEvent = serialTraceEventOf(events[0], {
-    streamRef: 'stream-1',
-    generation: 1,
-    runId: 'run-1',
-    evidenceRef: 'trace-1',
+  const existingEvent = serialTraceEventOf({ text: 'hello', hostTime: 1000, hostMonotonic: 2000 }, {
+    streamRef: 'stream-1', generation: 1, runId: 'run-1', evidenceRef: 'trace-1',
   });
   assert.deepEqual(Object.keys(existingEvent).sort(), [
     'clock', 'deviceTime', 'evidenceRef', 'generation', 'hostMonotonic', 'hostTime', 'runId', 'source', 'streamRef', 'text',
   ]);
-  assert.equal(existingEvent.clock, 'host-monotonic');
-  assert.equal(existingEvent.hostMonotonic, 2000);
-  assert.equal('seq' in existingEvent, false, '序号仍由 trace 环形缓冲分配，既有输出不变');
-  assert.equal('bytes' in existingEvent, false, '既有 debug_trace 输出不新增字段');
+  assert.equal('seq' in existingEvent, false);
+  assert.equal('bytes' in existingEvent, false);
+  assert.equal(assignTraceEventSeq(existingEvent, 3), existingEvent);
+  assert.equal(existingEvent.seq, 3);
+  assert.throws(() => assignTraceEventSeq(existingEvent, 0), /positive integer/);
+  assert.equal(traceSourceLostStateOf({ sourceLost: true }), true);
+  assert.equal(traceSourceLostStateOf({ sourceLost: false }), 'unknown');
 
-  const normalized = normalizeTraceSourceEvent(existingEvent, { seq: 1 });
-  assert.equal(normalized.ok, true, JSON.stringify(normalized));
-  assert.equal(normalized.value.seq, 1);
-  assert.equal(normalized.value.bytes, Buffer.byteLength('hello', 'utf8'));
-  assert.equal(normalized.value.hostTime, 1000);
-  assert.equal(normalized.value.clock, 'host-monotonic');
-  assert.equal(normalized.value.sourceLost, false);
-  assert.equal(normalizeTraceSourceEvent({ text: 'x', hostTime: 1.5 }, { seq: 0 }).error.details.reason, 'trace-seq-invalid');
-  assert.equal(normalizeTraceSourceEvent({ text: 'x', hostTime: Number.NaN }, { seq: 1 }).error.details.reason, 'trace-time-invalid');
-  assert.equal(normalizeTraceSourceEvent({ text: 'x', hostTime: 1, clock: 'device' }, { seq: 1 }).error.details.reason, 'trace-clock-invalid');
-
-  const loss = traceSourceLostFailure({ state: 'waiting-device', streamRef: 'stream-1' });
-  assert.equal(loss.ok, false);
-  assert.equal(loss.error.code, 'session/disconnected');
-  assert.equal(loss.error.details.reason, 'transport-lost');
-  const timeout = traceTimeoutFailure({ timeoutMs: 30_000, streamRef: 'stream-1' });
-  assert.equal(timeout.error.details.reason, 'timeout');
-  assert.equal(timeout.error.details.timeout, true);
-
-  receive({ type: 'state', state: 'waiting-device' });
-  assert.deepEqual(lost, ['waiting-device']);
-  receive({ type: 'data', lines: [{ text: 'after-loss' }] });
-  assert.equal(events.length, 1, '断流后不再接收事件');
-  const cleanupError = source.close();
-  assert.equal(cleanupError, 'unsubscribe-failed');
-  assert.equal(unsubscribed, 1);
-  assert.equal(source.close(), 'unsubscribe-failed');
-  assert.equal(unsubscribed, 1, 'close 幂等，只取消订阅一次');
+  let received = 0;
+  const source = createSerialEventSource({
+    serial: { subscribe: () => () => { unsubscribed += 1; } },
+    scope: { level: 'project', projectKey: 'p' },
+    streamRef: 'stream-2',
+    onEvent: () => { received += 1; },
+  });
+  assert.equal(typeof source.close, 'function');
+  assert.equal(received, 0);
+  assert.equal(source.close(), null);
+  assert.equal(source.close(), null);
 });

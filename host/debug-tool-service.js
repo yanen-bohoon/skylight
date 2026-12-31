@@ -36,20 +36,20 @@ import {
 } from './debug-openocd-adapter.js';
 import { createOpenOcdDebugBackendAdapter } from './debug-backend-adapter.js';
 import {
-  ESP_USB_JTAG_PRODUCT_ID,
-  ESP_USB_JTAG_VENDOR_ID,
+  ESP32S3_PROBE_PROFILE,
+  MAC_PATTERN,
   createProbeRegistry,
   discoveryProbeDescriptorOf,
 } from './probe-registry.js';
 import {
+  TARGET_PROFILE_ESP32S3,
   createDefaultTargetProfileRegistry,
   parseTargetDeviceRef,
 } from './target-profile-registry.js';
+import { assignTraceEventSeq, traceSourceLostStateOf } from './trace-event-source-contract.js';
 import {
   DEBUG_LIMITS,
   DEBUG_RESOURCE_ADMISSION,
-  DEBUG_READ_RANGES,
-  DEBUG_REGISTER_NAMES,
   DEBUG_ACTIONS,
   DEBUG_CONTROL_ACTIONS,
   DEBUG_CONTROL_ESTIMATED_DURATION_MS,
@@ -64,7 +64,6 @@ import {
   debugError as rawDebugError,
   debugOk as rawDebugOk,
   memoryRangeProblem,
-  registerNameHasSideEffect,
 } from './debug-tools-contract.js';
 
 function debugEnvelopeError(code, message, options) {
@@ -92,7 +91,6 @@ import {
 import { flashChipKey } from './flash-backend-contract.js';
 import { PersistentSessionError, persistentDebugIdentity } from './persistent-session-store.js';
 import {
-  MAC_PATTERN,
   WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
   WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
   parseUsbInstanceId,
@@ -123,7 +121,8 @@ const LAUNCH_FLASH_EXECUTION_PHASES = new Set([
 ]);
 
 const TARGET_PROFILE_REGISTRY = createDefaultTargetProfileRegistry();
-const DEFAULT_TARGET_PROFILE = TARGET_PROFILE_REGISTRY.get('esp32s3');
+const DEFAULT_TARGET_PROFILE = TARGET_PROFILE_REGISTRY.get(TARGET_PROFILE_ESP32S3);
+const PROBE_PROFILE = ESP32S3_PROBE_PROFILE;
 
 /**
  * 从 flash 能力返回值/异常中提取真实执行证据（item 257 同口径的 executionPhase/
@@ -2797,10 +2796,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           queryTimeoutMs: resolvedPnpQueryTimeoutMs,
           env,
         });
-        const matched = [];
         const authorized = [];
         const unauthorized = [];
         const registry = createProbeRegistry();
+        const byRef = new Map();
         for (const entry of plan.resolved) {
           const port = entry.port;
           const composite = entry.composite;
@@ -2826,14 +2825,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             }),
           };
           const descriptor = discoveryProbeDescriptorOf(probe);
-          if (!descriptor.ok) continue;
-          try {
-            registry.register(descriptor.value);
-          } catch {
-            continue;
+          if (!descriptor.ok) {
+            throw new Error(`Windows PnP 解析结果不符合 ${PROBE_PROFILE.id} 探针契约: ${descriptor.message}`);
           }
-          matched.push(probe);
-          (authorize(entry.mac) ? authorized : unauthorized).push(probe);
+          registry.register(descriptor.value);
+          byRef.set(descriptor.value.probeRef, { probe, mac: entry.mac });
+        }
+        const matched = registry.list().map((descriptor) => byRef.get(descriptor.probeRef).probe);
+        for (const descriptor of registry.list()) {
+          const kept = byRef.get(descriptor.probeRef);
+          (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
         }
         return {
           matched,
@@ -2844,15 +2845,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...(plan.failed ? { failed: true } : {}),
         };
       }
-      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === ESP_USB_JTAG_VENDOR_ID
-        && String(port.productId) === ESP_USB_JTAG_PRODUCT_ID && textOf(port.path) !== null);
-      const matched = candidates.filter(port => {
-        const mac = textOf(port.serialNumber)?.toUpperCase();
-        if (!mac || !MAC_PATTERN.test(mac)) return false;
-        // 在授权过滤和展示截断之前判重，不能隐藏歧义后再认领目标。
-        return candidates.filter(other => other.path === port.path
-          || textOf(other.serialNumber)?.toUpperCase() === mac).length === 1;
-      });
+      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === PROBE_PROFILE.vendorId
+        && String(port.productId) === PROBE_PROFILE.productId && textOf(port.path) !== null);
       const toProbe = (port) => ({
         probeRef: `usb-serial:${port.path}`,
         kind: 'usb-serial-function',
@@ -2863,22 +2857,40 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         recognized: true,
         identitySource: 'usb-serial-number',
       });
-      const authorized = [];
-      const unauthorized = [];
-      const matchedProbes = [];
       const registry = createProbeRegistry();
-      for (const port of matched) {
+      const byRef = new Map();
+      const conflicted = new Set();
+      const pathCounts = new Map();
+      for (const port of candidates) {
+        pathCounts.set(port.path, (pathCounts.get(port.path) ?? 0) + 1);
+      }
+      for (const port of candidates) {
+        const mac = textOf(port.serialNumber)?.toUpperCase();
+        if (!mac || !MAC_PATTERN.test(mac)) continue;
         const probe = toProbe(port);
         const descriptor = discoveryProbeDescriptorOf(probe);
         if (!descriptor.ok) continue;
         try {
           registry.register(descriptor.value);
-        } catch {
-          continue;
+          byRef.set(descriptor.value.probeRef, { probe, mac });
+        } catch (error) {
+          if (error?.code === 'probe/duplicate') {
+            conflicted.add(error.details?.probeRef);
+            conflicted.add(error.details?.existingProbeRef);
+          }
         }
-        const mac = textOf(port.serialNumber).toUpperCase();
-        matchedProbes.push(probe);
-        (authorize(mac) ? authorized : unauthorized).push(probe);
+      }
+      const authorized = [];
+      const unauthorized = [];
+      const usableDescriptor = (descriptor) => !conflicted.has(descriptor.probeRef)
+        && (pathCounts.get(byRef.get(descriptor.probeRef).probe.locator) ?? 0) === 1;
+      const matchedProbes = registry.list()
+        .filter(usableDescriptor)
+        .map((descriptor) => byRef.get(descriptor.probeRef).probe);
+      for (const descriptor of registry.list()) {
+        if (!usableDescriptor(descriptor)) continue;
+        const kept = byRef.get(descriptor.probeRef);
+        (authorize(kept.mac) ? authorized : unauthorized).push(kept.probe);
       }
       return {
         matched: matchedProbes,
@@ -2900,7 +2912,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (entry === null || typeof entry !== 'object') return false;
       if (entry.sessionType !== undefined && entry.sessionType !== 'serial') return false;
       const identity = `${entry.stableId ?? ''} ${entry.path ?? ''}`;
-      if (!new RegExp(ESP_USB_JTAG_VENDOR_ID, 'i').test(identity) || !identity.includes(ESP_USB_JTAG_PRODUCT_ID)) return false;
+      if (!new RegExp(PROBE_PROFILE.vendorId, 'i').test(identity) || !identity.includes(PROBE_PROFILE.productId)) return false;
       return entry.presence === 'offline' || entry.state === 'error';
     });
     if (matches.length === 0) return null;
@@ -3248,7 +3260,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function validateOpenParams(params) {
     const problem = fiveToolProblemOf('debug_session', { action: 'open', ...params });
     if (problem !== null) return problem;
-    if (!TARGET_PROFILE_REGISTRY.has(textOf(params.profileRef))) {
+    if (TARGET_PROFILE_REGISTRY.resolve(textOf(params.profileRef)).ok !== true) {
       return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, {
         stage: 'preflight',
         executed: false,
@@ -3333,7 +3345,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    */
   function launchFlashTargetProblem(flashRequest, { target, probe, scope, workspaceId = null }) {
     if (flashRequest.expectedChip !== null) {
-      if (flashChipKey(flashRequest.expectedChip) !== DEFAULT_TARGET_PROFILE.chip.chipKey) {
+      if (flashChipKey(flashRequest.expectedChip) !== DEFAULT_TARGET_PROFILE.profileRef) {
         return {
           code: 'invalid_argument',
           reason: 'flash-target-chip-mismatch',
@@ -3494,7 +3506,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    */
   function effectiveLaunchFlashRequest(flashRequest, { target, probe }) {
     const next = { ...flashRequest };
-    if (next.expectedChip === null) next.expectedChip = DEFAULT_TARGET_PROFILE.chip.chipKey;
+    if (next.expectedChip === null) next.expectedChip = DEFAULT_TARGET_PROFILE.profileRef;
     let resolvedTransport = next.transport;
     if (resolvedTransport === null && launchFlashCapability !== null
       && typeof launchFlashCapability.resolve === 'function') {
@@ -6759,10 +6771,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           return { failure: debugEnvelopeError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
         }
         for (const name of names) {
-          if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
+          if (typeof name !== 'string' || !DEFAULT_TARGET_PROFILE.registerSchema.names.includes(name)) {
             return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
           }
-          if (registerNameHasSideEffect(name)) {
+          if (DEFAULT_TARGET_PROFILE.registerSchema.hasSideEffect(name)) {
             return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
         }
@@ -7066,12 +7078,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (entry.kind === 'registers' || entry.kind === 'fault') {
         const names = entry.kind === 'fault' ? [...DEFAULT_TARGET_PROFILE.registerSchema.faultRegisters] : (Array.isArray(entry.names) ? entry.names : ['pc', 'ps', 'a1']);
         for (const name of names) {
-          if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
+          if (typeof name !== 'string' || !DEFAULT_TARGET_PROFILE.registerSchema.names.includes(name)) {
             if (required) return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
             optional.push({ kind: 'register', name, reason: 'register-unsupported' });
             continue;
           }
-          if (registerNameHasSideEffect(name)) {
+          if (DEFAULT_TARGET_PROFILE.registerSchema.hasSideEffect(name)) {
             return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
           registers.add(name);
@@ -9101,7 +9113,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function traceRingAppend(trace, event) {
     trace.produced += 1;
     trace.nextSeq += 1;
-    event.seq = trace.nextSeq;
+    assignTraceEventSeq(event, trace.nextSeq);
     trace.events.push(event);
     while (trace.events.length > trace.maxEvents) {
       trace.events.shift();
@@ -9138,7 +9150,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       cursorSemantics: 'exclusive-after: next read uses after=nextCursor; nextCursor is last delivered seq (0 before first)',
       lost: {
         bufferOverwrite: trace.overwritten,
-        sourceLost: trace.sourceLost === true ? true : 'unknown',
+        sourceLost: traceSourceLostStateOf(trace),
         filtered: trace.filtered,
         pausedSampling: 0,
       },
@@ -9217,7 +9229,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         retainedRange: { from, to },
         gaps,
         cleanup: trace.cleanup ?? { ok: true, unsubscribeError: null },
-        lost: { bufferOverwrite: trace.overwritten, sourceLost: trace.sourceLost === true ? true : 'unknown', filtered: trace.filtered },
+        lost: { bufferOverwrite: trace.overwritten, sourceLost: traceSourceLostStateOf(trace), filtered: trace.filtered },
       });
     }
     return debugEnvelopeError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });

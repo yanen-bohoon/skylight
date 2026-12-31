@@ -17,16 +17,11 @@
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { canonicalPortPath } from './physical-port-lock.js';
-import {
-  ESP_USB_JTAG_VENDOR_ID,
-  ESP_USB_JTAG_PRODUCT_ID,
-  MAC_PATTERN,
-} from './probe-registry.js';
+import { ESP32S3_PROBE_PROFILE, MAC_PATTERN } from './probe-registry.js';
 
-export const WINDOWS_ESP32S3_VENDOR_ID = ESP_USB_JTAG_VENDOR_ID;
-export const WINDOWS_ESP32S3_PRODUCT_ID = ESP_USB_JTAG_PRODUCT_ID;
-export { MAC_PATTERN };
-export const WINDOWS_PNP_IDENTITY_SOURCE = 'windows-pnp-composite-parent-mac';
+const ESP32S3_VENDOR_ID = ESP32S3_PROBE_PROFILE.vendorId;
+const ESP32S3_PRODUCT_ID = ESP32S3_PROBE_PROFILE.productId;
+export const WINDOWS_PNP_IDENTITY_SOURCE = ESP32S3_PROBE_PROFILE.identitySources[1];
 export const WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS = 20_000;
 export const WINDOWS_PNP_QUERY_TIMEOUT_ENV = 'SKYLIGHT_PNP_QUERY_TIMEOUT_MS';
 // Node setTimeout 最大 delay 为 2^31-1 ms（溢出会回退为 1ms），预算不得超过该上限；
@@ -369,8 +364,8 @@ function resolveCompositeRecord(candidate, record, errors) {
   }
   const parsedParent = parseUsbInstanceId(parentInstanceId);
   if (parsedParent === null || parsedParent.mi !== null
-    || parsedParent.vendorId !== WINDOWS_ESP32S3_VENDOR_ID
-    || parsedParent.productId !== WINDOWS_ESP32S3_PRODUCT_ID) {
+    || parsedParent.vendorId !== ESP32S3_VENDOR_ID
+    || parsedParent.productId !== ESP32S3_PRODUCT_ID) {
     return fail('probe-parent-mismatch', 'parent-instance-invalid', '复合父节点不是 ESP32-S3 USB 设备');
   }
   if (!MAC_PATTERN.test(parsedParent.suffix)) {
@@ -396,8 +391,8 @@ function resolveCompositeRecord(candidate, record, errors) {
   for (const relation of relations) {
     const parsedRelation = parseUsbInstanceId(relation);
     if (parsedRelation === null || !parsedRelation.isInterface
-      || parsedRelation.vendorId !== WINDOWS_ESP32S3_VENDOR_ID
-      || parsedRelation.productId !== WINDOWS_ESP32S3_PRODUCT_ID) {
+      || parsedRelation.vendorId !== ESP32S3_VENDOR_ID
+      || parsedRelation.productId !== ESP32S3_PRODUCT_ID) {
       return fail('probe-parent-mismatch', 'bus-relation-invalid', '复合父节点含无法解析或不同 VID/PID 的同父接口');
     }
     siblingInterfaces.push(parsedRelation);
@@ -443,8 +438,8 @@ function resolveCompositeRecord(candidate, record, errors) {
 function parentMacOfInstance(value) {
   const parsed = parseUsbInstanceId(value);
   if (parsed === null || parsed.isInterface
-    || parsed.vendorId !== WINDOWS_ESP32S3_VENDOR_ID
-    || parsed.productId !== WINDOWS_ESP32S3_PRODUCT_ID) return null;
+    || parsed.vendorId !== ESP32S3_VENDOR_ID
+    || parsed.productId !== ESP32S3_PRODUCT_ID) return null;
   return MAC_PATTERN.test(parsed.suffix) ? parsed.suffix.toUpperCase() : null;
 }
 
@@ -477,8 +472,8 @@ export async function resolveWindowsProbePlan({
   env = process.env,
 } = {}) {
   const candidates = (Array.isArray(ports) ? ports : []).filter((port) => isPlainObject(port)
-    && String(port.vendorId).toUpperCase() === WINDOWS_ESP32S3_VENDOR_ID
-    && String(port.productId) === WINDOWS_ESP32S3_PRODUCT_ID
+    && String(port.vendorId).toUpperCase() === ESP32S3_VENDOR_ID
+    && String(port.productId) === ESP32S3_PRODUCT_ID
     && textOf(port.path) !== null);
   const errors = [];
   const prepared = [];
@@ -507,7 +502,7 @@ export async function resolveWindowsProbePlan({
     if (parsed !== null && MAC_PATTERN.test(parsed.suffix)) {
       item.macs.add(parsed.suffix.toUpperCase());
     }
-    if (parsed === null || parsed.vendorId !== WINDOWS_ESP32S3_VENDOR_ID || parsed.productId !== WINDOWS_ESP32S3_PRODUCT_ID) {
+    if (parsed === null || parsed.vendorId !== ESP32S3_VENDOR_ID || parsed.productId !== ESP32S3_PRODUCT_ID) {
       errors.push(structuredError(
         'probe-identity-incomplete',
         'pnp-interface-invalid',

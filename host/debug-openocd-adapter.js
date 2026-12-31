@@ -41,6 +41,12 @@ import { memoryRangeProblem } from './debug-tools-contract.js';
 export const DEBUG_OPENOCD_SOURCE = 'openocd';
 export const DEBUG_OPENOCD_BOARD_CONFIG = 'board/esp32s3-builtin.cfg';
 export const DEBUG_OPENOCD_CPU0 = 'esp32s3.cpu0';
+export const DEBUG_OPENOCD_ESP32_TARGET_CHIP = 'esp32s3';
+export const DEBUG_OPENOCD_METHODS = Object.freeze([
+  'open', 'state', 'capture', 'live-read', 'halt', 'resume',
+  'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
+  'flash-program', 'flash-erase',
+]);
 export const DEBUG_OPENOCD_EXPECTED_VERSION = 'v0.12.0-esp32-20240318';
 export const DEBUG_OPENOCD_FRAME = '\x1a';
 export const DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES = 64 * 1024;
@@ -632,7 +638,7 @@ export function createOpenOcdAdapter({
     throw new TypeError('OpenOCD SWD profile requires a non-empty targetChip');
   }
   const activeTarget = isSwdProfile ? targetName.trim() : DEBUG_OPENOCD_CPU0;
-  const activeChip = isSwdProfile ? targetChip.trim() : 'esp32s3';
+  const activeChip = isSwdProfile ? targetChip.trim() : DEBUG_OPENOCD_ESP32_TARGET_CHIP;
   const resolvedChipIdentity = isSwdProfile
     ? resolveOpenOcdChipIdentity({ chipIdentity, profile, targetChip: activeChip })
     : null;
@@ -3232,12 +3238,7 @@ export function createOpenOcdAdapter({
     const operationIdOf = typeof operationId === 'string' && operationId !== ''
       ? operationId
       : typeof id === 'string' && id !== '' ? id : undefined;
-    const METHODS = [
-      'open', 'state', 'capture', 'live-read', 'halt', 'resume',
-      'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
-      'flash-program', 'flash-erase',
-    ];
-    if (!METHODS.includes(name)) {
+    if (!DEBUG_OPENOCD_METHODS.includes(name)) {
       return {
         ok: false,
         failure: failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
