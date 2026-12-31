@@ -1,0 +1,254 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  DEFAULT_CHANNEL,
+  UpdateError,
+  assertFeedUrlAllowed,
+  parseTrustedPublicKey,
+  resolveChannel,
+} from './contract.mjs';
+
+/**
+ * 内置更新配置（只读）：
+ *
+ * - 生产公钥与 HTTPS feed 目前为空占位，真实值不得写入仓库或产物默认值；
+ * - 正式发布链禁止构建期注入：随包 `app/update/builtin-config.json` 必须是仓库审阅过的
+ *   只读文件（逐字节一致），生产值只能经审阅提交或显式测试注入对象提供；
+ * - 内置配置必须显式 `schemaVersion: 1`，非空 feed 必须是带主机、无凭据的 HTTPS URL，
+ *   非空公钥必须是合法 Ed25519 公钥；
+ * - 运行期边界：内置配置一旦非空即锁定为信任根，运行配置/环境变量只在占位为空时
+ *   作为开发/演练回退；任何非法结构、重复键或非字符串值都 fail-closed。
+ */
+
+export const PRODUCTION_UPDATE_FEED_URL = '';
+export const PRODUCTION_UPDATE_PUBLIC_KEY = '';
+export const PRODUCTION_UPDATE_CONFIG = Object.freeze({
+  schemaVersion: 1,
+  feedUrl: PRODUCTION_UPDATE_FEED_URL,
+  publicKey: PRODUCTION_UPDATE_PUBLIC_KEY,
+});
+export const BUILTIN_UPDATE_CONFIG_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'builtin-config.json',
+);
+
+function configError(message, details = null) {
+  return new UpdateError('invalid-update-config', message, details);
+}
+
+/**
+ * 严格 JSON 解析：拒绝任意层级对象中的重复键（避免后写覆盖/绕过校验），
+ * 其余语法与 `JSON.parse` 保持一致。
+ */
+export function parseStrictJson(text, { label = '更新配置' } = {}) {
+  const source = typeof text === 'string' ? text : String(text ?? '');
+  let index = 0;
+
+  const fail = (message) => {
+    throw configError(`${label}解析失败：${message}`);
+  };
+  const skipWhitespace = () => {
+    while (index < source.length && (source[index] === ' ' || source[index] === '\t'
+      || source[index] === '\n' || source[index] === '\r')) {
+      index += 1;
+    }
+  };
+  const parseString = () => {
+    if (source[index] !== '"') fail('期望字符串');
+    const start = index;
+    index += 1;
+    while (index < source.length) {
+      const char = source[index];
+      if (char === '\\') {
+        index += 2;
+        continue;
+      }
+      if (char === '"') {
+        index += 1;
+        try {
+          return JSON.parse(source.slice(start, index));
+        } catch (error) {
+          fail(`字符串非法（${error.message}）`);
+        }
+      }
+      if (char.charCodeAt(0) < 0x20) fail('字符串含未转义控制字符');
+      index += 1;
+    }
+    fail('字符串未闭合');
+  };
+  const parseValue = () => {
+    skipWhitespace();
+    if (index >= source.length) fail('缺少值');
+    const char = source[index];
+    if (char === '{') return parseObject();
+    if (char === '[') return parseArray();
+    if (char === '"') return parseString();
+    if (source.startsWith('true', index)) { index += 4; return true; }
+    if (source.startsWith('false', index)) { index += 5; return false; }
+    if (source.startsWith('null', index)) { index += 4; return null; }
+    const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(source.slice(index));
+    if (match === null) fail(`非法值起始字符 ${JSON.stringify(char)}`);
+    index += match[0].length;
+    return Number(match[0]);
+  };
+  const parseObject = () => {
+    index += 1;
+    const result = {};
+    const keys = new Set();
+    skipWhitespace();
+    if (source[index] === '}') {
+      index += 1;
+      return result;
+    }
+    for (;;) {
+      skipWhitespace();
+      if (source[index] !== '"') fail('期望对象键');
+      const key = parseString();
+      if (keys.has(key)) fail(`存在重复键：${key}`);
+      keys.add(key);
+      skipWhitespace();
+      if (source[index] !== ':') fail('对象键后缺少冒号');
+      index += 1;
+      const value = parseValue();
+      Object.defineProperty(result, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      skipWhitespace();
+      if (source[index] === ',') {
+        index += 1;
+        continue;
+      }
+      if (source[index] === '}') {
+        index += 1;
+        return result;
+      }
+      fail('对象缺少逗号或右括号');
+    }
+  };
+  const parseArray = () => {
+    index += 1;
+    const result = [];
+    skipWhitespace();
+    if (source[index] === ']') {
+      index += 1;
+      return result;
+    }
+    for (;;) {
+      result.push(parseValue());
+      skipWhitespace();
+      if (source[index] === ',') {
+        index += 1;
+        continue;
+      }
+      if (source[index] === ']') {
+        index += 1;
+        return result;
+      }
+      fail('数组缺少逗号或右括号');
+    }
+  };
+
+  const value = parseValue();
+  skipWhitespace();
+  if (index !== source.length) fail('JSON 末尾存在多余内容');
+  return value;
+}
+
+function normalizeField(raw, field, label) {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') {
+    throw configError(`${label}字段 ${field} 必须是字符串`);
+  }
+  return raw.trim();
+}
+
+/** 校验并拷贝配置对象；返回冻结结果，调用方修改入参不会影响内置配置。 */
+export function normalizeBuiltinUpdateConfig(raw, { label = '内置更新配置' } = {}) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw configError(`${label}必须是 JSON 对象`);
+  }
+  if (raw.schemaVersion !== 1) {
+    throw configError(`${label}必须显式 schemaVersion: 1`);
+  }
+  if (raw.testMode !== undefined) {
+    throw configError(`${label}不得开启 testMode（仅运行环境允许显式测试模式）`);
+  }
+  const allowedKeys = new Set(['schemaVersion', 'feedUrl', 'publicKey', 'channel']);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) throw configError(`${label}包含不支持的字段：${key}`);
+  }
+  const feedUrl = normalizeField(raw.feedUrl, 'feedUrl', label);
+  const publicKey = normalizeField(raw.publicKey, 'publicKey', label);
+  if (feedUrl !== '') {
+    if (!/^https:\/\/[^/?#\s]/i.test(feedUrl)) {
+      throw configError(`${label}字段 feedUrl 必须是带主机的 HTTPS URL`);
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(feedUrl);
+    } catch (error) {
+      throw configError(`${label}字段 feedUrl 非法：${error.message}`);
+    }
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname === ''
+      || parsedUrl.username !== '' || parsedUrl.password !== '') {
+      throw configError(`${label}字段 feedUrl 必须是带主机且不含凭据的 HTTPS URL`);
+    }
+    try {
+      assertFeedUrlAllowed(parsedUrl, { testMode: false });
+    } catch (error) {
+      throw configError(`${label}字段 feedUrl 非法：${error.message}`);
+    }
+  }
+  if (publicKey !== '') {
+    try {
+      parseTrustedPublicKey(publicKey);
+    } catch (error) {
+      throw configError(`${label}字段 publicKey 非法：${error.message}`);
+    }
+  }
+  let channel = DEFAULT_CHANNEL;
+  if (raw.channel !== undefined && raw.channel !== null) {
+    if (typeof raw.channel !== 'string') throw configError(`${label}字段 channel 必须是字符串`);
+    channel = resolveChannel(raw.channel);
+  }
+  return Object.freeze({ feedUrl, publicKey, channel });
+}
+
+function readBuiltinFile(filePath, label) {
+  let text;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw configError(`${label}读取失败：${error.message}`);
+  }
+  const parsed = parseStrictJson(text, { label });
+  return normalizeBuiltinUpdateConfig(parsed, { label });
+}
+
+/**
+ * 读取内置更新配置（只读）。
+ *
+ * 显式 `injected` 对象（构建/测试注入）> `path` 指定的 JSON > 随包
+ * `app/update/builtin-config.json` > 空占位。不读取环境变量路径，避免本地环境
+ * 变量替换未来生产信任根。
+ */
+export function loadBuiltinUpdateConfig({
+  path: configPath = null,
+  injected = null,
+} = {}) {
+  if (injected !== null && injected !== undefined) {
+    return normalizeBuiltinUpdateConfig(injected, { label: '注入的内置更新配置' });
+  }
+  const source = typeof configPath === 'string' && configPath.trim() !== ''
+    ? configPath.trim()
+    : BUILTIN_UPDATE_CONFIG_PATH;
+  if (!existsSync(source)) {
+    return normalizeBuiltinUpdateConfig(PRODUCTION_UPDATE_CONFIG, { label: '生产内置更新配置' });
+  }
+  return readBuiltinFile(source, '内置更新配置');
+}

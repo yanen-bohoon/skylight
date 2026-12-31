@@ -33,6 +33,9 @@ $appDir = Join-Path $repo 'deliverables\rune-prototype\app'
 $expectedNodeSha = '3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5'
 $expectedLicenseSha = '8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c'
 
+# Formal release builds forbid build-time update config injection (fail fast before build).
+& (Join-Path $scriptDir 'b7-update-config.ps1')
+
 function Get-GitSourceState {
   param([string]$RepoRoot)
   $savedErrorAction = $ErrorActionPreference
@@ -122,6 +125,10 @@ $exeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $payload $exeN
 foreach ($dir in @('app', 'host', 'mcp')) {
   Copy-Item -LiteralPath (Join-Path $repo $dir) -Destination (Join-Path $payload $dir) -Recurse -Force
 }
+
+# Built-in update config stays the reviewed repo placeholder; the formal release chain
+# forbids injection and verifies the copied file exists unchanged.
+& (Join-Path $scriptDir 'b7-update-config.ps1') -PayloadRoot $payload
 $cliDir = Join-Path $payload 'scripts'
 New-Item -ItemType Directory -Path $cliDir -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'scripts\serial-cli.mjs') -Destination (Join-Path $cliDir 'serial-cli.mjs')
