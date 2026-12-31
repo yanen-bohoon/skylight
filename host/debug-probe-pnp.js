@@ -17,9 +17,15 @@
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { canonicalPortPath } from './physical-port-lock.js';
+import {
+  ESP_USB_JTAG_VENDOR_ID,
+  ESP_USB_JTAG_PRODUCT_ID,
+  MAC_PATTERN,
+} from './probe-registry.js';
 
-export const WINDOWS_ESP32S3_VENDOR_ID = '303A';
-export const WINDOWS_ESP32S3_PRODUCT_ID = '1001';
+export const WINDOWS_ESP32S3_VENDOR_ID = ESP_USB_JTAG_VENDOR_ID;
+export const WINDOWS_ESP32S3_PRODUCT_ID = ESP_USB_JTAG_PRODUCT_ID;
+export { MAC_PATTERN };
 export const WINDOWS_PNP_IDENTITY_SOURCE = 'windows-pnp-composite-parent-mac';
 export const WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS = 20_000;
 export const WINDOWS_PNP_QUERY_TIMEOUT_ENV = 'SKYLIGHT_PNP_QUERY_TIMEOUT_MS';
@@ -29,7 +35,6 @@ export const WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS = 2_147_483_647;
 export const WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE = 'pnp-timeout-config-invalid';
 export const WINDOWS_PNP_QUERY_STAGE = 'windows-pnp-query';
 export const WINDOWS_PNP_QUERY_STAGE_DESCRIPTION = 'Windows PowerShell Get-PnpDeviceProperty 只读属性查询（串口接口及复合父节点）';
-export const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
 
 const USB_INSTANCE_PATTERN = /^USB\\VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})(?:&MI_([0-9A-Fa-f]{2}))?\\([^\\]+)$/i;
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);

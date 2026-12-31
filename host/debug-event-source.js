@@ -12,6 +12,8 @@
  * L3：不 import 服务，只调用传入的 serial 小接口（listSessions/subscribe）。
  */
 
+import { traceEventSourceProblem } from './trace-event-source-contract.js';
+
 export const SERIAL_EVENT_SOURCE = 'serial_event';
 
 /** 会话状态帧里视为“源丢失”的状态。 */
@@ -114,7 +116,7 @@ export function createSerialEventSource({
       scope, channelId: boundChannelId ?? null, structured: true,
     })
     : serial.subscribe(streamRef, receive, { scope });
-  return Object.freeze({
+  const source = Object.freeze({
     streamRef,
     close() {
       if (closed) return cleanupError;
@@ -131,6 +133,9 @@ export function createSerialEventSource({
     },
     get cleanupError() { return cleanupError; },
   });
+  const problem = traceEventSourceProblem(source);
+  if (problem !== null) throw new TypeError(problem);
+  return source;
 }
 
 /** 一行串口数据 → trace 事件视图；序号由调用方分配。 */
