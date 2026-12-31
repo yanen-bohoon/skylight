@@ -5082,6 +5082,42 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
+        if crate::power::is_power_active(s) {
+            let active = crate::power::view(s, t);
+            if s.host_mode {
+                if let Some(split_id) = s.host_split.clone() {
+                    page = if s.host_split_vertical {
+                        page.child(
+                            col()
+                                .key("split-panes")
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .padding(6.0)
+                                .gap(6.0)
+                                .fill(t.bg0)
+                                .child(active)
+                                .child(split_pane(s, &split_id, t)),
+                        )
+                    } else {
+                        page.child(
+                            row()
+                                .key("split-panes")
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .padding(6.0)
+                                .gap(6.0)
+                                .fill(t.bg0)
+                                .child(active)
+                                .child(split_pane(s, &split_id, t)),
+                        )
+                    };
+                    return page;
+                }
+            }
+            return page.child(active);
+        }
         if crate::startup::confirmed(s) && s.ssh.id.is_some() && s.ssh.id == s.host_selected {
             let terminal = ssh_terminal(s, t);
             if let Some(id) = &s.host_split {
