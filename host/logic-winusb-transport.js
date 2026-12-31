@@ -11,11 +11,22 @@
  *   serial number. Missing/multiple matches stay fail-closed in the adapter.
  */
 
+import { Worker } from 'node:worker_threads';
 import {
+  LOGIC_LIMITS,
   SKYLIGHT_DEVICE,
   SKY_STATUS,
 } from './logic-contract.js';
 import { parseWinUsbInterfacePath } from './winusb-device-path.js';
+import {
+  DEFAULT_READ_TIMEOUT_MS,
+  DEFAULT_WRITE_TIMEOUT_MS,
+  IF5_PIPE_IN,
+  IF5_PIPE_OUT,
+  deserializeWinUsbError,
+  normalizePipeTimeoutMs,
+  resolveReadBufferBytes,
+} from './logic-winusb-io.js';
 
 const USB_DEVICE_INTERFACE_GUID = 'a5dcbf10-6530-11d2-901f-00c04fb951ed';
 const DIGCF_PRESENT = 0x00000002;
@@ -27,13 +38,12 @@ const FILE_SHARE_WRITE = 0x00000002;
 const OPEN_EXISTING = 3;
 const FILE_ATTRIBUTE_NORMAL = 0x80;
 const ERROR_INSUFFICIENT_BUFFER = 122;
-const ERROR_SEM_TIMEOUT = 121;
-const PIPE_TRANSFER_TIMEOUT = 0x03;
 const USB_STRING_DESCRIPTOR_TYPE = 3;
 const BULK_PIPE_TYPE = 2;
 const READ_BUFFER_BYTES = 16384;
-const IF5_PIPE_OUT = 0x06;
-const IF5_PIPE_IN = 0x86;
+const DEFAULT_OPEN_TIMEOUT_MS = 3000;
+const DEFAULT_REQUEST_SLACK_MS = 250;
+const DEFAULT_TERMINATE_GRACE_MS = 150;
 
 function parseGuid(text) {
   const match = /^([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})$/i.exec(text);
@@ -310,9 +320,71 @@ export async function enumerateLogicDevices({ koffiModule = null, api = null, pl
   return devices;
 }
 
+function normalizePositiveMs(value, fallback) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return fallback;
+  return Math.max(1, Math.min(0x7fffffff, Math.trunc(numeric)));
+}
+
+function transportError(message, code, details = {}) {
+  const error = new Error(message);
+  error.code = code;
+  for (const [key, value] of Object.entries(details)) {
+    if (value !== undefined) error[key] = value;
+  }
+  return error;
+}
+
+function assertWorkerLike(worker) {
+  if (worker === null || typeof worker !== 'object'
+    || typeof worker.postMessage !== 'function'
+    || typeof worker.on !== 'function') {
+    throw new TypeError('WinUSB workerFactory must return a worker-like object with postMessage() and on()');
+  }
+  return worker;
+}
+
+async function settleWithin(promise, budgetMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    }, Math.max(1, budgetMs));
+    Promise.resolve(promise).then(() => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    }, () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+}
+
+async function terminateWorker(worker, budgetMs) {
+  if (worker === null || typeof worker !== 'object') return;
+  try {
+    if (typeof worker.terminate === 'function') {
+      await settleWithin(worker.terminate(), Math.max(1, budgetMs));
+    }
+  } catch { /* best effort */ }
+  try { worker.unref?.(); } catch { /* best effort */ }
+}
+
 /**
- * Create one IF5 WinUSB transport. open() lazily binds koffi/WinUSB; read()
- * and write() call WinUsb_ReadPipe/WinUsb_WritePipe directly in-process.
+ * Create one IF5 WinUSB transport.
+ *
+ * open() lazily spawns a dedicated worker thread that owns the WinUSB handles
+ * and performs every synchronous WinUsb_ReadPipe / WinUsb_WritePipe call.
+ * The host event loop only exchanges bounded messages with that worker, so
+ * timers, HTTP, STOP and close stay responsive even if a native call stalls.
+ * close() rejects pending operations immediately and terminates the worker
+ * within its bounded budget.
  */
 export function createWinUsbLogicTransport({
   device,
@@ -321,33 +393,240 @@ export function createWinUsbLogicTransport({
   platform = process.platform,
   maxPacketSize = 512,
   readBufferBytes = READ_BUFFER_BYTES,
+  readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
+  writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
+  openTimeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
+  closeTimeoutMs = LOGIC_LIMITS.closeTimeoutMs,
+  readDeadlineSlackMs = DEFAULT_REQUEST_SLACK_MS,
+  writeDeadlineSlackMs = DEFAULT_REQUEST_SLACK_MS,
+  workerFactory = null,
 } = {}) {
   if (device === null || typeof device !== 'object' || typeof device.path !== 'string') {
     throw new TypeError('createWinUsbLogicTransport requires a normalized logic device with path');
   }
+  if (api !== null || loadApi !== null) {
+    throw new Error('WinUSB pipe I/O must run in a worker thread; inject workerFactory instead of a synchronous api');
+  }
   const path = device.if5Path ?? device.path;
-  let resolvedApi = api;
-  let deviceHandle = null;
-  let interfaceHandle = null;
+  const bufferBytes = resolveReadBufferBytes(maxPacketSize, readBufferBytes);
+  const readTimeout = normalizePipeTimeoutMs(readTimeoutMs, DEFAULT_READ_TIMEOUT_MS);
+  const writeTimeout = normalizePipeTimeoutMs(writeTimeoutMs, DEFAULT_WRITE_TIMEOUT_MS);
+  const openTimeout = normalizePositiveMs(openTimeoutMs, DEFAULT_OPEN_TIMEOUT_MS);
+  const closeBudget = normalizePositiveMs(closeTimeoutMs, LOGIC_LIMITS.closeTimeoutMs);
+  const readSlack = normalizePositiveMs(readDeadlineSlackMs, DEFAULT_REQUEST_SLACK_MS);
+  const writeSlack = normalizePositiveMs(writeDeadlineSlackMs, DEFAULT_REQUEST_SLACK_MS);
+  const workerConfig = Object.freeze({
+    path,
+    maxPacketSize,
+    readBufferBytes: bufferBytes,
+    readTimeoutMs: readTimeout,
+    writeTimeoutMs: writeTimeout,
+  });
+  let worker = null;
+  let opened = false;
   let closed = false;
-  let readBuffer = null;
+  let closing = false;
+  let broken = false;
+  let openPromise = null;
+  let closePromise = null;
+  let closeRelease = null;
+  let nextId = 1;
+  const pending = new Map();
   const closeHandlers = new Set();
   const errorHandlers = new Set();
-
-  const ensureApi = async () => {
-    if (resolvedApi !== null) return resolvedApi;
-    if (typeof loadApi === 'function') {
-      resolvedApi = await loadApi();
-      return resolvedApi;
-    }
-    if (platform !== 'win32') throw new Error('WinUSB transport is only available on Windows');
-    resolvedApi = createWinUsbApi(await importKoffi());
-    return resolvedApi;
-  };
 
   const fail = (error) => {
     for (const handler of errorHandlers) {
       try { handler(error); } catch { /* best effort */ }
+    }
+  };
+
+  const rejectPending = (error) => {
+    for (const entry of pending.values()) {
+      if (entry.timer !== null) clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    pending.clear();
+  };
+
+  const handleWorkerFailure = (target, rawError) => {
+    if (target !== worker) return;
+    if (closing || closed) return;
+    const error = rawError instanceof Error ? rawError : new Error(String(rawError ?? 'WinUSB worker failed'));
+    if (error.code === undefined) error.code = 'LOGIC_DISCONNECTED';
+    if (error.reason === undefined) error.reason = 'worker-failure';
+    error.workerFailure = true;
+    broken = true;
+    opened = false;
+    worker = null;
+    rejectPending(error);
+    fail(error);
+    try { target.terminate?.()?.catch?.(() => {}); } catch { /* best effort */ }
+  };
+
+  const attachWorker = (target) => {
+    target.on('message', (message) => {
+      if (target !== worker) return;
+      if (message !== null && typeof message === 'object' && message.type === 'fatal') {
+        if (closing) {
+          const release = closeRelease;
+          closeRelease = null;
+          release?.();
+          return;
+        }
+        handleWorkerFailure(target, deserializeWinUsbError(message.error));
+        return;
+      }
+      const entry = pending.get(message?.id);
+      if (entry === undefined) return;
+      pending.delete(entry.id);
+      if (entry.timer !== null) clearTimeout(entry.timer);
+      if (message.ok === true) entry.resolve(message);
+      else entry.reject(deserializeWinUsbError(message.error));
+    });
+    target.on('error', (error) => {
+      if (target !== worker) return;
+      if (closing) {
+        const release = closeRelease;
+        closeRelease = null;
+        release?.();
+        return;
+      }
+      handleWorkerFailure(target, error);
+    });
+    target.on('exit', (code) => {
+      if (target !== worker) return;
+      if (closing) {
+        const release = closeRelease;
+        closeRelease = null;
+        release?.();
+        return;
+      }
+      handleWorkerFailure(target, transportError(`WinUSB worker exited unexpectedly (${String(code)})`, 'LOGIC_DISCONNECTED', {
+        reason: 'worker-exit',
+      }));
+    });
+  };
+
+  const request = (target, op, payload, { timeoutMs, timeoutCode, timeoutMessage }) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const budget = normalizePositiveMs(timeoutMs, 1);
+    const timer = setTimeout(() => {
+      const entry = pending.get(id);
+      if (entry === undefined) return;
+      pending.delete(id);
+      entry.reject(transportError(timeoutMessage ?? `WinUSB ${op} timed out after ${budget}ms`, timeoutCode ?? 'LOGIC_TIMEOUT', {
+        reason: `${op}-timeout`,
+        timeout: true,
+      }));
+    }, budget);
+    pending.set(id, { id, resolve, reject, timer, op });
+    try {
+      target.postMessage({ id, op, ...payload });
+    } catch (error) {
+      const entry = pending.get(id);
+      if (entry === undefined) return;
+      pending.delete(id);
+      clearTimeout(timer);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+
+  const requireOpen = () => {
+    if (closed || closing) {
+      throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'closed' });
+    }
+    if (broken) {
+      throw transportError('logic transport is not open', 'LOGIC_DISCONNECTED', { reason: 'disconnected' });
+    }
+    if (!opened || worker === null) {
+      throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'not-open' });
+    }
+    return worker;
+  };
+
+  const performOpen = async () => {
+    if (platform !== 'win32' && workerFactory === null) {
+      throw new Error('WinUSB transport is only available on Windows');
+    }
+    const created = workerFactory !== null
+      ? workerFactory({ ...workerConfig })
+      : new Worker(new URL('./logic-winusb-worker.js', import.meta.url), { workerData: { ...workerConfig } });
+    const target = assertWorkerLike(created);
+    worker = target;
+    opened = false;
+    broken = false;
+    attachWorker(target);
+    try {
+      await request(target, 'open', {}, {
+        timeoutMs: openTimeout,
+        timeoutCode: 'LOGIC_OPEN_TIMEOUT',
+        timeoutMessage: `WinUSB worker open timed out after ${openTimeout}ms`,
+      });
+      if (worker !== target || closed) {
+        throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: closed ? 'closed' : 'disconnected' });
+      }
+      opened = true;
+    } catch (error) {
+      if (worker === target) {
+        worker = null;
+        opened = false;
+        await terminateWorker(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, openTimeout));
+      }
+      broken = false;
+      throw error;
+    }
+  };
+
+  const waitForWorkerClose = (target, budgetMs) => new Promise((resolve) => {
+    const closeId = nextId++;
+    let finished = false;
+    let timer = null;
+    const finish = (graceful) => {
+      if (finished) return;
+      finished = true;
+      if (timer !== null) clearTimeout(timer);
+      pending.delete(closeId);
+      if (closeRelease === release) closeRelease = null;
+      resolve(graceful);
+    };
+    const release = () => finish(true);
+    timer = setTimeout(() => finish(false), Math.max(1, budgetMs));
+    pending.set(closeId, {
+      id: closeId,
+      op: 'close',
+      timer: null,
+      resolve: () => finish(true),
+      reject: () => finish(false),
+    });
+    closeRelease = release;
+    try {
+      target.postMessage({ id: closeId, op: 'close' });
+    } catch {
+      finish(false);
+    }
+  });
+
+  const performClose = async (options = {}) => {
+    const requested = options !== null && typeof options === 'object' && Number.isFinite(Number(options.timeoutMs))
+      ? Math.max(1, Math.trunc(Number(options.timeoutMs)))
+      : closeBudget;
+    const budget = Math.max(1, Math.min(closeBudget, requested));
+    closing = true;
+    closed = true;
+    rejectPending(transportError('logic transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' }));
+    const target = worker;
+    if (target !== null) {
+      const terminateGrace = Math.max(25, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(budget / 2) || 25));
+      const gracefulBudget = Math.max(1, budget - terminateGrace);
+      const graceful = await waitForWorkerClose(target, gracefulBudget);
+      if (!graceful) await terminateWorker(target, terminateGrace);
+      if (worker === target) worker = null;
+    }
+    opened = false;
+    closing = false;
+    for (const handler of closeHandlers) {
+      try { handler('closed'); } catch { /* best effort */ }
     }
   };
 
@@ -356,67 +635,74 @@ export function createWinUsbLogicTransport({
     path,
     maxPacketSize,
     async open() {
-      if (closed) throw new Error('logic WinUSB transport is closed');
-      if (interfaceHandle !== null) return;
-      const activeApi = await ensureApi();
-      const handle = activeApi.CreateFileW(
-        path,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        null,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        null,
-      );
-      if (!handle) {
-        throw Object.assign(new Error(`CreateFileW failed for logic interface (${activeApi.GetLastError()})`), { code: 'LOGIC_OPEN_FAILED' });
-      }
-      deviceHandle = handle;
-      const out = [null];
-      if (!activeApi.WinUsb_Initialize(handle, out) || !out[0]) {
-        const errorCode = activeApi.GetLastError();
-        try { activeApi.CloseHandle(handle); } catch { /* best effort */ }
-        deviceHandle = null;
-        throw Object.assign(new Error(`WinUsb_Initialize failed (${errorCode})`), { code: 'LOGIC_WINUSB_INIT_FAILED' });
-      }
-      interfaceHandle = out[0];
-      readBuffer = Buffer.alloc(Math.max(maxPacketSize, Math.min(readBufferBytes, 65536)));
+      if (closed) throw transportError('logic WinUSB transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' });
+      if (opened && worker !== null) return;
+      if (openPromise !== null) return openPromise;
+      openPromise = performOpen().finally(() => { openPromise = null; });
+      return openPromise;
     },
     async write(frame) {
-      if (closed || interfaceHandle === null) throw Object.assign(new Error('logic transport is not open'), { code: 'LOGIC_NOT_OPEN' });
-      const activeApi = resolvedApi;
+      const target = requireOpen();
       const bytes = frame instanceof Uint8Array ? frame : Uint8Array.from(frame ?? []);
       if (bytes.length === 0) return 0;
-      const transferred = [0];
-      const ok = activeApi.WinUsb_WritePipe(interfaceHandle, IF5_PIPE_OUT, Buffer.from(bytes), bytes.length, transferred, null);
-      if (!ok || transferred[0] !== bytes.length) {
-        const errorCode = activeApi.GetLastError();
-        const error = Object.assign(new Error(`WinUsb_WritePipe failed (${errorCode})`), { code: 'LOGIC_WRITE_FAILED' });
-        fail(error);
+      let message;
+      try {
+        message = await request(target, 'write', { data: new Uint8Array(bytes) }, {
+          timeoutMs: writeTimeout + writeSlack,
+          timeoutCode: 'LOGIC_WRITE_TIMEOUT',
+          timeoutMessage: `WinUsb_WritePipe timed out after ${writeTimeout}ms`,
+        });
+      } catch (error) {
+        if (!closed && error?.workerFailure !== true) fail(error);
         throw error;
       }
-      return transferred[0];
-    },
-    async read({ timeoutMs = 25 } = {}) {
-      if (closed || interfaceHandle === null) throw Object.assign(new Error('logic transport is not open'), { code: 'LOGIC_NOT_OPEN' });
-      const activeApi = resolvedApi;
-      const policy = Buffer.alloc(4);
-      policy.writeUInt32LE(Math.max(1, Math.min(0xffffffff, Math.trunc(timeoutMs) || 25)), 0);
-      activeApi.WinUsb_SetPipePolicy(interfaceHandle, IF5_PIPE_IN, PIPE_TRANSFER_TIMEOUT, 4, policy);
-      const transferred = [0];
-      const ok = activeApi.WinUsb_ReadPipe(interfaceHandle, IF5_PIPE_IN, readBuffer, readBuffer.length, transferred, null);
-      if (!ok) {
-        const errorCode = activeApi.GetLastError();
-        if (errorCode === ERROR_SEM_TIMEOUT) return new Uint8Array(0);
-        const error = Object.assign(new Error(`WinUsb_ReadPipe failed (${errorCode})`), {
-          code: errorCode === 1167 ? 'LOGIC_DISCONNECTED' : 'LOGIC_READ_FAILED',
-          win32Error: errorCode,
+      const transferred = message.transferred;
+      if (!Number.isSafeInteger(transferred) || transferred < 0 || transferred > bytes.length) {
+        const error = transportError(`WinUsb_WritePipe reported invalid transferred length ${String(transferred)} for ${bytes.length}-byte request`, 'LOGIC_WRITE_FAILED', {
+          reason: transferred > bytes.length ? 'transferred-overflow' : 'transferred-invalid',
+          transferred,
+          requested: bytes.length,
         });
         fail(error);
         throw error;
       }
-      const length = Math.min(transferred[0], readBuffer.length);
-      return new Uint8Array(readBuffer.subarray(0, length));
+      if (transferred !== bytes.length) {
+        const error = transportError(`WinUsb_WritePipe partial write ${transferred}/${bytes.length}`, 'LOGIC_WRITE_FAILED', {
+          reason: 'partial-write',
+          transferred,
+          requested: bytes.length,
+        });
+        fail(error);
+        throw error;
+      }
+      return transferred;
+    },
+    async read({ timeoutMs = readTimeout } = {}) {
+      const target = requireOpen();
+      const normalizedTimeout = normalizePipeTimeoutMs(timeoutMs, readTimeout);
+      let message;
+      try {
+        message = await request(target, 'read', { timeoutMs: normalizedTimeout }, {
+          timeoutMs: normalizedTimeout + readSlack,
+          timeoutCode: 'LOGIC_READ_TIMEOUT',
+          timeoutMessage: `WinUsb_ReadPipe timed out after ${normalizedTimeout}ms`,
+        });
+      } catch (error) {
+        if (error?.code === 'LOGIC_READ_TIMEOUT' || error?.timeout === true) throw error;
+        if (!closed && error?.workerFailure !== true) fail(error);
+        throw error;
+      }
+      const data = message.data instanceof Uint8Array ? message.data : Uint8Array.from(message.data ?? []);
+      if (data.length > bufferBytes) {
+        const error = transportError(`WinUsb_ReadPipe reported invalid transferred length ${data.length} for ${bufferBytes}-byte request`, 'LOGIC_READ_FAILED', {
+          reason: 'transferred-overflow',
+          transferred: data.length,
+          requested: bufferBytes,
+        });
+        fail(error);
+        throw error;
+      }
+      return data;
     },
     onClose(handler) {
       closeHandlers.add(handler);
@@ -426,16 +712,10 @@ export function createWinUsbLogicTransport({
       errorHandlers.add(handler);
       return () => errorHandlers.delete(handler);
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      const activeApi = resolvedApi;
-      if (activeApi !== null) closeQuietly(activeApi, deviceHandle, interfaceHandle);
-      deviceHandle = null;
-      interfaceHandle = null;
-      for (const handler of closeHandlers) {
-        try { handler('closed'); } catch { /* best effort */ }
-      }
+    close(options = {}) {
+      if (closePromise !== null) return closePromise;
+      closePromise = performClose(options);
+      return closePromise;
     },
   };
 }

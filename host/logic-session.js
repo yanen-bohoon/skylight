@@ -88,6 +88,28 @@ function parserDelta(current, base) {
   };
 }
 
+function raceWithTimeout(promise, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true, value: undefined });
+    }, Math.max(1, timeoutMs));
+    Promise.resolve(promise).then((value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ timedOut: false, value });
+    }, (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ timedOut: false, error });
+    });
+  });
+}
+
 function mapValidity(logicErrorObject, { executed, outcome }) {
   return {
     ...logicErrorObject,
@@ -481,13 +503,21 @@ export class LogicSession {
       }
     }, Math.max(1, timeoutMs));
     this.#waiters.set(key, { resolve: resolveWaiter, timer, opcode, seq });
-    try {
+    const writeFailure = Promise.resolve().then(() => {
       if (typeof this.#transport.write !== 'function') throw new Error('transport has no write()');
-      await this.#transport.write(frame);
-    } catch (error) {
+      return this.#transport.write(frame);
+    }).then(() => null, (error) => error ?? new Error('logic transport write failed'));
+    const result = await Promise.race([
+      promise,
+      writeFailure.then((error) => (error === null ? new Promise(() => {}) : { kind: 'write-error', error })),
+    ]);
+    if (result.kind === 'write-error') {
       clearTimeout(timer);
       this.#waiters.delete(key);
-      this.#lastError = error instanceof Error ? error.message : String(error);
+      this.#lastError = result.error instanceof Error ? result.error.message : String(result.error ?? 'write failed');
+      if (result.error?.timeout === true || result.error?.code === 'LOGIC_WRITE_TIMEOUT') {
+        return { kind: 'timeout', writeTimeout: true };
+      }
       if (this.#capture !== null && this.#capture.final !== true) {
         this.#markUnknown('write-error');
       }
@@ -499,7 +529,8 @@ export class LogicSession {
         }),
       };
     }
-    const result = await promise;
+    clearTimeout(timer);
+    this.#waiters.delete(key);
     if (result.kind === 'timeout') {
       return { kind: 'timeout' };
     }
@@ -1570,20 +1601,20 @@ export class LogicSession {
         leaseReleased: false,
       });
     }
+    const closeDeadlineAt = Date.now() + Math.max(1, this.#timeouts.close);
+    const remainingCloseMs = () => Math.max(1, closeDeadlineAt - Date.now());
     let stopAttempted = false;
     let stopSucceeded = null;
     const active = this.#capture !== null && this.#capture.final !== true;
     if (this.#linkState === 'open' && (active || this.#captureState === 'streaming' || this.#dirty)) {
       stopAttempted = true;
-      try {
-        const stopped = await this.#withWriteLock(() => this.#sendLocked({
-          opcode: SKY_OPCODES.LA_STOP,
-          timeoutMs: this.#timeouts.close,
-        }));
-        stopSucceeded = stopped.kind === 'response' && stopped.status === SKY_STATUS.OK;
-      } catch {
-        stopSucceeded = false;
-      }
+      const stopBudgetMs = Math.max(1, Math.min(this.#timeouts.close, remainingCloseMs()));
+      const stopTask = this.#withWriteLock(() => this.#sendLocked({
+        opcode: SKY_OPCODES.LA_STOP,
+        timeoutMs: stopBudgetMs,
+      })).then((stopped) => stopped.kind === 'response' && stopped.status === SKY_STATUS.OK, () => false);
+      const raced = await raceWithTimeout(stopTask, stopBudgetMs);
+      stopSucceeded = raced.timedOut ? false : raced.value === true;
       if (stopSucceeded !== true) this.#markUnknown('close-stop-failed');
     }
     this.#linkState = 'closing';
@@ -1591,7 +1622,9 @@ export class LogicSession {
     this.#unsubscribeAll();
     this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic session closed') });
     this.#failBurstCollector({ kind: 'disconnected' });
-    try { await this.#transport.close?.(); } catch { /* best effort */ }
+    const closeBudgetMs = remainingCloseMs();
+    const transportClose = Promise.resolve().then(() => this.#transport.close?.({ timeoutMs: closeBudgetMs }));
+    await raceWithTimeout(transportClose, closeBudgetMs);
     this.#linkState = 'closed';
     if (this.#captureState !== 'unknown') this.#captureState = 'closed';
     this.#appendEvent('session.closed', {

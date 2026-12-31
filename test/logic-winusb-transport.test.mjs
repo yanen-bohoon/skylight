@@ -12,6 +12,7 @@ import {
 import { createHostServices } from '../app/services.mjs';
 import { normalizeLogicDevice } from '../host/logic-sky-adapter.js';
 import { createFakeProbeTransport, sampleDevice, fixtureBytes, SERIAL_A } from './logic-test-helpers.mjs';
+import { createFakeWinUsbHarness } from './fixtures/logic-winusb-fake-harness.mjs';
 
 const SOURCE = readFileSync(new URL('../host/logic-winusb-transport.js', import.meta.url), 'utf8');
 
@@ -28,70 +29,58 @@ test('WinUSB transport module is import-safe, uses in-process FFI only and is in
 test('createWinUsbLogicTransport performs in-process bulk write/read, timeout and close lifecycle with injected native API', async () => {
   const normalized = normalizeLogicDevice(sampleDevice());
   assert.equal(normalized.ok, true);
-  const writes = [];
-  const reads = [Uint8Array.from([1, 2, 3]), null, Uint8Array.from([4, 5])];
-  let policyValue = null;
-  let errno = 0;
-  const api = {
-    CreateFileW(path, access, share, sec, disposal, flags, template) {
-      assert.equal(path, normalized.device.path);
-      assert.equal(flags & 0x40000000, 0);
-      return { handle: 1 };
-    },
-    CloseHandle(handle) { assert.equal(handle.handle, 1); },
-    GetLastError() { return errno; },
-    WinUsb_Initialize(handle, out) { assert.equal(handle.handle, 1); out[0] = { winusb: 2 }; return true; },
-    WinUsb_Free(handle) { assert.equal(handle.winusb, 2); return true; },
-    WinUsb_SetPipePolicy(handle, pipe, type, length, policy) {
-      assert.equal(handle.winusb, 2);
-      assert.equal(pipe, 0x86);
-      assert.equal(type, 3);
-      assert.equal(length, 4);
-      policyValue = policy.readUInt32LE(0);
-      return true;
-    },
-    WinUsb_WritePipe(handle, pipe, buffer, length, transferred, overlapped) {
-      assert.equal(pipe, 0x06);
-      assert.equal(overlapped, null);
-      writes.push(Buffer.from(buffer).subarray(0, length));
-      transferred[0] = length;
-      return true;
-    },
-    WinUsb_ReadPipe(handle, pipe, buffer, length, transferred, overlapped) {
-      assert.equal(pipe, 0x86);
-      assert.equal(overlapped, null);
-      const next = reads.shift();
-      if (next === null) {
-        errno = 121; // ERROR_SEM_TIMEOUT
-        return false;
-      }
-      buffer.set(next, 0);
-      transferred[0] = next.length;
-      errno = 0;
-      return true;
-    },
-  };
+  const harness = createFakeWinUsbHarness({
+    pathExpected: normalized.device.path,
+    readResults: [
+      { ok: true, bytes: [1, 2, 3] },
+      { ok: false, errno: 121 },
+      { ok: true, bytes: [4, 5] },
+    ],
+  });
   const closedEvents = [];
   const errorEvents = [];
-  const transport = createWinUsbLogicTransport({ device: normalized.device, api, platform: 'win32', readBufferBytes: 512 });
+  const transport = createWinUsbLogicTransport({
+    device: normalized.device,
+    platform: 'win32',
+    readBufferBytes: 512,
+    workerFactory: harness.workerFactory,
+  });
   transport.onClose((reason) => closedEvents.push(reason));
   transport.onError((error) => errorEvents.push(error));
   await transport.open();
+  assert.equal(harness.slot('createFileCalls'), 1);
+  assert.equal(harness.slot('createPathMatch'), 1);
+  assert.equal(harness.slot('lastCreateFlags') & 0x40000000, 0);
+  assert.equal(harness.slot('initCalls'), 1);
+  assert.equal(harness.slot('policyInCalls'), 1);
+  assert.equal(harness.slot('policyOutCalls'), 1);
+  assert.equal(harness.slot('policyInType'), 3);
+  assert.equal(harness.slot('policyOutType'), 3);
+  assert.equal(harness.slot('policyValueLength'), 4);
+  assert.ok(harness.slot('policyInTimeout') >= 1 && harness.slot('policyInTimeout') <= 0xfffffffe);
+  assert.ok(harness.slot('policyOutTimeout') >= 1 && harness.slot('policyOutTimeout') <= 0xfffffffe);
   const frame = Uint8Array.from([0x53, 0x4b, 0x59, 0x31]);
   assert.equal(await transport.write(frame), 4);
-  assert.deepEqual([...writes[0]], [...frame]);
+  assert.deepEqual(harness.writeBytes(4), [...frame]);
+  assert.equal(harness.slot('lastWriteLen'), 4);
+  assert.equal(harness.slot('lastWritePipe'), 0x06);
+  assert.equal(harness.slot('lastWriteOverlappedNull'), 1);
   assert.deepEqual([...(await transport.read({ timeoutMs: 25 }))], [1, 2, 3]);
-  assert.equal(policyValue, 25);
+  assert.equal(harness.slot('lastReadPipe'), 0x86);
+  assert.equal(harness.slot('lastReadOverlappedNull'), 1);
   const timedOut = await transport.read({ timeoutMs: 40 });
   assert.equal(timedOut.length, 0);
-  assert.equal(policyValue, 40);
+  assert.equal(harness.slot('policyInTimeout'), 40);
+  assert.equal(harness.slot('policyInCalls'), 2);
   assert.equal(errorEvents.length, 0, 'read timeout is not an error event');
   assert.deepEqual([...(await transport.read({ timeoutMs: 10 }))], [4, 5]);
-  reads.unshift(null);
-  errno = 121;
+  assert.equal(harness.slot('policyInTimeout'), 10);
+  assert.equal(harness.slot('policyInCalls'), 3);
   await transport.close();
   await transport.close();
   assert.deepEqual(closedEvents, ['closed']);
+  assert.equal(harness.slot('freeCalls'), 1);
+  assert.equal(harness.slot('closeHandleCalls'), 1);
   await assert.rejects(() => transport.write(frame), /not open/);
   await assert.rejects(() => transport.read(), /not open/);
 });
