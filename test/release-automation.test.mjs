@@ -292,8 +292,8 @@ function makeBundle(t, {
   runId = '52228414005',
   attempt = 1,
   runAttempt = attempt,
-  expiresAt = undefined,
-  verifiedAt = undefined,
+  expiresAt = '2099-01-01T00:00:00Z',
+  verifiedAt = new Date().toISOString(),
 } = {}) {
   const fixture = makePackageFixture(t, {
     sha: packageSha,
@@ -1341,6 +1341,118 @@ test('sign-without-publish 演练：stable/nightly 完整签名产物、无发�
     cryptoVerify(null, readFileSync(path.join(otherOut, MANIFEST_NAME)), createPublicKey(otherKeys.publicKey), otherManifestSig),
     true,
   );
+});
+
+test('sign-without-publish 演练模式：仅严格布尔 true 生效，非布尔真值/旧 bundle 缺过期校验均拒绝', (t) => {
+  const keys = generateSigningKeys();
+  const fingerprint = sha256Hex(createPublicKey(keys.publicKey).export({ format: 'der', type: 'spki' }));
+  const bundle = makeBundle(t);
+  const baseOptions = {
+    metadata: bundle.metadata,
+    bundleDir: bundle.bundleDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+  };
+  const invalidRehearsalValues = ['false', 'true', 1, 0, {}, [], null];
+  invalidRehearsalValues.forEach((value, index) => {
+    const outDir = path.join(tempDir(t, `sign-strict-rehearsal-${index}-`), 'assets');
+    assert.throws(
+      () => signReleaseWithoutPublish({ ...baseOptions, outDir, rehearsal: value }),
+      (error) => error.code === 'INVALID_REHEARSAL',
+      `rehearsal=${JSON.stringify(value)} 必须按非布尔值拒绝`,
+    );
+    assert.equal(existsSync(outDir), false, `rehearsal=${JSON.stringify(value)} 拒绝时不得创建输出目录`);
+  });
+
+  const expectedAll = {
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedRunId: '52228414005',
+    expectedRunAttempt: 1,
+    expectedFingerprint: fingerprint,
+  };
+  const typedRehearsalOut = path.join(tempDir(t, 'sign-strict-rehearsal-typed-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, ...expectedAll, outDir: typedRehearsalOut, rehearsal: 'true' }),
+    (error) => error.code === 'INVALID_REHEARSAL',
+    '即使 expected 绑定齐全，非布尔 rehearsal 仍必须拒绝',
+  );
+  assert.equal(existsSync(typedRehearsalOut), false);
+  const typedFalseOut = path.join(tempDir(t, 'sign-strict-production-false-'), 'assets');
+  const typedFalse = signReleaseWithoutPublish({
+    ...baseOptions,
+    ...expectedAll,
+    outDir: typedFalseOut,
+    rehearsal: false,
+  });
+  assert.equal(typedFalse.ok, true);
+  assert.equal(typedFalse.rehearsal, false, '显式 rehearsal: false 走生产模式');
+
+  const legacyNoExpiry = { ...bundle.metadata };
+  delete legacyNoExpiry.expiresAt;
+  delete legacyNoExpiry.sourceCi;
+  const legacyNoExpiryOut = path.join(tempDir(t, 'sign-legacy-no-expiry-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, metadata: legacyNoExpiry, outDir: legacyNoExpiryOut, rehearsal: true }),
+    (error) => error.code === 'SOURCE_EXPIRY_MISSING',
+    '演练模式也不得接受 legacy 无 expiresAt bundle',
+  );
+  assert.equal(existsSync(legacyNoExpiryOut), false);
+
+  const legacyNoVerified = { ...bundle.metadata };
+  delete legacyNoVerified.verifiedAt;
+  const legacyNoVerifiedOut = path.join(tempDir(t, 'sign-legacy-no-verified-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, metadata: legacyNoVerified, outDir: legacyNoVerifiedOut, rehearsal: true }),
+    (error) => error.code === 'SOURCE_VERIFIED_AT_MISSING',
+    '演练模式也不得接受 legacy 无 verifiedAt bundle',
+  );
+  assert.equal(existsSync(legacyNoVerifiedOut), false);
+
+  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z' });
+  const expiredOut = path.join(tempDir(t, 'sign-rehearsal-expired-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      ...baseOptions,
+      metadata: expired.metadata,
+      bundleDir: expired.bundleDir,
+      outDir: expiredOut,
+      rehearsal: true,
+    }),
+    (error) => error.code === 'SOURCE_BUNDLE_EXPIRED',
+    '演练模式也必须拒绝已过期 bundle',
+  );
+  assert.equal(existsSync(expiredOut), false);
+});
+
+test('stageReleaseBundle：非法/缺失 expiresAt 与 verifiedAt 在创建输出目录/zip 前失败', (t) => {
+  const attemptStage = (label, overrides, expectedCode) => {
+    const outDir = path.join(tempDir(t, `stage-invalid-${label}-`), 'bundle');
+    assert.throws(
+      () => stageReleaseBundle({
+        packageResult: makePackageFixture(t, overrides.packageFixture ?? {}).packageResult,
+        outDir,
+        version: VERSION,
+        sourceSha: SHA,
+        channel: 'stable',
+        tag: 'v0.5.0',
+        releaseName: `Skylight ${VERSION}`,
+        prerelease: false,
+        notes: 'notes',
+        packageVersion: VERSION,
+        verifiedAt: overrides.verifiedAt,
+      }),
+      (error) => error.code === expectedCode,
+      label,
+    );
+    assert.equal(existsSync(outDir), false, `${label}: 失败时不得提前创建输出目录或 zip`);
+  };
+  attemptStage('missing-expiry', { packageFixture: { expiresAt: null } }, 'SOURCE_EXPIRY_MISSING');
+  attemptStage('blank-expiry', { packageFixture: { expiresAt: '   ' } }, 'SOURCE_EXPIRY_MISSING');
+  attemptStage('invalid-expiry', { packageFixture: { expiresAt: 'not-a-date' } }, 'INVALID_METADATA');
+  attemptStage('invalid-verified-at', { verifiedAt: 'not-a-date' }, 'INVALID_METADATA');
+  attemptStage('blank-verified-at', { verifiedAt: '' }, 'INVALID_METADATA');
 });
 
 test('CLI sign-without-publish：缺密钥/错配/篡改/非空输出目录 fail-closed，成功路径不调用 gh', (t) => {

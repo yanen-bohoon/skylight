@@ -1506,11 +1506,7 @@ export function stageReleaseBundle({
       runId: sourceCi.runId,
     });
   }
-  const resolvedOut = prepareEmptyDir(outDir, 'Release 暂存目录');
   const zipName = packageAssetName(releaseVersion);
-  const zipPath = path.join(resolvedOut, zipName);
-  createZipFromDirectory(validated.packageRoot, zipPath, { rootName: path.basename(validated.packageRoot) });
-  const zipSha = sha256File(zipPath);
   const metadata = {
     schemaVersion: 1,
     channel,
@@ -1523,13 +1519,20 @@ export function stageReleaseBundle({
     notes: String(notes ?? ''),
     validatedBy: VALIDATOR_SCRIPT,
     validationOk: true,
-    packageAsset: { name: zipName, sha256: zipSha },
+    packageAsset: { name: zipName, sha256: '0'.repeat(64) },
   };
   if (sourceCi !== null) {
     metadata.sourceCi = sourceCi;
     metadata.expiresAt = sourceCi.expiresAt;
   }
   if (verifiedAt !== null && verifiedAt !== undefined) metadata.verifiedAt = String(verifiedAt).trim();
+  // 在创建输出目录/zip 前完成所有静态元数据校验，避免非法 expiresAt/verifiedAt 留下半成品。
+  validateReleaseMetadata(metadata);
+  const resolvedOut = prepareEmptyDir(outDir, 'Release 暂存目录');
+  const zipPath = path.join(resolvedOut, zipName);
+  createZipFromDirectory(validated.packageRoot, zipPath, { rootName: path.basename(validated.packageRoot) });
+  const zipSha = sha256File(zipPath);
+  metadata.packageAsset = { name: zipName, sha256: zipSha };
   validateReleaseMetadata(metadata);
   writeFileSync(path.join(resolvedOut, METADATA_NAME), `${JSON.stringify(metadata, null, 2)}\n`);
   return metadata;
@@ -1905,9 +1908,9 @@ export function createSignedReleaseArtifacts({
 /**
  * sign-without-publish：
  * - 默认严格生产模式：必须提供 expectedSha/channel/tag/runId/runAttempt/fingerprint，
- *   metadata 必须携带 sourceCi、上下一过期的 expiresAt 与未过期的 verifiedAt；
- * - 一次性测试密钥演练必须显式传入 rehearsal: true（CLI: --rehearsal），
- *   演练模式才允许省略 expected 绑定与 sourceCi 过期字段；
+ *   metadata 必须携带 sourceCi、嵌套与顶层一致的 expiresAt 与未过期的 verifiedAt；
+ * - 一次性测试密钥演练必须显式传入布尔 rehearsal: true（CLI: --rehearsal），
+ *   演练模式仅允许省略 expected 绑定；expiresAt 与 verifiedAt 新鲜度两种模式都必须校验；
  * - 复用 createSignedReleaseArtifacts 的完整校验与 Ed25519 签名链路；
  * - 不接收/不构造 runGh，不读取远端 Release/tag/CI，也不写入任何信任根；
  * - 任一校验失败均 fail-closed，且在创建输出目录前拒绝。
@@ -1928,6 +1931,12 @@ export function signReleaseWithoutPublish({
   maxSourceAgeSeconds = null,
   now = () => new Date(),
 }) {
+  if (rehearsal !== true && rehearsal !== false) {
+    fail('INVALID_REHEARSAL', `rehearsal 必须是严格布尔值 true|false，实际 ${typeof rehearsal}：${String(rehearsal)}`, {
+      rehearsalType: typeof rehearsal,
+    });
+  }
+  const isRehearsal = rehearsal === true;
   if (bundleDir === null || bundleDir === undefined || String(bundleDir).trim() === '') {
     fail('INVALID_ARGUMENT', '必须提供 --bundle 暂存包目录');
   }
@@ -1942,7 +1951,7 @@ export function signReleaseWithoutPublish({
       fail(code, `生产签名必须提供 ${label}，拒绝签名`, { label });
     }
   };
-  if (!rehearsal) {
+  if (!isRehearsal) {
     requireProductionExpectation(expectedSha, 'EXPECTED_SHA_MISSING', 'expectedSha（--expected-sha）');
     requireProductionExpectation(expectedChannel, 'EXPECTED_CHANNEL_MISSING', 'expectedChannel（--expected-channel）');
     requireProductionExpectation(expectedTag, 'EXPECTED_TAG_MISSING', 'expectedTag（--expected-tag）');
@@ -2054,11 +2063,11 @@ export function signReleaseWithoutPublish({
         now: new Date(nowMs).toISOString(),
       });
     }
-  } else if (!rehearsal) {
-    fail('SOURCE_EXPIRY_MISSING', '生产签名要求 metadata.sourceCi.expiresAt 与 expiresAt，拒绝签名');
+  } else {
+    fail('SOURCE_EXPIRY_MISSING', '签名要求 metadata.sourceCi.expiresAt 与 expiresAt，拒绝签名');
   }
-  if (!rehearsal && metadata.verifiedAt === undefined) {
-    fail('SOURCE_VERIFIED_AT_MISSING', '生产签名要求 metadata.verifiedAt（校验时间），拒绝签名');
+  if (metadata.verifiedAt === undefined) {
+    fail('SOURCE_VERIFIED_AT_MISSING', '签名要求 metadata.verifiedAt（校验时间），拒绝签名');
   }
   if (metadata.verifiedAt !== undefined) {
     const verifiedMs = Date.parse(metadata.verifiedAt);
@@ -2101,7 +2110,7 @@ export function signReleaseWithoutPublish({
   return {
     ok: true,
     mode: 'sign-without-publish',
-    rehearsal: Boolean(rehearsal),
+    rehearsal: isRehearsal,
     published: false,
     tag: metadata.tag,
     releaseName: metadata.releaseName,
