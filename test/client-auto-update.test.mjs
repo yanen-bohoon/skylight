@@ -2531,6 +2531,10 @@ function stageSignedReleaseFixture(t, keys, {
     branch: 'main',
     workflow: 'main-push-ci.yml',
     headSha: sourceHead,
+    runId: '52228414005',
+    attempt: 1,
+    runAttempt: 1,
+    expiresAt: '2099-01-01T00:00:00Z',
     validatedSourceHead: sourceHead,
     sourceDirty: false,
     packageRoot: pkgRoot,
@@ -2560,6 +2564,7 @@ function stageSignedReleaseFixture(t, keys, {
       previousSha: null,
     }),
     packageVersion,
+    verifiedAt: new Date().toISOString(),
   });
   return {
     pkgRoot,
@@ -2607,6 +2612,7 @@ function buildRehearsalSignedRelease(t, keys, options) {
     outDir: assetsDir,
     signingKey,
     publicKey,
+    rehearsal: true,
   });
   return { pkgRoot, bundleDir, assetsDir, metadata, result };
 }
