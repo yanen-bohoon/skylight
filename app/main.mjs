@@ -823,6 +823,7 @@ export async function createMainHost({
       liveness,
       projects: wired?.projects ?? null,
       occupancyContext: () => ({ protectedWork: protectedWork() }),
+      powerMcp: wired?.powerMcpEnabled === true,
       log: warn,
     })
     : createServer({ clientRegistry: clients, events: host.events, now });

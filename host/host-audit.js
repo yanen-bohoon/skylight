@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
 import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+import { POWER_ACTION_LIST } from './power-contract.js';
 import { resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
 import { normalizeEvidenceRef } from './devsession-contract.js';
@@ -92,6 +93,8 @@ export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
   DEVICE_READ_ACTION_NAMES.STATE,
   // v2.0 五工具：调试动作也要可追溯（尤其是触碰硬件前被拒绝的 reset/capture）。
   ...DEBUG_ACTION_LIST,
+  // item 321：可选低功耗分析仪工具动作（写命令逐条落主机持久审计）。
+  ...POWER_ACTION_LIST,
 ]);
 
 /** PR-1b 接管冲突拦截涉及的其余控制类公开动作（不改动冻结的 HOST_AUDIT_ACTIONS 导出表）。 */
@@ -115,7 +118,7 @@ const CLIENT_KINDS = Object.freeze(Object.keys(CHANNEL_BY_CLIENT_KIND));
  * 审计对象的种类。`device` 是批次 1A 追加的：设备/运行行没有串口或 SSH 会话，
  * `sessionId` 字段承载 runId（字段名沿用，不新增顶层字段）。
  */
-const SESSION_TYPES = Object.freeze(['serial', 'ssh', 'device']);
+const SESSION_TYPES = Object.freeze(['serial', 'ssh', 'device', 'power']);
 const OUTCOMES = Object.freeze(['succeeded', 'failed', 'blocked', 'abandoned']);
 const DOCUMENT_VERSION = 1;
 
@@ -157,6 +160,11 @@ export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze([
  * 第二阶段烧录四轴审计明细键：flashId、固件/源 ELF 摘要与四轴结论（不含宿主路径）。
  * 只对 `serial.flash` 生效；公开动作的 `HOST_AUDIT_DETAIL_KEYS` 仍是 §6 那 6 个键。
  */
+/** item 321 power audit detail whitelist: scalar command/reason/measurement facts only. */
+export const POWER_AUDIT_DETAIL_KEYS = Object.freeze([
+  'powerCommand', 'reason', 'status', 'rateHz', 'voltageV', 'voltageRaw', 'outcome', 'executed',
+]);
+
 export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([
   'flashId', 'firmwareSha256', 'sourceElfSha256', 'executed', 'exitCode', 'verification', 'device', 'outcome',
   'grantId', 'grantResult',
@@ -164,6 +172,9 @@ export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([
 
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
 function detailKeysFor(action) {
+  if (POWER_ACTION_LIST.includes(action)) {
+    return [...HOST_AUDIT_DETAIL_KEYS, ...POWER_AUDIT_DETAIL_KEYS];
+  }
   if (DEBUG_ACTION_LIST.includes(action)) {
     return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
   }
@@ -311,7 +322,7 @@ function sanitizeDetails(details, keys = HOST_AUDIT_DETAIL_KEYS) {
       out[key] = value;
     }
     // 四轴里的 executed 等布尔字段只允许出现在烧录/调试白名单键上；其余键仍只收字符串/数字。
-    if (typeof value === 'boolean' && (FLASH_AUDIT_DETAIL_KEYS.includes(key) || DEBUG_AUDIT_DETAIL_KEYS.includes(key))) {
+    if (typeof value === 'boolean' && (FLASH_AUDIT_DETAIL_KEYS.includes(key) || DEBUG_AUDIT_DETAIL_KEYS.includes(key) || POWER_AUDIT_DETAIL_KEYS.includes(key))) {
       out[key] = value;
     }
   }

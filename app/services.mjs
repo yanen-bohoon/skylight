@@ -48,6 +48,9 @@ import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js'
 import { ProjectRegistry } from '../host/project-registry.js';
 import { createDeviceClaimStore } from '../host/device-claim-store.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
+import { createPowerAnalyzerService } from '../host/power-service.js';
+import { createEmk850Adapter } from '../host/power-emk850-adapter.js';
+import { createPowerSerialTransportFactory } from '../host/power-serial-transport.js';
 
 /**
  * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
@@ -65,6 +68,16 @@ function createProductionPortCatalog() {
       return listPorts({ list: () => SerialPort.list() });
     },
   });
+}
+
+/**
+ * Low-power analyzer production device enumeration. Lazy-loads serialport only
+ * when the power module asks; raw rows retain description / VID / PID fields
+ * needed by the profile's exact identity match.
+ */
+async function listPowerSerialDevices() {
+  const { SerialPort } = await import('serialport');
+  return SerialPort.list();
 }
 
 /**
@@ -201,6 +214,11 @@ export function createHostServices({
   flashToolOptions = null,
   sshTransportFactory = undefined,
   presenceScheduler = null,
+  powerAdapter = null,
+  powerEnumerateDevices = null,
+  powerTransportFactory = null,
+  powerStableInstanceIds = null,
+  powerMcpEnabled = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -446,6 +464,28 @@ export function createHostServices({
   // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
   if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);
 
+  // ⑨ item 321：可选低功耗分析仪模块。共享同一物理端口互斥实例与主机审计；
+  //    枚举/传输均延迟到真正使用时，未插设备不加载原生串口模块。默认不挂 MCP 命名空间。
+  const stableIds = Array.isArray(powerStableInstanceIds)
+    ? powerStableInstanceIds
+    : (typeof env?.SKYLIGHT_POWER_STABLE_IDS === 'string' && env.SKYLIGHT_POWER_STABLE_IDS.trim() !== ''
+      ? env.SKYLIGHT_POWER_STABLE_IDS.split(',').map((value) => value.trim()).filter((value) => value !== '')
+      : null);
+  const resolvedPowerAdapter = powerAdapter ?? createEmk850Adapter(stableIds === null ? {} : { stableInstanceIds: stableIds });
+  const power = createPowerAnalyzerService({
+    adapter: resolvedPowerAdapter,
+    physicalPortLock,
+    enumerateDevices: typeof powerEnumerateDevices === 'function' ? powerEnumerateDevices : listPowerSerialDevices,
+    transportFactory: typeof powerTransportFactory === 'function'
+      ? powerTransportFactory
+      : createPowerSerialTransportFactory(),
+    audit: hostAudit,
+    now,
+  });
+  const resolvedPowerMcp = powerMcpEnabled !== undefined && powerMcpEnabled !== null
+    ? powerMcpEnabled === true
+    : env?.SKYLIGHT_POWER_MCP === '1';
+
   return {
     controlAuthorizer,
     sessions: serial,
@@ -463,10 +503,13 @@ export function createHostServices({
     projects,
     deviceClaims,
     debugTools,
+    power,
+    powerMcpEnabled: resolvedPowerMcp,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await power.dispose?.();
       await debugTools.dispose?.();
       devices.dispose?.();
       await serial.dispose();

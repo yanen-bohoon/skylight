@@ -96,6 +96,9 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 // v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+// item 321: optional independent power tools share the same dispatch pipeline.
+import { POWER_ROWS } from './power-tool-actions.js';
+import { POWER_ACTION_LIST } from './power-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
 import { observeSessionsWithDebug } from './session-observation.js';
@@ -961,6 +964,20 @@ if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
   throw new TypeError('五工具动作名重复或缺失');
 }
 
+/** Optional power module actions (4 tools): independent from the public 30 and debug 5. */
+const POWER_BOUND = new Map(POWER_ROWS.map((row) => [row.action, Object.freeze(row)]));
+for (const action of POWER_BOUND.keys()) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action) || DEBUG_BOUND.has(action)) {
+    throw new TypeError(`power action ${action} collides with public/internal/shell/debug actions`);
+  }
+}
+if (POWER_BOUND.size !== POWER_ACTION_LIST.length) {
+  throw new TypeError('power action names are duplicated or missing');
+}
+
+/** Frozen parameter table for the optional power module actions. */
+export const POWER_ACTION_PARAMS = Object.freeze(Object.fromEntries(POWER_ROWS.map(({ action, P }) => [action, P])));
+
 /** 五工具动作的冻结参数表（仅供阅读/测试；不在 30 个公开动作表里）。 */
 export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
@@ -976,6 +993,7 @@ const UPDATE_BLOCKED_ACTIONS = new Set([
   SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
   DEBUG_TAKEOVER_ACTION,
   ...DEBUG_ROWS.map((row) => row.action),
+  ...POWER_ROWS.map((row) => row.action),
 ]);
 
 /**
@@ -1825,6 +1843,9 @@ function highImpactActionOf(action, params) {
     return ['open', 'launch', 'attach', 'close'].includes(params?.action) ? action : null;
   }
   if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
+  if (action === POWER_ACTION_LIST[1]) {
+    return params?.action === 'start' || params?.action === 'set_voltage' ? action : null;
+  }
   return null;
 }
 
@@ -3694,6 +3715,14 @@ export function createActionDispatcher({
     return runRequest(body, options, DEBUG_BOUND, { internal: true });
   }
 
+  /**
+   * Optional power module action surface (power_session / power_control /
+   * power_read / power_events). Same pipeline and authorization as debug.
+   */
+  function dispatchPower(body, options = {}) {
+    return runRequest(body, options, POWER_BOUND, { internal: true });
+  }
+
   return {
     dispatch,
     clientRegistry,
@@ -3701,8 +3730,12 @@ export function createActionDispatcher({
     dispatchInternal,
     dispatchShell,
     dispatchDebug,
+    dispatchPower,
     /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
     handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
+    /** 可选低功耗分析仪动作面（独立 power MCP 模块使用；不是授权判据）。 */
+    handlesPower: (action) => typeof action === 'string' && POWER_BOUND.has(action),
+    powerActions: () => [...POWER_BOUND.keys()],
     /** 五工具动作名（阅读顺序 = 工具顺序）。 */
     debugActions: () => [...DEBUG_BOUND.keys()],
     /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */
