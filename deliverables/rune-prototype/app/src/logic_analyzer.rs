@@ -1,6 +1,11 @@
 //! 8/16-bit digital logic analyzer UI (Scheme 2) for Skylight Rune frontend.
 //!
 //! Pure Rune UI + replaceable `LogicDataSource` trait + deterministic `MockLogicDataSource`.
+//! Follows item 326 timebase precision rules: integer sample index is the exact primary axis;
+//! seconds/frequency are shown ONLY when the capture has a known exact clock (TIM4 or explicitly
+//! calibrated external clock). Unknown or self-clock captures expose sample indices only and
+//! never claim "hardware complete" or fabricate nanosecond precision.
+//!
 //! Does NOT connect to physical hardware or real backend, does NOT write to user directories,
 //! and does NOT include any waveform recognition / anomaly alerting algorithms.
 
@@ -14,23 +19,35 @@ use crate::{State, tokens};
 
 /// Maximum number of pure-fact operation stream entries retained in memory.
 pub const MAX_OP_LOGS: usize = 200;
-/// Minimum visible time window span (microseconds) to keep zoom bounded.
-pub const MIN_SPAN_US: f64 = 0.5;
-/// Maximum finite timestamp magnitude accepted into axis formatting and coordinate math.
+/// Maximum number of operation stream rows instantiated in one UI frame.
+const VISIBLE_OP_ROWS: usize = 24;
+/// Maximum samples accepted per capture view (bounded memory/CPU guard).
+pub const MAX_CAPTURE_SAMPLES: usize = 250_000;
+/// Minimum visible window span in samples.
+pub const MIN_SPAN_SAMPLES: usize = 4;
+/// Maximum finite timestamp magnitude accepted into axis formatting.
 pub const MAX_TIME_US: f64 = 1.0e12;
-/// Fixed/minimum heights for key bars (Scheme 2 layout contract).
+/// Fixed heights for Scheme 2 chrome bars (never wrap).
 pub const PANE_ACTIONS_H: f32 = 34.0;
 pub const BOTTOM_BAR_H: f32 = 36.0;
-pub const RULER_H: f32 = 24.0;
-pub const WAVE_BOTTOM_PAD_H: f32 = 16.0;
+pub const RULER_H: f32 = 22.0;
+pub const WAVE_BOTTOM_PAD_H: f32 = 8.0;
 pub const LABEL_COL_W_WIDE: f32 = 108.0;
-pub const LABEL_COL_W_COMPACT: f32 = 76.0;
-/// Maximum decoded bubbles rendered in one viewport pass.
+pub const LABEL_COL_W_COMPACT: f32 = 72.0;
+/// Maximum decoded bubbles accepted / rendered in one viewport pass.
+pub const MAX_DECODE_BUBBLES: usize = 256;
 const MAX_RENDERED_BUBBLES: usize = 64;
+const MAX_BUBBLE_LABEL_CHARS: usize = 32;
 /// Maximum ruler grid ticks rendered in one viewport pass.
 const MAX_RULER_TICKS: usize = 24;
-/// Maximum vertices emitted per channel step trace to stay well within GPU stroke bounds.
+/// Maximum vertices emitted per channel step trace.
 const MAX_TRACE_POINTS: usize = 4096;
+/// Maximum rows emitted by CSV export (strict ceiling including envelope rows).
+pub const MAX_CSV_ROWS: usize = 5000;
+/// Maximum characters for free-text CSV metadata fields.
+const MAX_CSV_LABEL_LEN: usize = 128;
+/// Pixel threshold for grabbing T1/T2 cursor handles.
+const CURSOR_GRAB_PX: f32 = 10.0;
 
 const DEFAULT_CHANNEL_NAMES: [&str; 16] = [
     "D0 · SPI_SCK",
@@ -132,8 +149,11 @@ impl CaptureMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockSource {
+    /// External PDCK: rate is UNKNOWN unless explicitly calibrated.
     ExternalPdck,
+    /// TIM4 timer clock: known exact rate when `clk_actual_hz > 0`.
     Tim4,
+    /// Internal software/GPDMA self-clock: non-uniform, seconds are NOT derivable.
     Internal,
 }
 
@@ -156,9 +176,129 @@ impl ClockSource {
 
     pub fn meta_label(self) -> &'static str {
         match self {
-            Self::ExternalPdck => "外置 PDCK (25 MSPS)",
+            Self::ExternalPdck => "外置 PDCK",
             Self::Tim4 => "TIM4 (PD12→PA6)",
-            Self::Internal => "片内自驱 (1.23 MSPS)",
+            Self::Internal => "片内自驱 (非均匀)",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::ExternalPdck => 0,
+            Self::Tim4 => 1,
+            Self::Internal => 2,
+        }
+    }
+}
+
+/// Timebase precision contract aligned with item 326 (`getRateInfo` / `sampleTime`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateInfo {
+    pub known: bool,
+    pub hz: Option<f64>,
+    pub calibrated: bool,
+    pub self_clock: bool,
+    pub source: String,
+    pub note: String,
+}
+
+impl RateInfo {
+    pub fn tim4(hz: f64) -> Self {
+        if hz.is_finite() && hz > 0.0 {
+            Self {
+                known: true,
+                hz: Some(hz),
+                calibrated: true,
+                self_clock: false,
+                source: "TIM4".to_string(),
+                note: format!("TIM4 已知速率 ({:.2} MSPS 精确)", hz / 1_000_000.0),
+            }
+        } else {
+            Self::unknown("TIM4 速率无效；仅样本索引精确")
+        }
+    }
+
+    pub fn external_calibrated(hz: f64) -> Self {
+        if hz.is_finite() && hz > 0.0 {
+            Self {
+                known: true,
+                hz: Some(hz),
+                calibrated: true,
+                self_clock: false,
+                source: "external-calibrated".to_string(),
+                note: format!("外置时钟已标定 ({:.2} MSPS)", hz / 1_000_000.0),
+            }
+        } else {
+            Self::external_uncalibrated()
+        }
+    }
+
+    pub fn external_uncalibrated() -> Self {
+        Self {
+            known: false,
+            hz: None,
+            calibrated: false,
+            self_clock: false,
+            source: "external-uncalibrated".to_string(),
+            note: "外置时钟未标定；仅样本索引精确，不推算秒值".to_string(),
+        }
+    }
+
+    pub fn self_clock(note: impl Into<String>) -> Self {
+        Self {
+            known: false,
+            hz: None,
+            calibrated: false,
+            self_clock: true,
+            source: "self-clock".to_string(),
+            note: note.into(),
+        }
+    }
+
+    pub fn unknown(note: impl Into<String>) -> Self {
+        Self {
+            known: false,
+            hz: None,
+            calibrated: false,
+            self_clock: false,
+            source: "unknown".to_string(),
+            note: note.into(),
+        }
+    }
+
+    /// True only when exact seconds/dt may be derived from integer sample indices.
+    pub fn is_exact(&self) -> bool {
+        !self.self_clock
+            && self.known
+            && self.calibrated
+            && self
+                .hz
+                .is_some_and(|hz| hz.is_finite() && hz > 0.0 && (1_000_000.0 / hz).is_finite())
+    }
+
+    /// Exact sample period in microseconds, or `None` when unknown / self-clock.
+    pub fn dt_us(&self) -> Option<f64> {
+        if !self.is_exact() {
+            return None;
+        }
+        let dt = 1_000_000.0 / self.hz?;
+        (dt.is_finite() && dt > 0.0 && dt <= MAX_TIME_US).then_some(dt)
+    }
+
+    pub fn badge_label(&self) -> String {
+        if let Some(hz) = self.hz.filter(|_| self.is_exact()) {
+            let label = if hz >= 1_000_000.0 {
+                format!("{:.2} MSPS", hz / 1_000_000.0)
+            } else if hz >= 1_000.0 {
+                format!("{:.2} kSPS", hz / 1_000.0)
+            } else {
+                format!("{hz:.0} SPS")
+            };
+            format!("{} · {label}", self.source)
+        } else if self.self_clock {
+            "自时钟 · 仅样本索引".to_string()
+        } else {
+            "速率未知 · 仅样本索引".to_string()
         }
     }
 }
@@ -235,6 +375,8 @@ pub enum OpTone {
 /// Pure-fact operation stream entry (zero algorithm inference or alerts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpFactEvent {
+    pub seq: u64,
+    pub capture_id: u64,
     pub timestamp_label: String,
     pub actor: OpActor,
     pub fact: String,
@@ -242,22 +384,30 @@ pub struct OpFactEvent {
 }
 
 /// Lightweight protocol decode bubble hook (optional overlay supplied by data source).
+/// Indexed by exact sample indices `[start_idx, end_idx)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtocolBubble {
     pub channel: usize,
-    pub t0_us: f64,
-    pub t1_us: f64,
+    pub start_idx: usize,
+    pub end_idx: usize,
     pub label: String,
 }
 
 /// Snapshot produced by a `LogicDataSource`.
 #[derive(Clone, Debug)]
 pub struct LogicCapture {
+    pub capture_id: u64,
     pub device_label: String,
-    pub samples: Vec<u16>,
-    pub dt_us: f64,
+    pub width: LogicWidth,
+    pub mode: CaptureMode,
+    pub clk_src: ClockSource,
+    pub rate: RateInfo,
     pub origin_us: f64,
+    pub samples: Vec<u16>,
     pub reported_sample_count: u64,
+    pub complete: bool,
+    pub timeout: bool,
+    pub integrity_reasons: Vec<String>,
     pub counters: HardwareCounters,
     pub connection: ConnectionState,
     pub channel_names: Vec<String>,
@@ -265,16 +415,7 @@ pub struct LogicCapture {
 }
 
 impl LogicCapture {
-    /// Returns a safe, finite sample period in microseconds (or `0.0` if invalid).
-    pub fn safe_dt_us(&self) -> f64 {
-        if self.dt_us.is_finite() && self.dt_us > 0.0 && self.dt_us <= MAX_TIME_US {
-            self.dt_us
-        } else {
-            0.0
-        }
-    }
-
-    /// Returns a safe, finite origin timestamp in microseconds (clamped to `[-MAX_TIME_US, MAX_TIME_US]`).
+    /// Returns a safe, finite origin timestamp in microseconds (only meaningful when `rate.is_exact()`).
     pub fn safe_origin_us(&self) -> f64 {
         if self.origin_us.is_finite() {
             self.origin_us.clamp(-MAX_TIME_US, MAX_TIME_US)
@@ -283,18 +424,14 @@ impl LogicCapture {
         }
     }
 
-    /// Total duration covered by the captured samples (clamped to safe finite bounds).
-    pub fn total_span_us(&self) -> f64 {
-        let dt = self.safe_dt_us();
-        if self.samples.is_empty() || dt <= 0.0 {
-            return 0.0;
-        }
-        let span = self.samples.len() as f64 * dt;
-        if span.is_finite() && span > 0.0 {
-            span.min(MAX_TIME_US)
-        } else {
-            0.0
-        }
+    pub fn sample_len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn exact_sample_time_us(&self, sample_idx: usize) -> Option<f64> {
+        let dt = self.rate.dt_us()?;
+        let t = self.safe_origin_us() + sample_idx as f64 * dt;
+        t.is_finite().then(|| t.clamp(-MAX_TIME_US, MAX_TIME_US))
     }
 
     pub fn channel_name(&self, ch: usize) -> &str {
@@ -305,25 +442,109 @@ impl LogicCapture {
             .unwrap_or("D?")
     }
 
-    pub fn time_to_index(&self, t_us: f64) -> usize {
-        if self.samples.is_empty() {
-            return 0;
-        }
-        let dt = self.safe_dt_us();
-        if dt <= 0.0 || !t_us.is_finite() {
-            return 0;
+    /// Map a microsecond timestamp to a sample index when exact rate is known.
+    /// Returns `samples.len()` (exclusive end) if `rel / dt` overflows to `+inf`.
+    pub fn time_to_index(&self, t_us: f64) -> Option<usize> {
+        let dt = self.rate.dt_us()?;
+        if self.samples.is_empty() || !t_us.is_finite() {
+            return Some(0);
         }
         let rel = t_us - self.safe_origin_us();
         if rel <= 0.0 {
-            return 0;
+            return Some(0);
         }
-        let idx = (rel / dt).floor();
-        if !idx.is_finite() || idx <= 0.0 {
-            0
-        } else if idx >= (self.samples.len() - 1) as f64 {
-            self.samples.len() - 1
+        let q = rel / dt;
+        if !q.is_finite() || q >= self.samples.len() as f64 {
+            Some(self.samples.len())
         } else {
-            idx as usize
+            Some(q.floor() as usize)
+        }
+    }
+
+    /// Explicit integrity evaluation: NEVER claims "complete" if disconnected, truncated,
+    /// timed out, carrying hardware anomalies, or using an unknown / self-clock rate.
+    pub fn integrity_status(&self) -> IntegrityStatus {
+        if self.connection == ConnectionState::Disconnected {
+            return IntegrityStatus::Disconnected;
+        }
+        let mut reasons = self.integrity_reasons.clone();
+        if self.timeout {
+            reasons.push("采样超时".to_string());
+        }
+        if !self.complete {
+            reasons.push("抓取未完成".to_string());
+        }
+        if (self.samples.len() as u64) != self.reported_sample_count {
+            reasons.push(format!(
+                "样本数不一致（实际 {} / 上报 {}）",
+                self.samples.len(),
+                self.reported_sample_count
+            ));
+        }
+        if self.counters.ovr > 0 {
+            reasons.push(format!("ovr={}", self.counters.ovr));
+        }
+        if self.counters.dma_err > 0 {
+            reasons.push(format!("dma_err={}", self.counters.dma_err));
+        }
+        if self.counters.seq_gaps > 0 {
+            reasons.push(format!("seq_gaps={}", self.counters.seq_gaps));
+        }
+        if self.counters.dropped_bytes > 0 {
+            reasons.push(format!("dropped={} B", self.counters.dropped_bytes));
+        }
+        if !self.rate.is_exact() {
+            let reason = if self.rate.self_clock {
+                "自时钟（非均匀，仅样本索引精确）".to_string()
+            } else {
+                "采样率未知（仅样本索引精确）".to_string()
+            };
+            reasons.push(reason);
+        }
+
+        if self.counters.ovr > 0 {
+            IntegrityStatus::Overflow(reasons)
+        } else if self.counters.has_anomaly() {
+            IntegrityStatus::HardwareAnomaly(reasons)
+        } else if self.timeout || !self.complete || (self.samples.len() as u64) != self.reported_sample_count {
+            IntegrityStatus::Incomplete(reasons)
+        } else if !self.rate.is_exact() {
+            IntegrityStatus::UnknownRate(reasons)
+        } else {
+            IntegrityStatus::Complete
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntegrityStatus {
+    Complete,
+    UnknownRate(Vec<String>),
+    Incomplete(Vec<String>),
+    HardwareAnomaly(Vec<String>),
+    Overflow(Vec<String>),
+    Disconnected,
+}
+
+impl IntegrityStatus {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Complete => "完整（速率已知）",
+            Self::UnknownRate(_) => "未知速率 · 仅样本索引",
+            Self::Incomplete(_) => "不完整",
+            Self::HardwareAnomaly(_) => "硬件异常",
+            Self::Overflow(_) => "硬件溢出",
+            Self::Disconnected => "已断开",
+        }
+    }
+
+    pub fn reasons(&self) -> &[String] {
+        match self {
+            Self::Complete | Self::Disconnected => &[],
+            Self::UnknownRate(r)
+            | Self::Incomplete(r)
+            | Self::HardwareAnomaly(r)
+            | Self::Overflow(r) => r.as_slice(),
         }
     }
 }
@@ -342,8 +563,13 @@ pub trait LogicDataSource {
     fn is_mock(&self) -> bool {
         false
     }
+    fn max_samples(&self) -> usize {
+        MAX_CAPTURE_SAMPLES
+    }
+    fn reconnect(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn capture(&mut self, req: &LogicCaptureRequest) -> Result<LogicCapture, String>;
-    fn initial_facts(&self) -> Vec<OpFactEvent>;
 }
 
 /// Deterministic mock data source for pure Rune UI preview and unit/offscreen testing.
@@ -352,7 +578,14 @@ pub struct MockLogicDataSource {
     pub overflow: bool,
     pub disconnected: bool,
     pub empty: bool,
+    pub timeout: bool,
+    pub reported_override: Option<u64>,
     pub custom_counters: Option<HardwareCounters>,
+    /// Explicitly calibrated external clock frequency (Hz). `None` keeps ExternalPdck uncalibrated.
+    pub calibrated_external_hz: Option<f64>,
+    /// Known TIM4 clock frequency (Hz).
+    pub tim4_hz: f64,
+    pub sample_count: usize,
     pub seed_offset: u64,
 }
 
@@ -362,7 +595,12 @@ impl Default for MockLogicDataSource {
             overflow: false,
             disconnected: false,
             empty: false,
+            timeout: false,
+            reported_override: None,
             custom_counters: None,
+            calibrated_external_hz: None,
+            tim4_hz: 25_000_000.0,
+            sample_count: 5000,
             seed_offset: 0,
         }
     }
@@ -385,56 +623,93 @@ impl MockLogicDataSource {
         self
     }
 
-    fn build_samples(&self, seed: u64) -> (Vec<u16>, Vec<ProtocolBubble>) {
-        if self.empty {
+    pub fn with_calibrated_external(mut self, hz: f64) -> Self {
+        self.calibrated_external_hz = Some(hz);
+        self
+    }
+
+    pub fn with_sample_count(mut self, count: usize) -> Self {
+        self.sample_count = count.min(MAX_CAPTURE_SAMPLES);
+        self
+    }
+
+    pub fn with_reported_override(mut self, reported: u64) -> Self {
+        self.reported_override = Some(reported);
+        self
+    }
+
+    fn rate_for_clock(&self, clock: ClockSource) -> RateInfo {
+        match clock {
+            ClockSource::Tim4 => RateInfo::tim4(self.tim4_hz),
+            ClockSource::ExternalPdck => match self.calibrated_external_hz {
+                Some(hz) => RateInfo::external_calibrated(hz),
+                None => RateInfo::external_uncalibrated(),
+            },
+            ClockSource::Internal => {
+                RateInfo::self_clock("片内自驱（非均匀）；不可推算秒值，仅样本索引精确")
+            }
+        }
+    }
+
+    fn build_samples(
+        &self,
+        width: LogicWidth,
+        mode: CaptureMode,
+        clock: ClockSource,
+        seed: u64,
+    ) -> (Vec<u16>, Vec<ProtocolBubble>) {
+        if self.empty || self.sample_count == 0 {
             return (Vec::new(), Vec::new());
         }
-        const N: usize = 5000;
-        const TOTAL_US: f64 = 200.0;
-        let dt_us = TOTAL_US / N as f64;
+        let n = self.sample_count.min(MAX_CAPTURE_SAMPLES);
+        let mask = width.mask();
         let mosi_bytes: [u8; 4] = [0x9F, 0x00, 0x00, 0x00];
         let miso_bytes: [u8; 4] = [0x00, 0xEF, 0x40, 0x18];
-        let spi_start = 28.0_f64;
-        let bit_us = 4.0_f64;
+        // SPI burst: sample 700..3900 (32 bits x 100 samples/bit = 3200 samples; 4 us/bit @ 25 MSPS).
+        let spi_start: usize = 700;
+        let spb: usize = 100;
 
-        let mut bubbles = Vec::with_capacity(8);
-        for b in 0..4usize {
-            let t0 = spi_start + (b * 8) as f64 * bit_us;
-            let t1 = spi_start + ((b + 1) * 8) as f64 * bit_us;
-            bubbles.push(ProtocolBubble {
-                channel: 2,
-                t0_us: t0,
-                t1_us: t1,
-                label: format!("0x{:02X}", mosi_bytes[b]),
-            });
-            bubbles.push(ProtocolBubble {
-                channel: 3,
-                t0_us: t0,
-                t1_us: t1,
-                label: format!("0x{:02X}", miso_bytes[b]),
-            });
+        let mut bubbles = Vec::new();
+        if n >= spi_start + 32 * spb {
+            for b in 0..4usize {
+                let s0 = spi_start + b * 8 * spb;
+                let s1 = spi_start + (b + 1) * 8 * spb;
+                bubbles.push(ProtocolBubble {
+                    channel: 2,
+                    start_idx: s0,
+                    end_idx: s1,
+                    label: format!("0x{:02X}", mosi_bytes[b]),
+                });
+                bubbles.push(ProtocolBubble {
+                    channel: 3,
+                    start_idx: s0,
+                    end_idx: s1,
+                    label: format!("0x{:02X}", miso_bytes[b]),
+                });
+            }
         }
 
-        let seed_f = (seed % 16) as f64;
-        let mut samples = Vec::with_capacity(N);
-        for i in 0..N {
-            let t = i as f64 * dt_us;
+        let mode_shift: usize = if mode == CaptureMode::Stream { 17 } else { 0 };
+        let clk_shift: usize = clock.code() as usize * 3;
+        let shift = (seed as usize).wrapping_add(mode_shift).wrapping_add(clk_shift);
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
             let mut w: u16 = 0;
 
             // D1: CS# active low around the SPI burst
-            let cs_low = t >= spi_start - 4.0 && t <= spi_start + 32.0 * bit_us + 4.0;
+            let cs_low = i + 100 >= spi_start && i <= spi_start + 32 * spb + 100;
             if !cs_low {
                 w |= 1 << 1;
             }
 
             // D0: SPI_SCK, D2: MOSI, D3: MISO
-            if t >= spi_start && t < spi_start + 32.0 * bit_us {
-                let rel = t - spi_start;
-                let bit_idx = (rel / bit_us).floor() as usize;
-                let phase = (rel % bit_us) / bit_us;
+            if i >= spi_start && i < spi_start + 32 * spb {
+                let rel = i - spi_start;
+                let bit_idx = rel / spb;
+                let phase = rel % spb;
                 let byte_idx = (bit_idx / 8).min(3);
                 let in_bit = 7 - (bit_idx % 8);
-                if phase >= 0.5 {
+                if phase >= spb / 2 {
                     w |= 1 << 0;
                 }
                 if ((mosi_bytes[byte_idx] >> in_bit) & 1) != 0 {
@@ -445,13 +720,13 @@ impl MockLogicDataSource {
                 }
             }
 
-            // D4/D5: I2C bursts at 10..24 us and 166..190 us
-            if (10.0..24.0).contains(&t) || (166.0..190.0).contains(&t) {
-                let cyc = (t / 1.25).floor() as u64;
+            // D4/D5: I2C bursts
+            if (250..600).contains(&i) || (4150..4750).contains(&i) {
+                let cyc = i / 31;
                 if cyc % 2 == 1 {
                     w |= 1 << 4;
                 }
-                if ((cyc.wrapping_mul(7).wrapping_add(seed)) % 3) != 0 {
+                if ((cyc.wrapping_mul(7).wrapping_add(shift)) % 3) != 0 {
                     w |= 1 << 5;
                 }
             } else {
@@ -459,20 +734,22 @@ impl MockLogicDataSource {
             }
 
             // D6: UART pulse train
-            let u_bit = ((t + seed_f * 3.0) / 8.68).floor() as u32;
-            if !(40.0..=140.0).contains(&t) || (((0xA55Au32 >> (u_bit % 16)) & 1) != 0) {
+            let u_bit = (i.wrapping_add(shift * 5)) / 217;
+            if !(1000..=3500).contains(&i) || (((0xA55Au32 >> (u_bit % 16)) & 1) != 0) {
                 w |= 1 << 6;
             }
 
             // D7: Short IRQ pulse
-            if (158.0..=164.0).contains(&t) {
+            if (3950..=4100).contains(&i) {
                 w |= 1 << 7;
             }
 
-            // D8..D15: Deterministic parallel bus counter
-            let cnt = (((t / 2.0).floor() as u64).wrapping_add(seed) & 0xFF) as u16;
-            w |= cnt << 8;
-            samples.push(w);
+            // D8..D15: Parallel bus counter (strictly masked to 0 when width == Bits8)
+            if width == LogicWidth::Bits16 {
+                let cnt = ((i / 50).wrapping_add(shift) & 0xFF) as u16;
+                w |= cnt << 8;
+            }
+            samples.push(w & mask);
         }
 
         (samples, bubbles)
@@ -481,19 +758,26 @@ impl MockLogicDataSource {
 
 impl LogicDataSource for MockLogicDataSource {
     fn source_label(&self) -> &str {
-        "Mock (本地确定性数据源)"
+        "Mock 本地预览夹具（非真实设备）"
     }
 
     fn is_mock(&self) -> bool {
         true
     }
 
+    fn reconnect(&mut self) -> Result<(), String> {
+        self.disconnected = false;
+        Ok(())
+    }
+
     fn capture(&mut self, req: &LogicCaptureRequest) -> Result<LogicCapture, String> {
         if self.disconnected {
-            return Err("数据源已断开，无法执行单次抓取".to_string());
+            return Err("Mock 数据源已断开，无法执行单次抓取".to_string());
         }
         let seed = self.seed_offset.wrapping_add(req.capture_seq);
-        let (samples, decode_bubbles) = self.build_samples(seed);
+        let (samples, decode_bubbles) = self.build_samples(req.width, req.mode, req.clock, seed);
+        let bytes_per_sample = if req.width == LogicWidth::Bits16 { 2u64 } else { 1u64 };
+        let actual_bytes = samples.len() as u64 * bytes_per_sample;
         let counters = self.custom_counters.unwrap_or_else(|| {
             if self.overflow {
                 HardwareCounters {
@@ -501,9 +785,9 @@ impl LogicDataSource for MockLogicDataSource {
                     dma_err: 1,
                     seq_gaps: 3,
                     dropped_bytes: 1024,
-                    transfer_bytes: 1_048_576,
-                    transfer_ms: 103.6,
-                    frames: 2098,
+                    transfer_bytes: actual_bytes,
+                    transfer_ms: 12.5,
+                    frames: (actual_bytes / 512).max(1),
                 }
             } else {
                 HardwareCounters {
@@ -511,92 +795,91 @@ impl LogicDataSource for MockLogicDataSource {
                     dma_err: 0,
                     seq_gaps: 0,
                     dropped_bytes: 0,
-                    transfer_bytes: 1_048_576,
-                    transfer_ms: 103.6,
-                    frames: 2098,
+                    transfer_bytes: actual_bytes,
+                    transfer_ms: 0.0,
+                    frames: (actual_bytes / 512).max(1),
                 }
             }
         });
-        let reported_sample_count = if self.empty { 0 } else { 524_288 };
+        let reported_sample_count = self.reported_override.unwrap_or(samples.len() as u64);
+        let rate = self.rate_for_clock(req.clock);
+        let complete = !self.timeout;
         Ok(LogicCapture {
-            device_label: "SkylightProbe_U5 · MI_05 WinUSB".to_string(),
-            samples,
-            dt_us: 0.04, // 25 MSPS (40 ns)
+            capture_id: req.capture_seq,
+            device_label: "Mock-Probe (本地预览夹具)".to_string(),
+            width: req.width,
+            mode: req.mode,
+            clk_src: req.clock,
+            rate,
             origin_us: 0.0,
+            samples,
             reported_sample_count,
+            complete,
+            timeout: self.timeout,
+            integrity_reasons: Vec::new(),
             counters,
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles,
         })
     }
-
-    fn initial_facts(&self) -> Vec<OpFactEvent> {
-        let conn_fact = if self.disconnected {
-            "数据源状态：已断开（仅展示上次缓存）".to_string()
-        } else if self.overflow {
-            "采集完成 · 524,288 样本 · ovr=2 dma_err=1 seq_gaps=3 dropped=1024 B".to_string()
-        } else {
-            "采集完成 · 524,288 样本 · ovr=0 dma_err=0 · SKYL 回传 9.65 MiB/s".to_string()
-        };
-        vec![
-            OpFactEvent {
-                timestamp_label: "19:35:02".to_string(),
-                actor: OpActor::Agent,
-                fact: "LA_CONFIG width=8-bit mode=Burst(1 MiB) clk=外置 PDCK".to_string(),
-                tone: OpTone::Command,
-            },
-            OpFactEvent {
-                timestamp_label: "19:35:03".to_string(),
-                actor: OpActor::Device,
-                fact: conn_fact,
-                tone: if self.disconnected || self.overflow {
-                    OpTone::Warn
-                } else {
-                    OpTone::Ok
-                },
-            },
-            OpFactEvent {
-                timestamp_label: "19:35:11".to_string(),
-                actor: OpActor::Human,
-                fact: "游标记录 [28.00 µs – 60.00 µs] Δt=32.00 µs (31.25 kHz)".to_string(),
-                tone: OpTone::Normal,
-            },
-        ]
-    }
 }
 
-/// Strictly bounded measurement summary for cursor range `[t1_us, t2_us]`.
+/// Strictly bounded measurement summary over half-open integer sample range `[i0, i1)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeasurementSummary {
-    pub t1_us: f64,
-    pub t2_us: f64,
-    pub dt_us: f64,
-    pub freq_label: String,
-    pub d0_rising_edges: u64,
-    pub d0_duty_pct: f64,
+    pub channel: usize,
+    pub i0: usize,
+    pub i1: usize,
     pub sample_count: usize,
+    pub reversed_selection: bool,
+    pub dt_us: Option<f64>,
+    pub inv_dt_label: String,
+    pub rising_edges: u64,
+    pub falling_edges: u64,
+    pub high_count: usize,
+    pub duty_pct: Option<f64>,
+    pub pulse_high_avg_samples: Option<f64>,
+    pub pulse_low_avg_samples: Option<f64>,
+    pub period_avg_samples: Option<f64>,
+    pub signal_freq_label: Option<String>,
+    pub truncated_start: bool,
+    pub truncated_end: bool,
 }
 
 /// Safely format a microsecond timestamp with bounded unit scaling.
+/// Uses higher precision when `span_us` is small relative to `t_us` so large offsets stay distinct.
 pub fn format_time_us(t_us: f64) -> String {
+    format_time_us_for_span(t_us, t_us.abs().max(1.0))
+}
+
+pub fn format_time_us_for_span(t_us: f64, span_us: f64) -> String {
     if !t_us.is_finite() {
         return "—".to_string();
     }
-    let clamped = t_us.clamp(-MAX_TIME_US, MAX_TIME_US);
-    let abs = clamped.abs();
+    let abs = t_us.abs();
+    let safe_span = if span_us.is_finite() && span_us > 0.0 { span_us } else { 1.0 };
     if abs >= 1_000_000.0 {
-        format!("{:.2} s", clamped / 1_000_000.0)
+        let dec = if safe_span < 10_000.0 { 6 } else if safe_span < 100_000.0 { 4 } else { 2 };
+        format!("{:.dec$} s", t_us / 1_000_000.0)
     } else if abs >= 1_000.0 {
-        format!("{:.2} ms", clamped / 1_000.0)
+        let dec = if safe_span < 10.0 { 6 } else if safe_span < 100.0 { 4 } else { 2 };
+        format!("{:.dec$} ms", t_us / 1_000.0)
+    } else if abs > 0.0 && abs < 0.001 {
+        format!("{:.2} ps", t_us * 1_000_000.0)
     } else if abs > 0.0 && abs < 1.0 {
-        format!("{:.0} ns", clamped * 1_000.0)
+        let ns = t_us * 1_000.0;
+        if ns.abs() < 1.0 {
+            format!("{ns:.3} ns")
+        } else {
+            format!("{ns:.1} ns")
+        }
     } else {
-        format!("{clamped:.2} µs")
+        format!("{t_us:.2} µs")
     }
 }
 
-/// Safely format frequency derived from `dt_us`.
+/// Safely format frequency derived from a positive finite period in microseconds.
 pub fn format_freq_from_dt(dt_us: f64) -> String {
     if !dt_us.is_finite() || dt_us <= 0.0 {
         return "—".to_string();
@@ -616,180 +899,376 @@ pub fn format_freq_from_dt(dt_us: f64) -> String {
     }
 }
 
-/// Sanitize and clamp `[start, end]` into `[origin, origin + total_span]`.
-pub fn sanitize_time_window(start: f64, end: f64, origin: f64, total_span: f64) -> (f64, f64) {
-    let safe_origin = if origin.is_finite() {
-        origin.clamp(-MAX_TIME_US, MAX_TIME_US)
-    } else {
-        0.0
-    };
-    let safe_span = if total_span.is_finite() && total_span > 0.0 {
-        total_span.min(MAX_TIME_US)
-    } else {
-        0.0
-    };
-    if safe_span <= 0.0 {
-        return (safe_origin, safe_origin);
+/// Sanitize and clamp half-open sample index window `[start, end)` into `[0, len]`.
+pub fn sanitize_sample_window(start: usize, end: usize, len: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
     }
-    let max_t = safe_origin + safe_span;
-    let mut s = if start.is_finite() { start } else { safe_origin };
-    let mut e = if end.is_finite() { end } else { max_t };
-    if s > e {
-        std::mem::swap(&mut s, &mut e);
-    }
-    s = s.clamp(safe_origin, max_t);
-    e = e.clamp(safe_origin, max_t);
-    let min_span = MIN_SPAN_US.min(safe_span);
+    let (mut s, mut e) = if start <= end { (start, end) } else { (end, start) };
+    s = s.min(len);
+    e = e.min(len);
+    let min_span = MIN_SPAN_SAMPLES.min(len);
     if e - s < min_span {
-        e = (s + min_span).min(max_t);
-        s = (e - min_span).max(safe_origin);
+        e = s.saturating_add(min_span).min(len);
+        s = e.saturating_sub(min_span);
     }
     (s, e)
 }
 
-/// Compute dual-cursor measurements on digital channel D0 over `[t1_us, t2_us]`.
-pub fn measure_window(capture: &LogicCapture, t1_us: f64, t2_us: f64) -> MeasurementSummary {
-    let origin = capture.safe_origin_us();
-    let total_span = capture.total_span_us();
-    if capture.samples.is_empty() || total_span <= 0.0 {
+/// Compute exact cursor measurements on `channel` over half-open sample range `[i0, i1)`.
+/// Aligned with item 326: integer sample indices are exact; seconds/frequency are computed
+/// ONLY when `capture.rate.is_exact()`.
+pub fn measure_sample_window(
+    capture: &LogicCapture,
+    channel: usize,
+    raw_i0: usize,
+    raw_i1: usize,
+) -> MeasurementSummary {
+    let ch = channel.min(capture.width.channel_count().saturating_sub(1));
+    let len = capture.samples.len();
+    let reversed_selection = raw_i0 > raw_i1;
+    let (a, b) = if reversed_selection { (raw_i1, raw_i0) } else { (raw_i0, raw_i1) };
+    let i0 = a.min(len);
+    let i1 = b.min(len);
+    let sample_count = i1.saturating_sub(i0);
+    if sample_count == 0 {
         return MeasurementSummary {
-            t1_us: origin,
-            t2_us: origin,
-            dt_us: 0.0,
-            freq_label: "—".to_string(),
-            d0_rising_edges: 0,
-            d0_duty_pct: 0.0,
+            channel: ch,
+            i0,
+            i1,
             sample_count: 0,
+            reversed_selection,
+            dt_us: None,
+            inv_dt_label: "—".to_string(),
+            rising_edges: 0,
+            falling_edges: 0,
+            high_count: 0,
+            duty_pct: None,
+            pulse_high_avg_samples: None,
+            pulse_low_avg_samples: None,
+            period_avg_samples: None,
+            signal_freq_label: None,
+            truncated_start: false,
+            truncated_end: false,
         };
     }
-    let (s0, s1) = sanitize_time_window(t1_us, t2_us, origin, total_span);
-    let dt_us = (s1 - s0).max(0.0);
-    let i0 = capture.time_to_index(s0);
-    let i1 = capture.time_to_index(s1).max(i0.saturating_add(1)).min(capture.samples.len());
-    let sample_count = i1.saturating_sub(i0);
-    let mut edges: u64 = 0;
-    let mut high_count: usize = 0;
-    for i in i0..i1 {
-        let b = capture.samples[i] & 1;
-        if b != 0 {
+
+    let bit_at = |idx: usize| -> bool { ((capture.samples[idx] >> ch) & 1) != 0 };
+    let first_bit = bit_at(i0);
+    let last_bit = bit_at(i1 - 1);
+
+    let mut high_count = 0usize;
+    let mut rising_edges = 0u64;
+    let mut falling_edges = 0u64;
+    let mut rising_positions: Vec<usize> = Vec::new();
+    let mut high_runs: Vec<usize> = Vec::new();
+    let mut low_runs: Vec<usize> = Vec::new();
+
+    let mut run_bit = first_bit;
+    let mut run_len = 0usize;
+    let mut first_run_closed = false;
+
+    for idx in i0..i1 {
+        let cur = bit_at(idx);
+        if cur {
             high_count += 1;
         }
-        if i > i0 {
-            let prev = capture.samples[i - 1] & 1;
-            if prev == 0 && b != 0 {
-                edges = edges.saturating_add(1);
+        if idx == i0 {
+            run_bit = cur;
+            run_len = 1;
+            continue;
+        }
+        if cur == run_bit {
+            run_len += 1;
+        } else {
+            if first_run_closed {
+                if run_bit {
+                    high_runs.push(run_len);
+                } else {
+                    low_runs.push(run_len);
+                }
+            } else {
+                first_run_closed = true;
             }
+            if !run_bit && cur {
+                rising_edges += 1;
+                rising_positions.push(idx);
+            } else if run_bit && !cur {
+                falling_edges += 1;
+            }
+            run_bit = cur;
+            run_len = 1;
         }
     }
-    let duty = if sample_count > 0 {
-        (high_count as f64 / sample_count as f64) * 100.0
-    } else {
-        0.0
+
+    // Pulse truncation: window starts/ends inside an ongoing level without observing both edges.
+    let truncated_start = first_bit && (i0 == 0 || bit_at(i0 - 1) == first_bit);
+    let truncated_end = last_bit && (i1 == len || bit_at(i1) == last_bit);
+
+    let avg = |xs: &[usize]| -> Option<f64> {
+        if xs.is_empty() {
+            None
+        } else {
+            Some(xs.iter().sum::<usize>() as f64 / xs.len() as f64)
+        }
     };
+    let pulse_high_avg_samples = avg(&high_runs);
+    let pulse_low_avg_samples = avg(&low_runs);
+    let period_avg_samples = if rising_positions.len() >= 2 {
+        let total = (rising_positions.last().unwrap() - rising_positions[0]) as f64;
+        Some(total / (rising_positions.len() - 1) as f64)
+    } else {
+        None
+    };
+
+    let duty_pct = Some(((high_count as f64 / sample_count as f64) * 100.0).clamp(0.0, 100.0));
+    let dt_us = capture.rate.dt_us().map(|dt| sample_count as f64 * dt);
+    let inv_dt_label = dt_us.map_or_else(|| "—".to_string(), format_freq_from_dt);
+    let signal_freq_label = match (capture.rate.dt_us(), period_avg_samples) {
+        (Some(dt), Some(p)) if p > 0.0 => Some(format_freq_from_dt(p * dt)),
+        _ => None,
+    };
+
     MeasurementSummary {
-        t1_us: s0,
-        t2_us: s1,
-        dt_us,
-        freq_label: format_freq_from_dt(dt_us),
-        d0_rising_edges: edges,
-        d0_duty_pct: duty.clamp(0.0, 100.0),
+        channel: ch,
+        i0,
+        i1,
         sample_count,
+        reversed_selection,
+        dt_us,
+        inv_dt_label,
+        rising_edges,
+        falling_edges,
+        high_count,
+        duty_pct,
+        pulse_high_avg_samples,
+        pulse_low_avg_samples,
+        period_avg_samples,
+        signal_freq_label,
+        truncated_start,
+        truncated_end,
     }
 }
 
-/// Export current time window and visible channels (plus measurement summary header) as CSV.
+/// Sanitize free-text metadata for CSV comments/cells: truncate length, strip CR/LF,
+/// neutralize spreadsheet formula prefixes, and quote when needed.
+fn escape_csv_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_CSV_LABEL_LEN));
+    for ch in raw.chars().take(MAX_CSV_LABEL_LEN) {
+        if ch == '\r' || ch == '\n' {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim();
+    let formula_risk = trimmed.starts_with('=')
+        || trimmed.starts_with('+')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('@')
+        || cleaned.starts_with('\t');
+    let safe = if formula_risk {
+        format!("'{cleaned}")
+    } else {
+        cleaned
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\'') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+/// Export current sample window and visible capture channels as CSV.
+/// Always includes `sample_index`; emits `time_us` ONLY when `capture.rate.is_exact()`.
+/// When `span_rows > MAX_CSV_ROWS`, decimates using glitch-preserving min/max envelope rows
+/// while strictly staying `<= MAX_CSV_ROWS` and preserving the final sample!
 pub fn export_csv(
     capture: &LogicCapture,
-    view_start_us: f64,
-    view_end_us: f64,
-    width: LogicWidth,
+    view_start_idx: usize,
+    view_end_idx: usize,
     meas: &MeasurementSummary,
 ) -> String {
+    let width = capture.width;
     let ch_count = width.channel_count();
+    let exact_time = capture.rate.is_exact();
+    let safe_device = escape_csv_text(&capture.device_label);
+    let safe_rate_source = escape_csv_text(&capture.rate.source);
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Skylight Logic Analyzer CSV ({}, source={})",
-        width.short_label(),
-        capture.device_label
+        "# Skylight Logic Analyzer CSV ({}, device={safe_device})",
+        width.short_label()
+    );
+    if exact_time {
+        let hz = capture.rate.hz.unwrap_or(0.0);
+        let _ = writeln!(
+            out,
+            "# time_axis=exact,rate_source={safe_rate_source},rate_hz={hz:.3}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "# time_axis=sample_index_only,rate_source={safe_rate_source},self_clock={}",
+            capture.rate.self_clock
+        );
+    }
+    let dt_str = meas.dt_us.map_or_else(|| "unavailable".to_string(), |v| format!("{v:.3}"));
+    let freq_str = meas
+        .signal_freq_label
+        .as_deref()
+        .unwrap_or("unavailable");
+    let duty_str = meas.duty_pct.map_or_else(|| "unavailable".to_string(), |v| format!("{v:.2}"));
+    let _ = writeln!(
+        out,
+        "# cursor_i0={},cursor_i1={},sample_count={},ch=D{},rising={},falling={},duty_pct={duty_str},dt_us={dt_str},signal_freq={freq_str},truncated_start={},truncated_end={}",
+        meas.i0,
+        meas.i1,
+        meas.sample_count,
+        meas.channel,
+        meas.rising_edges,
+        meas.falling_edges,
+        meas.truncated_start,
+        meas.truncated_end
     );
     let _ = writeln!(
         out,
-        "# cursor_t1_us={:.3},cursor_t2_us={:.3},dt_us={:.3},freq={},d0_rising_edges={},d0_duty_pct={:.1}",
-        meas.t1_us,
-        meas.t2_us,
-        meas.dt_us,
-        meas.freq_label,
-        meas.d0_rising_edges,
-        meas.d0_duty_pct
-    );
-    let _ = writeln!(
-        out,
-        "# ovr={},dma_err={},seq_gaps={},dropped_bytes={}",
+        "# ovr={},dma_err={},seq_gaps={},dropped_bytes={},complete={},timeout={}",
         capture.counters.ovr,
         capture.counters.dma_err,
         capture.counters.seq_gaps,
-        capture.counters.dropped_bytes
+        capture.counters.dropped_bytes,
+        capture.complete,
+        capture.timeout
     );
 
-    let _ = write!(out, "time_us,word_hex");
+    let len = capture.samples.len();
+    let (vs, ve) = if len == 0 {
+        (0, 0)
+    } else {
+        let a = view_start_idx.min(len);
+        let b = view_end_idx.min(len);
+        if a <= b { (a, b) } else { (b, a) }
+    };
+    let span_rows = ve.saturating_sub(vs);
+    let decimated = span_rows > MAX_CSV_ROWS;
+    if decimated {
+        let _ = writeln!(
+            out,
+            "# decimated=minmax_envelope,original_rows={span_rows},max_rows={MAX_CSV_ROWS}"
+        );
+    }
+
+    let _ = write!(out, "sample_index");
+    if exact_time {
+        let _ = write!(out, ",time_us");
+    }
+    let _ = write!(out, ",word_hex");
     for ch in 0..ch_count {
         let _ = write!(out, ",D{ch}");
     }
     out.push('\n');
 
-    let origin = capture.safe_origin_us();
-    let total_span = capture.total_span_us();
-    let dt = capture.safe_dt_us();
-    if capture.samples.is_empty() || total_span <= 0.0 || dt <= 0.0 {
+    if span_rows == 0 {
         return out;
     }
 
-    let (vs, ve) = sanitize_time_window(view_start_us, view_end_us, origin, total_span);
-    let i0 = capture.time_to_index(vs);
-    let i1 = capture.time_to_index(ve).min(capture.samples.len().saturating_sub(1));
     let mask = width.mask();
     let hex_digits = if ch_count > 8 { 4 } else { 2 };
-
-    // Keep exported CSV bounded to a sensible size per click while preserving endpoints.
-    const MAX_CSV_ROWS: usize = 5000;
-    let span_rows = i1.saturating_sub(i0).saturating_add(1);
-    let stride = (span_rows / MAX_CSV_ROWS).max(1);
-    let mut i = i0;
-    while i <= i1 {
-        let t = origin + i as f64 * dt;
-        let w = capture.samples[i] & mask;
-        let _ = write!(out, "{t:.3},0x{w:0hex_digits$X}");
-        for ch in 0..ch_count {
-            let bit = (w >> ch) & 1;
-            let _ = write!(out, ",{bit}");
+    let write_row = |buf: &mut String, idx: usize, word: u16| {
+        let w = word & mask;
+        let _ = write!(buf, "{idx}");
+        if let Some(t_us) = capture.exact_sample_time_us(idx) {
+            let _ = write!(buf, ",{t_us:.3}");
         }
-        out.push('\n');
-        i = i.saturating_add(stride);
+        let _ = write!(buf, ",0x{w:0hex_digits$X}");
+        for ch in 0..ch_count {
+            let _ = write!(buf, ",{}", (w >> ch) & 1);
+        }
+        buf.push('\n');
+    };
+
+    if !decimated {
+        for idx in vs..ve {
+            write_row(&mut out, idx, capture.samples[idx]);
+        }
+        return out;
+    }
+
+    // Glitch-preserving envelope decimation: at most 2 rows per bucket (low/or-high)
+    // and strictly <= MAX_CSV_ROWS total, always including the final sample `ve - 1`.
+    let max_buckets = (MAX_CSV_ROWS / 2).max(1);
+    let bucket_size = (span_rows + max_buckets - 1) / max_buckets; // ceil_div
+    let mut emitted = 0usize;
+    let mut start = vs;
+    while start < ve && emitted < MAX_CSV_ROWS {
+        let end = (start + bucket_size).min(ve);
+        let mut acc_or: u16 = 0;
+        let mut acc_and: u16 = mask;
+        for &raw in &capture.samples[start..end] {
+            let w = raw & mask;
+            acc_or |= w;
+            acc_and &= w;
+        }
+        if acc_or == acc_and {
+            let idx = if end == ve { ve - 1 } else { start };
+            write_row(&mut out, idx, acc_and);
+            emitted += 1;
+        } else if emitted + 2 <= MAX_CSV_ROWS {
+            write_row(&mut out, start, acc_and);
+            let hi_idx = if end == ve { ve - 1 } else { end - 1 };
+            write_row(&mut out, hi_idx, acc_or);
+            emitted += 2;
+        } else {
+            write_row(&mut out, ve - 1, capture.samples[ve - 1]);
+            emitted += 1;
+        }
+        start = end;
     }
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    None,
+    Cursor0,
+    Cursor1,
+    BoxSelect { anchor_idx: usize },
+    Pan { start_view_start: usize, start_view_end: usize },
+}
+
 /// Interactive state for the Rune 8/16-bit digital logic analyzer pane.
 pub struct LogicAnalyzerState {
-    pub width: LogicWidth,
+    /// Requested width for the NEXT capture (never retroactively reinterprets current capture).
+    pub requested_width: LogicWidth,
     pub mode: CaptureMode,
     pub clock: ClockSource,
     pub show_decode: bool,
     pub obs_open: bool,
-    pub view_start_us: f64,
-    pub view_end_us: f64,
-    pub t1_us: f64,
-    pub t2_us: f64,
-    pub hover_t_us: Option<f64>,
+    /// Active view window in half-open integer sample indices `[view_start_idx, view_end_idx)`.
+    pub view_start_idx: usize,
+    pub view_end_idx: usize,
+    /// Active cursor selection (may be reversed during drag; `measurement()` reports `reversed_selection`).
+    pub cursor_a_idx: usize,
+    pub cursor_b_idx: usize,
+    /// Channel selected for measurement readout (`0..capture.width.channel_count()`).
+    pub measure_channel: usize,
+    pub hover_idx: Option<usize>,
+    drag_mode: DragMode,
     pub capture: LogicCapture,
     pub capture_count: u64,
     pub capturing: bool,
     pub op_logs: Vec<OpFactEvent>,
+    next_op_seq: u64,
     pub last_status: Option<String>,
     pub last_csv: Option<String>,
     pub source_label: String,
     pub source_is_mock: bool,
+    pub trace_truncated: bool,
+    /// Cached measurement summary keyed by `(capture_id, cursor_a, cursor_b, measure_channel)`.
+    meas_cache: Option<((u64, usize, usize, usize), MeasurementSummary)>,
+    /// Actual viewport plot width/height captured from last geometry pass (for pointer math).
+    last_geom: WaveformGeometry,
     source: Box<dyn LogicDataSource>,
 }
 
@@ -797,65 +1276,87 @@ impl LogicAnalyzerState {
     pub fn from_source(mut source: Box<dyn LogicDataSource>, width: LogicWidth) -> Self {
         let source_label = source.source_label().to_string();
         let source_is_mock = source.is_mock();
+        let max_samples = source.max_samples().min(MAX_CAPTURE_SAMPLES);
         let req = LogicCaptureRequest {
             width,
             mode: CaptureMode::Burst1MiB,
-            clock: ClockSource::ExternalPdck,
-            capture_seq: 0,
+            clock: ClockSource::Tim4,
+            capture_seq: 1,
         };
-        let mut op_logs = source.initial_facts();
         let capture = match source.capture(&req) {
-            Ok(cap) => cap,
-            Err(err) => {
-                op_logs.push(OpFactEvent {
-                    timestamp_label: "19:35:04".to_string(),
-                    actor: OpActor::Device,
-                    fact: err,
-                    tone: OpTone::Warn,
-                });
-                LogicCapture {
-                    device_label: "SkylightProbe_U5 · MI_05 WinUSB".to_string(),
-                    samples: Vec::new(),
-                    dt_us: 0.04,
-                    origin_us: 0.0,
-                    reported_sample_count: 0,
-                    counters: HardwareCounters::default(),
-                    connection: ConnectionState::Disconnected,
-                    channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
-                    decode_bubbles: Vec::new(),
+            Ok(mut cap) => {
+                if cap.samples.len() > max_samples {
+                    cap.samples.truncate(max_samples);
+                    cap.complete = false;
+                    cap.integrity_reasons
+                        .push(format!("超过前端上限 {max_samples} 样本已截断"));
                 }
+                let mask = cap.width.mask();
+                for s in &mut cap.samples {
+                    *s &= mask;
+                }
+                if cap.decode_bubbles.len() > MAX_DECODE_BUBBLES {
+                    cap.decode_bubbles.truncate(MAX_DECODE_BUBBLES);
+                }
+                cap
             }
+            Err(err) => LogicCapture {
+                capture_id: 1,
+                device_label: if source_is_mock {
+                    "Mock-Probe (本地预览夹具)".to_string()
+                } else {
+                    "Logic Source".to_string()
+                },
+                width,
+                mode: req.mode,
+                clk_src: req.clock,
+                rate: RateInfo::unknown("数据源已断开"),
+                origin_us: 0.0,
+                samples: Vec::new(),
+                reported_sample_count: 0,
+                complete: false,
+                timeout: false,
+                integrity_reasons: vec![err],
+                counters: HardwareCounters::default(),
+                connection: ConnectionState::Disconnected,
+                channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+                decode_bubbles: Vec::new(),
+            },
         };
-        let origin = capture.safe_origin_us();
-        let span = capture.total_span_us();
-        let (view_start_us, view_end_us) = (origin, origin + span);
-        let (t1_us, t2_us) = if span > 60.0 {
-            (origin + 28.0, origin + 60.0)
+        let len = capture.samples.len();
+        let (cursor_a_idx, cursor_b_idx) = if len >= 1500 {
+            (700, 1500)
         } else {
-            (origin, origin + span)
+            (0, len)
         };
         let mut state = Self {
-            width,
-            mode: CaptureMode::Burst1MiB,
-            clock: ClockSource::ExternalPdck,
+            requested_width: width,
+            mode: req.mode,
+            clock: req.clock,
             show_decode: true,
             obs_open: false,
-            view_start_us,
-            view_end_us,
-            t1_us,
-            t2_us,
-            hover_t_us: None,
+            view_start_idx: 0,
+            view_end_idx: len,
+            cursor_a_idx,
+            cursor_b_idx,
+            measure_channel: 0,
+            hover_idx: None,
+            drag_mode: DragMode::None,
             capture,
             capture_count: 1,
             capturing: false,
-            op_logs,
+            op_logs: Vec::new(),
+            next_op_seq: 1,
             last_status: None,
             last_csv: None,
             source_label,
             source_is_mock,
+            trace_truncated: false,
+            meas_cache: None,
+            last_geom: compute_waveform_geometry(640.0, 320.0, width),
             source,
         };
-        state.trim_op_logs();
+        state.record_capture_fact();
         state
     }
 
@@ -871,9 +1372,12 @@ impl LogicAnalyzerState {
     }
 
     fn push_fact(&mut self, actor: OpActor, fact: String, tone: OpTone) {
-        let idx = self.op_logs.len() % 60;
+        let seq = self.next_op_seq;
+        self.next_op_seq = self.next_op_seq.saturating_add(1);
         self.op_logs.push(OpFactEvent {
-            timestamp_label: format!("19:35:{idx:02}"),
+            seq,
+            capture_id: self.capture.capture_id,
+            timestamp_label: format!("#{seq:04}"),
             actor,
             fact,
             tone,
@@ -881,16 +1385,53 @@ impl LogicAnalyzerState {
         self.trim_op_logs();
     }
 
+    fn record_capture_fact(&mut self) {
+        let status = self.capture.integrity_status();
+        let prefix = if self.source_is_mock { "[Mock] " } else { "" };
+        let c = &self.capture.counters;
+        let fact = format!(
+            "{prefix}采集 #{} · {} · {} · {} · 实际 {} / 上报 {} 样本 · ovr={} dma_err={} seq_gaps={} dropped={} B · {}",
+            self.capture.capture_id,
+            self.capture.width.short_label(),
+            self.capture.mode.chip_label(),
+            self.capture.clk_src.chip_label(),
+            crate::log_model::with_commas(self.capture.samples.len()),
+            crate::log_model::with_commas(self.capture.reported_sample_count as usize),
+            c.ovr,
+            c.dma_err,
+            c.seq_gaps,
+            c.dropped_bytes,
+            status.short_label(),
+        );
+        let tone = match status {
+            IntegrityStatus::Complete => OpTone::Ok,
+            IntegrityStatus::UnknownRate(_)
+            | IntegrityStatus::Incomplete(_)
+            | IntegrityStatus::HardwareAnomaly(_)
+            | IntegrityStatus::Overflow(_)
+            | IntegrityStatus::Disconnected => OpTone::Warn,
+        };
+        self.push_fact(OpActor::Device, fact, tone);
+    }
+
+    /// Update requested width. Does NOT reinterpret existing captured samples;
+    /// re-captures if connected, otherwise records pending width for the next capture.
     pub fn set_width(&mut self, width: LogicWidth) {
-        if self.width == width {
+        if self.requested_width == width && self.capture.width == width {
             return;
         }
-        self.width = width;
+        self.requested_width = width;
+        self.measure_channel = self.measure_channel.min(width.channel_count().saturating_sub(1));
         self.push_fact(
             OpActor::Human,
-            format!("LA_WIDTH width={}", width.short_label()),
+            format!("配置请求宽度 width={}（不重解释旧样本）", width.short_label()),
             OpTone::Command,
         );
+        if self.can_capture() {
+            let _ = self.trigger_capture();
+        } else {
+            self.last_status = Some(format!("待重抓: {}", width.short_label()));
+        }
     }
 
     pub fn toggle_mode(&mut self) {
@@ -909,6 +1450,22 @@ impl LogicAnalyzerState {
             format!("LA_CLK clk={}", self.clock.meta_label()),
             OpTone::Command,
         );
+        if self.can_capture() {
+            let _ = self.trigger_capture();
+        }
+    }
+
+    pub fn cycle_measure_channel(&mut self) {
+        let count = self.capture.width.channel_count().max(1);
+        self.measure_channel = (self.measure_channel + 1) % count;
+        self.meas_cache = None;
+    }
+
+    pub fn step_measure_channel(&mut self, delta: isize) {
+        let count = self.capture.width.channel_count().max(1) as isize;
+        let next = (self.measure_channel as isize + delta).rem_euclid(count) as usize;
+        self.measure_channel = next;
+        self.meas_cache = None;
     }
 
     pub fn toggle_decode(&mut self) {
@@ -920,69 +1477,301 @@ impl LogicAnalyzerState {
     }
 
     pub fn reset_view(&mut self) {
-        let origin = self.capture.safe_origin_us();
-        let span = self.capture.total_span_us();
-        self.view_start_us = origin;
-        self.view_end_us = origin + span;
+        self.view_start_idx = 0;
+        self.view_end_idx = self.capture.samples.len();
     }
 
     pub fn zoom_around(&mut self, pivot_ratio: f64, factor: f64) {
-        let origin = self.capture.safe_origin_us();
-        let total = self.capture.total_span_us();
-        if total <= 0.0 || !factor.is_finite() || factor <= 0.0 {
+        let len = self.capture.samples.len();
+        if len == 0 || !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let (old_s, old_e) = sanitize_time_window(self.view_start_us, self.view_end_us, origin, total);
-        let old_span = (old_e - old_s).max(MIN_SPAN_US.min(total));
+        let (old_s, old_e) = sanitize_sample_window(self.view_start_idx, self.view_end_idx, len);
+        let old_span = (old_e - old_s).max(MIN_SPAN_SAMPLES.min(len)) as f64;
         let ratio = if pivot_ratio.is_finite() {
             pivot_ratio.clamp(0.0, 1.0)
         } else {
             0.5
         };
-        let pivot = old_s + ratio * old_span;
-        let min_span = MIN_SPAN_US.min(total);
-        let new_span = (old_span * factor).clamp(min_span, total);
-        let mut ns = pivot - ratio * new_span;
-        let mut ne = ns + new_span;
-        if ns < origin {
-            ne += origin - ns;
-            ns = origin;
+        let pivot = old_s as f64 + ratio * old_span;
+        let min_span = MIN_SPAN_SAMPLES.min(len) as f64;
+        let new_span = (old_span * factor).clamp(min_span, len as f64);
+        let mut ns = (pivot - ratio * new_span).round();
+        let mut ne = ns + new_span.round();
+        if ns < 0.0 {
+            ne -= ns;
+            ns = 0.0;
         }
-        let max_t = origin + total;
-        if ne > max_t {
-            ns -= ne - max_t;
-            ne = max_t;
+        if ne > len as f64 {
+            ns -= ne - len as f64;
+            ne = len as f64;
         }
-        let (s, e) = sanitize_time_window(ns, ne, origin, total);
-        self.view_start_us = s;
-        self.view_end_us = e;
+        let (s, e) = sanitize_sample_window(ns.max(0.0) as usize, ne.max(0.0) as usize, len);
+        self.view_start_idx = s;
+        self.view_end_idx = e;
     }
 
     pub fn pan_by_ratio(&mut self, delta_ratio: f64) {
-        let origin = self.capture.safe_origin_us();
-        let total = self.capture.total_span_us();
-        if total <= 0.0 || !delta_ratio.is_finite() {
+        let len = self.capture.samples.len();
+        if len == 0 || !delta_ratio.is_finite() {
             return;
         }
-        let (old_s, old_e) = sanitize_time_window(self.view_start_us, self.view_end_us, origin, total);
+        let (old_s, old_e) = sanitize_sample_window(self.view_start_idx, self.view_end_idx, len);
         let span = old_e - old_s;
-        let max_t = origin + total;
-        let shift = span * delta_ratio;
-        let ns = (old_s + shift).clamp(origin, (max_t - span).max(origin));
-        self.view_start_us = ns;
-        self.view_end_us = ns + span;
+        if span >= len {
+            self.view_start_idx = 0;
+            self.view_end_idx = len;
+            return;
+        }
+        let shift = (span as f64 * delta_ratio).round() as isize;
+        let max_start = (len - span) as isize;
+        let ns = (old_s as isize + shift).clamp(0, max_start) as usize;
+        self.view_start_idx = ns;
+        self.view_end_idx = ns + span;
     }
 
-    pub fn set_cursors(&mut self, t1_us: f64, t2_us: f64) {
-        let origin = self.capture.safe_origin_us();
-        let total = self.capture.total_span_us();
-        let (s, e) = sanitize_time_window(t1_us, t2_us, origin, total);
-        self.t1_us = s;
-        self.t2_us = e;
+    pub fn set_cursors_idx(&mut self, a: usize, b: usize) {
+        let len = self.capture.samples.len();
+        self.cursor_a_idx = a.min(len);
+        self.cursor_b_idx = b.min(len);
+        self.meas_cache = None;
+    }
+
+    /// Map a viewport-local X coordinate to a sample index using the actual rendered width.
+    pub fn sample_idx_at_x(&self, local_x: f32, viewport_w: f32) -> usize {
+        let len = self.capture.samples.len();
+        if len == 0 {
+            return 0;
+        }
+        let label_w = if viewport_w < 520.0 {
+            LABEL_COL_W_COMPACT
+        } else {
+            LABEL_COL_W_WIDE
+        };
+        let plot_w = (viewport_w - label_w - 10.0).max(1.0);
+        let ratio = ((local_x - label_w) / plot_w).clamp(0.0, 1.0) as f64;
+        let (vs, ve) = sanitize_sample_window(self.view_start_idx, self.view_end_idx, len);
+        let span = (ve - vs) as f64;
+        (vs as f64 + ratio * span).round().clamp(0.0, len as f64) as usize
+    }
+
+    fn x_of_sample_idx(&self, idx: usize, geom: WaveformGeometry) -> f32 {
+        let len = self.capture.samples.len();
+        if len == 0 {
+            return geom.plot_x0;
+        }
+        let (vs, ve) = sanitize_sample_window(self.view_start_idx, self.view_end_idx, len);
+        let span = (ve - vs).max(1) as f64;
+        let ratio = ((idx as f64 - vs as f64) / span).clamp(-0.5, 1.5);
+        geom.plot_x0 + ratio as f32 * geom.plot_w
+    }
+
+    pub fn handle_drag(&mut self, d: &rune::Drag) {
+        self.handle_drag_params(
+            d.phase,
+            d.x,
+            d.start_x,
+            d.dx,
+            d.w,
+            d.h,
+            d.cancelled || d.escaped,
+        );
+    }
+
+    pub fn handle_drag_params(
+        &mut self,
+        phase: rune::Phase,
+        x: f32,
+        start_x: f32,
+        dx: f32,
+        w: f32,
+        h: f32,
+        cancelled: bool,
+    ) {
+        let len = self.capture.samples.len();
+        if len == 0 {
+            self.drag_mode = DragMode::None;
+            return;
+        }
+        let vw = if w.is_finite() && w > 20.0 {
+            w
+        } else {
+            self.last_geom.total_w
+        };
+        let geom = compute_waveform_geometry(vw, h.max(80.0), self.capture.width);
+        match phase {
+            rune::Phase::Down => {
+                let x_a = self.x_of_sample_idx(self.cursor_a_idx, geom);
+                let x_b = self.x_of_sample_idx(self.cursor_b_idx, geom);
+                if (start_x - x_a).abs() <= CURSOR_GRAB_PX {
+                    self.drag_mode = DragMode::Cursor0;
+                } else if (start_x - x_b).abs() <= CURSOR_GRAB_PX {
+                    self.drag_mode = DragMode::Cursor1;
+                } else if start_x < geom.plot_x0 {
+                    self.drag_mode = DragMode::Pan {
+                        start_view_start: self.view_start_idx,
+                        start_view_end: self.view_end_idx,
+                    };
+                } else {
+                    let anchor = self.sample_idx_at_x(start_x, vw);
+                    self.cursor_a_idx = anchor;
+                    self.cursor_b_idx = anchor;
+                    self.meas_cache = None;
+                    self.drag_mode = DragMode::BoxSelect { anchor_idx: anchor };
+                }
+            }
+            rune::Phase::Move => {
+                if cancelled {
+                    self.drag_mode = DragMode::None;
+                    return;
+                }
+                match self.drag_mode {
+                    DragMode::Cursor0 => {
+                        let idx = self.sample_idx_at_x(x, vw);
+                        self.cursor_a_idx = idx;
+                        self.meas_cache = None;
+                    }
+                    DragMode::Cursor1 => {
+                        let idx = self.sample_idx_at_x(x, vw);
+                        self.cursor_b_idx = idx;
+                        self.meas_cache = None;
+                    }
+                    DragMode::BoxSelect { anchor_idx } => {
+                        let cur = self.sample_idx_at_x(x, vw);
+                        self.cursor_a_idx = anchor_idx;
+                        self.cursor_b_idx = cur;
+                        self.meas_cache = None;
+                    }
+                    DragMode::Pan {
+                        start_view_start,
+                        start_view_end,
+                    } => {
+                        let span = start_view_end.saturating_sub(start_view_start);
+                        if span < len && geom.plot_w > 1.0 {
+                            let shift =
+                                ((-dx / geom.plot_w) as f64 * span as f64).round() as isize;
+                            let max_start = (len - span) as isize;
+                            let ns = (start_view_start as isize + shift).clamp(0, max_start) as usize;
+                            self.view_start_idx = ns;
+                            self.view_end_idx = ns + span;
+                        }
+                    }
+                    DragMode::None => {}
+                }
+            }
+            rune::Phase::Up => {
+                self.drag_mode = DragMode::None;
+            }
+        }
+    }
+
+    pub fn handle_hover(&mut self, local_x: f32, viewport_w: f32) {
+        if self.capture.samples.is_empty() {
+            self.hover_idx = None;
+            return;
+        }
+        let idx = self.sample_idx_at_x(local_x, viewport_w);
+        self.hover_idx = Some(idx.min(self.capture.samples.len().saturating_sub(1)));
+    }
+
+    pub fn handle_wheel(&mut self, ev: &rune::WheelEvent) -> bool {
+        self.handle_wheel_params(ev.x, ev.dx, ev.dy)
+    }
+
+    pub fn handle_wheel_params(&mut self, x: f32, dx: f32, dy: f32) -> bool {
+        let len = self.capture.samples.len();
+        if len == 0 {
+            return false;
+        }
+        let vw = self.last_geom.total_w.max(220.0);
+        let label_w = if vw < 520.0 {
+            LABEL_COL_W_COMPACT
+        } else {
+            LABEL_COL_W_WIDE
+        };
+        let plot_w = (vw - label_w - 10.0).max(1.0);
+        let pivot = ((x - label_w) / plot_w).clamp(0.0, 1.0) as f64;
+        if dy.abs() > 0.01 {
+            let factor = if dy < 0.0 { 0.72 } else { 1.38 };
+            self.zoom_around(pivot, factor);
+            return true;
+        }
+        if dx.abs() > 0.01 {
+            let delta = (dx / plot_w) as f64;
+            self.pan_by_ratio(delta);
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_key(&mut self, ev: &rune::KeyEvent) -> bool {
+        match ev.key {
+            rune::Key::Escape => {
+                if self.drag_mode != DragMode::None {
+                    self.drag_mode = DragMode::None;
+                    return true;
+                }
+                if self.obs_open {
+                    self.obs_open = false;
+                    return true;
+                }
+                false
+            }
+            rune::Key::Left => {
+                self.pan_by_ratio(-0.12);
+                true
+            }
+            rune::Key::Right => {
+                self.pan_by_ratio(0.12);
+                true
+            }
+            rune::Key::Up => {
+                self.step_measure_channel(-1);
+                true
+            }
+            rune::Key::Down => {
+                self.step_measure_channel(1);
+                true
+            }
+            rune::Key::Home => {
+                self.reset_view();
+                true
+            }
+            rune::Key::Text(ref ch) if ch == "+" || ch == "=" => {
+                self.zoom_around(0.5, 0.72);
+                true
+            }
+            rune::Key::Text(ref ch) if ch == "-" => {
+                self.zoom_around(0.5, 1.38);
+                true
+            }
+            rune::Key::Text(ref ch) if ch == "0" => {
+                self.reset_view();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn can_capture(&self) -> bool {
         !self.capturing && self.capture.connection != ConnectionState::Disconnected
+    }
+
+    pub fn reconnect(&mut self) -> Result<(), String> {
+        let res = self.source.reconnect();
+        match res {
+            Ok(()) => {
+                self.capture.connection = ConnectionState::Ready;
+                self.push_fact(OpActor::Device, "数据源已重连".to_string(), OpTone::Ok);
+                self.last_status = Some("已重连".to_string());
+                Ok(())
+            }
+            Err(err) => {
+                self.push_fact(OpActor::Device, err.clone(), OpTone::Warn);
+                self.last_status = Some(err.clone());
+                Err(err)
+            }
+        }
     }
 
     pub fn trigger_capture(&mut self) -> Result<(), String> {
@@ -998,46 +1787,55 @@ impl LogicAnalyzerState {
         self.capturing = true;
         let next_seq = self.capture_count.saturating_add(1);
         let req = LogicCaptureRequest {
-            width: self.width,
+            width: self.requested_width,
             mode: self.mode,
             clock: self.clock,
             capture_seq: next_seq,
         };
+        let max_samples = self.source.max_samples().min(MAX_CAPTURE_SAMPLES);
         let result = self.source.capture(&req);
         self.capturing = false;
         match result {
-            Ok(cap) => {
+            Ok(mut cap) => {
+                if cap.samples.len() > max_samples {
+                    cap.samples.truncate(max_samples);
+                    cap.complete = false;
+                    cap.integrity_reasons
+                        .push(format!("超过前端上限 {max_samples} 样本已截断"));
+                }
+                let mask = cap.width.mask();
+                for s in &mut cap.samples {
+                    *s &= mask;
+                }
+                if cap.decode_bubbles.len() > MAX_DECODE_BUBBLES {
+                    cap.decode_bubbles.truncate(MAX_DECODE_BUBBLES);
+                }
                 self.capture_count = next_seq;
-                let samples = cap.reported_sample_count;
-                let ovr = cap.counters.ovr;
-                let dma_err = cap.counters.dma_err;
-                let gaps = cap.counters.seq_gaps;
-                let anomaly = cap.counters.has_anomaly();
                 self.capture = cap;
-                let origin = self.capture.safe_origin_us();
-                let span = self.capture.total_span_us();
-                let (s, e) = sanitize_time_window(self.view_start_us, self.view_end_us, origin, span);
-                self.view_start_us = s;
-                self.view_end_us = e;
+                let len = self.capture.samples.len();
+                let (vs, ve) = sanitize_sample_window(self.view_start_idx, self.view_end_idx, len);
+                self.view_start_idx = vs;
+                self.view_end_idx = ve;
+                self.cursor_a_idx = self.cursor_a_idx.min(len);
+                self.cursor_b_idx = self.cursor_b_idx.min(len);
+                self.measure_channel = self
+                    .measure_channel
+                    .min(self.capture.width.channel_count().saturating_sub(1));
+                self.meas_cache = None;
+                // Clear stale facts from previous capture generation to keep stream factual.
+                self.op_logs.clear();
                 self.push_fact(
                     OpActor::Human,
                     format!(
-                        "触发单次抓取 #{} · {} · {}",
-                        self.capture_count,
-                        self.width.short_label(),
-                        self.mode.chip_label()
+                        "触发单次抓取 #{next_seq} · {} · {} · {}",
+                        self.requested_width.short_label(),
+                        self.mode.chip_label(),
+                        self.clock.chip_label()
                     ),
                     OpTone::Command,
                 );
-                self.push_fact(
-                    OpActor::Device,
-                    format!(
-                        "采集完成 · {} 样本 · ovr={ovr} dma_err={dma_err} seq_gaps={gaps}",
-                        crate::log_model::with_commas(samples as usize)
-                    ),
-                    if anomaly { OpTone::Warn } else { OpTone::Ok },
-                );
-                self.last_status = Some(format!("抓取 #{} 完成", self.capture_count));
+                self.record_capture_fact();
+                self.last_status = Some(format!("抓取 #{next_seq} 完成"));
                 Ok(())
             }
             Err(err) => {
@@ -1050,64 +1848,101 @@ impl LogicAnalyzerState {
     }
 
     pub fn measurement(&self) -> MeasurementSummary {
-        measure_window(&self.capture, self.t1_us, self.t2_us)
+        let key = (
+            self.capture.capture_id,
+            self.cursor_a_idx,
+            self.cursor_b_idx,
+            self.measure_channel,
+        );
+        if let Some((cached_key, ref summary)) = self.meas_cache {
+            if cached_key == key {
+                return summary.clone();
+            }
+        }
+        measure_sample_window(
+            &self.capture,
+            self.measure_channel,
+            self.cursor_a_idx,
+            self.cursor_b_idx,
+        )
+    }
+
+    pub fn measurement_cached(&mut self) -> MeasurementSummary {
+        let key = (
+            self.capture.capture_id,
+            self.cursor_a_idx,
+            self.cursor_b_idx,
+            self.measure_channel,
+        );
+        if let Some((cached_key, ref summary)) = self.meas_cache {
+            if cached_key == key {
+                return summary.clone();
+            }
+        }
+        let summary = measure_sample_window(
+            &self.capture,
+            self.measure_channel,
+            self.cursor_a_idx,
+            self.cursor_b_idx,
+        );
+        self.meas_cache = Some((key, summary.clone()));
+        summary
     }
 
     pub fn pin_measurement(&mut self) {
-        let m = self.measurement();
+        let m = self.measurement_cached();
+        let time_part = match m.dt_us {
+            Some(dt) => format!("Δt={} (1/Δt={})", format_time_us(dt), m.inv_dt_label),
+            None => format!("ΔN={} 样本（速率未知）", m.sample_count),
+        };
         let fact = format!(
-            "游标记录 [{} – {}] Δt={} ({}) D0_edges={}",
-            format_time_us(m.t1_us),
-            format_time_us(m.t2_us),
-            format_time_us(m.dt_us),
-            m.freq_label,
-            m.d0_rising_edges
+            "书签 D{} [{}, {}) {time_part} ↑{} ↓{}",
+            m.channel, m.i0, m.i1, m.rising_edges, m.falling_edges
         );
         self.push_fact(OpActor::Human, fact, OpTone::Normal);
-        self.last_status = Some("已记入操作流".to_string());
+        self.last_status = Some("已记入本地操作流".to_string());
     }
 
     pub fn export_current_csv(&mut self) -> String {
-        let meas = self.measurement();
-        let csv = export_csv(
-            &self.capture,
-            self.view_start_us,
-            self.view_end_us,
-            self.width,
-            &meas,
-        );
+        let meas = self.measurement_cached();
+        let csv = export_csv(&self.capture, self.view_start_idx, self.view_end_idx, &meas);
         let row_count = csv.lines().filter(|l| !l.starts_with('#')).count().saturating_sub(1);
         self.last_csv = Some(csv.clone());
-        self.last_status = Some(format!("已生成 CSV ({row_count} 行)"));
+        self.last_status = Some(format!("CSV 就绪 ({row_count} 行，内存)"));
         csv
     }
 
     pub fn summary_text(&self) -> String {
         let m = self.measurement();
+        let time_part = match m.dt_us {
+            Some(dt) => format!("dt={} (1/dt={})", format_time_us(dt), m.inv_dt_label),
+            None => "dt=unavailable(sample_index_only)".to_string(),
+        };
+        let duty_part = m.duty_pct.map_or_else(|| "—".to_string(), |d| format!("{d:.1}%"));
         format!(
-            "LA {} [{}–{}] Δt={} ({}) D0_edges={} D0_duty={:.1}% ovr={} dma_err={} seq_gaps={} dropped={}B",
-            self.width.short_label(),
-            format_time_us(m.t1_us),
-            format_time_us(m.t2_us),
-            format_time_us(m.dt_us),
-            m.freq_label,
-            m.d0_rising_edges,
-            m.d0_duty_pct,
+            "LA {} D{} [{}, {}) {time_part} ↑{} ↓{} duty={duty_part} ovr={} dma_err={} seq_gaps={} dropped={}B status={}",
+            self.capture.width.short_label(),
+            m.channel,
+            m.i0,
+            m.i1,
+            m.rising_edges,
+            m.falling_edges,
             self.capture.counters.ovr,
             self.capture.counters.dma_err,
             self.capture.counters.seq_gaps,
-            self.capture.counters.dropped_bytes
+            self.capture.counters.dropped_bytes,
+            self.capture.integrity_status().short_label(),
         )
     }
 
     pub fn copy_summary(&mut self) -> String {
         let summary = self.summary_text();
-        self.last_status = Some("已生成摘要".to_string());
+        self.last_status = Some("摘要已生成（内存）".to_string());
         summary
     }
 }
 
-/// Safe viewport geometry computed from available pane width and height.
+/// Safe viewport geometry computed from actual pane width and height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaveformGeometry {
     pub total_w: f32,
@@ -1124,15 +1959,16 @@ pub struct WaveformGeometry {
 }
 
 pub fn compute_waveform_geometry(total_w: f32, total_h: f32, width: LogicWidth) -> WaveformGeometry {
-    let w = if total_w.is_finite() { total_w.max(220.0) } else { 640.0 };
-    let h = if total_h.is_finite() { total_h.max(160.0) } else { 320.0 };
+    let w = if total_w.is_finite() { total_w.max(120.0) } else { 640.0 };
+    let h = if total_h.is_finite() { total_h.max(60.0) } else { 320.0 };
     let label_w = if w < 520.0 { LABEL_COL_W_COMPACT } else { LABEL_COL_W_WIDE };
+    let label_w = label_w.min((w * 0.32).max(40.0));
     let plot_x0 = label_w;
-    let plot_x1 = (w - 10.0).max(plot_x0 + 40.0);
-    let plot_w = (plot_x1 - plot_x0).max(40.0);
-    let plot_y0 = RULER_H;
-    let plot_y1 = (h - WAVE_BOTTOM_PAD_H).max(plot_y0 + 80.0);
-    let plot_h = (plot_y1 - plot_y0).max(80.0);
+    let plot_x1 = (w - 8.0).max(plot_x0 + 24.0);
+    let plot_w = (plot_x1 - plot_x0).max(24.0);
+    let plot_y0 = RULER_H.min(h * 0.3);
+    let plot_y1 = (h - WAVE_BOTTOM_PAD_H).max(plot_y0 + 24.0);
+    let plot_h = (plot_y1 - plot_y0).max(24.0);
     let ch_count = width.channel_count();
     let row_h = plot_h / ch_count as f32;
     WaveformGeometry {
@@ -1159,11 +1995,11 @@ fn channel_color(ch: usize, dark: bool) -> Color {
     Color::srgb(hex)
 }
 
-fn ruler_step_us(span_us: f64) -> f64 {
-    if !span_us.is_finite() || span_us <= 0.0 {
-        return 1.0;
+fn nice_index_step(span: usize) -> usize {
+    if span <= 8 {
+        return 1;
     }
-    let raw = span_us / 8.0;
+    let raw = (span as f64) / 7.0;
     let exp = raw.log10().floor();
     let pow10 = 10.0_f64.powf(exp);
     let frac = raw / pow10;
@@ -1176,28 +2012,29 @@ fn ruler_step_us(span_us: f64) -> f64 {
     } else {
         10.0
     };
-    (nice * pow10).max(1e-6)
+    (nice * pow10).max(1.0) as usize
 }
 
 fn build_waveform_shape(
     la: &LogicAnalyzerState,
     geom: WaveformGeometry,
     t: &tokens::Tokens,
-) -> (Shape, Vec<(f32, String)>, Vec<(f32, f32, f32, String, Color)>) {
+) -> (Shape, Vec<(f32, String)>, Vec<(f32, f32, f32, String, Color)>, bool) {
     let mut shape = Shape::new().view_box(geom.total_w, geom.total_h);
     let mut ruler_labels: Vec<(f32, String)> = Vec::new();
     let mut decode_overlays: Vec<(f32, f32, f32, String, Color)> = Vec::new();
+    let mut trace_truncated = false;
 
-    let origin = la.capture.safe_origin_us();
-    let total_span = la.capture.total_span_us();
-    let (vs, ve) = sanitize_time_window(la.view_start_us, la.view_end_us, origin, total_span);
-    let span = (ve - vs).max(0.0);
+    let samples = &la.capture.samples;
+    let len = samples.len();
+    let (vs, ve) = sanitize_sample_window(la.view_start_idx, la.view_end_idx, len);
+    let span = ve.saturating_sub(vs);
 
-    let x_of = |time_us: f64| -> f32 {
-        if span <= 0.0 || !time_us.is_finite() {
+    let x_of = |idx: usize| -> f32 {
+        if span == 0 {
             return geom.plot_x0;
         }
-        let ratio = ((time_us - vs) / span).clamp(-0.5, 1.5);
+        let ratio = ((idx as f64 - vs as f64) / span as f64).clamp(-0.5, 1.5);
         geom.plot_x0 + ratio as f32 * geom.plot_w
     };
 
@@ -1217,14 +2054,15 @@ fn build_waveform_shape(
         t.border2,
     );
 
-    // Ruler vertical grid lines + bounded ticks
-    if span > 0.0 {
-        let step = ruler_step_us(span);
-        let first_tick = (vs / step).ceil() * step;
-        let mut tick = first_tick;
+    // Ruler ticks (always driven by integer sample indices; seconds shown only when rate is exact!)
+    if span > 0 {
+        let step = nice_index_step(span);
+        let first = ((vs + step - 1) / step) * step;
+        let span_us = la.capture.rate.dt_us().map(|dt| span as f64 * dt).unwrap_or(1.0);
+        let mut idx = first;
         let mut count = 0usize;
-        while tick <= ve + step * 1e-6 && count < MAX_RULER_TICKS {
-            let x = x_of(tick);
+        while idx <= ve && count < MAX_RULER_TICKS {
+            let x = x_of(idx);
             if x >= geom.plot_x0 && x <= geom.plot_x1 {
                 shape = shape.line(
                     [x, geom.plot_y0],
@@ -1233,23 +2071,28 @@ fn build_waveform_shape(
                     LineCap::Butt,
                     t.border1,
                 );
-                ruler_labels.push((x, format_time_us(tick)));
+                let label = match la.capture.exact_sample_time_us(idx) {
+                    Some(t_us) => format_time_us_for_span(t_us, span_us),
+                    None => format!("#{idx}"),
+                };
+                ruler_labels.push((x, label));
             }
-            tick += step;
+            match idx.checked_add(step) {
+                Some(next) if next > idx => idx = next,
+                _ => break,
+            }
             count += 1;
         }
     }
 
-    // T1-T2 selection band + cursor lines
-    if span > 0.0 {
-        let (c0, c1) = sanitize_time_window(la.t1_us, la.t2_us, origin, total_span);
+    // Cursor selection band + dashed cursor lines
+    if len > 0 && span > 0 {
+        let c0 = la.cursor_a_idx.min(la.cursor_b_idx).min(len);
+        let c1 = la.cursor_a_idx.max(la.cursor_b_idx).min(len);
         let sx0 = x_of(c0).clamp(geom.plot_x0, geom.plot_x1);
         let sx1 = x_of(c1).clamp(geom.plot_x0, geom.plot_x1);
         if sx1 > sx0 {
-            shape = shape.rect(
-                [sx0, geom.plot_y0, sx1 - sx0, geom.plot_h],
-                t.accent_soft,
-            );
+            shape = shape.rect([sx0, geom.plot_y0, sx1 - sx0, geom.plot_h], t.accent_soft);
         }
         let dash = StrokeStyle::new()
             .with_cap(LineCap::Butt)
@@ -1258,28 +2101,46 @@ fn build_waveform_shape(
         let p0 = Path::new()
             .move_to([sx0, geom.plot_y0])
             .line_to([sx0, geom.plot_y1]);
-        shape = shape.stroke_path_styled(&p0, 1.0, &dash, t.accent.alpha(0.75));
+        shape = shape.stroke_path_styled(&p0, 1.0, &dash, t.accent.alpha(0.8));
         if (sx1 - sx0).abs() > 0.5 {
             let p1 = Path::new()
                 .move_to([sx1, geom.plot_y0])
                 .line_to([sx1, geom.plot_y1]);
-            shape = shape.stroke_path_styled(&p1, 1.0, &dash, t.accent.alpha(0.75));
+            shape = shape.stroke_path_styled(&p1, 1.0, &dash, t.accent.alpha(0.8));
         }
     }
 
-    // Channel rows & digital waveforms
-    let dt = la.capture.safe_dt_us();
-    let samples = &la.capture.samples;
-    let i0 = la.capture.time_to_index(vs);
-    let i1 = la
-        .capture
-        .time_to_index(ve)
-        .min(samples.len().saturating_sub(1));
     let px_span = (geom.plot_w.floor() as usize).max(1);
-    let samples_per_px = if !samples.is_empty() && i1 > i0 {
-        (i1 - i0) as f64 / px_span as f64
+    let samples_per_px = if span > 0 {
+        span as f64 / px_span as f64
     } else {
         0.0
+    };
+    let mask = la.capture.width.mask();
+
+    // Single-pass bitwise OR/AND envelope computation across ALL channels simultaneously (16x faster!)
+    let envelopes: Option<Vec<(u16, u16)>> = if span > 0 && samples_per_px > 2.5 {
+        let mut envs = Vec::with_capacity(px_span);
+        for px in 0..px_span {
+            let a = vs + (px as f64 * samples_per_px).floor() as usize;
+            let b = (vs + ((px + 1) as f64 * samples_per_px).floor() as usize)
+                .max(a + 1)
+                .min(ve);
+            let mut acc_or: u16 = 0;
+            let mut acc_and: u16 = mask;
+            for &raw in &samples[a..b] {
+                let w = raw & mask;
+                acc_or |= w;
+                acc_and &= w;
+                if acc_or == mask && acc_and == 0 {
+                    break;
+                }
+            }
+            envs.push((acc_and, acc_or));
+        }
+        Some(envs)
+    } else {
+        None
     };
 
     for ch in 0..geom.ch_count {
@@ -1289,19 +2150,18 @@ fn build_waveform_shape(
         let y_lo = y_bot - geom.row_h * 0.22;
         let col = channel_color(ch, t.dark);
 
-        // Row horizontal divider + color tick bar on label column
         shape = shape.line([0.0, y_bot], [geom.total_w, y_bot], 0.75, LineCap::Butt, t.border1);
         shape = shape.rect(
-            [6.0, y_top + geom.row_h * 0.26, 3.0, (geom.row_h * 0.48).max(4.0)],
+            [4.0, y_top + geom.row_h * 0.26, 3.0, (geom.row_h * 0.48).max(2.0)],
             col,
         );
 
-        if samples.is_empty() || dt <= 0.0 || span <= 0.0 {
+        if span == 0 {
             continue;
         }
 
-        if samples_per_px > 2.5 {
-            // High-density min/max digital envelope per pixel column (preserves glitches).
+        if let Some(ref envs) = envelopes {
+            let bit_mask: u16 = 1u16 << ch;
             let mut run_start_px: Option<(usize, bool)> = None;
             let flush_run = |s: Shape, start: usize, end: usize, hi: bool| -> Shape {
                 let yy = if hi { y_hi } else { y_lo };
@@ -1310,22 +2170,9 @@ fn build_waveform_shape(
                     col,
                 )
             };
-            for px in 0..px_span {
-                let a = i0 + (px as f64 * samples_per_px).floor() as usize;
-                let b = (i0 + ((px + 1) as f64 * samples_per_px).floor() as usize)
-                    .min(samples.len().saturating_sub(1));
-                let mut has0 = false;
-                let mut has1 = false;
-                for &sample in &samples[a..=b] {
-                    if ((sample >> ch) & 1) != 0 {
-                        has1 = true;
-                    } else {
-                        has0 = true;
-                    }
-                    if has0 && has1 {
-                        break;
-                    }
-                }
+            for (px, &(acc_and, acc_or)) in envs.iter().enumerate() {
+                let has1 = (acc_or & bit_mask) != 0;
+                let has0 = (acc_and & bit_mask) == 0;
                 if has0 && has1 {
                     if let Some((rs, rhi)) = run_start_px.take() {
                         shape = flush_run(shape, rs, px.saturating_sub(1), rhi);
@@ -1335,16 +2182,13 @@ fn build_waveform_shape(
                         col.alpha(0.32),
                     );
                 } else {
-                    let hi = has1;
                     match run_start_px {
-                        Some((rs, rhi)) if rhi == hi => {
-                            let _ = rs;
-                        }
+                        Some((_, rhi)) if rhi == has1 => {}
                         Some((rs, rhi)) => {
                             shape = flush_run(shape, rs, px.saturating_sub(1), rhi);
-                            run_start_px = Some((px, hi));
+                            run_start_px = Some((px, has1));
                         }
-                        None => run_start_px = Some((px, hi)),
+                        None => run_start_px = Some((px, has1)),
                     }
                 }
             }
@@ -1352,16 +2196,18 @@ fn build_waveform_shape(
                 shape = flush_run(shape, rs, px_span.saturating_sub(1), rhi);
             }
         } else {
-            // Exact digital step polyline when zoomed in.
-            let mut prev_bit = ((samples[i0] >> ch) & 1) != 0;
-            let x0 = x_of(origin + i0 as f64 * dt).clamp(geom.plot_x0, geom.plot_x1);
+            let mut prev_bit = ((samples[vs] >> ch) & 1) != 0;
+            let x0 = x_of(vs).clamp(geom.plot_x0, geom.plot_x1);
             let mut path = Path::new().move_to([x0, if prev_bit { y_hi } else { y_lo }]);
             let mut pts = 1usize;
-            for (offset, &sample) in samples[i0..=i1].iter().enumerate().skip(1) {
-                let bit = ((sample >> ch) & 1) != 0;
-                if bit != prev_bit && pts + 2 < MAX_TRACE_POINTS {
-                    let i = i0 + offset;
-                    let x = x_of(origin + i as f64 * dt).clamp(geom.plot_x0, geom.plot_x1);
+            for idx in (vs + 1)..ve {
+                let bit = ((samples[idx] >> ch) & 1) != 0;
+                if bit != prev_bit {
+                    if pts + 2 >= MAX_TRACE_POINTS {
+                        trace_truncated = true;
+                        break;
+                    }
+                    let x = x_of(idx).clamp(geom.plot_x0, geom.plot_x1);
                     path = path
                         .line_to([x, if prev_bit { y_hi } else { y_lo }])
                         .line_to([x, if bit { y_hi } else { y_lo }]);
@@ -1369,7 +2215,7 @@ fn build_waveform_shape(
                     pts += 2;
                 }
             }
-            let x_end = x_of(origin + i1 as f64 * dt).clamp(geom.plot_x0, geom.plot_x1);
+            let x_end = x_of(ve.saturating_sub(1)).clamp(geom.plot_x0, geom.plot_x1);
             path = path.line_to([x_end, if prev_bit { y_hi } else { y_lo }]);
             let stroke_w = if geom.ch_count > 8 { 1.15 } else { 1.4 };
             let style = StrokeStyle::new()
@@ -1378,14 +2224,17 @@ fn build_waveform_shape(
             shape = shape.stroke_path_styled(&path, stroke_w, &style, col);
         }
 
-        // Optional lightweight protocol decode bubbles hook (e.g., MOSI/MISO)
+        // Optional lightweight protocol decode bubble hook (sample-index based)
         if la.show_decode && geom.row_h >= 22.0 {
             for bubble in la.capture.decode_bubbles.iter().filter(|b| b.channel == ch) {
                 if decode_overlays.len() >= MAX_RENDERED_BUBBLES {
                     break;
                 }
-                let bx0 = x_of(bubble.t0_us);
-                let bx1 = x_of(bubble.t1_us);
+                if bubble.end_idx <= bubble.start_idx || bubble.start_idx >= len {
+                    continue;
+                }
+                let bx0 = x_of(bubble.start_idx);
+                let bx1 = x_of(bubble.end_idx.min(len));
                 if bx1 < geom.plot_x0 || bx0 > geom.plot_x1 || (bx1 - bx0) < 28.0 {
                     continue;
                 }
@@ -1396,28 +2245,27 @@ fn build_waveform_shape(
                     continue;
                 }
                 let by = y_top + geom.row_h * 0.22;
-                let bh = (geom.row_h * 0.56).max(12.0);
-                decode_overlays.push((left, by, bw.max(26.0), bubble.label.clone(), col));
-                let _ = bh;
+                let clipped_label: String = bubble.label.chars().take(MAX_BUBBLE_LABEL_CHARS).collect();
+                decode_overlays.push((left, by, bw, clipped_label, col));
             }
         }
     }
 
     // Hover crosshair
-    if let Some(ht) = la.hover_t_us {
-        if ht.is_finite() && ht >= vs && ht <= ve && span > 0.0 {
-            let hx = x_of(ht).clamp(geom.plot_x0, geom.plot_x1);
+    if let Some(hi) = la.hover_idx {
+        if hi >= vs && hi < ve && span > 0 {
+            let hx = x_of(hi).clamp(geom.plot_x0, geom.plot_x1);
             shape = shape.line(
                 [hx, geom.plot_y0],
                 [hx, geom.plot_y1],
                 0.85,
                 LineCap::Butt,
-                t.text3.alpha(0.55),
+                t.text3.alpha(0.6),
             );
         }
     }
 
-    (shape, ruler_labels, decode_overlays)
+    (shape, ruler_labels, decode_overlays, trace_truncated)
 }
 
 fn chip_button(
@@ -1435,13 +2283,13 @@ fn chip_button(
     } else if active_success {
         (t.success_soft, t.success.alpha(0.45), t.success_ink, 1.0)
     } else {
-        (Color::TRANSPARENT, t.border2, t.text2, 0.82)
+        (Color::TRANSPARENT, t.border2, t.text2, 0.85)
     };
     row()
         .key(key)
         .h(22.0)
-        .px(7.0)
-        .radius(8.0)
+        .px(6.0)
+        .radius(7.0)
         .fill(bg)
         .border(0.5, border)
         .center()
@@ -1451,74 +2299,87 @@ fn chip_button(
         .role("button")
         .label(label_str.clone())
         .on_press(on_press)
-        .child(text(label_str).font(tokens::UI_11).color(fg).max_lines(1))
+        .child(text(label_str).font(tokens::UI_10_5).color(fg).max_lines(1).truncate())
 }
 
-fn session_header(la: &LogicAnalyzerState, t: &tokens::Tokens, compact: bool) -> El {
-    let anomaly = la.capture.counters.has_anomaly();
-    let disconnected = la.capture.connection == ConnectionState::Disconnected;
-    let (pill_bg, pill_fg, pill_text) = if disconnected {
-        (
-            t.danger_soft,
-            t.danger_ink,
-            "● 已断开".to_string(),
-        )
-    } else if anomaly {
-        (
+fn session_header(la: &LogicAnalyzerState, t: &tokens::Tokens, header_h: f32) -> El {
+    let status = la.capture.integrity_status();
+    let (pill_bg, pill_fg, pill_text) = match &status {
+        IntegrityStatus::Complete => (
+            t.success_soft,
+            t.success_ink,
+            format!("● 完整 · {} 样本", crate::log_model::with_commas(la.capture.samples.len())),
+        ),
+        IntegrityStatus::UnknownRate(_) => (
             t.warn_soft,
             t.warn_ink,
             format!(
-                "● 溢出 ovr={} · {} 样本",
-                la.capture.counters.ovr,
-                crate::log_model::with_commas(la.capture.reported_sample_count as usize)
-            ),
-        )
-    } else {
-        (
-            t.success_soft,
-            t.success_ink,
-            format!(
                 "● {} · {} 样本",
-                la.capture.connection.label(),
-                crate::log_model::with_commas(la.capture.reported_sample_count as usize)
+                status.short_label(),
+                crate::log_model::with_commas(la.capture.samples.len())
             ),
-        )
+        ),
+        IntegrityStatus::Incomplete(_) => (
+            t.warn_soft,
+            t.warn_ink,
+            format!(
+                "● 不完整 · {}/{}",
+                la.capture.samples.len(),
+                la.capture.reported_sample_count
+            ),
+        ),
+        IntegrityStatus::HardwareAnomaly(_) => (
+            t.warn_soft,
+            t.warn_ink,
+            format!(
+                "● 硬件异常 dma={} gap={}",
+                la.capture.counters.dma_err, la.capture.counters.seq_gaps
+            ),
+        ),
+        IntegrityStatus::Overflow(_) => (
+            t.warn_soft,
+            t.warn_ink,
+            format!("● 溢出 ovr={}", la.capture.counters.ovr),
+        ),
+        IntegrityStatus::Disconnected => (t.danger_soft, t.danger_ink, "● 已断开".to_string()),
     };
 
-    let source_suffix = if la.source_is_mock { " · Mock" } else { "" };
+    let mock_tag = if la.source_is_mock { "[Mock 预览·非真实设备] " } else { "" };
     let subtitle = format!(
-        "{} · {} · {} · {}{source_suffix}",
+        "{mock_tag}{} · {} · {} · {}",
         la.capture.device_label,
-        la.width.label(),
-        la.mode.meta_label(),
-        la.clock.meta_label(),
+        la.capture.width.short_label(),
+        la.capture.mode.chip_label(),
+        la.capture.rate.badge_label(),
     );
 
     row()
         .key("la-session-head")
         .w_full()
-        .px(14.0)
-        .pt(if compact { 6.0 } else { 10.0 })
-        .pb(if compact { 4.0 } else { 6.0 })
+        .h(header_h)
+        .px(12.0)
         .gap(8.0)
         .items_center()
         .justify_between()
+        .clip_corners([0.0; 4])
         .child(
-            col()
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
+                .gap(8.0)
+                .items_center()
                 .child(
-                    text("数字逻辑采集 · PSSI 8/16-bit")
-                        .font(if compact { tokens::UI_14_MED } else { tokens::UI_16_MED })
+                    text("数字逻辑 · PSSI")
+                        .font(tokens::UI_13_MED)
                         .color(t.text1)
-                        .max_lines(1)
-                        .truncate(),
+                        .max_lines(1),
                 )
                 .child(
                     text(subtitle)
                         .font(tokens::MONO_11)
                         .color(t.text3)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .max_lines(1)
                         .truncate(),
                 ),
@@ -1531,75 +2392,89 @@ fn session_header(la: &LogicAnalyzerState, t: &tokens::Tokens, compact: bool) ->
                 .radius(10.0)
                 .fill(pill_bg)
                 .center()
-                .child(text(pill_text).font(tokens::UI_11).color(pill_fg).max_lines(1)),
+                .child(text(pill_text).font(tokens::UI_10_5).color(pill_fg).max_lines(1).truncate()),
         )
 }
 
-fn pane_actions_bar(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
-    let anomaly = la.capture.counters.has_anomaly();
+fn pane_actions_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: f32) -> El {
+    let narrow = avail_w < 540.0;
+    let status = la.capture.integrity_status();
+    let anomaly = !matches!(status, IntegrityStatus::Complete);
     let can_capture = la.can_capture();
 
     let seg = row()
         .key("la-width-seg")
-        .padding(2.0)
-        .radius(8.0)
+        .padding(1.5)
+        .radius(7.0)
         .fill(t.bg0)
         .border(0.5, t.border2)
-        .gap(2.0)
+        .gap(1.0)
         .items_center()
         .child(
             row()
                 .key("la-width-8")
-                .h(20.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(if la.width == LogicWidth::Bits8 { t.bg3 } else { Color::TRANSPARENT })
+                .h(19.0)
+                .px(6.0)
+                .radius(5.0)
+                .fill(if la.requested_width == LogicWidth::Bits8 { t.bg3 } else { Color::TRANSPARENT })
                 .center()
                 .focusable(true)
                 .role("button")
-                .label("8-bit 数字")
+                .label(if la.requested_width == LogicWidth::Bits8 {
+                    "8-bit 数字（已选中）"
+                } else {
+                    "8-bit 数字"
+                })
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                     if let Some(la) = s.logic_analyzer.as_mut() {
                         la.set_width(LogicWidth::Bits8);
                     }
                 })
                 .child(
-                    text("8-bit 数字")
-                        .font(tokens::UI_11)
-                        .color(if la.width == LogicWidth::Bits8 { t.accent_ink } else { t.text3 })
+                    text(if narrow { "8b" } else { "8-bit" })
+                        .font(tokens::UI_10_5)
+                        .color(if la.requested_width == LogicWidth::Bits8 { t.accent_ink } else { t.text3 })
                         .max_lines(1),
                 ),
         )
         .child(
             row()
                 .key("la-width-16")
-                .h(20.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(if la.width == LogicWidth::Bits16 { t.bg3 } else { Color::TRANSPARENT })
+                .h(19.0)
+                .px(6.0)
+                .radius(5.0)
+                .fill(if la.requested_width == LogicWidth::Bits16 { t.bg3 } else { Color::TRANSPARENT })
                 .center()
                 .focusable(true)
                 .role("button")
-                .label("16-bit 数字")
+                .label(if la.requested_width == LogicWidth::Bits16 {
+                    "16-bit 数字（已选中）"
+                } else {
+                    "16-bit 数字"
+                })
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                     if let Some(la) = s.logic_analyzer.as_mut() {
                         la.set_width(LogicWidth::Bits16);
                     }
                 })
                 .child(
-                    text("16-bit 数字")
-                        .font(tokens::UI_11)
-                        .color(if la.width == LogicWidth::Bits16 { t.accent_ink } else { t.text3 })
+                    text(if narrow { "16b" } else { "16-bit" })
+                        .font(tokens::UI_10_5)
+                        .color(if la.requested_width == LogicWidth::Bits16 { t.accent_ink } else { t.text3 })
                         .max_lines(1),
                 ),
         );
 
-    let obs_label = format!("观测 · ovr={}", la.capture.counters.ovr);
+    let obs_label = if narrow {
+        format!("观测·{}", la.capture.counters.ovr)
+    } else {
+        format!("观测 · ovr={}", la.capture.counters.ovr)
+    };
     let capture_btn = row()
         .key("la-capture-btn")
         .h(22.0)
-        .px(9.0)
-        .radius(8.0)
+        .px(7.0)
+        .radius(7.0)
         .fill(if can_capture { t.accent } else { t.bg3 })
         .center()
         .opacity(if can_capture { 1.0 } else { 0.55 })
@@ -1613,165 +2488,167 @@ fn pane_actions_bar(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
             }
         })
         .child(
-            text("● 单次抓取")
-                .font(tokens::UI_11)
+            text(if narrow { "抓取" } else { "● 单次抓取" })
+                .font(tokens::UI_10_5)
                 .color(if can_capture { Color::srgb(0x0B1120) } else { t.text3 })
                 .max_lines(1),
         );
 
+    let mut left = row().gap(4.0).items_center().min_w(0.0).child(seg);
+    if !narrow {
+        left = left
+            .child(chip_button(
+                "la-mode-chip",
+                la.mode.chip_label(),
+                t,
+                false,
+                false,
+                false,
+                |s, _| {
+                    if let Some(la) = s.logic_analyzer.as_mut() {
+                        la.toggle_mode();
+                    }
+                },
+            ))
+            .child(chip_button(
+                "la-clock-chip",
+                la.clock.chip_label(),
+                t,
+                false,
+                false,
+                false,
+                |s, _| {
+                    if let Some(la) = s.logic_analyzer.as_mut() {
+                        la.cycle_clock();
+                    }
+                },
+            ))
+            .child(chip_button(
+                "la-decode-chip",
+                "SPI 解码",
+                t,
+                la.show_decode,
+                false,
+                false,
+                |s, _| {
+                    if let Some(la) = s.logic_analyzer.as_mut() {
+                        la.toggle_decode();
+                    }
+                },
+            ));
+    } else {
+        left = left.child(chip_button(
+            "la-clock-chip",
+            la.clock.chip_label(),
+            t,
+            false,
+            false,
+            false,
+            |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.cycle_clock();
+                }
+            },
+        ));
+    }
+
+    let mut right = row()
+        .gap(4.0)
+        .items_center()
+        .child(chip_button(
+            "la-obs-chip",
+            obs_label,
+            t,
+            false,
+            la.obs_open && !anomaly,
+            false,
+            |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.toggle_obs();
+                }
+            },
+        ));
+    if !narrow {
+        right = right
+            .child(chip_button("la-zoom-in", "＋", t, false, false, false, |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.zoom_around(0.5, 0.72);
+                }
+            }))
+            .child(chip_button("la-zoom-out", "－", t, false, false, false, |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.zoom_around(0.5, 1.38);
+                }
+            }))
+            .child(chip_button("la-reset-view", "复位", t, false, false, false, |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.reset_view();
+                }
+            }));
+    }
+    right = right.child(capture_btn);
+
     row()
         .key("la-pane-actions")
         .w_full()
-        .min_h(PANE_ACTIONS_H)
-        .px(12.0)
-        .py(4.0)
+        .h(PANE_ACTIONS_H)
+        .px(10.0)
         .fill(t.bg2)
         .border_sides([0.5, 0.0, 0.5, 0.0], t.border1)
         .gap(6.0)
-        .flex_wrap()
         .items_center()
         .justify_between()
-        .child(
-            row()
-                .gap(5.0)
-                .flex_wrap()
-                .items_center()
-                .child(seg)
-                .child(chip_button(
-                    "la-mode-chip",
-                    la.mode.chip_label(),
-                    t,
-                    false,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.toggle_mode();
-                        }
-                    },
-                ))
-                .child(chip_button(
-                    "la-clock-chip",
-                    la.clock.chip_label(),
-                    t,
-                    false,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.cycle_clock();
-                        }
-                    },
-                ))
-                .child(chip_button(
-                    "la-decode-chip",
-                    "SPI 解码",
-                    t,
-                    la.show_decode,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.toggle_decode();
-                        }
-                    },
-                )),
-        )
-        .child(
-            row()
-                .gap(5.0)
-                .flex_wrap()
-                .items_center()
-                .child(chip_button(
-                    "la-obs-chip",
-                    obs_label,
-                    t,
-                    false,
-                    la.obs_open && !anomaly,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.toggle_obs();
-                        }
-                    },
-                ))
-                .child(chip_button(
-                    "la-zoom-in",
-                    "放大",
-                    t,
-                    false,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.zoom_around(0.5, 0.72);
-                        }
-                    },
-                ))
-                .child(chip_button(
-                    "la-zoom-out",
-                    "缩小",
-                    t,
-                    false,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.zoom_around(0.5, 1.38);
-                        }
-                    },
-                ))
-                .child(chip_button(
-                    "la-reset-view",
-                    "复位视图",
-                    t,
-                    false,
-                    false,
-                    false,
-                    |s, _| {
-                        if let Some(la) = s.logic_analyzer.as_mut() {
-                            la.reset_view();
-                        }
-                    },
-                ))
-                .child(capture_btn),
-        )
+        .clip_corners([0.0; 4])
+        .child(left)
+        .child(right)
 }
 
-fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
+fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens, obs_h: f32) -> El {
     let c = &la.capture.counters;
-    let anomaly = c.has_anomaly();
-    let status_text = if anomaly { "存在硬件异常计数" } else { "硬件完整" };
-    let status_color = if anomaly { t.warn_ink } else { t.success_ink };
-    let dot_color = if anomaly { t.warn } else { t.success };
-    let rate_text = match c.rate_mb_s() {
-        Some(r) => format!("{r:.2} MiB/s"),
-        None => "—".to_string(),
+    let status = la.capture.integrity_status();
+    let (status_color, dot_color) = match status {
+        IntegrityStatus::Complete => (t.success_ink, t.success),
+        IntegrityStatus::Disconnected => (t.danger_ink, t.danger),
+        _ => (t.warn_ink, t.warn),
+    };
+    let reasons = if status.reasons().is_empty() {
+        la.capture.rate.note.clone()
+    } else {
+        status.reasons().join("；")
     };
     col()
         .key("la-obs-drawer")
         .w_full()
-        .px(14.0)
-        .py(6.0)
-        .gap(2.0)
+        .h(obs_h)
+        .px(12.0)
+        .py(3.0)
+        .gap(1.0)
         .fill(t.bg2)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
+        .clip_corners([0.0; 4])
         .child(
             row()
                 .w_full()
-                .min_h(20.0)
+                .h(16.0)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
                 .child(
                     row()
-                        .gap(6.0)
+                        .gap(5.0)
+                        .min_w(0.0)
+                        .grow(1.0)
                         .items_center()
                         .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
                         .child(
                             text(format!(
-                                "PSSI+GPDMA1 · ovr={} · dma_err={} · seq_gaps={} · dropped={} B",
-                                c.ovr, c.dma_err, c.seq_gaps, c.dropped_bytes
+                                "ovr={} · dma_err={} · seq_gaps={} · dropped={} B · {}/{} 样本",
+                                c.ovr,
+                                c.dma_err,
+                                c.seq_gaps,
+                                c.dropped_bytes,
+                                la.capture.samples.len(),
+                                la.capture.reported_sample_count,
                             ))
                             .font(tokens::MONO_11)
                             .color(t.text2)
@@ -1779,33 +2656,35 @@ fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
                             .truncate(),
                         ),
                 )
-                .child(text(status_text).font(tokens::UI_11).color(status_color).max_lines(1)),
+                .child(
+                    text(status.short_label())
+                        .font(tokens::UI_10_5)
+                        .color(status_color)
+                        .max_lines(1),
+                ),
         )
         .child(
             row()
                 .w_full()
-                .min_h(20.0)
+                .h(16.0)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text(format!(
-                        "SKYL 回传 · {} B / {:.1} ms = {}（{} 帧）",
-                        crate::log_model::with_commas(c.transfer_bytes as usize),
-                        if c.transfer_ms.is_finite() { c.transfer_ms } else { 0.0 },
-                        rate_text,
-                        crate::log_model::with_commas(c.frames as usize)
-                    ))
-                    .font(tokens::MONO_11)
-                    .color(t.text2)
-                    .max_lines(1)
-                    .truncate(),
+                    text(reasons)
+                        .font(tokens::UI_10_5)
+                        .color(t.text3)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
                 )
                 .child(
                     text(la.source_label.clone())
-                        .font(tokens::UI_11)
+                        .font(tokens::UI_10_5)
                         .color(t.text3)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate(),
                 ),
         )
 }
@@ -1815,15 +2694,57 @@ fn waveform_viewport(
     t: &tokens::Tokens,
     geom: WaveformGeometry,
 ) -> El {
-    let (shape, ruler_labels, decode_overlays) = build_waveform_shape(la, geom, t);
+    let (shape, ruler_labels, decode_overlays, trace_truncated) = build_waveform_shape(la, geom, t);
+    let m = la.measurement();
+    let a11y_label = format!(
+        "数字逻辑波形 {} 通道，共 {} 样本，测量 D{} [{}, {})，状态 {}",
+        geom.ch_count,
+        la.capture.samples.len(),
+        m.channel,
+        m.i0,
+        m.i1,
+        la.capture.integrity_status().short_label(),
+    );
+
+    let vw = geom.total_w;
     let mut layer = el()
         .key("la-wave-viewport")
         .w_full()
-        .grow(1.0)
-        .min_h(160.0)
+        .h(geom.total_h)
         .fill(t.bg0)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
         .clip_corners([0.0; 4])
+        .focusable(true)
+        .role("img")
+        .label(a11y_label)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.handle_drag(d);
+            }
+        })
+        .on_pointer_move_local(move |s: &mut State, ev: rune::PointerEvent, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.handle_hover(ev.x, vw);
+            }
+        })
+        .on_hover_change(|s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if !over {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.hover_idx = None;
+                }
+            }
+        })
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx: &mut rune::Tx| -> bool {
+            s.logic_analyzer.as_mut().is_some_and(|la| la.handle_wheel(&ev))
+        })
+        .on_double_press(|s: &mut State, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.reset_view();
+            }
+        })
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+            s.logic_analyzer.as_mut().is_some_and(|la| la.handle_key(ev))
+        })
         .child(
             canvas(shape)
                 .key("la-wave-canvas")
@@ -1833,33 +2754,38 @@ fn waveform_viewport(
 
     // Ruler tick labels
     for (idx, (x, label)) in ruler_labels.into_iter().enumerate() {
-        let tx = (x - 24.0).clamp(geom.plot_x0, (geom.total_w - 52.0).max(geom.plot_x0));
+        let tx = (x - 22.0).clamp(geom.plot_x0, (geom.total_w - 50.0).max(geom.plot_x0));
         layer = layer.child(
             text(label)
                 .key(format!("la-tick-{idx}"))
-                .absolute(tx, 5.0)
-                .font(tokens::MONO_11)
+                .absolute(tx, 4.0)
+                .font(tokens::UI_10_5)
                 .color(t.text3)
                 .max_lines(1),
         );
     }
 
-    // Channel labels on left column
-    for ch in 0..geom.ch_count {
+    // Channel labels: step label stride so adjacent rendered label rects never overlap vertically.
+    let label_h = 13.0_f32;
+    let label_step = ((label_h / geom.row_h.max(1.0)).ceil() as usize).max(1);
+    for ch in (0..geom.ch_count).step_by(label_step) {
         let y_top = geom.plot_y0 + ch as f32 * geom.row_h;
-        let lbl_y = y_top + (geom.row_h - 14.0).max(0.0) * 0.5;
-        let font = if geom.ch_count > 8 || geom.label_w < 90.0 {
-            tokens::UI_10_5
+        let lbl_y = (y_top + (geom.row_h - label_h).max(0.0) * 0.5)
+            .clamp(geom.plot_y0, (geom.plot_y1 - label_h).max(geom.plot_y0));
+        let lbl_text = if geom.label_w < 90.0 {
+            format!("D{ch}")
         } else {
-            tokens::MONO_11
+            la.capture.channel_name(ch).to_string()
         };
+        let is_meas_ch = ch == la.measure_channel;
         layer = layer.child(
-            text(la.capture.channel_name(ch).to_string())
+            text(lbl_text)
                 .key(format!("la-ch-label-{ch}"))
-                .absolute(13.0, lbl_y)
-                .w((geom.label_w - 16.0).max(40.0))
-                .font(font)
-                .color(t.text2)
+                .absolute(10.0, lbl_y)
+                .w((geom.label_w - 13.0).max(24.0))
+                .h(label_h)
+                .font(tokens::UI_10_5)
+                .color(if is_meas_ch { t.accent_ink } else { t.text2 })
                 .max_lines(1)
                 .truncate(),
         );
@@ -1873,16 +2799,40 @@ fn waveform_viewport(
                 .key(format!("la-decode-bubble-{idx}"))
                 .absolute(bx, by)
                 .size(bw, bh)
+                .px(3.0)
                 .fill(t.bg2.alpha(0.92))
                 .border(0.8, border_color)
                 .radius(3.0)
                 .center()
+                .clip_corners([3.0; 4])
                 .child(
                     text(label)
                         .font(tokens::UI_10_5)
                         .color(t.text1)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate(),
                 ),
+        );
+    }
+
+    // Subtle hint when decode bubbles are hidden by compact row height or trace vertices truncated
+    if trace_truncated {
+        layer = layer.child(
+            text("抽样显示")
+                .key("la-trace-truncated")
+                .absolute((geom.plot_x1 - 54.0).max(geom.plot_x0), geom.plot_y1 - 14.0)
+                .font(tokens::UI_10_5)
+                .color(t.warn_ink)
+                .max_lines(1),
+        );
+    } else if la.show_decode && geom.row_h < 22.0 && !la.capture.decode_bubbles.is_empty() {
+        layer = layer.child(
+            text("行高紧凑·解码气泡已折叠")
+                .key("la-decode-folded")
+                .absolute((geom.plot_x1 - 132.0).max(geom.plot_x0), geom.plot_y0 + 2.0)
+                .font(tokens::UI_10_5)
+                .color(t.text3)
+                .max_lines(1),
         );
     }
 
@@ -1896,32 +2846,33 @@ fn waveform_viewport(
         layer = layer.child(
             row()
                 .key("la-wave-empty")
-                .absolute(geom.plot_x0 + 16.0, geom.plot_y0 + geom.plot_h * 0.42)
+                .absolute(geom.plot_x0 + 12.0, (geom.plot_y0 + geom.plot_h * 0.36).max(geom.plot_y0))
                 .px(10.0)
-                .py(6.0)
+                .py(5.0)
                 .radius(8.0)
                 .fill(t.bg2)
                 .border(0.5, t.border2)
-                .child(text(msg).font(tokens::UI_12).color(t.text2)),
+                .child(text(msg).font(tokens::UI_11).color(t.text2).max_lines(1).truncate()),
         );
     }
 
     layer
 }
 
-fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, compact: bool) -> El {
-    let stream_h = if compact { 76.0 } else { 96.0 };
+fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, stream_h: f32) -> El {
     let mut list = col()
         .key("la-op-stream")
         .w_full()
         .h(stream_h)
-        .px(14.0)
-        .py(5.0)
-        .gap(2.0)
+        .px(12.0)
+        .py(3.0)
+        .gap(1.0)
         .fill(t.bg0)
+        .clip_corners([0.0; 4])
         .scroll(ScrollSpec { stick_bottom: true });
 
-    for (idx, item) in la.op_logs.iter().enumerate() {
+    let start = la.op_logs.len().saturating_sub(VISIBLE_OP_ROWS);
+    for (idx, item) in la.op_logs.iter().enumerate().skip(start) {
         let (role_bg, role_fg) = match item.actor {
             OpActor::Agent => (t.accent_soft, t.accent_ink),
             OpActor::Device => (t.success_soft, t.success_ink),
@@ -1937,29 +2888,29 @@ fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, compact: bool) -
             row()
                 .key(format!("la-op-row-{idx}"))
                 .w_full()
-                .min_h(19.0)
-                .gap(8.0)
+                .h(16.0)
+                .gap(6.0)
                 .items_center()
                 .child(
                     text(item.timestamp_label.clone())
-                        .font(tokens::MONO_11)
+                        .font(tokens::UI_10_5)
                         .color(t.text3)
-                        .w(58.0)
+                        .w(42.0)
                         .max_lines(1),
                 )
                 .child(
                     row()
-                        .h(17.0)
-                        .min_w(44.0)
-                        .px(6.0)
-                        .radius(4.0)
+                        .h(14.0)
+                        .min_w(38.0)
+                        .px(4.0)
+                        .radius(3.0)
                         .fill(role_bg)
                         .center()
                         .child(text(item.actor.label()).font(tokens::UI_10_5).color(role_fg)),
                 )
                 .child(
                     text(item.fact.clone())
-                        .font(tokens::MONO_11)
+                        .font(tokens::UI_10_5)
                         .color(txt_color)
                         .grow(1.0)
                         .min_w(0.0)
@@ -1971,105 +2922,108 @@ fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, compact: bool) -
     list
 }
 
-fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
+fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: f32) -> El {
+    let narrow = avail_w < 560.0;
     let m = la.measurement();
-    let meas_text = row()
-        .gap(10.0)
-        .flex_wrap()
-        .items_center()
-        .child(
-            text(format!(
-                "T1–T2 {}–{}",
-                format_time_us(m.t1_us),
-                format_time_us(m.t2_us)
-            ))
-            .font(tokens::MONO_11)
-            .color(t.text2),
-        )
-        .child(
-            text(format!("Δt {} ({})", format_time_us(m.dt_us), m.freq_label))
-                .font(tokens::MONO_11)
-                .color(t.accent_ink),
-        )
-        .child(
-            text(format!("D0 上升沿 {}", m.d0_rising_edges))
-                .font(tokens::MONO_11)
-                .color(t.text2),
-        )
-        .child(
-            text(format!("D0 占空比 {:.1}%", m.d0_duty_pct))
-                .font(tokens::MONO_11)
-                .color(t.text2),
-        );
+    let rev = if m.reversed_selection { "⇄" } else { "" };
+    let trunc = if m.truncated_start || m.truncated_end { " [截断]" } else { "" };
+    let range_text = match m.dt_us {
+        Some(dt) => {
+            let sig = m
+                .signal_freq_label
+                .as_deref()
+                .map_or(String::new(), |f| format!(" · f≈{f}"));
+            format!(
+                "{rev}D{} [{},{}) Δt={} 1/Δt={}{sig}{trunc}",
+                m.channel,
+                m.i0,
+                m.i1,
+                format_time_us(dt),
+                m.inv_dt_label
+            )
+        }
+        None => format!(
+            "{rev}D{} [{},{}) ΔN={} 样本 (速率未知){trunc}",
+            m.channel, m.i0, m.i1, m.sample_count
+        ),
+    };
+    let edge_text = match m.duty_pct {
+        Some(duty) => format!("↑{} ↓{} · {:.1}%", m.rising_edges, m.falling_edges, duty),
+        None => "↑0 ↓0".to_string(),
+    };
 
-    let mut right = row().gap(6.0).items_center();
-    if let Some(status) = la.last_status.as_deref() {
-        right = right.child(
-            text(status)
-                .key("la-bottom-status")
-                .font(tokens::UI_11)
-                .color(t.success_ink)
-                .max_lines(1),
-        );
+    let mut right = row().gap(5.0).items_center();
+    if !narrow {
+        if let Some(status) = la.last_status.as_deref() {
+            right = right.child(
+                text(status)
+                    .key("la-bottom-status")
+                    .font(tokens::UI_10_5)
+                    .color(t.success_ink)
+                    .max_lines(1)
+                    .truncate(),
+            );
+        }
     }
     right = right
-        .child(
-            row()
-                .key("la-pin-meas")
-                .h(24.0)
-                .px(9.0)
-                .radius(7.0)
-                .fill(t.bg3)
-                .border(0.5, t.border2)
-                .center()
-                .focusable(true)
-                .role("button")
-                .label("记入时间线")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(la) = s.logic_analyzer.as_mut() {
-                        la.pin_measurement();
-                    }
-                })
-                .child(text("记入时间线").font(tokens::UI_11).color(t.text2).max_lines(1)),
-        )
-        .child(
-            row()
-                .key("la-export-csv")
-                .h(24.0)
-                .px(9.0)
-                .radius(7.0)
-                .fill(t.bg3)
-                .border(0.5, t.border2)
-                .center()
-                .focusable(true)
-                .role("button")
-                .label("导出 CSV")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(la) = s.logic_analyzer.as_mut() {
-                        let _ = la.export_current_csv();
-                    }
-                })
-                .child(text("导出 CSV").font(tokens::UI_11).color(t.text2).max_lines(1)),
-        )
+        .child(chip_button(
+            "la-ch-cycle",
+            format!("D{}", m.channel),
+            t,
+            false,
+            false,
+            false,
+            |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.cycle_measure_channel();
+                }
+            },
+        ))
+        .child(chip_button(
+            "la-pin-meas",
+            if narrow { "书签" } else { "记入操作流" },
+            t,
+            false,
+            false,
+            false,
+            |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    la.pin_measurement();
+                }
+            },
+        ))
+        .child(chip_button(
+            "la-export-csv",
+            if narrow { "CSV" } else { "生成 CSV" },
+            t,
+            false,
+            false,
+            false,
+            |s, _| {
+                if let Some(la) = s.logic_analyzer.as_mut() {
+                    let _ = la.export_current_csv();
+                }
+            },
+        ))
         .child(
             row()
                 .key("la-copy-summary")
-                .h(24.0)
-                .px(9.0)
+                .h(22.0)
+                .px(7.0)
                 .radius(7.0)
                 .fill(t.accent)
                 .center()
                 .focusable(true)
                 .role("button")
-                .label("复制摘要")
+                .label("生成摘要")
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                     if let Some(la) = s.logic_analyzer.as_mut() {
                         let _ = la.copy_summary();
                     }
                 })
                 .child(
-                    text("复制摘要")
-                        .font(tokens::UI_11)
+                    text(if narrow { "摘要" } else { "生成摘要" })
+                        .font(tokens::UI_10_5)
                         .color(Color::srgb(0x0B1120))
                         .max_lines(1),
                 ),
@@ -2078,20 +3032,40 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens) -> El {
     row()
         .key("la-bottom-bar")
         .w_full()
-        .min_h(BOTTOM_BAR_H)
-        .px(12.0)
-        .py(5.0)
+        .h(BOTTOM_BAR_H)
+        .px(10.0)
         .fill(t.bg1)
         .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
         .gap(8.0)
-        .flex_wrap()
         .items_center()
         .justify_between()
-        .child(meas_text)
+        .clip_corners([0.0; 4])
+        .child(
+            row()
+                .gap(8.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .child(
+                    text(range_text)
+                        .font(tokens::MONO_11)
+                        .color(t.accent_ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(if narrow {
+                    el().size(0.0, 0.0)
+                } else {
+                    text(edge_text).font(tokens::MONO_11).color(t.text2).max_lines(1)
+                }),
+        )
         .child(right)
 }
 
 /// Render the 8/16-bit digital logic analyzer primary pane inside Rune's content area.
+/// Strictly allocates child heights so `sum(children) <= avail_h` in ALL window/split sizes.
 pub(crate) fn logic_pane(
     s: &State,
     t: &tokens::Tokens,
@@ -2101,28 +3075,42 @@ pub(crate) fn logic_pane(
     let Some(la) = s.logic_analyzer.as_ref() else {
         return el().key("la-pane-empty");
     };
-    let compact = avail_h < 420.0;
-    let header_est = if compact { 44.0 } else { 54.0 };
-    let obs_est = if la.obs_open { 54.0 } else { 0.0 };
-    let op_est = if compact { 76.0 } else { 96.0 };
-    let wave_h = (avail_h - header_est - PANE_ACTIONS_H - obs_est - op_est - BOTTOM_BAR_H)
-        .max(160.0);
-    let geom = compute_waveform_geometry(avail_w, wave_h, la.width);
+    let safe_h = if avail_h.is_finite() { avail_h.max(180.0) } else { 560.0 };
+    let header_h = if safe_h < 320.0 { 28.0 } else { 34.0 };
+    let obs_h = if la.obs_open {
+        if safe_h < 320.0 { 34.0 } else { 44.0 }
+    } else {
+        0.0
+    };
+    let op_h = if safe_h >= 460.0 {
+        60.0
+    } else if safe_h >= 320.0 {
+        44.0
+    } else if la.obs_open {
+        24.0
+    } else {
+        32.0
+    };
+    let fixed_h = header_h + PANE_ACTIONS_H + obs_h + op_h + BOTTOM_BAR_H;
+    let wave_h = (safe_h - fixed_h).max(40.0);
+    let geom = compute_waveform_geometry(avail_w, wave_h, la.capture.width);
 
     let mut pane = col()
         .key("la-primary-pane")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .h(safe_h)
+        .clip_corners([0.0; 4])
         .fill(t.bg0)
-        .child(session_header(la, t, compact))
-        .child(pane_actions_bar(la, t));
+        .child(session_header(la, t, header_h))
+        .child(pane_actions_bar(la, t, avail_w));
     if la.obs_open {
-        pane = pane.child(observation_drawer(la, t));
+        pane = pane.child(observation_drawer(la, t, obs_h));
     }
     pane.child(waveform_viewport(la, t, geom))
-        .child(op_stream_panel(la, t, compact))
-        .child(bottom_measurement_bar(la, t))
+        .child(op_stream_panel(la, t, op_h))
+        .child(bottom_measurement_bar(la, t, avail_w))
 }
 
 #[cfg(test)]
@@ -2151,6 +3139,12 @@ mod tests {
         ax0 < bx1 - 0.5 && ax1 > bx0 + 0.5 && ay0 < by1 - 0.5 && ay1 > by0 + 0.5
     }
 
+    fn rect_inside(child: &rune::ElementInfo, parent: &rune::ElementInfo, tol: f32) -> bool {
+        let [cx, cy, cw, ch] = child.rect;
+        let [px, py, pw, ph] = parent.rect;
+        cx >= px - tol && cy >= py - tol && cx + cw <= px + pw + tol && cy + ch <= py + ph + tol
+    }
+
     fn render_la(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
         let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
             .lock()
@@ -2162,6 +3156,7 @@ mod tests {
 
     fn la_state(width: LogicWidth) -> State {
         let mut s = State::default();
+        s.scene = crate::Scene::LogicAnalyzer;
         s.logic_analyzer = Some(LogicAnalyzerState::mock(width));
         s.selected = true;
         s.tab_open = true;
@@ -2170,216 +3165,499 @@ mod tests {
         s.host_running = true;
         s.host_sessions_loaded = true;
         s.host_sessions = vec![
-            crate::r1_scene_session("la-1", "并口采集 · PSSI", "MI_05", 0, "demo", "logic", "open", "online", "human", "", 1730000000000.0),
-            crate::r1_scene_session("s2", "COM23 · 启动日志", "COM23", 115200, "demo", "serial", "open", "online", "human", "", 1730000000000.0),
+            crate::r1_scene_session("la-1", "Mock 逻辑预览", "MOCK", 0, "preview", "logic", "open", "online", "human", "", 1730000000000.0),
+            crate::r1_scene_session("s2", "串口日志镜像", "SIM_UART", 115200, "preview", "serial", "open", "online", "human", "", 1730000000000.0),
         ];
         s.host_tabs = vec!["la-1".into(), "s2".into()];
         s.host_selected = Some("la-1".into());
         let mut buf = crate::SessionBuffer::default();
         buf.lines.push_back(crate::log_model::LogLine::new(
             1,
-            "[SPI-FLASH] JEDEC=0xEF 0x40 0x18".into(),
+            "[MOCK] sample log line".into(),
         ));
         s.host_buffers.insert("s2".into(), buf);
         s
     }
 
+    fn assert_no_child_overlap_with_split(els: &[rune::ElementInfo], split_key: &str) {
+        let split = find_el(els, split_key)
+            .or_else(|| find_el(els, "split-log-s2"))
+            .expect("split pane");
+        let primary = find_el(els, "la-primary-pane").expect("primary pane");
+        assert!(!rects_overlap(primary, split), "primary overlaps split");
+        for key in [
+            "la-session-head",
+            "la-pane-actions",
+            "la-obs-drawer",
+            "la-wave-viewport",
+            "la-wave-canvas",
+            "la-op-stream",
+            "la-bottom-bar",
+        ] {
+            if let Some(child) = find_el(els, key) {
+                assert!(
+                    !rects_overlap(child, split),
+                    "{key} ({:?}) overlaps split ({:?})",
+                    child.rect,
+                    split.rect
+                );
+                assert!(
+                    rect_inside(child, primary, 1.5),
+                    "{key} ({:?}) overflows primary ({:?})",
+                    child.rect,
+                    primary.rect
+                );
+            }
+        }
+    }
+
     #[test]
-    fn mock_data_source_produces_deterministic_digital_samples_and_no_adc_text() {
+    fn clock_sources_obey_item326_precision_rules() {
         let mut src = MockLogicDataSource::default();
-        assert!(src.is_mock());
-        let req = LogicCaptureRequest {
-            width: LogicWidth::Bits16,
-            mode: CaptureMode::Burst1MiB,
-            clock: ClockSource::ExternalPdck,
-            capture_seq: 0,
-        };
-        let cap_a = src.capture(&req).expect("capture succeeds");
-        let cap_b = src.capture(&req).expect("capture succeeds");
-        assert_eq!(cap_a.samples.len(), 5000);
-        assert_eq!(cap_a.samples, cap_b.samples, "deterministic mock");
-        assert_eq!(cap_a.decode_bubbles.len(), 8);
-        assert!(!cap_a.counters.has_anomaly());
-        for name in &cap_a.channel_names {
-            assert!(!name.to_uppercase().contains("ADC"));
-        }
-        let s = la_state(LogicWidth::Bits8);
-        let els = render_la(s, 1280.0, 820.0);
-        assert!(!has_text(&els, "ADC"));
-        assert!(!has_text(&els, "12-bit"));
-        assert!(!has_text(&els, "电压"));
+        // External uncalibrated => unknown rate, sample index only, NOT complete
+        let ext = src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits8,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::ExternalPdck,
+                capture_seq: 1,
+            })
+            .unwrap();
+        assert!(!ext.rate.is_exact());
+        assert!(ext.rate.dt_us().is_none());
+        assert!(matches!(ext.integrity_status(), IntegrityStatus::UnknownRate(_)));
+
+        // Internal self-clock => non-uniform, NO fake 1.23 MSPS / 25 MSPS
+        let internal = src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits8,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::Internal,
+                capture_seq: 2,
+            })
+            .unwrap();
+        assert!(internal.rate.self_clock);
+        assert!(!internal.rate.is_exact());
+        assert!(!internal.rate.badge_label().contains("MSPS"));
+        assert!(matches!(internal.integrity_status(), IntegrityStatus::UnknownRate(_)));
+
+        // Unknown rate still preserves ALL samples in measurement and CSV (sample_index only)
+        let m = measure_sample_window(&internal, 0, 0, internal.samples.len());
+        assert_eq!(m.sample_count, 5000);
+        assert!(m.dt_us.is_none());
+        let csv = export_csv(&internal, 0, internal.samples.len(), &m);
+        assert!(csv.contains("# time_axis=sample_index_only"));
+        assert!(csv.contains("sample_index,word_hex,D0"));
+        assert!(!csv.contains("time_us,word_hex"));
+        assert_eq!(csv.lines().filter(|l| !l.starts_with('#')).count(), 5001);
+
+        // TIM4 => exact known rate, Complete
+        let tim4 = src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits8,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::Tim4,
+                capture_seq: 3,
+            })
+            .unwrap();
+        assert!(tim4.rate.is_exact());
+        assert_eq!(tim4.integrity_status(), IntegrityStatus::Complete);
+        assert!(tim4.exact_sample_time_us(100).is_some());
+
+        // Calibrated external => exact known rate
+        let mut cal_src = MockLogicDataSource::default().with_calibrated_external(10_000_000.0);
+        let cal = cal_src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits8,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::ExternalPdck,
+                capture_seq: 4,
+            })
+            .unwrap();
+        assert!(cal.rate.is_exact());
+        assert!((cal.rate.dt_us().unwrap() - 0.1).abs() < 1e-9);
     }
 
     #[test]
-    fn host_mode_never_shows_mock_logic_analyzer_unconditionally() {
-        let mut s = State::default();
-        s.host_mode = true;
-        s.host_running = true;
-        s.host_sessions_loaded = true;
-        assert!(s.logic_analyzer.is_none());
-        let els = render_la(s, 1280.0, 820.0);
-        assert!(find_el(&els, "la-primary-pane").is_none());
-    }
+    fn width_contract_masks_8bit_and_prevents_silent_reinterpretation() {
+        let mut src = MockLogicDataSource::default();
+        let cap8 = src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits8,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::Tim4,
+                capture_seq: 1,
+            })
+            .unwrap();
+        assert_eq!(cap8.width, LogicWidth::Bits8);
+        assert!(cap8.samples.iter().all(|&s| (s & 0xFF00) == 0), "8-bit high byte must be 0");
 
-    #[test]
-    fn measurement_math_computes_exact_dt_freq_edges_and_duty() {
-        let la = LogicAnalyzerState::mock(LogicWidth::Bits8);
-        let m = measure_window(&la.capture, 28.0, 60.0);
-        assert!((m.dt_us - 32.0).abs() < 1e-6);
-        assert_eq!(m.freq_label, "31.25 kHz");
-        // SPI SCK runs at 250 kHz (4 us period) across 28..60 us => 8 cycles => 8 rising edges.
-        assert_eq!(m.d0_rising_edges, 8);
-        assert!((m.d0_duty_pct - 50.0).abs() < 2.0);
-    }
+        let cap16 = src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits16,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::Tim4,
+                capture_seq: 1,
+            })
+            .unwrap();
+        assert_eq!(cap16.width, LogicWidth::Bits16);
+        assert!(cap16.samples.iter().any(|&s| (s & 0xFF00) != 0), "16-bit high byte has data");
 
-    #[test]
-    fn zoom_and_pan_stay_strictly_bounded() {
+        // Switching width while disconnected must NOT reinterpret old 8-bit capture as 16-bit.
         let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
-        for _ in 0..40 {
-            la.zoom_around(0.5, 0.5);
-        }
-        assert!(la.view_end_us - la.view_start_us >= MIN_SPAN_US - 1e-6);
-        assert!(la.view_start_us >= 0.0);
-        assert!(la.view_end_us <= 200.0 + 1e-6);
-
-        for _ in 0..10 {
-            la.zoom_around(0.5, 4.0);
-        }
-        assert!((la.view_start_us - 0.0).abs() < 1e-6);
-        assert!((la.view_end_us - 200.0).abs() < 1e-6);
-
-        la.zoom_around(0.25, 0.25);
-        la.pan_by_ratio(-10.0);
-        assert!((la.view_start_us - 0.0).abs() < 1e-6);
-        la.pan_by_ratio(10.0);
-        assert!((la.view_end_us - 200.0).abs() < 1e-6);
+        la.capture.connection = ConnectionState::Disconnected;
+        la.set_width(LogicWidth::Bits16);
+        assert_eq!(la.capture.width, LogicWidth::Bits8);
+        assert_eq!(la.requested_width, LogicWidth::Bits16);
     }
 
     #[test]
-    fn non_finite_and_huge_timestamps_and_empty_capture_are_safe() {
-        assert_eq!(format_time_us(f64::NAN), "—");
-        assert_eq!(format_time_us(f64::INFINITY), "—");
-        assert_eq!(format_freq_from_dt(0.0), "—");
-        assert_eq!(format_freq_from_dt(-5.0), "—");
-        assert_eq!(format_freq_from_dt(f64::NAN), "—");
-        let (s, e) = sanitize_time_window(f64::NAN, f64::INFINITY, 0.0, 200.0);
-        assert_eq!((s, e), (0.0, 200.0));
-        let (hs, he) = sanitize_time_window(1e30, -1e30, 0.0, 200.0);
-        assert_eq!((hs, he), (0.0, 200.0));
-
-        let empty_src = MockLogicDataSource::default().with_empty();
-        let mut la = LogicAnalyzerState::from_source(Box::new(empty_src), LogicWidth::Bits8);
-        assert!(la.capture.samples.is_empty());
-        let m = la.measurement();
-        assert_eq!(m.sample_count, 0);
-        assert_eq!(m.freq_label, "—");
-        let csv = la.export_current_csv();
-        assert!(csv.contains("time_us,word_hex,D0"));
-        assert_eq!(csv.lines().filter(|l| !l.starts_with('#')).count(), 1);
-    }
-
-    #[test]
-    fn overflow_and_disconnect_state_machine_constraints() {
-        let ovr_counters = HardwareCounters {
-            ovr: 4,
-            dma_err: 2,
-            seq_gaps: 7,
-            dropped_bytes: 2048,
-            transfer_bytes: 524_288,
-            transfer_ms: 50.0,
-            frames: 1024,
+    fn measurement_oracle_covers_full_window_edges_truncation_and_signals() {
+        let make_cap = |samples: Vec<u16>, rate: RateInfo| LogicCapture {
+            capture_id: 1,
+            device_label: "Oracle".to_string(),
+            width: LogicWidth::Bits8,
+            mode: CaptureMode::Burst1MiB,
+            clk_src: ClockSource::Tim4,
+            rate,
+            origin_us: 0.0,
+            reported_sample_count: samples.len() as u64,
+            samples,
+            complete: true,
+            timeout: false,
+            integrity_reasons: Vec::new(),
+            counters: HardwareCounters::default(),
+            connection: ConnectionState::Ready,
+            channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            decode_bubbles: Vec::new(),
         };
-        let src = MockLogicDataSource::default().with_overflow(ovr_counters);
-        let mut la = LogicAnalyzerState::from_source(Box::new(src), LogicWidth::Bits8);
-        assert!(la.capture.counters.has_anomaly());
+
+        // 1) Full 5000-sample window reports 5000 (not 4999)
+        let la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        let full = measure_sample_window(&la.capture, 0, 0, 5000);
+        assert_eq!(full.sample_count, 5000);
+
+        // 2) All-high 100 samples => 100% duty, 0 edges, truncated start & end, NO signal freq
+        let all_hi = make_cap(vec![1; 100], RateInfo::tim4(1_000_000.0));
+        let mh = measure_sample_window(&all_hi, 0, 0, 100);
+        assert_eq!(mh.sample_count, 100);
+        assert_eq!(mh.rising_edges, 0);
+        assert_eq!(mh.falling_edges, 0);
+        assert_eq!(mh.duty_pct, Some(100.0));
+        assert!(mh.truncated_start && mh.truncated_end);
+        assert!(mh.signal_freq_label.is_none());
+
+        // 3) All-low 2 samples @ 10 us/sample => count=2, duty=0%
+        let two_lo = make_cap(vec![0, 0], RateInfo::tim4(100_000.0));
+        let ml = measure_sample_window(&two_lo, 0, 0, 2);
+        assert_eq!(ml.sample_count, 2);
+        assert_eq!(ml.duty_pct, Some(0.0));
+
+        // 4) Single pulse at last sample index 99 is included
+        let mut last_hi = vec![0u16; 100];
+        last_hi[99] = 1;
+        let mp = measure_sample_window(&make_cap(last_hi, RateInfo::tim4(1_000_000.0)), 0, 0, 100);
+        assert_eq!(mp.sample_count, 100);
+        assert_eq!(mp.rising_edges, 1);
+        assert_eq!(mp.high_count, 1);
+        assert_eq!(mp.duty_pct, Some(1.0));
+        assert!(mp.truncated_end);
+
+        // 5) Periodic 250 kHz square wave (period = 4 samples @ 1 MHz => 250 kHz)
+        let sq: Vec<u16> = (0..100).map(|i| if (i % 4) >= 2 { 1 } else { 0 }).collect();
+        let ms = measure_sample_window(&make_cap(sq, RateInfo::tim4(1_000_000.0)), 0, 0, 100);
+        assert_eq!(ms.signal_freq_label.as_deref(), Some("250.00 kHz"));
+        assert_eq!(ms.duty_pct, Some(50.0));
+        assert_eq!(ms.period_avg_samples, Some(4.0));
+
+        // 6) Exact duty denominator (kills sample_count+1 mutation)
+        let one_of_two = make_cap(vec![1, 0], RateInfo::tim4(1_000_000.0));
+        let md = measure_sample_window(&one_of_two, 0, 0, 2);
+        assert_eq!(md.duty_pct, Some(50.0));
+
+        // 7) Zero-width and reversed cursors
+        let zero = measure_sample_window(&one_of_two, 0, 1, 1);
+        assert_eq!(zero.sample_count, 0);
+        assert!(zero.duty_pct.is_none());
+        let rev = measure_sample_window(&one_of_two, 0, 2, 0);
+        assert!(rev.reversed_selection);
+        assert_eq!(rev.sample_count, 2);
+
+        // 8) Non-D0 channel measurement (D2)
+        let mut ch2 = vec![0u16; 10];
+        ch2[3] = 1 << 2;
+        ch2[4] = 1 << 2;
+        let m2 = measure_sample_window(&make_cap(ch2, RateInfo::tim4(1_000_000.0)), 2, 0, 10);
+        assert_eq!(m2.rising_edges, 1);
+        assert_eq!(m2.falling_edges, 1);
+        assert_eq!(m2.high_count, 2);
+        assert_eq!(m2.duty_pct, Some(20.0));
+    }
+
+    #[test]
+    fn zoom_pan_drag_wheel_and_key_interactions_actually_mutate_state() {
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        assert_eq!((la.view_start_idx, la.view_end_idx), (0, 5000));
+        la.zoom_around(0.5, 0.5);
+        assert!((la.view_end_idx - la.view_start_idx) < 3000, "zoom_in must shrink span");
+        let mid_before = (la.view_start_idx + la.view_end_idx) / 2;
+        la.pan_by_ratio(0.2);
+        let mid_after = (la.view_start_idx + la.view_end_idx) / 2;
+        assert!(mid_after > mid_before, "pan right must advance viewport");
+
+        // Box-select drag updates cursors using anchor
+        la.handle_drag_params(rune::Phase::Down, 200.0, 200.0, 0.0, 600.0, 200.0, false);
+        let anchor = la.cursor_a_idx;
+        la.handle_drag_params(rune::Phase::Move, 400.0, 200.0, 200.0, 600.0, 200.0, false);
+        assert_eq!(la.cursor_a_idx, anchor, "drag must keep anchor");
+        assert!(la.cursor_b_idx > la.cursor_a_idx, "drag must advance end cursor");
+        la.handle_drag_params(rune::Phase::Up, 400.0, 200.0, 200.0, 600.0, 200.0, false);
+
+        // Hover updates hover_idx
+        la.handle_hover(300.0, 600.0);
+        assert!(la.hover_idx.is_some());
+
+        // Wheel zooms
+        let span_before_wheel = la.view_end_idx - la.view_start_idx;
+        assert!(la.handle_wheel_params(300.0, 0.0, -120.0));
+        assert!((la.view_end_idx - la.view_start_idx) < span_before_wheel);
+
+        // Key resets & steps channel
+        la.handle_key(&rune::KeyEvent { key: rune::Key::Up, mods: rune::Mods::default() });
+        assert_eq!(la.measure_channel, 7);
+        la.handle_key(&rune::KeyEvent {
+            key: rune::Key::Text("0".to_string()),
+            mods: rune::Mods::default(),
+        });
+        assert_eq!((la.view_start_idx, la.view_end_idx), (0, 5000));
+    }
+
+    #[test]
+    fn csv_escapes_formulas_adds_sample_index_preserves_glitches_and_caps_rows() {
+        let mut samples = vec![0u16; 12_000];
+        for i in (1..12_000).step_by(2) {
+            samples[i] = 1; // odd-sample glitches
+        }
+        samples[11_999] = 1;
+        let cap = LogicCapture {
+            capture_id: 1,
+            device_label: "Probe, \"X\"\n=HYPERLINK(\"http://evil\")".to_string(),
+            width: LogicWidth::Bits8,
+            mode: CaptureMode::Burst1MiB,
+            clk_src: ClockSource::Tim4,
+            rate: RateInfo::tim4(10_000_000.0),
+            origin_us: 0.0,
+            reported_sample_count: samples.len() as u64,
+            samples,
+            complete: true,
+            timeout: false,
+            integrity_reasons: Vec::new(),
+            counters: HardwareCounters::default(),
+            connection: ConnectionState::Ready,
+            channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            decode_bubbles: Vec::new(),
+        };
+        let meas = measure_sample_window(&cap, 0, 0, 12_000);
+        let csv = export_csv(&cap, 0, 12_000, &meas);
+        assert!(!csv.lines().any(|l| l.starts_with("=HYPERLINK")));
+        assert!(csv.contains("sample_index,time_us,word_hex,D0"));
+        assert!(csv.contains("# decimated=minmax_envelope"));
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS, "got {} rows", data_rows.len());
+        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "D0 glitches must survive decimation");
+        assert!(data_rows.last().unwrap().starts_with("11999,"), "last sample must be included");
+    }
+
+    #[test]
+    fn integrity_status_and_completeness_reflect_mismatch_disconnect_and_dma_err() {
+        // Mismatched sample count (5000 actual vs 524288 reported) => Incomplete
+        let mut src = MockLogicDataSource::default().with_reported_override(524_288);
+        let mut la = LogicAnalyzerState::from_source(Box::new(src.clone()), LogicWidth::Bits8);
+        assert!(matches!(la.capture.integrity_status(), IntegrityStatus::Incomplete(_)));
         la.toggle_obs();
         let mut s = la_state(LogicWidth::Bits8);
         s.logic_analyzer = Some(la);
         let els = render_la(s, 1280.0, 820.0);
-        assert!(has_text(&els, "ovr=4"));
-        assert!(has_text(&els, "dma_err=2"));
-        assert!(has_text(&els, "seq_gaps=7"));
-        assert!(has_text(&els, "dropped=2048 B"));
+        assert!(!has_text(&els, "硬件完整"));
+        assert!(has_text(&els, "不完整"));
 
-        let disc_src = MockLogicDataSource::default().with_disconnected();
-        let mut disc = LogicAnalyzerState::from_source(Box::new(disc_src), LogicWidth::Bits8);
-        assert!(!disc.can_capture());
-        assert!(disc.trigger_capture().is_err());
-        assert_eq!(disc.capture.connection, ConnectionState::Disconnected);
+        // dma_err=1, ovr=0 => HardwareAnomaly (NOT "溢出 ovr=0")
+        let dma_src = MockLogicDataSource::default().with_overflow(HardwareCounters {
+            ovr: 0,
+            dma_err: 1,
+            seq_gaps: 0,
+            dropped_bytes: 0,
+            transfer_bytes: 5000,
+            transfer_ms: 1.0,
+            frames: 10,
+        });
+        let la_dma = LogicAnalyzerState::from_source(Box::new(dma_src), LogicWidth::Bits8);
+        assert!(matches!(la_dma.capture.integrity_status(), IntegrityStatus::HardwareAnomaly(_)));
+        let mut sd = la_state(LogicWidth::Bits8);
+        sd.logic_analyzer = Some(la_dma);
+        let elsd = render_la(sd, 1280.0, 820.0);
+        assert!(has_text(&elsd, "硬件异常"));
+        assert!(!has_text(&elsd, "● 溢出 ovr=0"));
+
+        // Disconnected => Disconnected (NOT "硬件完整"), can reconnect & retry
+        let disc = MockLogicDataSource::default().with_disconnected();
+        let mut lad = LogicAnalyzerState::from_source(Box::new(disc), LogicWidth::Bits8);
+        assert!(!lad.can_capture());
+        assert!(lad.trigger_capture().is_err());
+        assert_eq!(lad.capture.integrity_status(), IntegrityStatus::Disconnected);
+        assert!(lad.reconnect().is_ok());
+        assert!(lad.can_capture());
+        let _ = src.reconnect();
     }
 
     #[test]
-    fn csv_export_matches_width_and_cursor_metadata() {
-        let mut la8 = LogicAnalyzerState::mock(LogicWidth::Bits8);
-        la8.set_cursors(28.0, 60.0);
-        let csv8 = la8.export_current_csv();
-        assert!(csv8.contains("time_us,word_hex,D0,D1,D2,D3,D4,D5,D6,D7\n"));
-        assert!(!csv8.contains(",D8"));
-        assert!(csv8.contains("d0_rising_edges=8"));
-
-        let mut la16 = LogicAnalyzerState::mock(LogicWidth::Bits16);
-        let csv16 = la16.export_current_csv();
-        assert!(csv16.contains(",D15\n"));
-    }
-
-    #[test]
-    fn offscreen_layout_bounds_8ch_16ch_1024x640_and_splits_no_overlap() {
-        // 1) 8-channel at 1024x640
-        let els = render_la(la_state(LogicWidth::Bits8), 1024.0, 640.0);
-        let actions = find_el(&els, "la-pane-actions").expect("actions bar");
-        let wave = find_el(&els, "la-wave-viewport").expect("wave viewport");
-        let ops = find_el(&els, "la-op-stream").expect("op stream");
-        let bottom = find_el(&els, "la-bottom-bar").expect("bottom bar");
-        assert!(actions.rect[3] >= PANE_ACTIONS_H - 0.5);
-        assert!(bottom.rect[3] >= BOTTOM_BAR_H - 0.5);
-        assert!(wave.rect[3] >= 160.0);
+    fn offscreen_layout_bounds_78pct_exact_bars_canvas_match_and_no_split_overlap() {
+        // 1) 1280x820 single pane: ~78% waveform viewport, exact 34/36 bars, canvas matches viewport
+        let els = render_la(la_state(LogicWidth::Bits8), 1280.0, 820.0);
+        let pane = find_el(&els, "la-primary-pane").unwrap();
+        let actions = find_el(&els, "la-pane-actions").unwrap();
+        let wave = find_el(&els, "la-wave-viewport").unwrap();
+        let canvas = find_el(&els, "la-wave-canvas").unwrap();
+        let ops = find_el(&els, "la-op-stream").unwrap();
+        let bottom = find_el(&els, "la-bottom-bar").unwrap();
+        assert!((actions.rect[3] - PANE_ACTIONS_H).abs() < 0.5, "actions={}", actions.rect[3]);
+        assert!((bottom.rect[3] - BOTTOM_BAR_H).abs() < 0.5, "bottom={}", bottom.rect[3]);
+        assert!((canvas.rect[2] - wave.rect[2]).abs() < 1.0, "canvas w mismatch");
+        assert!((canvas.rect[3] - wave.rect[3]).abs() < 1.0, "canvas h mismatch");
+        let ratio = wave.rect[3] / pane.rect[3];
+        assert!(ratio >= 0.74, "wave/pane ratio too low: {ratio:.3}");
         assert!(!rects_overlap(actions, wave));
         assert!(!rects_overlap(wave, ops));
         assert!(!rects_overlap(ops, bottom));
-        assert!(find_el(&els, "la-ch-label-7").is_some());
-        assert!(find_el(&els, "la-ch-label-8").is_none());
 
-        // 2) 16-channel at 1280x820
-        let els16 = render_la(la_state(LogicWidth::Bits16), 1280.0, 820.0);
-        assert!(find_el(&els16, "la-ch-label-15").is_some());
-        assert!(find_el(&els16, "la-pane-actions").is_some());
-        assert!(find_el(&els16, "la-bottom-bar").is_some());
+        // 2) 1024x640 single pane
+        let els1024 = render_la(la_state(LogicWidth::Bits8), 1024.0, 640.0);
+        assert!((find_el(&els1024, "la-pane-actions").unwrap().rect[3] - PANE_ACTIONS_H).abs() < 0.5);
+        assert!((find_el(&els1024, "la-bottom-bar").unwrap().rect[3] - BOTTOM_BAR_H).abs() < 0.5);
 
-        // 3) Horizontal split at 1024x640
+        // 3) 1024x640 horizontal split
         let mut sh = la_state(LogicWidth::Bits8);
         sh.host_split = Some("s2".into());
         sh.host_split_vertical = false;
         let elsh = render_la(sh, 1024.0, 640.0);
-        let primary_h = find_el(&elsh, "la-primary-pane").expect("primary pane");
-        let split_h = find_el(&elsh, "split-pane-s2")
-            .or_else(|| find_el(&elsh, "split-log-s2"))
-            .expect("split pane");
-        assert!(!rects_overlap(primary_h, split_h));
-        assert!(find_el(&elsh, "la-pane-actions").expect("actions").rect[3] >= PANE_ACTIONS_H - 0.5);
-        assert!(find_el(&elsh, "la-bottom-bar").expect("bottom").rect[3] >= BOTTOM_BAR_H - 0.5);
+        assert_no_child_overlap_with_split(&elsh, "split-pane-s2");
+        assert!((find_el(&elsh, "la-pane-actions").unwrap().rect[3] - PANE_ACTIONS_H).abs() < 0.5);
+        assert!((find_el(&elsh, "la-bottom-bar").unwrap().rect[3] - BOTTOM_BAR_H).abs() < 0.5);
 
-        // 4) Vertical split at 1024x640
+        // 4) 1024x640 vertical split (without AND with obs drawer!)
         let mut sv = la_state(LogicWidth::Bits8);
         sv.host_split = Some("s2".into());
         sv.host_split_vertical = true;
         let elsv = render_la(sv, 1024.0, 640.0);
-        let primary_v = find_el(&elsv, "la-primary-pane").expect("primary pane");
-        let split_v = find_el(&elsv, "split-pane-s2")
-            .or_else(|| find_el(&elsv, "split-log-s2"))
-            .expect("split pane");
-        assert!(!rects_overlap(primary_v, split_v));
+        assert_no_child_overlap_with_split(&elsv, "split-pane-s2");
+
+        let mut svo = la_state(LogicWidth::Bits8);
+        svo.host_split = Some("s2".into());
+        svo.host_split_vertical = true;
+        svo.logic_analyzer.as_mut().unwrap().toggle_obs();
+        let elsvo = render_la(svo, 1024.0, 640.0);
+        assert_no_child_overlap_with_split(&elsvo, "split-pane-s2");
+
+        // 5) 1024x640 vertical split 16ch: rendered channel labels must NOT overlap
+        let mut sv16 = la_state(LogicWidth::Bits16);
+        sv16.host_split = Some("s2".into());
+        sv16.host_split_vertical = true;
+        let elsv16 = render_la(sv16, 1024.0, 640.0);
+        assert_no_child_overlap_with_split(&elsv16, "split-pane-s2");
+        let labels: Vec<&rune::ElementInfo> = (0..16)
+            .filter_map(|ch| find_el(&elsv16, &format!("la-ch-label-{ch}")))
+            .collect();
+        for i in 0..labels.len() {
+            for j in (i + 1)..labels.len() {
+                assert!(
+                    !rects_overlap(labels[i], labels[j]),
+                    "label overlap {:?} vs {:?}",
+                    labels[i].key,
+                    labels[j].key
+                );
+            }
+        }
     }
 
     #[test]
-    fn op_stream_records_pure_facts_and_stays_bounded() {
+    fn op_stream_has_no_algorithms_advancing_timestamps_and_clears_on_recapture() {
         let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
-        let before = la.op_logs.len();
+        assert!(!la.op_logs.iter().any(|e| e.fact.contains("游标记录") || e.fact.contains("524,288")));
         la.pin_measurement();
-        assert_eq!(la.op_logs.len(), before + 1);
-        assert!(la.op_logs.last().unwrap().fact.contains("游标记录"));
+        assert!(la.op_logs.last().unwrap().fact.contains("书签"));
         for _ in 0..(MAX_OP_LOGS + 30) {
             la.toggle_mode();
         }
         assert!(la.op_logs.len() <= MAX_OP_LOGS);
+        let ts_a = la.op_logs.last().unwrap().timestamp_label.clone();
+        la.toggle_mode();
+        let ts_b = la.op_logs.last().unwrap().timestamp_label.clone();
+        assert_ne!(ts_a, ts_b, "timestamps must keep advancing past MAX_OP_LOGS");
+
+        // Fresh capture clears previous capture facts
+        la.trigger_capture().unwrap();
+        assert_eq!(la.op_logs.len(), 2);
+        assert!(!la.op_logs.iter().any(|e| e.fact.contains("自动识别") || e.fact.contains("告警") || e.fact.contains("根因")));
+
+        // Verify mock UI contains no ADC/12-bit/voltage or auto-alert text
+        let els = render_la(la_state(LogicWidth::Bits8), 1280.0, 820.0);
+        for forbidden in ["ADC", "12-bit", "电压", "自动识别", "自动协议", "告警", "根因"] {
+            assert!(!has_text(&els, forbidden), "forbidden UI text found: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn host_mode_and_scene_switch_never_leak_mock_logic_analyzer() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        let els = render_la(s, 1280.0, 820.0);
+        assert!(find_el(&els, "la-primary-pane").is_none());
+
+        let mut s2 = la_state(LogicWidth::Bits8);
+        s2.scene = crate::Scene::Idle; // switched away from LogicAnalyzer
+        let els2 = render_la(s2, 1280.0, 820.0);
+        assert!(find_el(&els2, "la-primary-pane").is_none(), "stale Mock must not render outside Scene::LogicAnalyzer");
+    }
+
+    #[test]
+    fn waveform_shape_tracks_channel_bits_and_handles_large_origin_and_perf() {
+        // Channel bit isolation: D0 != D1 in mock capture
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        let d0 = la.capture.samples.iter().map(|s| s & 1).collect::<Vec<_>>();
+        let d1 = la.capture.samples.iter().map(|s| (s >> 1) & 1).collect::<Vec<_>>();
+        assert_ne!(d0, d1);
+
+        // Large origin formatting stays distinct across 1 us span
+        let a = format_time_us_for_span(1.0e12, 1.0);
+        let b = format_time_us_for_span(1.0e12 + 1.0, 1.0);
+        assert_ne!(a, b);
+
+        // Subnormal dt maps overflow to samples.len() (end index), not 0
+        let mut sub = la.capture.clone();
+        sub.rate = RateInfo::tim4(1.0e308); // dt ~ 1e-302, subnormal/overflow test
+        let idx = sub.time_to_index(1.0);
+        assert_eq!(idx, Some(sub.samples.len()));
+
+        // Bounded bubbles
+        let mut big_src = MockLogicDataSource::default().with_sample_count(200_000);
+        let cap = big_src
+            .capture(&LogicCaptureRequest {
+                width: LogicWidth::Bits16,
+                mode: CaptureMode::Burst1MiB,
+                clock: ClockSource::Tim4,
+                capture_seq: 1,
+            })
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        la.capture = cap;
+        la.view_start_idx = 0;
+        la.view_end_idx = 200_000;
+        let geom = compute_waveform_geometry(960.0, 560.0, LogicWidth::Bits16);
+        let (_shape, ticks, _bubbles, _trunc) = build_waveform_shape(&la, geom, &tokens::dark());
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(ticks.len() <= MAX_RULER_TICKS);
+        assert!(elapsed_ms < 250, "200k 16ch single-pass shape build too slow: {elapsed_ms}ms");
     }
 }

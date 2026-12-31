@@ -1336,10 +1336,10 @@ fn la_scene_base(
     s.host_sessions = vec![
         r1_scene_session(
             "la-1",
-            "并口采集 · PSSI",
-            "MI_05",
+            "Mock 逻辑预览",
+            "MOCK",
             0,
-            "SkylightProbe_U5",
+            "MockPreview",
             "logic",
             "open",
             "online",
@@ -1349,10 +1349,10 @@ fn la_scene_base(
         ),
         r1_scene_session(
             "s2",
-            "启动与休眠日志",
-            "COM23",
+            "串口日志镜像 (模拟)",
+            "SIM_UART",
             115200,
-            "SkylightProbe_U5",
+            "MockPreview",
             "serial",
             "open",
             "online",

@@ -5082,20 +5082,29 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
-        if s.logic_analyzer.is_some() {
+        if s.scene == Scene::LogicAnalyzer && s.logic_analyzer.is_some() {
             let (win_w, win_h) = s.layout_window.get();
             let narrow = crate::persistent::is_narrow(win_w);
             let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
             let content_w = (win_w - side_w).max(320.0);
-            let content_h = (win_h - 40.0 - 40.0).max(260.0);
+            let content_h = (win_h - 40.0 - 40.0).max(200.0);
             let has_split = s.host_split.is_some();
-            let pane_w = if has_split && !s.host_split_vertical {
-                ((content_w - 13.0) * 0.5).max(240.0)
+            // Account for split-panes padding (6px*2 = 12px) and gap (1px).
+            let pane_w = if has_split {
+                if s.host_split_vertical {
+                    (content_w - 12.0).max(180.0)
+                } else {
+                    ((content_w - 13.0) * 0.5).max(180.0)
+                }
             } else {
                 content_w
             };
-            let pane_h = if has_split && s.host_split_vertical {
-                ((content_h - 13.0) * 0.5).max(180.0)
+            let pane_h = if has_split {
+                if s.host_split_vertical {
+                    ((content_h - 13.0) * 0.5).max(180.0)
+                } else {
+                    (content_h - 12.0).max(180.0)
+                }
             } else {
                 content_h
             };
