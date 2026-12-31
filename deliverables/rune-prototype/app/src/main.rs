@@ -20,6 +20,7 @@ mod flash;
 mod guard;
 mod history;
 mod layout;
+mod logic_analyzer;
 mod observe;
 mod persistent;
 mod projects;
@@ -60,6 +61,7 @@ enum Scene {
     Flashing,
     LogLight,
     TerminalReplay,
+    LogicAnalyzer,
 }
 
 /// R1（item 20）：新建会话的乐观行（旧 tree.js:1550,1573-1580 的「打开中」胶囊）。
@@ -615,6 +617,8 @@ struct State {
     project_dialog: projects::ProjectDialog,
     /// 客户端自动更新（正式生产入口启用；策略/空闲安全门/失败回滚状态见 `update`）。
     update: update::Update,
+    /// item 327：8/16-bit 数字逻辑分析仪（纯 Rune UI + 可替换数据源；host 模式默认 None，不把 Mock 当真实会话）。
+    logic_analyzer: Option<logic_analyzer::LogicAnalyzerState>,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -1170,6 +1174,7 @@ impl Default for State {
             host_cmd: None,
             host_action_error: None,
             host_rename: None,
+            logic_analyzer: None,
             persistent: persistent::PersistentState::default(),
             host_connection: 0,
             host_status: host_source::LogStatus::default(),
@@ -1313,6 +1318,61 @@ fn r2_scene_base(s: &mut State) {
     s.first_visible = 0;
     s.last_visible = 21;
     s.thumb_top = 13.0;
+}
+
+fn la_scene_base(
+    s: &mut State,
+    width: logic_analyzer::LogicWidth,
+    split: Option<&str>,
+    split_vertical: bool,
+    dark: bool,
+) {
+    s.scene = Scene::LogicAnalyzer;
+    s.dark = dark;
+    s.host_mode = true;
+    s.host_preview = true;
+    s.host_running = true;
+    s.host_sessions_loaded = true;
+    s.host_sessions = vec![
+        r1_scene_session(
+            "la-1",
+            "并口采集 · PSSI",
+            "MI_05",
+            0,
+            "SkylightProbe_U5",
+            "logic",
+            "open",
+            "online",
+            "human",
+            "",
+            1730000000000.0,
+        ),
+        r1_scene_session(
+            "s2",
+            "启动与休眠日志",
+            "COM23",
+            115200,
+            "SkylightProbe_U5",
+            "serial",
+            "open",
+            "online",
+            "human",
+            "",
+            1730000000000.0,
+        ),
+    ];
+    s.host_tabs = vec!["la-1".to_string(), "s2".to_string()];
+    s.host_selected = Some("la-1".to_string());
+    s.host_split = split.map(str::to_string);
+    s.host_split_vertical = split_vertical;
+    let mut b = SessionBuffer::default();
+    b.lines = (0..24u64).map(fixture_line_entry).collect();
+    b.next_seq = 24;
+    s.host_buffers.insert("s2".to_string(), b);
+    s.logic_analyzer = Some(logic_analyzer::LogicAnalyzerState::mock(width));
+    s.selected = true;
+    s.tab_open = true;
+    s.live = false;
 }
 
 fn r2_scene_split(s: &mut State, vertical: bool) {
@@ -1544,6 +1604,21 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.last_visible = TOTAL_LINES;
         s.thumb_top = 524.0;
         s.send_focused = true;
+    }),
+    ("la8", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, true);
+    }),
+    ("la16", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits16, None, false, true);
+    }),
+    ("la-light", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, false);
+    }),
+    ("la-split-h", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), false, true);
+    }),
+    ("la-split-v", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), true, true);
     }),
     ("r1-startup", |s| {
         // 启动体验场景：Host 尚未确认（未知态）首帧——顶栏/侧栏骨架/内容骨架完整框架，
