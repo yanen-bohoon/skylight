@@ -51,6 +51,7 @@ export const STABLE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 export const NIGHTLY_TAG_RE = /^nightly-(\d{8})-([0-9a-f]{40})$/;
 export const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
 export const DATE_RE = /^\d{8}$/;
+export const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const DEFAULT_SOURCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -131,6 +132,30 @@ function resolveNowMs(now) {
     : (typeof value === 'number' ? value : Date.parse(String(value ?? '')));
   if (!Number.isFinite(ms)) fail('INVALID_DATE', `now 非法：${String(value)}`);
   return ms;
+}
+
+function isIsoTimestampString(value) {
+  return typeof value === 'string' && ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function requireIsoTimestamp(value, label, missingCode = 'INVALID_METADATA') {
+  if (value === undefined || value === null) {
+    fail(missingCode, `必须提供合法 ISO 时间字符串 ${label}，拒绝缺失`, { label });
+  }
+  if (typeof value !== 'string') {
+    fail('INVALID_METADATA', `${label} 必须为合法 ISO 时间字符串，拒绝 ${typeof value} 隐式转换`, {
+      label,
+      valueType: typeof value,
+    });
+  }
+  const text = value.trim();
+  if (text === '') {
+    fail('INVALID_METADATA', `${label} 必须为非空 ISO 时间字符串`, { label });
+  }
+  if (!isIsoTimestampString(text)) {
+    fail('INVALID_METADATA', `${label} 必须为合法 ISO 时间字符串：${text}`, { label, value: text });
+  }
+  return text;
 }
 
 function canonicalJson(value) {
@@ -1457,17 +1482,28 @@ function prepareEmptyDir(dir, label = '输出目录') {
 }
 
 function buildSourceCiMetadata(packageResult) {
-  if (packageResult === null || typeof packageResult !== 'object') return null;
+  if (packageResult === null || typeof packageResult !== 'object' || Array.isArray(packageResult)) {
+    fail('INVALID_RUN', 'packageResult 必须为对象并携带非空 runId，拒绝暂存');
+  }
   const rawRunId = packageResult.runId ?? packageResult.databaseId;
-  if (rawRunId === undefined || rawRunId === null || String(rawRunId).trim() === '') return null;
+  if (rawRunId === undefined || rawRunId === null || String(rawRunId).trim() === '') {
+    fail('INVALID_RUN', 'packageResult.runId 缺失或为空，无法建立 sourceCi 绑定，拒绝暂存', {
+      runId: rawRunId ?? null,
+    });
+  }
   const sourceCi = {
     runId: requireRunId(rawRunId, 'packageResult.runId'),
     attempt: Number(packageResult.attempt),
     runAttempt: Number(packageResult.runAttempt ?? packageResult.attempt),
   };
-  const expiresAt = packageResult.expiresAt ?? packageResult.expires_at;
-  if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '') {
-    sourceCi.expiresAt = String(expiresAt).trim();
+  const rawExpiresAt = packageResult.expiresAt ?? packageResult.expires_at;
+  if (rawExpiresAt !== undefined && rawExpiresAt !== null) {
+    if (typeof rawExpiresAt !== 'string') {
+      fail('INVALID_METADATA', 'packageResult.expiresAt 必须为合法 ISO 时间字符串，拒绝数字/数组等隐式转换', {
+        valueType: typeof rawExpiresAt,
+      });
+    }
+    if (rawExpiresAt.trim() !== '') sourceCi.expiresAt = rawExpiresAt.trim();
   }
   return sourceCi;
 }
@@ -1485,6 +1521,7 @@ export function stageReleaseBundle({
   notes,
   packageVersion = null,
   verifiedAt = null,
+  now = () => new Date(),
 }) {
   const targetSha = requireSha(sourceSha, 'sourceSha');
   const validated = assertValidatedPackage({ packageResult, sha: targetSha });
@@ -1500,12 +1537,30 @@ export function stageReleaseBundle({
     });
   }
   const releaseVersion = requireVersion(version, 'version');
+  const nowMs = resolveNowMs(now);
   const sourceCi = buildSourceCiMetadata(packageResult);
-  if (sourceCi !== null && sourceCi.expiresAt === undefined) {
+  if (sourceCi.expiresAt === undefined) {
     fail('SOURCE_EXPIRY_MISSING', '上游 main-push-ci 产物缺少 expires_at/expiresAt，无法建立过期绑定，拒绝暂存', {
       runId: sourceCi.runId,
     });
   }
+  const expiresAtText = requireIsoTimestamp(sourceCi.expiresAt, 'packageResult.expiresAt');
+  const expiresMs = Date.parse(expiresAtText);
+  if (expiresMs <= nowMs) {
+    fail('SOURCE_BUNDLE_EXPIRED', `上游 expiresAt=${expiresAtText} 已过期，拒绝暂存`, {
+      expiresAt: expiresAtText,
+      now: new Date(nowMs).toISOString(),
+    });
+  }
+  const verifiedAtText = requireIsoTimestamp(verifiedAt, 'verifiedAt', 'SOURCE_VERIFIED_AT_MISSING');
+  const verifiedMs = Date.parse(verifiedAtText);
+  if (verifiedMs > nowMs) {
+    fail('SOURCE_BUNDLE_FUTURE', `verifiedAt=${verifiedAtText} 位于未来时间，拒绝暂存`, {
+      verifiedAt: verifiedAtText,
+      now: new Date(nowMs).toISOString(),
+    });
+  }
+  sourceCi.expiresAt = expiresAtText;
   const zipName = packageAssetName(releaseVersion);
   const metadata = {
     schemaVersion: 1,
@@ -1520,12 +1575,10 @@ export function stageReleaseBundle({
     validatedBy: VALIDATOR_SCRIPT,
     validationOk: true,
     packageAsset: { name: zipName, sha256: '0'.repeat(64) },
+    sourceCi,
+    expiresAt: expiresAtText,
+    verifiedAt: verifiedAtText,
   };
-  if (sourceCi !== null) {
-    metadata.sourceCi = sourceCi;
-    metadata.expiresAt = sourceCi.expiresAt;
-  }
-  if (verifiedAt !== null && verifiedAt !== undefined) metadata.verifiedAt = String(verifiedAt).trim();
   // 在创建输出目录/zip 前完成所有静态元数据校验，避免非法 expiresAt/verifiedAt 留下半成品。
   validateReleaseMetadata(metadata);
   const resolvedOut = prepareEmptyDir(outDir, 'Release 暂存目录');
@@ -2327,6 +2380,7 @@ export function verifyRelease({
         notes,
         packageVersion: validated.manifest.version,
         verifiedAt,
+        now: verifiedAt,
       });
       if (plan.mode === 'resume_draft') {
         const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;
@@ -2436,6 +2490,7 @@ export function verifyRelease({
       notes,
       packageVersion: validated.manifest.version,
       verifiedAt,
+      now: verifiedAt,
     });
     if (plan.mode === 'resume_draft') {
       const zipSize = statSync(path.join(path.resolve(outDir), metadata.packageAsset.name)).size;

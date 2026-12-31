@@ -1410,13 +1410,16 @@ test('sign-without-publish 演练模式：仅严格布尔 true 生效，非布�
   );
   assert.equal(existsSync(legacyNoVerifiedOut), false);
 
-  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z' });
+  const expiredMetadata = {
+    ...bundle.metadata,
+    sourceCi: { ...bundle.metadata.sourceCi, expiresAt: '2020-01-01T00:00:00Z' },
+    expiresAt: '2020-01-01T00:00:00Z',
+  };
   const expiredOut = path.join(tempDir(t, 'sign-rehearsal-expired-'), 'assets');
   assert.throws(
     () => signReleaseWithoutPublish({
       ...baseOptions,
-      metadata: expired.metadata,
-      bundleDir: expired.bundleDir,
+      metadata: expiredMetadata,
       outDir: expiredOut,
       rehearsal: true,
     }),
@@ -1426,33 +1429,86 @@ test('sign-without-publish 演练模式：仅严格布尔 true 生效，非布�
   assert.equal(existsSync(expiredOut), false);
 });
 
-test('stageReleaseBundle：非法/缺失 expiresAt 与 verifiedAt 在创建输出目录/zip 前失败', (t) => {
-  const attemptStage = (label, overrides, expectedCode) => {
+test('stageReleaseBundle：严格原始类型/必填/时间边界失败时不创建输出目录、zip 或 metadata', (t) => {
+  const fixedNow = '2026-12-30T00:00:00Z';
+  const baseStageOptions = (outDir, overrides = {}) => {
+    const fixture = makePackageFixture(t, overrides.packageFixture ?? {});
+    if (overrides.mutatePackageResult) overrides.mutatePackageResult(fixture.packageResult);
+    const options = {
+      packageResult: fixture.packageResult,
+      outDir,
+      version: VERSION,
+      sourceSha: SHA,
+      channel: 'stable',
+      tag: 'v0.5.0',
+      releaseName: `Skylight ${VERSION}`,
+      prerelease: false,
+      notes: 'notes',
+      packageVersion: VERSION,
+      now: overrides.now ?? fixedNow,
+    };
+    if (!overrides.omitVerifiedAt) {
+      options.verifiedAt = Object.hasOwn(overrides, 'verifiedAt') ? overrides.verifiedAt : fixedNow;
+    }
+    return options;
+  };
+  const attemptRejectedStage = (label, overrides, expectedCode) => {
     const outDir = path.join(tempDir(t, `stage-invalid-${label}-`), 'bundle');
     assert.throws(
-      () => stageReleaseBundle({
-        packageResult: makePackageFixture(t, overrides.packageFixture ?? {}).packageResult,
-        outDir,
-        version: VERSION,
-        sourceSha: SHA,
-        channel: 'stable',
-        tag: 'v0.5.0',
-        releaseName: `Skylight ${VERSION}`,
-        prerelease: false,
-        notes: 'notes',
-        packageVersion: VERSION,
-        verifiedAt: overrides.verifiedAt,
-      }),
+      () => stageReleaseBundle(baseStageOptions(outDir, overrides)),
       (error) => error.code === expectedCode,
       label,
     );
-    assert.equal(existsSync(outDir), false, `${label}: 失败时不得提前创建输出目录或 zip`);
+    assert.equal(existsSync(outDir), false, `${label}: 失败时不得创建输出目录/zip/metadata.json`);
   };
-  attemptStage('missing-expiry', { packageFixture: { expiresAt: null } }, 'SOURCE_EXPIRY_MISSING');
-  attemptStage('blank-expiry', { packageFixture: { expiresAt: '   ' } }, 'SOURCE_EXPIRY_MISSING');
-  attemptStage('invalid-expiry', { packageFixture: { expiresAt: 'not-a-date' } }, 'INVALID_METADATA');
-  attemptStage('invalid-verified-at', { verifiedAt: 'not-a-date' }, 'INVALID_METADATA');
-  attemptStage('blank-verified-at', { verifiedAt: '' }, 'INVALID_METADATA');
+
+  attemptRejectedStage('missing-expiry', { mutatePackageResult: (result) => { delete result.expiresAt; } }, 'SOURCE_EXPIRY_MISSING');
+  attemptRejectedStage('null-expiry', { packageFixture: { expiresAt: null } }, 'SOURCE_EXPIRY_MISSING');
+  attemptRejectedStage('blank-expiry', { packageFixture: { expiresAt: '   ' } }, 'SOURCE_EXPIRY_MISSING');
+  attemptRejectedStage('invalid-expiry', { packageFixture: { expiresAt: 'not-a-date' } }, 'INVALID_METADATA');
+  attemptRejectedStage('number-zero-expiry', { packageFixture: { expiresAt: 0 } }, 'INVALID_METADATA');
+  attemptRejectedStage('number-expiry', { packageFixture: { expiresAt: 123 } }, 'INVALID_METADATA');
+  attemptRejectedStage('array-expiry', { packageFixture: { expiresAt: [2026, 12, 30] } }, 'INVALID_METADATA');
+  attemptRejectedStage('missing-verified-at', { omitVerifiedAt: true }, 'SOURCE_VERIFIED_AT_MISSING');
+  attemptRejectedStage('undefined-verified-at', { verifiedAt: undefined }, 'SOURCE_VERIFIED_AT_MISSING');
+  attemptRejectedStage('null-verified-at', { verifiedAt: null }, 'SOURCE_VERIFIED_AT_MISSING');
+  attemptRejectedStage('invalid-verified-at', { verifiedAt: 'not-a-date' }, 'INVALID_METADATA');
+  attemptRejectedStage('blank-verified-at', { verifiedAt: '' }, 'INVALID_METADATA');
+  attemptRejectedStage('number-zero-verified-at', { verifiedAt: 0 }, 'INVALID_METADATA');
+  attemptRejectedStage('number-verified-at', { verifiedAt: 123 }, 'INVALID_METADATA');
+  attemptRejectedStage('array-verified-at', { verifiedAt: [2026, 12, 30] }, 'INVALID_METADATA');
+  attemptRejectedStage(
+    'past-expiry-past-verified',
+    { packageFixture: { expiresAt: '2026-12-29T00:00:00Z' }, verifiedAt: '2026-12-28T00:00:00Z' },
+    'SOURCE_BUNDLE_EXPIRED',
+  );
+  attemptRejectedStage(
+    'past-expiry-future-verified',
+    { packageFixture: { expiresAt: '2026-12-29T00:00:00Z' }, verifiedAt: '2026-12-31T00:00:00Z' },
+    'SOURCE_BUNDLE_EXPIRED',
+  );
+  attemptRejectedStage('expiry-equals-now', { packageFixture: { expiresAt: fixedNow }, verifiedAt: fixedNow }, 'SOURCE_BUNDLE_EXPIRED');
+  attemptRejectedStage(
+    'future-verified',
+    { packageFixture: { expiresAt: '2099-01-01T00:00:00Z' }, verifiedAt: '2026-12-30T00:00:00.001Z' },
+    'SOURCE_BUNDLE_FUTURE',
+  );
+  attemptRejectedStage('missing-run-id', { mutatePackageResult: (result) => { delete result.runId; } }, 'INVALID_RUN');
+  attemptRejectedStage('null-run-id', { packageFixture: { runId: null } }, 'INVALID_RUN');
+  attemptRejectedStage('empty-run-id', { packageFixture: { runId: '' } }, 'INVALID_RUN');
+  attemptRejectedStage('blank-run-id', { packageFixture: { runId: '   ' } }, 'INVALID_RUN');
+  attemptRejectedStage('zero-run-id', { packageFixture: { runId: '0' } }, 'INVALID_RUN');
+
+  const boundaryOut = path.join(tempDir(t, 'stage-boundary-ok-'), 'bundle');
+  const boundary = stageReleaseBundle(baseStageOptions(boundaryOut, {
+    packageFixture: { expiresAt: '2026-12-30T00:00:00.001Z' },
+    verifiedAt: fixedNow,
+    now: () => new Date(fixedNow),
+  }));
+  assert.equal(boundary.expiresAt, '2026-12-30T00:00:00.001Z');
+  assert.equal(boundary.verifiedAt, fixedNow);
+  assert.equal(boundary.sourceCi.expiresAt, boundary.expiresAt);
+  assert.equal(existsSync(path.join(boundaryOut, METADATA_NAME)), true);
 });
 
 test('CLI sign-without-publish：缺密钥/错配/篡改/非空输出目录 fail-closed，成功路径不调用 gh', (t) => {
@@ -1671,8 +1727,12 @@ test('sign-without-publish 来源绑定：正例通过，错误 SHA/channel/tag/
     sourceCi: { ...stable.metadata.sourceCi, runId: '0' },
   };
   expectRejected({ metadata: zeroRunMetadata }, 'INVALID_METADATA', 'metadata sourceCi.runId=0 必须拒绝');
-  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z', verifiedAt });
-  expectRejected({ metadata: expired.metadata, bundleDir: expired.bundleDir }, 'SOURCE_BUNDLE_EXPIRED', '过期 bundle');
+  const expiredMetadata = {
+    ...stable.metadata,
+    sourceCi: { ...stable.metadata.sourceCi, expiresAt: '2020-01-01T00:00:00Z' },
+    expiresAt: '2020-01-01T00:00:00Z',
+  };
+  expectRejected({ metadata: expiredMetadata }, 'SOURCE_BUNDLE_EXPIRED', '过期 bundle');
   expectRejected(
     { metadata: { ...stable.metadata, verifiedAt: '2026-12-29T00:00:00Z' }, maxSourceAgeSeconds: 3600 },
     'SOURCE_BUNDLE_EXPIRED',
@@ -1707,9 +1767,13 @@ test('sign-without-publish 来源绑定：正例通过，错误 SHA/channel/tag/
   const topMissingMetadata = { ...stable.metadata };
   delete topMissingMetadata.expiresAt;
   expectRejected({ metadata: topMissingMetadata }, 'INVALID_METADATA', '顶层 expiresAt 缺失必须拒绝');
-  const expiredBoundary = makeBundle(t, { expiresAt: '2026-12-30T00:00:00Z', verifiedAt });
+  const expiredBoundaryMetadata = {
+    ...stable.metadata,
+    sourceCi: { ...stable.metadata.sourceCi, expiresAt: '2026-12-30T00:00:00Z' },
+    expiresAt: '2026-12-30T00:00:00Z',
+  };
   expectRejected(
-    { metadata: expiredBoundary.metadata, bundleDir: expiredBoundary.bundleDir },
+    { metadata: expiredBoundaryMetadata },
     'SOURCE_BUNDLE_EXPIRED',
     'expiresAt 等于当前时间必须拒绝',
   );
@@ -1838,9 +1902,17 @@ test('CLI sign-without-publish 来源绑定：--expected-* 正例输出 keyFinge
   expectCliRejected(stable.bundleDir, 'FINGERPRINT_MISMATCH', ['--expected-fingerprint', otherFingerprint], '错误指纹');
   expectCliRejected(stable.bundleDir, 'EXPECTED_FINGERPRINT_MISSING', ['--expected-fingerprint', ''], '空指纹');
   expectCliRejected(stable.bundleDir, 'INVALID_RUN', ['--expected-run-id', '0'], 'runId=0');
-  const expired = makeBundle(t, { expiresAt: '2020-01-01T00:00:00Z', verifiedAt });
+  const expired = makeBundle(t, { verifiedAt });
+  const expiredMetadata = {
+    ...expired.metadata,
+    sourceCi: { ...expired.metadata.sourceCi, expiresAt: '2020-01-01T00:00:00Z' },
+    expiresAt: '2020-01-01T00:00:00Z',
+  };
+  writeFileSync(path.join(expired.bundleDir, METADATA_NAME), `${JSON.stringify(expiredMetadata, null, 2)}\n`);
   expectCliRejected(expired.bundleDir, 'SOURCE_BUNDLE_EXPIRED', [], '过期 bundle');
-  const future = makeBundle(t, { verifiedAt: '2099-01-01T00:00:00Z' });
+  const future = makeBundle(t, { verifiedAt });
+  const futureMetadata = { ...future.metadata, verifiedAt: '2099-01-01T00:00:00Z' };
+  writeFileSync(path.join(future.bundleDir, METADATA_NAME), `${JSON.stringify(futureMetadata, null, 2)}\n`);
   expectCliRejected(future.bundleDir, 'SOURCE_BUNDLE_FUTURE', [], '未来 verifiedAt');
   const tampered = makeBundle(t, { verifiedAt });
   const zipPath = path.join(tampered.bundleDir, packageAssetName(VERSION));
