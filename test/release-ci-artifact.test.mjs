@@ -858,6 +858,48 @@ test('产物全部过期时拒绝下载并输出 run ID、尝试产物名、实�
   }
 });
 
+test('上游产物缺少合法 expires_at 时 fail-closed，不下载也不进入校验', (t) => {
+  const cases = [
+    { label: 'expires_at=null', expiresAt: null },
+    { label: 'expires_at 非法', expiresAt: 'not-a-date' },
+  ];
+  for (const entry of cases) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-no-expiry-'), 'download');
+    const observed = [];
+    let validatorCalled = false;
+    assert.throws(
+      () => fetchReleasePackage({
+        repoRoot: source.repoRoot,
+        commit: source.sha,
+        outDir,
+        now: fixedNow,
+        runGh: fakeGh({
+          sha: source.sha,
+          artifacts: [artifactEntry('skylight-windows-release-52228414005-1', source.sha, { expiresAt: entry.expiresAt })],
+          observed,
+        }),
+        runValidator: () => {
+          validatorCalled = true;
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING', entry.label);
+        assert.equal(error.details.reason, 'NO_USABLE_RELEASE_ARTIFACT', entry.label);
+        assert.equal(error.details.candidates.length, 1, entry.label);
+        assert.equal(error.details.candidates[0].eligible, false, entry.label);
+        assert.equal(error.details.candidates[0].expiresAt, null, entry.label);
+        assert.ok(error.details.candidates[0].reasons.some((reason) => reason.includes('缺少合法 expires_at')), entry.label);
+        return true;
+      },
+      entry.label,
+    );
+    assert.equal(observed.some((args) => args[0] === 'run' && args[1] === 'download'), false, entry.label);
+    assert.equal(validatorCalled, false, entry.label);
+  }
+});
+
 test('本 run 候选过期且混有其他 run 候选时 reason 仍归类 RELEASE_ARTIFACT_EXPIRED', (t) => {
   const source = createGitRepo(t);
   const outDir = path.join(tempDir(t, 'fetch-release-expired-mixed-'), 'download');
