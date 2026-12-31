@@ -48,6 +48,41 @@ export const WINUSB_PIPE_TYPE_ISOCHRONOUS = 1;
 export const WINUSB_PIPE_TYPE_BULK = 2;
 export const WINUSB_PIPE_TYPE_INTERRUPT = 3;
 export const USB_ENDPOINT_DIRECTION_IN = 0x80;
+export const WINUSB_DEVICE_SPEED_INFORMATION_TYPE = 1;
+export const WINUSB_DEVICE_SPEED_MIN = 1;
+export const WINUSB_DEVICE_SPEED_MAX = 3;
+
+/**
+ * 与脚本内 C# DEVICE_SPEED 校验同构的纯函数：WinUsb_QueryDeviceInformation(DEVICE_SPEED)
+ * 官方缓冲为 1 字节 UCHAR；仅当调用成功、返回长度恰为 1、且字节值属于 {1,2,3} 时接受，
+ * 只读取首字节，绝不用未初始化高字节拼接成 32 位值。失败时保留结构化诊断并 fail-closed。
+ */
+export function decodeWinUsbDeviceSpeed({ speedOk = false, speedLen = 0, speedBuffer = null } = {}) {
+  const diagnostics = {
+    speedOk: speedOk === true,
+    speedLen: Number.isInteger(speedLen) ? speedLen : -1,
+    speedValue: null,
+  };
+  if (speedOk !== true) {
+    return { ok: false, speed: null, error: 'device-speed-query-failed', diagnostics };
+  }
+  if (speedLen !== 1) {
+    return { ok: false, speed: null, error: 'device-speed-length-invalid', diagnostics };
+  }
+  const bufferLength = speedBuffer !== null && typeof speedBuffer === 'object' ? speedBuffer.length : undefined;
+  if (!Number.isInteger(bufferLength) || bufferLength < 1) {
+    return { ok: false, speed: null, error: 'device-speed-buffer-invalid', diagnostics };
+  }
+  const speedValue = speedBuffer[0];
+  if (!Number.isInteger(speedValue) || speedValue < 0 || speedValue > 0xff) {
+    return { ok: false, speed: null, error: 'device-speed-buffer-invalid', diagnostics };
+  }
+  diagnostics.speedValue = speedValue;
+  if (speedValue < WINUSB_DEVICE_SPEED_MIN || speedValue > WINUSB_DEVICE_SPEED_MAX) {
+    return { ok: false, speed: null, error: 'device-speed-value-invalid', diagnostics };
+  }
+  return { ok: true, speed: speedValue, error: null, diagnostics };
+}
 
 /**
  * 与脚本内 C# 选择逻辑同构的纯函数：只接受 Bulk(2) 且 IN 方向的端点，返回最大包长。
@@ -123,11 +158,26 @@ public static class SkyCmsisWinUsb {
       }
     } catch { CloseHandle(fileHandle); return "{\\"error\\":\\"winusb-init-failed\\"}"; }
     try {
-      uint speed = 0; uint speedLen = 4;
-      IntPtr speedBuf = Marshal.AllocHGlobal(4);
-      bool speedOk = WinUsb_QueryDeviceInformation(winUsbHandle, 1, ref speedLen, speedBuf);
-      if (speedOk) speed = (uint)Marshal.ReadInt32(speedBuf);
-      Marshal.FreeHGlobal(speedBuf);
+      byte speed = 0;
+      uint speedLen = 1;
+      IntPtr speedBuf = Marshal.AllocHGlobal(1);
+      bool speedOk = false;
+      int speedValue = -1;
+      try {
+        Marshal.WriteByte(speedBuf, 0, 0);
+        speedOk = WinUsb_QueryDeviceInformation(winUsbHandle, 1, ref speedLen, speedBuf);
+        if (speedOk && speedLen == 1) {
+          speedValue = Marshal.ReadByte(speedBuf);
+        }
+      } finally {
+        Marshal.FreeHGlobal(speedBuf);
+      }
+      if (!speedOk || speedLen != 1 || speedValue < 1 || speedValue > 3) {
+        string speedReason = !speedOk ? "device-speed-query-failed"
+          : (speedLen != 1 ? "device-speed-length-invalid" : "device-speed-value-invalid");
+        return "{\\"ok\\":false,\\"error\\":\\"" + speedReason + "\\",\\"diagnostics\\":{\\"speedOk\\":" + (speedOk ? "true" : "false") + ",\\"speedLen\\":" + speedLen + ",\\"speedValue\\":" + (speedValue >= 0 ? speedValue.ToString() : "null") + "}}";
+      }
+      speed = (byte)speedValue;
 
       byte[] dev = new byte[18]; uint got = 0;
       bool devOk = WinUsb_GetDescriptor(winUsbHandle, 1, 0, 0, dev, 18, out got) && got >= 18;
@@ -199,6 +249,10 @@ foreach ($device in $devices) {
     serialStable = if ($q.ok -eq $true) { [bool]$q.serialStable } else { $false }
     speed = if ($q.ok -eq $true) { [int]$q.speed } else { 0 }
     maxPacketSize = if ($q.ok -eq $true) { [int]$q.maxPacketSize } else { 0 }
+  }
+  if ($q.ok -ne $true) {
+    $entry['error'] = [string]$q.error
+    if ($null -ne $q.diagnostics) { $entry['diagnostics'] = $q.diagnostics }
   }
   [void]$results.Add($entry)
 }
