@@ -495,6 +495,48 @@ function runRunnerAsync(args, env) {
   });
 }
 
+/** 隔离环境变量，避免宿主机上的 SKYLIGHT_UPDATE_* / SKYLIGHT_HOME 污染 CLI 子进程断言。 */
+function cleanRunnerEnv(extra = {}) {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('SKYLIGHT_UPDATE_') || upper === 'SKYLIGHT_HOME' || upper === 'IO_WORKBENCH_HOME') continue;
+    env[key] = value;
+  }
+  return { ...env, ...extra };
+}
+
+function runRunnerAt(runnerPath, args, env = {}) {
+  const result = spawnSync(process.execPath, [runnerPath, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: cleanRunnerEnv(env),
+  });
+  return { ...result, json: result.stdout.trim() === '' ? null : parseJsonOutput(result.stdout) };
+}
+
+/**
+ * 构造隔离打包夹具：按正式 payload 布局复制 app/update 与 host，CLI 子进程只能解析到
+ * 夹具内的随包 builtin-config.json，无法触碰仓库工作树里的占位文件。
+ * `builtinConfig`：undefined 保留仓库占位；null 删除；字符串则写入指定损坏内容。
+ */
+function buildIsolatedUpdatePayload(t, { builtinConfig } = {}) {
+  const root = tempDir(t, 'update-cli-payload-');
+  const payload = path.join(root, 'payload');
+  cpSync(path.join(ROOT, 'app', 'update'), path.join(payload, 'app', 'update'), { recursive: true });
+  cpSync(path.join(ROOT, 'host'), path.join(payload, 'host'), { recursive: true });
+  writeFileSync(path.join(payload, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  const builtinPath = path.join(payload, 'app', 'update', 'builtin-config.json');
+  if (builtinConfig === null) unlinkSync(builtinPath);
+  else if (typeof builtinConfig === 'string') writeFileSync(builtinPath, builtinConfig, 'utf8');
+  return {
+    root,
+    payload,
+    runner: path.join(payload, 'app', 'update', 'runner.mjs'),
+    builtinPath,
+  };
+}
+
 // ────────────────────────────── contract ──────────────────────────────
 
 test('update contract: validates manifest schema, channel, assets and Ed25519 detached + asset signatures', () => {
@@ -1925,6 +1967,241 @@ test('update config: duplicate keys in runtime and builtin JSON are rejected fai
       `运行配置 ${label} 必须 fail-closed`,
     );
   }
+});
+
+test('update runner CLI (item 314): default production rejects missing/damaged bundled config without executing update', (t) => {
+  const keys = testKeys();
+  const keyPem = publicKeyPem(keys);
+  const scenarios = [
+    {
+      label: 'missing-builtin',
+      builtinConfig: null,
+      detailPattern: /内置更新配置缺失/,
+      expectMissing: true,
+    },
+    {
+      label: 'damaged-malformed-json',
+      builtinConfig: '{"schemaVersion":1,"feedUrl":"https://updates.example.invalid/feed",',
+      detailPattern: /内置更新配置解析失败/,
+      expectMissing: false,
+    },
+    {
+      label: 'damaged-invalid-schema-key',
+      builtinConfig: JSON.stringify({
+        schemaVersion: 1,
+        feedUrl: 'https://updates.example.invalid/feed',
+        publicKey: 'not-a-public-key',
+      }),
+      detailPattern: /内置更新配置.*publicKey/,
+      expectMissing: false,
+    },
+  ];
+  for (const { label, builtinConfig, detailPattern, expectMissing } of scenarios) {
+    const { root, runner } = buildIsolatedUpdatePayload(t, { builtinConfig });
+    const storageRoot = path.join(root, 'storage');
+    write(storageRoot, 'update/config.json', JSON.stringify({
+      feedUrl: 'https://runtime.example.invalid/feed',
+      publicKey: keyPem,
+      channel: 'nightly',
+    }));
+    const installDir = path.join(root, 'install');
+    writeInstalledVersion(installDir, '0.5.0');
+    write(installDir, 'user-data.txt', 'keep-me');
+    const beforeInstall = snapshotTree(installDir);
+    const beforeStorage = snapshotTree(storageRoot);
+    const env = { SKYLIGHT_HOME: storageRoot, SKYLIGHT_UPDATE_TEST_MODE: '1' };
+
+    for (const mode of [undefined, 'production']) {
+      const args = ['--mode', 'check', '--install-dir', installDir];
+      if (mode !== undefined) args.push('--config-mode', mode);
+      const check = runRunnerAt(runner, args, env);
+      const context = `${label} mode=${String(mode)}`;
+      assert.equal(check.status, 0, `${context}: ${check.stderr}`);
+      assert.equal(check.json.ok, true, context);
+      assert.equal(check.json.status, 'unavailable', context);
+      assert.equal(check.json.reason, 'invalid-update-config', context);
+      assert.equal(check.json.executed, false, `${context} must not execute update`);
+      assert.match(check.json.detail ?? '', detailPattern, `${context} detail`);
+      assert.doesNotMatch(check.json.detail ?? '', /runtime\.example\.invalid/, `${context} must not fall back to runtime config`);
+      if (expectMissing) {
+        assert.match(check.json.detail ?? '', /内置更新配置缺失/, `${context} 必须报告缺失`);
+      } else {
+        assert.doesNotMatch(check.json.detail ?? '', /内置更新配置缺失/, `${context} 损坏不得误判为缺失`);
+      }
+    }
+
+    const apply = runRunnerAt(runner, ['--mode', 'apply', '--install-dir', installDir, '--idle'], env);
+    assert.equal(apply.status, 0, `${label} apply: ${apply.stderr}`);
+    assert.equal(apply.json.ok, true, `${label} apply`);
+    assert.equal(apply.json.status, 'unavailable', `${label} apply`);
+    assert.equal(apply.json.reason, 'invalid-update-config', `${label} apply`);
+    assert.equal(apply.json.executed, false, `${label} apply must not execute update`);
+    assert.match(apply.json.detail ?? '', detailPattern, `${label} apply detail`);
+    assert.deepEqual(snapshotTree(installDir), beforeInstall, `${label} apply must not modify install dir`);
+    assert.deepEqual(snapshotTree(storageRoot), beforeStorage, `${label} apply must not touch runtime config or write status`);
+  }
+});
+
+test('update runner CLI (item 314): --config-mode reaches engine; development/rehearsal fall back only for truly missing bundled config', (t) => {
+  const storageConfig = JSON.stringify({
+    feedUrl: 'https://runtime.example.invalid/feed',
+    channel: 'nightly',
+  });
+
+  // 缺失夹具：默认/显式 production 拒绝；显式 development/rehearsal 才回退空占位并继续读取运行配置。
+  const missing = buildIsolatedUpdatePayload(t, { builtinConfig: null });
+  const missingStorage = path.join(missing.root, 'storage');
+  write(missingStorage, 'update/config.json', storageConfig);
+  const missingInstall = path.join(missing.root, 'install');
+  writeInstalledVersion(missingInstall, '0.5.0');
+  write(missingInstall, 'user-data.txt', 'keep-me');
+  const beforeMissingInstall = snapshotTree(missingInstall);
+  const missingEnv = { SKYLIGHT_HOME: missingStorage };
+
+  const defaultCheck = runRunnerAt(missing.runner, ['--mode', 'check', '--install-dir', missingInstall], missingEnv);
+  assert.equal(defaultCheck.status, 0, defaultCheck.stderr);
+  assert.equal(defaultCheck.json.status, 'unavailable');
+  assert.equal(defaultCheck.json.reason, 'invalid-update-config');
+  assert.match(defaultCheck.json.detail ?? '', /内置更新配置缺失/, '未传 --config-mode 必须按默认 production 拒绝');
+
+  const explicitProduction = runRunnerAt(
+    missing.runner,
+    ['--mode', 'check', '--install-dir', missingInstall, '--config-mode', 'production'],
+    missingEnv,
+  );
+  assert.equal(explicitProduction.status, 0, explicitProduction.stderr);
+  assert.equal(explicitProduction.json.reason, 'invalid-update-config');
+  assert.match(explicitProduction.json.detail ?? '', /内置更新配置缺失/, '显式 --config-mode production 必须拒绝缺失');
+
+  for (const mode of ['development', 'rehearsal']) {
+    const check = runRunnerAt(
+      missing.runner,
+      ['--mode', 'check', '--install-dir', missingInstall, '--config-mode', mode],
+      missingEnv,
+    );
+    assert.equal(check.status, 0, `${mode} check: ${check.stderr}`);
+    assert.equal(check.json.ok, true, mode);
+    assert.equal(check.json.status, 'unavailable', mode);
+    assert.equal(check.json.reason, 'trusted-public-key-missing', `${mode} 缺失必须回退空占位`);
+    assert.equal(check.json.channel, 'nightly', `${mode} 回退后必须继续允许运行配置通道`);
+    assert.equal(check.json.executed, false, mode);
+    assert.doesNotMatch(check.json.detail ?? '', /内置更新配置缺失/, `${mode} 不得再报告内置配置缺失`);
+
+    const apply = runRunnerAt(
+      missing.runner,
+      ['--mode', 'apply', '--install-dir', missingInstall, '--idle', '--config-mode', mode],
+      missingEnv,
+    );
+    assert.equal(apply.status, 0, `${mode} apply: ${apply.stderr}`);
+    assert.equal(apply.json.status, 'unavailable', `${mode} apply`);
+    assert.equal(apply.json.reason, 'trusted-public-key-missing', `${mode} apply 缺失回退路径`);
+    assert.equal(apply.json.channel, 'nightly', `${mode} apply 必须继续读取运行配置`);
+    assert.equal(apply.json.executed, false, `${mode} apply must not execute update`);
+    assert.deepEqual(snapshotTree(missingInstall), beforeMissingInstall, `${mode} apply must not modify install dir`);
+  }
+
+  // 损坏夹具：显式 development/rehearsal 仍必须 fail-closed，不得回退空占位或运行配置。
+  const damagedScenarios = [
+    ['malformed-json', '{"schemaVersion":1,"feedUrl":"https://updates.example.invalid/feed",', /内置更新配置解析失败/],
+    ['missing-schema-version', '{"feedUrl":"https://updates.example.invalid/feed"}', /内置更新配置/],
+  ];
+  for (const [label, builtinConfig, detailPattern] of damagedScenarios) {
+    const damaged = buildIsolatedUpdatePayload(t, { builtinConfig });
+    const damagedStorage = path.join(damaged.root, 'storage');
+    write(damagedStorage, 'update/config.json', storageConfig);
+    const damagedInstall = path.join(damaged.root, 'install');
+    writeInstalledVersion(damagedInstall, '0.5.0');
+    write(damagedInstall, 'user-data.txt', 'keep-me');
+    const beforeInstall = snapshotTree(damagedInstall);
+    const beforeStorage = snapshotTree(damagedStorage);
+    const env = { SKYLIGHT_HOME: damagedStorage };
+    for (const mode of ['development', 'rehearsal']) {
+      const check = runRunnerAt(
+        damaged.runner,
+        ['--mode', 'check', '--install-dir', damagedInstall, '--config-mode', mode],
+        env,
+      );
+      const context = `${label} mode=${mode}`;
+      assert.equal(check.status, 0, `${context}: ${check.stderr}`);
+      assert.equal(check.json.ok, true, context);
+      assert.equal(check.json.status, 'unavailable', context);
+      assert.equal(check.json.reason, 'invalid-update-config', `${context} 损坏不得回退`);
+      assert.equal(check.json.executed, false, context);
+      assert.match(check.json.detail ?? '', detailPattern, `${context} detail`);
+      assert.doesNotMatch(check.json.detail ?? '', /内置更新配置缺失/, `${context} 损坏不得误判为缺失`);
+
+      const apply = runRunnerAt(
+        damaged.runner,
+        ['--mode', 'apply', '--install-dir', damagedInstall, '--idle', '--config-mode', mode],
+        env,
+      );
+      assert.equal(apply.status, 0, `${context} apply: ${apply.stderr}`);
+      assert.equal(apply.json.status, 'unavailable', `${context} apply`);
+      assert.equal(apply.json.reason, 'invalid-update-config', `${context} apply 损坏不得回退`);
+      assert.equal(apply.json.executed, false, `${context} apply must not execute update`);
+      assert.match(apply.json.detail ?? '', detailPattern, `${context} apply detail`);
+      assert.deepEqual(snapshotTree(damagedInstall), beforeInstall, `${context} apply must not modify install dir`);
+      assert.deepEqual(snapshotTree(damagedStorage), beforeStorage, `${context} apply must not touch storage`);
+    }
+  }
+
+  // 正例：随包占位完整时，三种显式模式都正常加载并走到可信公钥缺失。
+  const intact = buildIsolatedUpdatePayload(t);
+  const intactStorage = path.join(intact.root, 'storage');
+  const intactInstall = path.join(intact.root, 'install');
+  writeInstalledVersion(intactInstall, '0.5.0');
+  for (const mode of ['production', 'development', 'rehearsal']) {
+    const check = runRunnerAt(
+      intact.runner,
+      ['--mode', 'check', '--install-dir', intactInstall, '--config-mode', mode],
+      { SKYLIGHT_HOME: intactStorage },
+    );
+    assert.equal(check.status, 0, `${mode} intact: ${check.stderr}`);
+    assert.equal(check.json.ok, true, `${mode} intact`);
+    assert.equal(check.json.status, 'unavailable', `${mode} intact`);
+    assert.equal(check.json.reason, 'trusted-public-key-missing', `${mode} intact`);
+    assert.equal(check.json.executed, false, `${mode} intact`);
+  }
+});
+
+test('update runner CLI (item 314): rejects unsupported --config-mode values without executing update', (t) => {
+  const { root, runner } = buildIsolatedUpdatePayload(t);
+  const storageRoot = path.join(root, 'storage');
+  write(storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: 'https://runtime.example.invalid/feed',
+    channel: 'nightly',
+  }));
+  const installDir = path.join(root, 'install');
+  writeInstalledVersion(installDir, '0.5.0');
+  write(installDir, 'user-data.txt', 'keep-me');
+  const beforeInstall = snapshotTree(installDir);
+  const env = { SKYLIGHT_HOME: storageRoot };
+
+  for (const badMode of ['', 'dev', 'Development', 'test', 'production ']) {
+    const check = runRunnerAt(
+      runner,
+      ['--mode', 'check', '--install-dir', installDir, '--config-mode', badMode],
+      env,
+    );
+    const context = `check mode=${JSON.stringify(badMode)}`;
+    assert.equal(check.status, 0, `${context}: ${check.stderr}`);
+    assert.equal(check.json.ok, true, context);
+    assert.equal(check.json.status, 'unavailable', context);
+    assert.equal(check.json.reason, 'invalid-update-config', context);
+    assert.equal(check.json.executed, false, context);
+    assert.match(check.json.detail ?? '', /不支持的内置更新配置模式/, `${context} 必须拒绝非法模式`);
+  }
+  const apply = runRunnerAt(
+    runner,
+    ['--mode', 'apply', '--install-dir', installDir, '--idle', '--config-mode', 'invalid'],
+    env,
+  );
+  assert.equal(apply.status, 0, apply.stderr);
+  assert.equal(apply.json.status, 'unavailable');
+  assert.equal(apply.json.reason, 'invalid-update-config');
+  assert.equal(apply.json.executed, false);
+  assert.match(apply.json.detail ?? '', /不支持的内置更新配置模式/);
+  assert.deepEqual(snapshotTree(installDir), beforeInstall, '非法模式不得修改安装目录');
 });
 
 test('update builtin config: stable/nightly channels stay isolated for an HTTPS placeholder feed', async (t) => {
