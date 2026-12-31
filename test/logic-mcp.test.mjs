@@ -24,6 +24,7 @@ import {
 import {
   LOGIC_ERROR_CODES,
   LOGIC_TOOL_ACTIONS,
+  encodeEdgeCursor,
   LOGIC_TOOL_NAMES,
 } from '../host/logic-contract.js';
 import {
@@ -100,6 +101,11 @@ test('logic face validates tools with own schema and cross-field rules before di
   assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', channels: [0, 7], edge: 'both', limit: 1024 }), null);
   assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'measure', sessionId: 's1', channelMask: 0xff }), null);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', channels: [0, 0] }), /duplicates/);
+  assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: encodeEdgeCursor(1, 0) }), null);
+  assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: 'xyz' }), /opaque edge cursor/);
+  assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: 1 }), /must be string/);
+  assert.match(logicToolArgumentProblem(sessionTool, { project: PROJECT, action: 'close', sessionId: 's1', refresh: true }), /refresh is not supported/);
+  assert.match(logicToolArgumentProblem(sessionTool, { project: PROJECT, action: 'status', sessionId: 's1', refresh: 'yes' }), /must be boolean/);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', channels: [16] }), /<= 15/);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', limit: 1025 }), /<= 1024/);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'measure', sessionId: 's1', edge: 'rising' }), /only supported by edges/);
@@ -113,19 +119,27 @@ test('logic face validates tools with own schema and cross-field rules before di
 
 test('RPC/frontend mapping and result preserve error code, executed/outcome and details', () => {
   const rpc = logicRpcRequest('logic_capture', {
-    project: PROJECT, action: 'start_burst', sessionId: 's1', config: CONFIG, agent: 'forged', scope: 'forge', projectKey: 'other',
+    project: PROJECT, action: 'start_burst', sessionId: 's1', config: CONFIG,
   });
   assert.equal(rpc.action, LOGIC_TOOL_ACTIONS.logic_capture);
   assert.equal(rpc.params.projectKey, PROJECT);
   assert.equal(rpc.params.action, 'start_burst');
   assert.equal('project' in rpc.params, false);
-  assert.equal('agent' in rpc.params, false);
-  assert.equal('scope' in rpc.params, false);
   assert.throws(() => logicRpcRequest('logic_unknown', {}), /unknown logic tool/);
+
+  const forgedRpc = logicRpcRequest('logic_capture', {
+    project: PROJECT, action: 'start_burst', sessionId: 's1', config: CONFIG, agent: 'forged', scope: 'forge',
+  });
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_capture, forgedRpc.params), /not supported/);
 
   assert.equal(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, action: 'list' }), null);
   assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, action: 'list', bogus: 1 }), /not supported/);
-  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, project: 'other', action: 'list' }), /must agree/);
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, project: PROJECT, action: 'list' }), /not supported by RPC/);
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, action: 'list', agent: 'forged' }), /agent is not supported/);
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: PROJECT, action: 'list', scope: { level: 'project', projectKey: PROJECT } }), /scope is not supported/);
+  assert.equal(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_read, { projectKey: PROJECT, action: 'events', sessionId: 's1', cursor: 1 }), null);
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_edges, { projectKey: PROJECT, action: 'edges', sessionId: 's1', cursor: 'xyz' }), /opaque edge cursor/);
+  assert.match(logicRpcArgumentProblem(LOGIC_TOOL_ACTIONS.logic_edges, { projectKey: PROJECT, action: 'edges', sessionId: 's1', cursor: 1 }), /must be string/);
 
   const failureResult = logicMcpResult({
     ok: false,
@@ -152,6 +166,10 @@ test('high-risk firmware findings are exposed as a structured record without fir
   for (const term of ['drop_to', 'restore_pins', 'start_stream', 'STOP', 'READ_BURST', 'DWT', '25 MSPS']) {
     assert.ok(text.includes(term) || text.toLowerCase().includes(term.toLowerCase()), term);
   }
+  const fw3 = LOGIC_FIRMWARE_HAZARDS.find((item) => item.id === 'FW-LA-03');
+  assert.equal(fw3.finding.includes('reset_stats clears PSSI_OVR/DMA_ERR counters'), true);
+  assert.equal(fw3.finding.includes('STAT_FLAGS and the PSSI overflow counter are not cleared'), false);
+  assert.equal(fw3.hostMitigation.some((line) => line.includes('reported as status facts, not all used as ok gates')), true);
   for (const item of LOGIC_FIRMWARE_HAZARDS) {
     assert.equal(item.severity, 'high');
     assert.equal(item.requiresFirmwareConfirmation, true);
@@ -342,6 +360,24 @@ test('enabled: /mcp/logic and /rpc share face validation, authorization and resu
     });
     assert.equal(JSON.parse(edges.result.content[0].text).ok, true);
 
+    for (const extra of [{ agent: 'forged' }, { scope: { level: 'project', projectKey: PROJECT } }, { projectKey: PROJECT }]) {
+      const mcpExtra = await callMcp({
+        jsonrpc: '2.0', id: 20, method: 'tools/call',
+        params: { name: 'logic_session', arguments: { project: PROJECT, action: 'status', sessionId, ...extra } },
+      });
+      assert.equal(mcpExtra.result.isError, true, JSON.stringify(mcpExtra));
+      const mcpExtraPayload = JSON.parse(mcpExtra.result.content[0].text);
+      assert.equal(mcpExtraPayload.error.code, 'tool/invalid-arguments');
+    }
+    for (const cursor of ['xyz', 1]) {
+      const mcpBadCursor = await callMcp({
+        jsonrpc: '2.0', id: 21, method: 'tools/call',
+        params: { name: 'logic_edges', arguments: { project: PROJECT, action: 'edges', sessionId, channels: [0], cursor } },
+      });
+      assert.equal(mcpBadCursor.result.isError, true, JSON.stringify(mcpBadCursor));
+      assert.equal(JSON.parse(mcpBadCursor.result.content[0].text).error.code, 'tool/invalid-arguments');
+    }
+
     // /rpc uses the same dispatcher path, token scope and face validation.
     const rpcList = await postJson(rpcUrl, {
       action: 'logic.session', params: { projectKey: PROJECT, action: 'status', sessionId }, client: { kind: 'mcp' },
@@ -356,6 +392,41 @@ test('enabled: /mcp/logic and /rpc share face validation, authorization and resu
     assert.equal(rpcInvalid.body.ok, false);
     assert.equal(rpcInvalid.body.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
     assert.equal(rpcInvalid.body.error.details.reason, 'invalid-arguments');
+
+    const rpcAgent = await postJson(rpcUrl, {
+      action: 'logic.session', params: { projectKey: PROJECT, action: 'status', sessionId, agent: 'forged' }, client: { kind: 'mcp' },
+    }, { 'x-skylight-token': token });
+    assert.equal(rpcAgent.status, 400);
+    assert.equal(rpcAgent.body.ok, false);
+    assert.equal(rpcAgent.body.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(rpcAgent.body.error.details.reason, 'invalid-arguments');
+    assert.equal(rpcAgent.body.executed, false);
+    assert.equal(rpcAgent.body.outcome, 'not-executed');
+
+    const rpcScope = await postJson(rpcUrl, {
+      action: 'logic.session', params: { projectKey: PROJECT, action: 'status', sessionId, scope: { level: 'project', projectKey: PROJECT } }, client: { kind: 'mcp' },
+    }, { 'x-skylight-token': token });
+    assert.equal(rpcScope.status, 400);
+    assert.equal(rpcScope.body.ok, false);
+    assert.equal(rpcScope.body.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(rpcScope.body.error.details.reason, 'invalid-arguments');
+
+    const rpcEdgesBadCursor = await postJson(rpcUrl, {
+      action: 'logic.edges', params: { projectKey: PROJECT, action: 'edges', sessionId, channels: [0], cursor: 'xyz' }, client: { kind: 'mcp' },
+    }, { 'x-skylight-token': token });
+    assert.equal(rpcEdgesBadCursor.status, 400);
+    assert.equal(rpcEdgesBadCursor.body.ok, false);
+    assert.equal(rpcEdgesBadCursor.body.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(rpcEdgesBadCursor.body.error.details.reason, 'invalid-arguments');
+
+    const rpcSamplesBadCursor = await postJson(rpcUrl, {
+      action: 'logic.read', params: { projectKey: PROJECT, action: 'samples', sessionId, cursor: 'bad' }, client: { kind: 'mcp' },
+    }, { 'x-skylight-token': token });
+    assert.equal(rpcSamplesBadCursor.status, 400);
+    assert.equal(rpcSamplesBadCursor.body.ok, false);
+    assert.equal(rpcSamplesBadCursor.body.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(rpcSamplesBadCursor.body.executed, false);
+    assert.equal(rpcSamplesBadCursor.body.outcome, 'not-executed');
 
     const rpcUnknown = await postJson(rpcUrl, {
       action: 'logic.junk', params: { projectKey: PROJECT, action: 'list' }, client: { kind: 'mcp' },

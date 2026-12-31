@@ -112,7 +112,7 @@ function extractConfig(config) {
 }
 
 const AUDIT_NUMBER_KEYS = Object.freeze([
-  'revision', 'width', 'clkSrc', 'flags', 'sampleCount', 'clkParam', 'patternMask',
+  'firmwareStatus', 'revision', 'width', 'clkSrc', 'flags', 'sampleCount', 'clkParam', 'patternMask',
   'offset', 'len', 'limit', 'channelMask', 'generation',
   'pssi_ovr_count', 'dma_error_count', 'stream_dropped_bytes', 'dma_ht_count', 'dma_tc_count',
   'statusFlags', 'read_bytes_sent', 'stream_bytes_sent', 'stream_chunks',
@@ -126,7 +126,7 @@ const AUDIT_BOOLEAN_KEYS = Object.freeze([
 ]);
 
 const AUDIT_STRING_KEYS = Object.freeze([
-  'logicCommand', 'action', 'outcome', 'reason', 'status', 'firmwareStatus',
+  'logicCommand', 'action', 'outcome', 'reason', 'status',
   'deviceRef', 'leaseId', 'captureId', 'captureState', 'captureMode',
 ]);
 
@@ -295,7 +295,7 @@ export class LogicAnalyzerService {
       outcome: result?.outcome ?? auditOutcomeOf(result),
       reason: result?.error?.details?.reason,
       status: status?.state !== undefined ? String(status.state) : undefined,
-      firmwareStatus: result?.error?.details?.status ?? value.firmwareStatus,
+      firmwareStatus: result?.error?.details?.firmwareStatus ?? value.firmwareStatus,
       deviceRef: resolvedDevice?.deviceRef,
       leaseId: value.leaseId ?? session?.leaseId,
       revision: value.revision ?? session?.revision,
@@ -388,13 +388,9 @@ export class LogicAnalyzerService {
     return { ok: true, devices: list };
   }
 
-  #sessionConflict(scope, projectKey) {
+  #sessionConflict() {
     const service = this.#sessionsService;
     if (service === null || service === undefined || typeof service.listSessions !== 'function') return null;
-    for (const session of this.#sessions.values()) {
-      if (session.exited === true) continue;
-      if (projectKey !== null && session.projectKey === projectKey) continue;
-    }
     let rows;
     try {
       rows = service.listSessions({ scope: GLOBAL_SCOPE });
@@ -644,7 +640,7 @@ export class LogicAnalyzerService {
         reason: 'lease-keys-empty',
       }, { executed: false, outcome: 'not-executed' });
     }
-    const existing = this.#sessionConflict(scope, scope?.projectKey ?? null);
+    const existing = this.#sessionConflict();
     if (existing !== null && existing.reason !== undefined) {
       const failed = logicError(LOGIC_ERROR_CODES.LEASE_CONFLICT, 'unable to verify existing sessions for this composite device', {
         reason: existing.reason,
@@ -867,7 +863,7 @@ export class LogicAnalyzerService {
     }
     const auditReady = await this.#ensureAuditWritable();
     if (!auditReady) return this.#auditUnavailable(verb);
-    const result = verb === 'samples'
+    const rawResult = verb === 'samples'
       ? session.readSamples({
         captureId: params.captureId,
         generation: params.generation,
@@ -884,6 +880,9 @@ export class LogicAnalyzerService {
         fromMs: params.fromMs,
         toMs: params.toMs,
       });
+    const result = rawResult?.ok === false && (rawResult.executed === undefined || rawResult.outcome === undefined)
+      ? { ...rawResult, executed: rawResult.executed ?? false, outcome: rawResult.outcome ?? 'not-executed' }
+      : rawResult;
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: verb, params, session, result }))) {
       return this.#auditUnavailable(verb, {
         executed: result?.ok === true,
@@ -922,7 +921,10 @@ export class LogicAnalyzerService {
         cursor: params.cursor,
       } : {}),
     };
-    const result = verb === 'edges' ? session.readEdges(analysisParams) : session.measure(analysisParams);
+    const rawResult = verb === 'edges' ? session.readEdges(analysisParams) : session.measure(analysisParams);
+    const result = rawResult?.ok === false && (rawResult.executed === undefined || rawResult.outcome === undefined)
+      ? { ...rawResult, executed: rawResult.executed ?? false, outcome: rawResult.outcome ?? 'not-executed' }
+      : rawResult;
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: verb, params, session, result }))) {
       return this.#auditUnavailable(verb, {
         executed: result?.ok === true,

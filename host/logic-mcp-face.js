@@ -14,6 +14,7 @@ import {
   LOGIC_TOOL_ACTIONS,
   LOGIC_TOOL_NAMES,
   LOGIC_LIMITS,
+  decodeEdgeCursor,
 } from './logic-contract.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
 
@@ -116,7 +117,7 @@ const TOOLS = Object.freeze([
         offsetSamples: Object.freeze({ type: 'integer', minimum: 0 }),
         sampleCount: Object.freeze({ type: 'integer', minimum: 1, maximum: LOGIC_LIMITS.maxMeasureSamples }),
         limit: Object.freeze({ type: 'integer', minimum: 1, maximum: LOGIC_LIMITS.maxEdgesPage }),
-        cursor: Object.freeze({ type: ['string', 'integer'] }),
+        cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 64 }),
       }),
     }),
   }),
@@ -189,9 +190,9 @@ function schemaProblem(schema, value, label) {
 function crossFieldProblem(toolName, args) {
   const action = args.action;
   if (toolName === 'logic_session') {
+    if (action !== 'status' && args.refresh !== undefined) return `refresh is not supported by ${action}`;
     if (action === 'list' || action === 'open') {
       if (args.sessionId !== undefined) return `sessionId is not supported by ${action}`;
-      if (args.refresh !== undefined) return `refresh is not supported by ${action}`;
       if (args.expectedDeviceRef !== undefined || args.leaseId !== undefined || args.revision !== undefined) {
         return `preconditions are not supported by ${action}`;
       }
@@ -234,6 +235,9 @@ function crossFieldProblem(toolName, args) {
     return null;
   }
   if (toolName === 'logic_edges') {
+    if (action === 'edges' && args.cursor !== undefined && decodeEdgeCursor(args.cursor) === null) {
+      return 'cursor must be an opaque edge cursor from a previous page';
+    }
     if (Array.isArray(args.channels)) {
       const seen = new Set();
       for (const channel of args.channels) {
@@ -287,14 +291,12 @@ export function logicRpcArguments(action, params) {
   const toolName = TOOLS_BY_ACTION.get(action);
   if (toolName === undefined) return { toolName: null, args: null, problem: `unknown logic action ${String(action)}` };
   if (!isPlainObject(params)) return { toolName, args: null, problem: 'arguments must be an object' };
-  if (params.project !== undefined && params.projectKey !== undefined && params.project !== params.projectKey) {
-    return { toolName, args: null, problem: 'project and projectKey must agree when both are supplied' };
+  if (params.project !== undefined) {
+    return { toolName, args: null, problem: 'project is not supported by RPC; use projectKey' };
   }
   const args = { ...params };
   delete args.projectKey;
-  delete args.agent;
-  delete args.scope;
-  if (args.project === undefined && typeof params.projectKey === 'string') args.project = params.projectKey;
+  if (typeof params.projectKey === 'string') args.project = params.projectKey;
   return { toolName, args, problem: null };
 }
 
@@ -307,13 +309,10 @@ export function logicRpcArgumentProblem(action, params) {
 export function logicRpcRequest(toolName, args = {}) {
   const action = LOGIC_TOOL_ACTIONS[toolName];
   if (action === undefined) throw new TypeError(`unknown logic tool ${String(toolName)}`);
-  const source = isPlainObject(args) ? args : {};
-  const project = typeof source.project === 'string' ? source.project.trim() : undefined;
-  const params = { ...source };
+  if (!isPlainObject(args)) throw new TypeError('logic RPC arguments must be an object');
+  const project = typeof args.project === 'string' ? args.project.trim() : undefined;
+  const params = { ...args };
   delete params.project;
-  delete params.projectKey;
-  delete params.agent;
-  delete params.scope;
   if (project !== undefined) params.projectKey = project;
   return { action, params };
 }

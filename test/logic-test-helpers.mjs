@@ -76,6 +76,7 @@ export function createFakeProbeTransport(options = {}) {
     stopTimeoutMs: null,
     ignoreStart: false,
     startErrorStatus: null,
+    startBurstStatusState: null,
     configErrorStatus: null,
     readBurstErrorStatus: null,
     onRequest: null,
@@ -260,7 +261,7 @@ export function createFakeProbeTransport(options = {}) {
         const widthFlag = config.width === LA_WIDTH_16 ? LA_STAT_FLAGS.WIDTH16 : 0;
         const selfFlag = (config.clkSrc === 2 || config.clkSrc === 3) ? LA_STAT_FLAGS.SELF_CLOCK : 0;
         const statusBody = buildStatusBody({
-          state,
+          state: opts.startBurstStatusState ?? state,
           samples_captured: samples,
           bytes_captured: data.length,
           capture_cycles: samples * 5,

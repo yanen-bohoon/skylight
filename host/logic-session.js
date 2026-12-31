@@ -96,6 +96,18 @@ function mapValidity(logicErrorObject, { executed, outcome }) {
   };
 }
 
+function withReadEnvelope(result) {
+  if (result !== null && typeof result === 'object' && result.ok === false
+    && (result.executed === undefined || result.outcome === undefined)) {
+    return {
+      ...result,
+      executed: result.executed ?? false,
+      outcome: result.outcome ?? 'not-executed',
+    };
+  }
+  return result;
+}
+
 export class LogicSession {
   #adapter;
   #transport;
@@ -853,7 +865,7 @@ export class LogicSession {
       state,
       capturedBytes,
     });
-    if (plan.ok !== true) return plan.error;
+    if (plan.ok !== true) return plan;
     const collector = {
       captureId: capture.captureId,
       generation: capture.generation,
@@ -882,7 +894,16 @@ export class LogicSession {
       this.#burstCollector = null;
       clearTimeout(collector.timer);
       const failure = this.#responseStatus(request, SKY_OPCODES.LA_READ_BURST, { timeoutMs, client });
-      return failure.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'READ_BURST failed');
+      if (failure.error === undefined) {
+        return mapValidity(logicError(LOGIC_ERROR_CODES.TIMEOUT, 'READ_BURST failed'), {
+          executed: failure.executed ?? true,
+          outcome: failure.outcome ?? 'unknown',
+        });
+      }
+      return mapValidity(failure.error, {
+        executed: failure.executed ?? true,
+        outcome: failure.outcome ?? 'unknown',
+      });
     }
     if (request.status !== SKY_STATUS.OK) {
       this.#burstCollector = null;
@@ -904,7 +925,7 @@ export class LogicSession {
         offset,
         len,
         capturedBytes,
-      });
+      }, { executed: true, outcome: 'failed' });
     }
     collector.expected = classified.total;
     if (collector.expected === 0 || collector.receivedBytes >= collector.expected) {
@@ -950,13 +971,13 @@ export class LogicSession {
           receivedBytes: collector.receivedBytes,
           captureState: this.#captureState,
           dirty: true,
-        });
+        }, { executed: true, outcome: 'unknown' });
       }
       this.#markUnknown('read-burst-disconnected');
       return logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected while reading burst data', {
         reason: 'read-burst-disconnected',
         receivedBytes: collector.receivedBytes,
-      });
+      }, { executed: true, outcome: 'unknown' });
     }
     return {
       ok: true,
@@ -1049,14 +1070,21 @@ export class LogicSession {
       return mapValidity(selected.error, { executed: false, outcome: 'not-executed' });
     }
     return this.#withWriteLock(async () => {
+      const priorCaptureState = this.#captureState;
+      this.#captureState = 'configuring';
       const configured = await this.#sendConfigLocked(selected.config, client);
-      if (configured.ok !== true) return configured;
+      if (configured.ok !== true) {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return configured;
+      }
+      this.#captureState = 'burst_running';
       const started = await this.#command({
         opcode: SKY_OPCODES.LA_START_BURST,
         timeoutMs: this.#timeouts.startBurst,
         client,
       });
       if (started.kind !== 'response') {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
         return mapValidity(started.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'START_BURST failed'), {
           executed: true,
           outcome: started.outcome ?? 'unknown',
@@ -1070,6 +1098,8 @@ export class LogicSession {
         if (started.status === SKY_STATUS.TIMEOUT) {
           this.#captureState = 'error';
           this.#dirty = false;
+        } else {
+          this.#captureState = priorCaptureState;
         }
         return mapValidity(error, { executed: true, outcome: 'failed' });
       }
@@ -1146,9 +1176,17 @@ export class LogicSession {
             unknownReason: this.#dirty ? 'capture-state-unknown' : null,
             extraReasons: [readResult.error?.details?.reason ?? 'read-burst-failed'].filter(Boolean),
           });
-          this.#captureState = this.#dirty ? 'unknown' : 'burst_done';
+          const finalCaptureState = this.#dirty ? 'unknown' : (LA_STATE_NAMES[status.state] ?? 'burst_done');
+          capture.captureState = finalCaptureState;
+          this.#captureState = finalCaptureState;
           this.#revision += 1;
-          const error = { ...readResult, capture: this.#captureSummary(capture), sideEffects: selected.sideEffects };
+          const error = {
+            ...readResult,
+            executed: true,
+            outcome: this.#dirty ? 'unknown' : 'failed',
+            capture: this.#captureSummary(capture),
+            sideEffects: selected.sideEffects,
+          };
           return error;
         }
         capture.receivedBytes = readResult.receivedBytes;
@@ -1168,7 +1206,7 @@ export class LogicSession {
         expectedState: LA_STATE.BURST_DONE,
         extraReasons: [],
       });
-      this.#captureState = capture.integrity.ok ? 'burst_done' : 'burst_done';
+      this.#captureState = 'burst_done';
       this.#dirty = false;
       this.#writeBlocked = false;
       this.#revision += 1;
@@ -1200,8 +1238,13 @@ export class LogicSession {
       }), { executed: false, outcome: 'not-executed' });
     }
     return this.#withWriteLock(async () => {
+      const priorCaptureState = this.#captureState;
+      this.#captureState = 'configuring';
       const configured = await this.#sendConfigLocked(selected.config, client);
-      if (configured.ok !== true) return configured;
+      if (configured.ok !== true) {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return configured;
+      }
       this.#generation += 1;
       const pending = {
         captureId: `logic-cap-${this.#sessionId}-${this.#generation}`,
@@ -1238,6 +1281,7 @@ export class LogicSession {
       });
       if (started.kind !== 'response') {
         if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
         return mapValidity(started.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'START_STREAM failed'), {
           executed: true,
           outcome: started.outcome ?? 'unknown',
@@ -1245,6 +1289,7 @@ export class LogicSession {
       }
       if (started.status !== SKY_STATUS.OK) {
         if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
+        this.#captureState = priorCaptureState;
         const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_STREAM, started.status, started.body);
         return mapValidity(firmwareStatusError(SKY_OPCODES.LA_START_STREAM, started.status, {
           laStatus: decoded.laStatus ?? undefined,
@@ -1373,7 +1418,13 @@ export class LogicSession {
           expectedState,
           expectedBytes,
         });
-        active.captureState = active.complete ? 'stream_stopped' : 'stream_stopped';
+        active.captureState = status.state === LA_STATE.STREAM_STOPPED
+          ? 'stream_stopped'
+          : status.state === LA_STATE.BURST_DONE
+            ? 'burst_done'
+            : status.state === LA_STATE.ERROR
+              ? 'error'
+              : (active.mode === 'stream' ? 'stream_stopped' : 'burst_done');
       }
       if (status.state === LA_STATE.STREAM_STOPPED) this.#captureState = 'stream_stopped';
       else if (status.state === LA_STATE.BURST_DONE) this.#captureState = 'burst_done';
@@ -1694,27 +1745,27 @@ export class LogicSession {
   }
 
   readSamples(params = {}) {
-    return this.#readSamplesSync(params);
+    return withReadEnvelope(this.#readSamplesSync(params));
   }
 
   readEvents(params = {}) {
     const currentCapture = this.#capture;
     if (params.captureId !== undefined && params.captureId !== null) {
       if (currentCapture === null || params.captureId !== currentCapture.captureId) {
-        return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'captureId refers to an older or unknown capture', {
+        return withReadEnvelope(logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'captureId refers to an older or unknown capture', {
           reason: 'capture-changed',
           captureId: String(params.captureId),
           currentCaptureId: currentCapture?.captureId ?? null,
           currentGeneration: this.#generation,
-        });
+        }));
       }
     }
     if (params.generation !== undefined && params.generation !== null && params.generation !== this.#generation) {
-      return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'generation has changed since the event cursor was issued', {
+      return withReadEnvelope(logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'generation has changed since the event cursor was issued', {
         reason: 'generation-changed',
         generation: params.generation,
         currentGeneration: this.#generation,
-      });
+      }));
     }
     const afterCursor = params.afterCursor !== undefined ? params.afterCursor : params.cursor;
     const result = this.#events.read({
@@ -1727,7 +1778,7 @@ export class LogicSession {
     });
     if (result.ok !== true) {
       const code = result.code ?? LOGIC_ERROR_CODES.INVALID_ARGUMENT;
-      return logicError(code, code === LOGIC_ERROR_CODES.CURSOR_EXPIRED
+      return withReadEnvelope(logicError(code, code === LOGIC_ERROR_CODES.CURSOR_EXPIRED
         ? 'event cursor has expired or belongs to an older capture generation'
         : `invalid event read: ${result.reason}`, {
         reason: result.reason,
@@ -1737,7 +1788,7 @@ export class LogicSession {
         dropped: result.dropped,
         captureId: currentCapture?.captureId ?? null,
         generation: this.#generation,
-      });
+      }));
     }
     return logicOk({
       ...result,
@@ -1749,31 +1800,32 @@ export class LogicSession {
 
   #captureBytesForAnalysis(captureId, generation) {
     const problem = this.#captureProblem(captureId, generation);
-    if (problem !== null) return { error: problem };
+    if (problem !== null) return { error: withReadEnvelope(problem) };
     const capture = this.#capture;
     if (capture === null) {
-      return { error: logicError(LOGIC_ERROR_CODES.NOT_FOUND, 'no logic capture is available in this session', { reason: 'no-capture' }) };
+      return { error: withReadEnvelope(logicError(LOGIC_ERROR_CODES.NOT_FOUND, 'no logic capture is available in this session', { reason: 'no-capture' })) };
     }
     const stats = capture.store.stats();
     const bytes = capture.store.allBytes();
     const status = capture.finalStatus ?? capture.status;
     const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
-    return { capture, bytes, stats, rate, status };
+    const sampleBytes = capture.config.width === LA_WIDTH_16 ? 2 : 1;
+    const sampleBaseOffset = Math.floor(stats.oldestOffset / sampleBytes);
+    return { capture, bytes, stats, rate, status, sampleBytes, sampleBaseOffset };
   }
 
   readEdges(params = {}) {
     const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
     if (selected.error !== undefined) return selected.error;
-    const { capture, bytes, rate, status } = selected;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
     const cursor = params.cursor;
-    const offsetSamples = params.offsetSamples;
     const result = extractEdges({
       bytes,
       width: capture.config.width,
       channels: params.channels,
       channelMask: params.channelMask,
       edge: params.edge ?? 'both',
-      offsetSamples: offsetSamples ?? 0,
+      ...(params.offsetSamples === undefined ? {} : { offsetSamples: params.offsetSamples }),
       ...(cursor === undefined || cursor === null ? {} : { cursor }),
       ...(params.sampleCount === undefined ? {} : { sampleCount: params.sampleCount }),
       limit: params.limit === undefined ? LOGIC_LIMITS.maxEdgesPage : params.limit,
@@ -1782,11 +1834,34 @@ export class LogicSession {
       generation: capture.generation,
       complete: capture.complete === true,
       integrity: capture.integrity,
+      sampleBaseOffset,
     });
-    if (result.ok !== true) return result.error;
+    if (result.ok !== true) {
+      if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {
+        return withReadEnvelope({
+          ...result,
+          error: {
+            ...result.error,
+            details: {
+              ...result.error.details,
+              oldestOffset: stats.oldestOffset,
+              newestOffset: stats.newestOffset,
+              capacityBytes: stats.capacityBytes,
+              overwrittenBytes: stats.overwrittenBytes,
+              captureId: capture.captureId,
+              generation: capture.generation,
+            },
+          },
+        });
+      }
+      return withReadEnvelope(result);
+    }
     return logicOk({
       ...result.value,
       sessionId: this.#sessionId,
+      oldestOffset: stats.oldestOffset,
+      newestOffset: stats.newestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
       captureState: capture.captureState,
       final: capture.final === true,
       timeAxis: buildTimeAxis(status ?? {}, {
@@ -1802,24 +1877,47 @@ export class LogicSession {
   measure(params = {}) {
     const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
     if (selected.error !== undefined) return selected.error;
-    const { capture, bytes, rate, status } = selected;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
     const result = measureChannels({
       bytes,
       width: capture.config.width,
       channels: params.channels,
       channelMask: params.channelMask,
-      offsetSamples: params.offsetSamples ?? 0,
+      ...(params.offsetSamples === undefined ? {} : { offsetSamples: params.offsetSamples }),
       ...(params.sampleCount === undefined ? {} : { sampleCount: params.sampleCount }),
       rate,
       captureId: capture.captureId,
       generation: capture.generation,
       complete: capture.complete === true,
       integrity: capture.integrity,
+      sampleBaseOffset,
     });
-    if (result.ok !== true) return result.error;
+    if (result.ok !== true) {
+      if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {
+        return withReadEnvelope({
+          ...result,
+          error: {
+            ...result.error,
+            details: {
+              ...result.error.details,
+              oldestOffset: stats.oldestOffset,
+              newestOffset: stats.newestOffset,
+              capacityBytes: stats.capacityBytes,
+              overwrittenBytes: stats.overwrittenBytes,
+              captureId: capture.captureId,
+              generation: capture.generation,
+            },
+          },
+        });
+      }
+      return withReadEnvelope(result);
+    }
     return logicOk({
       ...result.value,
       sessionId: this.#sessionId,
+      oldestOffset: stats.oldestOffset,
+      newestOffset: stats.newestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
       captureState: capture.captureState,
       final: capture.final === true,
       timeAxis: buildTimeAxis(status ?? {}, {
@@ -1831,6 +1929,7 @@ export class LogicSession {
       leaseId: this.#leaseId,
     });
   }
+
 }
 
 export function createLogicSession(options) {

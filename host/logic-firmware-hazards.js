@@ -35,12 +35,13 @@ export const LOGIC_FIRMWARE_HAZARDS = Object.freeze([
   Object.freeze({
     id: 'FW-LA-03',
     severity: 'high',
-    title: 'start_stream does not clear STAT_FLAGS/OVR and COMPLETE coexists with PSSI OVR',
-    finding: 'STAT_FLAGS and the PSSI overflow counter are not cleared at start_stream; COMPLETE can be reported while the overflow counter still holds a previous non-zero value.',
+    title: 'start_stream leaves stale STAT_FLAGS and COMPLETE can coexist with PSSI OVR',
+    finding: 'reset_stats clears PSSI_OVR/DMA_ERR counters, but start_stream does not clear STAT_FLAGS; COMPLETE can be reported while STAT_FLAGS still carries a previous TIMEOUT/OVR/DMA_ERR bit, and COMPLETE can coexist with a non-zero PSSI OVR counter.',
     hostMitigation: [
       'integrity never trusts COMPLETE or state alone',
-      'integrity checks pssi_ovr_count, dma_error_count, stream_dropped_bytes, dma_ht_count, dma_tc_count, flags, read_bytes_sent, stream_bytes_sent, stream_chunks, samples_captured, bytes_captured, capture_cycles and clk_actual_hz',
-      'any non-zero OVR/TIMEOUT/DMA_ERR flag or counter keeps integrity.ok false while samples remain readable',
+      'integrity.ok requires zero pssi_ovr_count, dma_error_count and stream_dropped_bytes, zero TIMEOUT/OVR/DMA_ERR flag bits, the expected state, zero host seq gaps/bad frames/ring overwrite, no truncation, and consistent width/clk_src/samples_captured-vs-bytes_captured/stream_chunks facts',
+      'any non-zero OVR/TIMEOUT/DMA_ERR flag or error counter keeps integrity.ok false while samples remain readable',
+      'dma_ht_count, dma_tc_count, read_bytes_sent, stream_bytes_sent, capture_cycles and clk_actual_hz are reported as status facts, not all used as ok gates because their firmware semantics are not fully specified',
     ],
     requiresFirmwareConfirmation: true,
     firmwareChangeAllowedInThisItem: false,

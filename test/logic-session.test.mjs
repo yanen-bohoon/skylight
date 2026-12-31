@@ -168,9 +168,34 @@ test('stream capture: boundary seq gap and bounded host ring overwrite are conse
     const oldRead = session.readSamples({ offsetBytes: 0, limit: 4 });
     assert.equal(oldRead.ok, false);
     assert.equal(oldRead.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(oldRead.executed, false);
+    assert.equal(oldRead.outcome, 'not-executed');
     const samples = session.readSamples({ offsetBytes: 4, limit: 8 });
     assert.equal(samples.ok, true);
     assert.deepEqual(samples.value.samples, [5, 6, 7, 8, 9, 10, 11, 12]);
+    const ringEdges = session.readEdges({ channels: [0], limit: 2 });
+    assert.equal(ringEdges.ok, true, JSON.stringify(ringEdges));
+    assert.equal(ringEdges.value.sampleBaseOffset, 4);
+    assert.equal(ringEdges.value.oldestSampleOffset, 4);
+    assert.equal(ringEdges.value.oldestOffset, 4);
+    assert.equal(ringEdges.value.sampleStart, 4);
+    assert.deepEqual(ringEdges.value.edges.map((edge) => edge.sampleIndex), [5, 6]);
+    const oldEdges = session.readEdges({ channels: [0], offsetSamples: 0 });
+    assert.equal(oldEdges.ok, false);
+    assert.equal(oldEdges.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(oldEdges.error.details.reason, 'offset-too-old');
+    assert.equal(oldEdges.error.details.oldestOffset, 4);
+    assert.equal(oldEdges.executed, false);
+    assert.equal(oldEdges.outcome, 'not-executed');
+    const ringMeasure = session.measure({ channels: [0] });
+    assert.equal(ringMeasure.ok, true, JSON.stringify(ringMeasure));
+    assert.equal(ringMeasure.value.sampleStart, 4);
+    assert.equal(ringMeasure.value.oldestSampleOffset, 4);
+    assert.equal(ringMeasure.value.channels[0].lastEdgeSample, 11);
+    const oldMeasure = session.measure({ channels: [0], offsetSamples: 0 });
+    assert.equal(oldMeasure.ok, false);
+    assert.equal(oldMeasure.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(oldMeasure.error.details.reason, 'offset-too-old');
     const events = session.readEvents({ afterCursor: 0, limit: 50 });
     assert.equal(events.ok, true);
     assert.ok(events.value.events.some((event) => event.type === 'host-ring-overwritten'));
@@ -315,11 +340,36 @@ test('read paging, cursor expiry across captures/generations and bounded events 
     assert.equal(page2.ok, true);
     assert.equal(page2.value.sampleStart, 16);
     assert.equal(page2.value.sampleCount, 16);
-    assert.equal(session.readSamples({ limit: 16385 }).ok, false);
-    assert.equal(session.readSamples({ limit: 16385 }).error.details.reason, 'invalid-limit');
-    assert.equal(session.readSamples({ cursor: 'not-a-cursor' }).ok, false);
+    const overLimit = session.readSamples({ limit: 16385 });
+    assert.equal(overLimit.ok, false);
+    assert.equal(overLimit.error.details.reason, 'invalid-limit');
+    assert.equal(overLimit.executed, false);
+    assert.equal(overLimit.outcome, 'not-executed');
+    const badCursor = session.readSamples({ cursor: 'not-a-cursor' });
+    assert.equal(badCursor.ok, false);
+    assert.equal(badCursor.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(badCursor.error.details.reason, 'invalid-cursor');
+    assert.equal(badCursor.executed, false);
+    assert.equal(badCursor.outcome, 'not-executed');
     const badLimit = session.readSamples({ limit: 0 });
     assert.equal(badLimit.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(badLimit.executed, false);
+    assert.equal(badLimit.outcome, 'not-executed');
+    const badEdges = session.readEdges({ channels: [8] });
+    assert.equal(badEdges.ok, false);
+    assert.equal(badEdges.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(badEdges.executed, false);
+    assert.equal(badEdges.outcome, 'not-executed');
+    const badEdgesCursor = session.readEdges({ cursor: 'xyz' });
+    assert.equal(badEdgesCursor.ok, false);
+    assert.equal(badEdgesCursor.error.details.reason, 'invalid-cursor');
+    assert.equal(badEdgesCursor.executed, false);
+    assert.equal(badEdgesCursor.outcome, 'not-executed');
+    const badMeasure = session.measure({ offsetSamples: -1 });
+    assert.equal(badMeasure.ok, false);
+    assert.equal(badMeasure.error.details.reason, 'invalid-offset');
+    assert.equal(badMeasure.executed, false);
+    assert.equal(badMeasure.outcome, 'not-executed');
     const capture1 = page1.value.captureId;
     const generation1 = page1.value.generation;
     const oldCursor = page1.value.nextCursor;
@@ -342,8 +392,11 @@ test('read paging, cursor expiry across captures/generations and bounded events 
       assert.equal(afterGeneration.ok, false);
       assert.equal(afterGeneration.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
     }
-    assert.equal(session.readEvents({ limit: 513 }).ok, false);
-    assert.equal(session.readEvents({ limit: 513 }).error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    const badEvents = session.readEvents({ limit: 513 });
+    assert.equal(badEvents.ok, false);
+    assert.equal(badEvents.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(badEvents.executed, false);
+    assert.equal(badEvents.outcome, 'not-executed');
   } finally {
     await session.close();
   }
@@ -422,5 +475,35 @@ test('startStream rejects clkSrc=2 before sending any device command; start fail
     assert.equal(failed.session.currentCapture, null);
   } finally {
     await failed.session.close();
+  }
+});
+
+test('start_burst read-back failure includes executed/outcome and derives captureState from device status', async () => {
+  const { session } = await makeSession({ readBurstErrorStatus: SKY_STATUS.BAD_STATE });
+  try {
+    const result = await session.startBurst({ config: CONFIG_8 });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+    assert.equal(result.error.details.reason, 'read-rejected');
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.capture.captureState, 'burst_done');
+    assert.equal(session.captureState, 'burst_done');
+  } finally {
+    await session.close();
+  }
+  const { session: errorSession } = await makeSession({
+    readBurstErrorStatus: SKY_STATUS.BAD_STATE,
+    startBurstStatusState: LA_STATE.ERROR,
+  });
+  try {
+    const result = await errorSession.startBurst({ config: CONFIG_8 });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.capture.captureState, 'error');
+    assert.equal(errorSession.captureState, 'error');
+  } finally {
+    await errorSession.close();
   }
 });

@@ -28,6 +28,7 @@ import {
   LOGIC_DWT_WRAP_SECONDS,
   LOGIC_ERROR_CODES,
   LOGIC_LIMITS,
+  encodeEdgeCursor,
 } from '../host/logic-contract.js';
 
 const TIM4_STATUS = {
@@ -103,6 +104,11 @@ test('conservative integrity requires zero loss counters, expected state and zer
     [{ status: { ...TIM4_STATUS, flags: LA_STAT_FLAGS.TIMEOUT } }, 'flags-timeout'],
     [{ status: { ...TIM4_STATUS, flags: LA_STAT_FLAGS.DMA_ERR } }, 'flags-dma-err'],
     [{ status: { ...TIM4_STATUS, state: LA_STATE.ERROR } }, 'state-mismatch'],
+    [{ status: { ...TIM4_STATUS, bytes_captured: 7 } }, 'samples-bytes-mismatch'],
+    [{ status: { ...TIM4_STATUS, stream_bytes_sent: 10, stream_chunks: 0 } }, 'stream-chunks-missing'],
+    [{ status: { ...TIM4_STATUS, stream_bytes_sent: 0, stream_chunks: 1 } }, 'stream-chunks-mismatch'],
+    [{ status: { ...TIM4_STATUS, width: 16, samples_captured: 8, bytes_captured: 16 } }, 'width-mismatch'],
+    [{ status: { ...TIM4_STATUS, clk_src: LA_CLK_SW_TOGGLE, clk_actual_hz: 0 } }, 'clk-src-mismatch'],
     [{ host: { seqGaps: 1, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 8, expectedBytes: 8 } }, 'seq-gap'],
     [{ host: { seqGaps: 0, badFrames: 1, badMagic: 1, truncatedBytes: 0, hostRingOverwritten: 0, receivedBytes: 8, expectedBytes: 8 } }, 'bad-frame'],
     [{ host: { seqGaps: 0, badFrames: 0, truncatedBytes: 0, hostRingOverwritten: 4, receivedBytes: 8, expectedBytes: 8 } }, 'host-ring-overwritten'],
@@ -156,13 +162,76 @@ test('edge extraction reports exact integer sample indices and paging cursor', (
   const page = extractEdges({ bytes, width: 8, channels: [0], edge: 'both', limit: 2 });
   assert.equal(page.value.edges.length, 2);
   assert.equal(page.value.hasMore, true);
-  assert.equal(page.value.nextCursor, 5);
+  assert.equal(page.value.nextCursor, encodeEdgeCursor(5, 0));
   const next = extractEdges({ bytes, width: 8, channels: [0], edge: 'both', cursor: page.value.nextCursor, limit: 10 });
   assert.deepEqual(next.value.edges.map((edge) => edge.sampleIndex), [5, 7]);
   const selfClock = extractEdges({ bytes, width: 8, channels: [0], edge: 'rising', rate: getRateInfo({ clk_src: 2 }), limit: 10 });
   assert.equal(selfClock.value.edges[0].time.seconds, null);
   assert.equal(extractEdges({ bytes, width: 8, channels: [8], edge: 'rising' }).error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
   assert.equal(extractEdges({ bytes, width: 8, channels: [0], limit: 1025 }).error.details.reason, 'invalid-limit');
+});
+
+test('edges pagination does not duplicate channels jumping on the same sample and rejects bad cursors', () => {
+  const bytes = Uint8Array.from([0x00, 0x03, 0x00]);
+  const first = extractEdges({ bytes, width: 8, channels: [0, 1], edge: 'both', limit: 1 });
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.value.edges.map((edge) => `${edge.channel}@${edge.sampleIndex}:${edge.direction}`), ['0@1:rising']);
+  assert.equal(first.value.hasMore, true);
+  assert.equal(first.value.nextCursor, encodeEdgeCursor(1, 1));
+  const pages = [...first.value.edges.map((edge) => `${edge.channel}@${edge.sampleIndex}:${edge.direction}`)];
+  let cursor = first.value.nextCursor;
+  while (cursor !== null) {
+    const page = extractEdges({ bytes, width: 8, channels: [0, 1], edge: 'both', limit: 1, cursor });
+    assert.equal(page.ok, true, JSON.stringify(page));
+    pages.push(...page.value.edges.map((edge) => `${edge.channel}@${edge.sampleIndex}:${edge.direction}`));
+    cursor = page.value.nextCursor;
+  }
+  assert.deepEqual(pages, ['0@1:rising', '1@1:rising', '0@2:falling', '1@2:falling']);
+  assert.equal(new Set(pages).size, pages.length);
+  const badString = extractEdges({ bytes, width: 8, channels: [0], cursor: 'xyz' });
+  assert.equal(badString.ok, false);
+  assert.equal(badString.error.code, LOGIC_ERROR_CODES.INVALID_ARGUMENT);
+  assert.equal(badString.error.details.reason, 'invalid-cursor');
+  assert.equal(badString.executed, false);
+  assert.equal(badString.outcome, 'not-executed');
+  const badInteger = extractEdges({ bytes, width: 8, channels: [0], cursor: 1 });
+  assert.equal(badInteger.ok, false);
+  assert.equal(badInteger.error.details.reason, 'invalid-cursor');
+  const badChannel = extractEdges({ bytes, width: 8, channels: [0], cursor: encodeEdgeCursor(1, 1) });
+  assert.equal(badChannel.ok, false);
+  assert.equal(badChannel.error.details.reason, 'invalid-cursor');
+});
+
+test('edge and measure sample indices use the oldest buffered offset and reject overwritten cursors', () => {
+  const bytes = Uint8Array.from([0x00, 0x03, 0x00]);
+  const edges = extractEdges({ bytes, width: 8, channels: [0, 1], limit: 10, sampleBaseOffset: 10 });
+  assert.equal(edges.ok, true);
+  assert.deepEqual(edges.value.edges.map((edge) => `${edge.channel}@${edge.sampleIndex}:${edge.direction}`), ['0@11:rising', '1@11:rising', '0@12:falling', '1@12:falling']);
+  assert.equal(edges.value.sampleBaseOffset, 10);
+  assert.equal(edges.value.oldestSampleOffset, 10);
+  assert.equal(edges.value.newestSampleOffset, 13);
+  assert.equal(edges.value.sampleStart, 10);
+  assert.equal(edges.value.sampleEnd, 13);
+  const page = extractEdges({ bytes, width: 8, channels: [0, 1], limit: 1, sampleBaseOffset: 10 });
+  assert.equal(page.value.nextCursor, encodeEdgeCursor(11, 1));
+  const oldCursor = extractEdges({ bytes, width: 8, channels: [0], sampleBaseOffset: 10, cursor: encodeEdgeCursor(9, 0) });
+  assert.equal(oldCursor.ok, false);
+  assert.equal(oldCursor.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+  assert.equal(oldCursor.error.details.reason, 'cursor-too-old');
+  const oldOffset = extractEdges({ bytes, width: 8, channels: [0], sampleBaseOffset: 10, offsetSamples: 9 });
+  assert.equal(oldOffset.ok, false);
+  assert.equal(oldOffset.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+  const measure = measureChannels({ bytes, width: 8, channels: [0], sampleBaseOffset: 10 });
+  assert.equal(measure.ok, true);
+  assert.equal(measure.value.sampleStart, 10);
+  assert.equal(measure.value.sampleEnd, 13);
+  assert.equal(measure.value.channels[0].lastEdgeSample, 12);
+  const oldMeasure = measureChannels({ bytes, width: 8, channels: [0], sampleBaseOffset: 10, offsetSamples: 9 });
+  assert.equal(oldMeasure.ok, false);
+  assert.equal(oldMeasure.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+  assert.equal(oldMeasure.error.details.reason, 'offset-too-old');
+  assert.equal(oldMeasure.executed, false);
+  assert.equal(oldMeasure.outcome, 'not-executed');
 });
 
 test('16-bit channel 8+ edges and measurements use LE samples', () => {

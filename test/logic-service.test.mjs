@@ -15,6 +15,7 @@ import {
   LOGIC_AUDIT_DETAIL_KEYS,
   LOGIC_ERROR_CODES,
   LOGIC_TOOL_ACTIONS,
+  SKY_STATUS,
 } from '../host/logic-contract.js';
 import {
   createFakeProbeTransport,
@@ -577,7 +578,7 @@ test('persistent HostAuditLog accepts logic actions/sessionType, keeps scalar bo
       logicCommand: 'start_burst', action: LOGIC_TOOL_ACTIONS.logic_capture, outcome: 'succeeded',
       executed: true, deviceRef: DEVICE_REF, revision: 2, leaseId: 'lease-1',
       captureId: 'cap-1', captureState: 'burst_done', width: 16, targetReset: true, com23Disabled: true,
-      integrityOk: true, complete: false, truncated: true, pssi_ovr_count: 1, badFrames: 2,
+      integrityOk: true, complete: false, truncated: true, pssi_ovr_count: 1, badFrames: 2, firmwareStatus: 3,
       // Forbidden / unknown values must be dropped by the whitelist.
       path: '\\\\?\\usb#vid_1209&pid_0001&mi_05#abc#{}',
       interfacePath: '\\\\?\\usb#vid_1209&pid_0001&mi_05#abc#{}',
@@ -598,6 +599,7 @@ test('persistent HostAuditLog accepts logic actions/sessionType, keeps scalar bo
   assert.equal(saved.details.truncated, true);
   assert.equal(saved.details.pssi_ovr_count, 1);
   assert.equal(saved.details.badFrames, 2);
+  assert.equal(saved.details.firmwareStatus, 3);
   assert.equal('path' in saved.details, false);
   assert.equal('interfacePath' in saved.details, false);
   assert.equal('dataBase64' in saved.details, false);
@@ -607,6 +609,29 @@ test('persistent HostAuditLog accepts logic actions/sessionType, keeps scalar bo
   assert.equal(JSON.stringify(document).includes('usb#vid'), false);
   assert.equal(JSON.stringify(document).includes('secret-token-value'), false);
   await log.ensureWritable();
+});
+
+test('audit retains numeric firmwareStatus from a firmware rejection', async () => {
+  const h = createHarness({ fakeOptions: { startErrorStatus: SKY_STATUS.BAD_STATE } });
+  try {
+    const opened = await h.open();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const sessionId = opened.value.sessionId;
+    const failed = await h.captureAction('start_burst', sessionId, { config: CONFIG });
+    assert.equal(failed.ok, false, JSON.stringify(failed));
+    assert.equal(failed.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+    assert.equal(failed.error.details.firmwareStatus, SKY_STATUS.BAD_STATE);
+    assert.equal(failed.executed, true);
+    assert.equal(failed.outcome, 'failed');
+    const record = h.audit.records.find((entry) => entry.action === LOGIC_TOOL_ACTIONS.logic_capture
+      && entry.details?.logicCommand === 'start_burst'
+      && entry.details?.firmwareStatus === SKY_STATUS.BAD_STATE);
+    assert.ok(record, JSON.stringify(h.audit.records));
+    assert.equal(typeof record.details.firmwareStatus, 'number');
+    assert.equal(record.details.reason, 'firmware-bad-state');
+  } finally {
+    await h.service.dispose();
+  }
 });
 
 test('update lease gate blocks logic writes except fail-safe stop; read/edges stay available', () => {

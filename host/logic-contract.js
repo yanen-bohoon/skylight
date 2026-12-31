@@ -47,8 +47,6 @@ export const LOGIC_ERROR_CODES = Object.freeze({
   DISCONNECTED: 'logic/disconnected',
   NOT_FOUND: 'logic/not-found',
   COMMAND_FAILED: 'logic/command-failed',
-  CAPTURE_INCOMPLETE: 'logic/capture-incomplete',
-  OVERFLOW: 'logic/overflow',
   AUTHORIZATION_DENIED: 'logic/authorization-denied',
   AUDIT_UNAVAILABLE: 'logic/audit-unavailable',
 });
@@ -64,7 +62,6 @@ export const LOGIC_LIMITS = Object.freeze({
   defaultEventsLimit: 256,
   maxEventsLimit: 512,
   maxEdgesPage: 1024,
-  maxEdgesHard: 4096,
   maxMeasureSamples: 1_048_576,
   maxHostRingBytes: 1_048_576,
   defaultHostRingBytes: 262_144,
@@ -76,6 +73,25 @@ export const LOGIC_LIMITS = Object.freeze({
   readBurstTimeoutMs: 6000,
   closeTimeoutMs: 1500,
 });
+
+/** Opaque edge paging cursor: sample index plus channel offset within the selection. */
+export function encodeEdgeCursor(sampleIndex, channelOffset = 0) {
+  if (!Number.isSafeInteger(sampleIndex) || sampleIndex < 0
+    || !Number.isSafeInteger(channelOffset) || channelOffset < 0) {
+    throw new RangeError('edge cursor requires non-negative integer sample and channel offsets');
+  }
+  return `edge:${sampleIndex}:${channelOffset}`;
+}
+
+export function decodeEdgeCursor(cursor) {
+  if (typeof cursor !== 'string') return null;
+  const match = /^edge:(0|[1-9]\d*):(0|[1-9]\d*)$/.exec(cursor);
+  if (match === null) return null;
+  const sampleIndex = Number(match[1]);
+  const channelOffset = Number(match[2]);
+  if (!Number.isSafeInteger(sampleIndex) || !Number.isSafeInteger(channelOffset)) return null;
+  return { sampleIndex, channelOffset };
+}
 
 /* ───────────────────────── SKY1 / SKYL wire constants ───────────────────────── */
 

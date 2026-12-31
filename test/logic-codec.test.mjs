@@ -20,6 +20,8 @@ import {
   encodeLaStatus,
   encodeSkylFrame,
   encodeSky1Response,
+  encodeSky1Frame,
+  buildSky1Request,
   LogicStreamParser,
   sky1FrameCrc,
   validateLaConfig,
@@ -113,6 +115,21 @@ test('SKY1 decoder rejects non-zero flags, stream_id, bad CRC, bad header/length
   assert.equal(decodeSky1Frame(badLen).reason, 'length-mismatch');
   assert.equal(decodeSky1Frame(good.subarray(0, 10)).reason, 'short-frame');
   assert.equal(decodeSky1Frame(good, { kind: SKY_KIND_REQUEST }).reason, 'kind-mismatch');
+  const timestamp = encodeSky1Frame({ opcode: SKY_OPCODES.STATUS, seq: 3, timestampUs: 12345, kind: SKY_KIND_RESPONSE });
+  assert.equal(decodeSky1Frame(timestamp).reason, 'bad-timestamp');
+});
+
+test('SKY1 control payload limit is 4096 for requests and responses alike', () => {
+  const request4096 = buildSky1Request(SKY_OPCODES.LA_CONFIG, 1, new Uint8Array(4096));
+  assert.equal(decodeSky1Frame(request4096).ok, true);
+  assert.equal(decodeSky1Frame(request4096).payloadLen, 4096);
+  assert.throws(() => buildSky1Request(SKY_OPCODES.LA_CONFIG, 1, new Uint8Array(4097)), /4096/);
+  const responseBody4094 = encodeSky1Response(SKY_OPCODES.LA_STATUS, 2, 0, new Uint8Array(4094));
+  const decoded = decodeSky1Response(responseBody4094);
+  assert.equal(decoded.ok, true);
+  assert.equal(decoded.payloadLen, 4096);
+  assert.equal(decoded.body.length, 4094);
+  assert.throws(() => encodeSky1Response(SKY_OPCODES.LA_STATUS, 2, 0, new Uint8Array(4095)), /payload/);
 });
 
 test('LA_CONFIG host validation enforces width/clk/flags/pattern/reserved/size/alignment', () => {

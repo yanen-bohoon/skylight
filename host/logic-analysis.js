@@ -25,6 +25,8 @@ import {
   LOGIC_DWT_WRAP_SECONDS,
   LOGIC_ERROR_CODES,
   LOGIC_LIMITS,
+  decodeEdgeCursor,
+  encodeEdgeCursor,
 } from './logic-contract.js';
 
 /* ───────────────────────────── rate / time ───────────────────────────── */
@@ -255,6 +257,21 @@ export function buildIntegrity({
     if ((s.pssi_ovr_count ?? 0) > 0) reasons.push('pssi-ovr');
     if ((s.dma_error_count ?? 0) > 0) reasons.push('dma-error');
     if ((s.stream_dropped_bytes ?? 0) > 0) reasons.push('stream-dropped');
+    const statusWidth = s.width ?? config?.width ?? null;
+    if ((statusWidth === LA_WIDTH_8 || statusWidth === LA_WIDTH_16)
+      && Number.isInteger(s.samples_captured) && Number.isInteger(s.bytes_captured)) {
+      const expectedBytesForSamples = s.samples_captured * (statusWidth === LA_WIDTH_16 ? 2 : 1);
+      if (s.bytes_captured !== expectedBytesForSamples) reasons.push('samples-bytes-mismatch');
+    }
+    const configWidth = Number.isInteger(config?.width) ? config.width : null;
+    if (Number.isInteger(s.width) && configWidth !== null && s.width !== configWidth) reasons.push('width-mismatch');
+    const statusClk = Number.isInteger(s.clk_src) ? s.clk_src : null;
+    const configClk = Number.isInteger(config?.clkSrc) ? config.clkSrc : (Number.isInteger(config?.clk_src) ? config.clk_src : null);
+    if (statusClk !== null && configClk !== null && statusClk !== configClk) reasons.push('clk-src-mismatch');
+    if (Number.isInteger(s.stream_chunks) && Number.isInteger(s.stream_bytes_sent)) {
+      if (s.stream_bytes_sent > 0 && s.stream_chunks === 0) reasons.push('stream-chunks-missing');
+      if (s.stream_bytes_sent === 0 && s.stream_chunks > 0) reasons.push('stream-chunks-mismatch');
+    }
   }
   if (counts.seqGaps > 0) reasons.push('seq-gap');
   if (counts.badFrames > 0) {
@@ -395,13 +412,26 @@ function edgeTime(edge, rate) {
   return { ...edge, time };
 }
 
+function analysisFailure(code, message, details) {
+  return {
+    ok: false,
+    error: {
+      code,
+      message,
+      ...(details === undefined || details === null ? {} : { details }),
+    },
+    executed: false,
+    outcome: 'not-executed',
+  };
+}
+
 export function extractEdges({
   bytes,
   width = 8,
   channels = undefined,
   channelMask = undefined,
   edge = 'both',
-  offsetSamples = 0,
+  offsetSamples = undefined,
   sampleCount = undefined,
   cursor = undefined,
   limit = LOGIC_LIMITS.maxEdgesPage,
@@ -410,71 +440,96 @@ export function extractEdges({
   generation = null,
   complete = null,
   integrity = null,
+  sampleBaseOffset = 0,
 } = {}) {
   const selection = parseChannelSelection({ channels, channelMask }, width);
   if (selection.ok !== true) {
-    return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: selection.message, details: { reason: selection.reason } } };
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, selection.message, { reason: selection.reason });
   }
   if (edge !== 'both' && edge !== 'rising' && edge !== 'falling') {
-    return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: 'edge must be rising, falling or both', details: { reason: 'invalid-edge' } } };
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'edge must be rising, falling or both', { reason: 'invalid-edge' });
   }
   if (!Number.isInteger(limit) || limit < 1 || limit > LOGIC_LIMITS.maxEdgesPage) {
-    return {
-      ok: false,
-      error: {
-        code: LOGIC_ERROR_CODES.INVALID_ARGUMENT,
-        message: `limit must be an integer 1..${LOGIC_LIMITS.maxEdgesPage}`,
-        details: { reason: 'invalid-limit' },
-      },
-    };
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, `limit must be an integer 1..${LOGIC_LIMITS.maxEdgesPage}`, { reason: 'invalid-limit' });
   }
+  if (!Number.isInteger(sampleBaseOffset) || sampleBaseOffset < 0) {
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
+  }
+  const base = sampleBaseOffset;
   const unpacked = unpackSamples(bytes, width);
-  const totalSamples = unpacked.sampleCount;
-  let start = Number.isInteger(cursor) ? cursor : (Number.isInteger(offsetSamples) ? offsetSamples : 0);
-  if (cursor !== undefined && offsetSamples !== undefined && offsetSamples !== 0 && cursor !== offsetSamples) {
-    return {
-      ok: false,
-      error: {
-        code: LOGIC_ERROR_CODES.INVALID_ARGUMENT,
-        message: 'cursor and offsetSamples disagree',
-        details: { reason: 'cursor-offset-conflict' },
-      },
-    };
+  const totalRelative = unpacked.sampleCount;
+  const totalSamples = base + totalRelative;
+  let startRelative = 0;
+  let channelStart = 0;
+  if (cursor !== undefined && cursor !== null) {
+    const parsedCursor = decodeEdgeCursor(cursor);
+    if (parsedCursor === null || parsedCursor.channelOffset >= selection.channels.length) {
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor is not a valid logic edge cursor', { reason: 'invalid-cursor' });
+    }
+    if (offsetSamples !== undefined && offsetSamples !== 0 && offsetSamples !== parsedCursor.sampleIndex) {
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor and offsetSamples disagree', { reason: 'cursor-offset-conflict' });
+    }
+    startRelative = parsedCursor.sampleIndex - base;
+    channelStart = parsedCursor.channelOffset;
+    if (startRelative < 0) {
+      return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'cursor precedes the oldest buffered sample', {
+        reason: 'cursor-too-old',
+        oldestSampleOffset: base,
+        newestSampleOffset: totalSamples,
+      });
+    }
+    if (startRelative > totalRelative) startRelative = totalRelative;
+  } else {
+    const requested = offsetSamples === undefined ? base : offsetSamples;
+    if (!Number.isInteger(requested) || requested < 0) {
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'offsetSamples must be a non-negative integer', { reason: 'invalid-offset' });
+    }
+    if (requested < base) {
+      return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'offsetSamples precedes the oldest buffered sample', {
+        reason: 'offset-too-old',
+        oldestSampleOffset: base,
+        newestSampleOffset: totalSamples,
+      });
+    }
+    startRelative = Math.min(totalRelative, requested - base);
   }
-  if (!Number.isInteger(start) || start < 0) {
-    return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: 'cursor must be a non-negative sample index', details: { reason: 'invalid-cursor' } } };
-  }
-  let end = totalSamples;
+  let endRelative = totalRelative;
   if (sampleCount !== undefined) {
     if (!Number.isInteger(sampleCount) || sampleCount < 0) {
-      return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: 'sampleCount must be a non-negative integer', details: { reason: 'invalid-sample-count' } } };
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleCount must be a non-negative integer', { reason: 'invalid-sample-count' });
     }
-    end = Math.min(totalSamples, start + sampleCount);
+    endRelative = Math.min(totalRelative, startRelative + sampleCount);
   }
-  if (start > totalSamples) start = totalSamples;
-  const selectedSet = new Set(selection.channels);
+  const selectionCount = selection.channels.length;
   const edges = [];
   let hasMore = false;
+  let nextCursor = null;
   let scannedSamples = 0;
-  let lastSample = start;
-  if (start < end) {
-    const prevIndex = start > 0 ? start - 1 : start;
+  if (startRelative < endRelative) {
     const previous = new Map();
-    if (start === 0) {
+    if (startRelative === 0) {
       const first = unpacked.samples[0] ?? 0;
       for (const channel of selection.channels) previous.set(channel, (first >>> channel) & 1);
-      lastSample = start;
       scannedSamples = 1;
     } else {
-      const before = unpacked.samples[prevIndex] ?? 0;
+      const before = unpacked.samples[startRelative - 1] ?? 0;
       for (const channel of selection.channels) previous.set(channel, (before >>> channel) & 1);
-      lastSample = start;
+      if (channelStart > 0) {
+        // Channels before channelStart were already emitted from this sample on
+        // the previous page; advance their previous level to this sample.
+        const resumeValue = unpacked.samples[startRelative] ?? 0;
+        for (let channelIndex = 0; channelIndex < channelStart; channelIndex += 1) {
+          const channel = selection.channels[channelIndex];
+          previous.set(channel, (resumeValue >>> channel) & 1);
+        }
+      }
     }
-    const scanStart = start === 0 ? 1 : start;
-    for (let index = scanStart; index < end; index += 1) {
-      const value = unpacked.samples[index];
-      for (const channel of selection.channels) {
-        if (!selectedSet.has(channel)) continue;
+    const scanStart = startRelative === 0 ? 1 : startRelative;
+    for (let relative = scanStart; relative < endRelative && !hasMore; relative += 1) {
+      const value = unpacked.samples[relative];
+      const firstChannelIndex = relative === startRelative && startRelative > 0 ? channelStart : 0;
+      for (let channelIndex = firstChannelIndex; channelIndex < selectionCount; channelIndex += 1) {
+        const channel = selection.channels[channelIndex];
         const level = (value >>> channel) & 1;
         const was = previous.get(channel);
         if (level !== was) {
@@ -482,15 +537,15 @@ export function extractEdges({
           if (edge === 'both' || edge === direction) {
             if (edges.length >= limit) {
               hasMore = true;
-              lastSample = index;
+              nextCursor = encodeEdgeCursor(base + relative, channelIndex);
               break;
             }
             edges.push(edgeTime({
               index: edges.length,
               channel,
               direction,
-              sampleIndex: index,
-              previousSampleIndex: index - 1,
+              sampleIndex: base + relative,
+              previousSampleIndex: base + relative - 1,
               previousLevel: was,
               level,
               deltaSamples: 1,
@@ -499,19 +554,9 @@ export function extractEdges({
         }
         previous.set(channel, level);
       }
-      if (hasMore) {
-        lastSample = index;
-        break;
-      }
-      lastSample = index + 1;
-      scannedSamples += 1;
-    }
-    if (!hasMore) {
-      // scannedSamples counted from scanStart..end-1; for start=0 we already counted 1.
-      scannedSamples = Math.max(0, end - (start === 0 ? 1 : start)) + (start === 0 ? 1 : 0);
+      if (!hasMore) scannedSamples += 1;
     }
   }
-  const nextCursor = hasMore ? lastSample : null;
   return {
     ok: true,
     value: {
@@ -525,8 +570,11 @@ export function extractEdges({
       hasMore,
       nextCursor,
       scannedSamples,
-      sampleStart: start,
-      sampleEnd: end,
+      sampleBaseOffset: base,
+      oldestSampleOffset: base,
+      newestSampleOffset: totalSamples,
+      sampleStart: base + startRelative,
+      sampleEnd: base + endRelative,
       totalSamples,
       truncated: unpacked.truncatedBytes > 0,
       truncatedBytes: unpacked.truncatedBytes,
@@ -628,7 +676,7 @@ function durationStat(values, rate) {
   };
 }
 
-function measureChannel(samples, channel, start, end, rate) {
+function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0) {
   const firstLevel = start < end ? ((samples[start] >>> channel) & 1) : 0;
   let previous = firstLevel;
   let lastEdgeIndex = null;
@@ -688,7 +736,7 @@ function measureChannel(samples, channel, start, end, rate) {
     edgeCount: edges,
     risingCount,
     fallingCount,
-    lastEdgeSample: lastEdgeIndex,
+    lastEdgeSample: lastEdgeIndex === null ? null : sampleBaseOffset + lastEdgeIndex,
     flat: edges === 0,
     truncated: { start: truncatedStart, end: truncatedEnd, any: truncatedStart || truncatedEnd },
     pulseWidth: {
@@ -724,37 +772,50 @@ export function measureChannels({
   width = 8,
   channels = undefined,
   channelMask = undefined,
-  offsetSamples = 0,
+  offsetSamples = undefined,
   sampleCount = undefined,
   rate = null,
   captureId = null,
   generation = null,
   complete = null,
   integrity = null,
+  sampleBaseOffset = 0,
 } = {}) {
   const selection = parseChannelSelection({ channels, channelMask }, width);
   if (selection.ok !== true) {
-    return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: selection.message, details: { reason: selection.reason } } };
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, selection.message, { reason: selection.reason });
   }
+  if (!Number.isInteger(sampleBaseOffset) || sampleBaseOffset < 0) {
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
+  }
+  const base = sampleBaseOffset;
   const unpacked = unpackSamples(bytes, width);
-  const totalSamples = unpacked.sampleCount;
-  let start = Number.isInteger(offsetSamples) ? offsetSamples : 0;
-  if (!Number.isInteger(start) || start < 0) {
-    return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: 'offsetSamples must be a non-negative integer', details: { reason: 'invalid-offset' } } };
+  const totalRelative = unpacked.sampleCount;
+  const totalSamples = base + totalRelative;
+  const requestedStart = offsetSamples === undefined ? base : offsetSamples;
+  if (!Number.isInteger(requestedStart) || requestedStart < 0) {
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'offsetSamples must be a non-negative integer', { reason: 'invalid-offset' });
   }
-  let end = totalSamples;
+  if (requestedStart < base) {
+    return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'offsetSamples precedes the oldest buffered sample', {
+      reason: 'offset-too-old',
+      oldestSampleOffset: base,
+      newestSampleOffset: totalSamples,
+    });
+  }
+  const start = Math.min(totalRelative, requestedStart - base);
+  let end = totalRelative;
   if (sampleCount !== undefined) {
     if (!Number.isInteger(sampleCount) || sampleCount < 0) {
-      return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: 'sampleCount must be a non-negative integer', details: { reason: 'invalid-sample-count' } } };
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleCount must be a non-negative integer', { reason: 'invalid-sample-count' });
     }
     if (sampleCount > LOGIC_LIMITS.maxMeasureSamples) {
-      return { ok: false, error: { code: LOGIC_ERROR_CODES.INVALID_ARGUMENT, message: `sampleCount must be <= ${LOGIC_LIMITS.maxMeasureSamples}`, details: { reason: 'sample-count-limit' } } };
+      return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, `sampleCount must be <= ${LOGIC_LIMITS.maxMeasureSamples}`, { reason: 'sample-count-limit' });
     }
-    end = Math.min(totalSamples, start + sampleCount);
+    end = Math.min(totalRelative, start + sampleCount);
   }
-  if (start > totalSamples) start = totalSamples;
   const limitWindow = Math.min(end, start + LOGIC_LIMITS.maxMeasureSamples);
-  const perChannel = selection.channels.map((channel) => measureChannel(unpacked.samples, channel, start, limitWindow, rate));
+  const perChannel = selection.channels.map((channel) => measureChannel(unpacked.samples, channel, start, limitWindow, rate, base));
   return {
     ok: true,
     value: {
@@ -762,8 +823,11 @@ export function measureChannels({
       generation,
       width,
       channels: perChannel,
-      sampleStart: start,
-      sampleEnd: limitWindow,
+      sampleBaseOffset: base,
+      oldestSampleOffset: base,
+      newestSampleOffset: totalSamples,
+      sampleStart: base + start,
+      sampleEnd: base + limitWindow,
       samplesScanned: Math.max(0, limitWindow - start),
       totalSamples,
       rate,

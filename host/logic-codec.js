@@ -160,7 +160,7 @@ export function encodeSky1Frame({
     throw new RangeError('kind must be 1 (request) or 2 (response)');
   }
   if (!Number.isInteger(flags) || flags < 0 || flags > 0xff) throw new RangeError('flags must be u8');
-  if (body.length > SKY_MAX_CONTROL_PAYLOAD + 2) {
+  if (body.length > SKY_MAX_CONTROL_PAYLOAD) {
     throw new RangeError('SKY1 payload exceeds control payload limit');
   }
   const header = new Uint8Array(SKY_HEADER_LEN);
@@ -249,6 +249,9 @@ export function decodeSky1Frame(frameBytes, { kind = null } = {}) {
     return frameError('length-mismatch', `frame length ${bytes.length} != 32 + ${payloadLen}`, { expected: total, actual: bytes.length });
   }
   const timestampUs = readU64Le(bytes, 20);
+  if (timestampUs !== 0n) {
+    return frameError('bad-timestamp', `control plane requires timestamp_us 0 (got ${timestampUs})`, { timestampUs: timestampUs.toString() });
+  }
   const stored = readU32Le(bytes, 28);
   const payload = bytes.slice(SKY_HEADER_LEN, total);
   const computed = sky1FrameCrc(bytes.subarray(0, SKY_HEADER_LEN), payload, 0);
