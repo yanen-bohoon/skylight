@@ -39,7 +39,7 @@ export const LOGIC_FIRMWARE_HAZARDS = Object.freeze([
     finding: 'reset_stats clears PSSI_OVR/DMA_ERR counters, but start_stream does not clear STAT_FLAGS; COMPLETE can be reported while STAT_FLAGS still carries a previous TIMEOUT/OVR/DMA_ERR bit, and COMPLETE can coexist with a non-zero PSSI OVR counter.',
     hostMitigation: [
       'integrity never trusts COMPLETE or state alone',
-      'integrity.ok requires zero pssi_ovr_count, dma_error_count and stream_dropped_bytes, zero TIMEOUT/OVR/DMA_ERR flag bits, the expected state, zero host seq gaps/bad frames/ring overwrite, no truncation, and consistent width/clk_src/samples_captured-vs-bytes_captured/stream_chunks facts',
+      'integrity.ok requires zero pssi_ovr_count, dma_error_count and stream_dropped_bytes, zero TIMEOUT/OVR/DMA_ERR flag bits, the expected state, zero host seq gaps/bad frames/ring overwrite, no truncation, and consistent width/clk_src/samples_captured-vs-bytes_captured facts and stream_chunks bounded by [ceil(stream_bytes_sent/500), stream_bytes_sent]',
       'any non-zero OVR/TIMEOUT/DMA_ERR flag or error counter keeps integrity.ok false while samples remain readable',
       'dma_ht_count, dma_tc_count, read_bytes_sent, stream_bytes_sent, capture_cycles and clk_actual_hz are reported as status facts, not all used as ok gates because their firmware semantics are not fully specified',
     ],

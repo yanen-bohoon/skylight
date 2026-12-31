@@ -117,7 +117,7 @@ const TOOLS = Object.freeze([
         offsetSamples: Object.freeze({ type: 'integer', minimum: 0 }),
         sampleCount: Object.freeze({ type: 'integer', minimum: 1, maximum: LOGIC_LIMITS.maxMeasureSamples }),
         limit: Object.freeze({ type: 'integer', minimum: 1, maximum: LOGIC_LIMITS.maxEdgesPage }),
-        cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 64 }),
+        cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 1024 }),
       }),
     }),
   }),

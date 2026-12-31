@@ -1289,7 +1289,12 @@ export class LogicSession {
       }
       if (started.status !== SKY_STATUS.OK) {
         if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
-        this.#captureState = priorCaptureState;
+        if (started.status === SKY_STATUS.TIMEOUT) {
+          this.#captureState = 'error';
+          this.#dirty = false;
+        } else {
+          this.#captureState = priorCaptureState;
+        }
         const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_STREAM, started.status, started.body);
         return mapValidity(firmwareStatusError(SKY_OPCODES.LA_START_STREAM, started.status, {
           laStatus: decoded.laStatus ?? undefined,

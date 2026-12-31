@@ -9,6 +9,7 @@ import {
   LOGIC_ERROR_CODES,
   SKY_OPCODES,
   SKY_STATUS,
+  encodeEdgeCursor,
 } from '../host/logic-contract.js';
 import {
   createFakeProbeTransport,
@@ -505,5 +506,85 @@ test('start_burst read-back failure includes executed/outcome and derives captur
     assert.equal(errorSession.captureState, 'error');
   } finally {
     await errorSession.close();
+  }
+});
+
+
+test('logic_edges cursor is bound to captureId, generation, channels and newest sample', async () => {
+  const sampleData = Uint8Array.from([0x00, 0x03, 0x00, 0x00]);
+  const config = { width: 8, clkSrc: 1, sampleCount: 4 };
+  const { session } = await makeSession({ sampleData });
+  try {
+    assert.equal((await session.startBurst({ config })).ok, true);
+    const firstPage = session.readEdges({ channels: [0, 1], limit: 1 });
+    assert.equal(firstPage.ok, true, JSON.stringify(firstPage));
+    assert.equal(typeof firstPage.value.nextCursor, 'string');
+    const mismatch = session.readEdges({ channels: [1, 2], limit: 5, cursor: firstPage.value.nextCursor });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(mismatch.error.details.reason, 'cursor-channels-mismatch');
+    assert.deepEqual(mismatch.error.details.cursorChannels, [0, 1]);
+    assert.deepEqual(mismatch.error.details.currentChannels, [1, 2]);
+    assert.equal(mismatch.executed, false);
+    assert.equal(mismatch.outcome, 'not-executed');
+    const page = session.readEdges({ channels: [0], limit: 1 });
+    assert.equal(page.ok, true, JSON.stringify(page));
+    const cursor = page.value.nextCursor;
+    assert.equal(typeof cursor, 'string');
+    const captureId = page.value.captureId;
+    const generation = page.value.generation;
+    const ahead = session.readEdges({
+      channels: [0],
+      limit: 5,
+      cursor: encodeEdgeCursor(999999, 0, { captureId, generation, channels: [0] }),
+    });
+    assert.equal(ahead.ok, false);
+    assert.equal(ahead.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(ahead.error.details.reason, 'cursor-ahead');
+    assert.equal(ahead.error.details.cursorSampleIndex, 999999);
+    assert.equal(ahead.executed, false);
+    assert.equal(ahead.outcome, 'not-executed');
+    assert.equal((await session.startBurst({ config })).ok, true);
+    const stale = session.readEdges({ channels: [0], limit: 5, cursor });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+    assert.equal(stale.error.details.reason, 'capture-changed');
+    assert.equal(stale.error.details.cursorCaptureId, captureId);
+    assert.equal(stale.error.details.cursorGeneration, generation);
+    assert.notEqual(stale.error.details.captureId, captureId);
+    assert.equal(stale.executed, false);
+    assert.equal(stale.outcome, 'not-executed');
+  } finally {
+    await session.close();
+  }
+});
+
+test('startStream firmware TIMEOUT enters error state like startBurst; other start failures restore prior state', async () => {
+  const config = { width: 8, clkSrc: 1, sampleCount: 8 };
+  const timedOut = await makeSession({ startStreamErrorStatus: SKY_STATUS.TIMEOUT });
+  try {
+    const result = await timedOut.session.startStream({ config });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal(result.error.details.reason, 'firmware-timeout');
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'failed');
+    assert.equal(timedOut.session.captureState, 'error');
+    assert.equal(timedOut.session.currentCapture, null);
+  } finally {
+    await timedOut.session.close();
+  }
+  const rejected = await makeSession({ startStreamErrorStatus: SKY_STATUS.BAD_STATE });
+  try {
+    const result = await rejected.session.startStream({ config });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
+    assert.equal(result.error.details.reason, 'firmware-bad-state');
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'failed');
+    assert.equal(rejected.session.captureState, 'idle');
+    assert.equal(rejected.session.currentCapture, null);
+  } finally {
+    await rejected.session.close();
   }
 });

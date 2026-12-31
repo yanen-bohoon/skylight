@@ -269,8 +269,16 @@ export function buildIntegrity({
     const configClk = Number.isInteger(config?.clkSrc) ? config.clkSrc : (Number.isInteger(config?.clk_src) ? config.clk_src : null);
     if (statusClk !== null && configClk !== null && statusClk !== configClk) reasons.push('clk-src-mismatch');
     if (Number.isInteger(s.stream_chunks) && Number.isInteger(s.stream_bytes_sent)) {
-      if (s.stream_bytes_sent > 0 && s.stream_chunks === 0) reasons.push('stream-chunks-missing');
-      if (s.stream_bytes_sent === 0 && s.stream_chunks > 0) reasons.push('stream-chunks-mismatch');
+      if (s.stream_bytes_sent > 0) {
+        if (s.stream_chunks === 0) {
+          reasons.push('stream-chunks-missing');
+        } else {
+          const minimumChunks = Math.ceil(s.stream_bytes_sent / 500);
+          if (s.stream_chunks < minimumChunks || s.stream_chunks > s.stream_bytes_sent) reasons.push('stream-chunks-mismatch');
+        }
+      } else if (s.stream_chunks > 0) {
+        reasons.push('stream-chunks-mismatch');
+      }
     }
   }
   if (counts.seqGaps > 0) reasons.push('seq-gap');
@@ -456,6 +464,8 @@ export function extractEdges({
     return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
   }
   const base = sampleBaseOffset;
+  const currentCaptureId = typeof captureId === 'string' && captureId !== '' ? captureId : null;
+  const currentGeneration = Number.isInteger(generation) && generation >= 0 ? generation : null;
   const unpacked = unpackSamples(bytes, width);
   const totalRelative = unpacked.sampleCount;
   const totalSamples = base + totalRelative;
@@ -465,6 +475,28 @@ export function extractEdges({
     const parsedCursor = decodeEdgeCursor(cursor);
     if (parsedCursor === null || parsedCursor.channelOffset >= selection.channels.length) {
       return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor is not a valid logic edge cursor', { reason: 'invalid-cursor' });
+    }
+    if (parsedCursor.captureId !== currentCaptureId || parsedCursor.generation !== currentGeneration) {
+      return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'edge cursor belongs to an older or different capture generation', {
+        reason: parsedCursor.captureId !== currentCaptureId ? 'capture-changed' : 'generation-changed',
+        captureId: currentCaptureId,
+        generation: currentGeneration,
+        cursorCaptureId: parsedCursor.captureId,
+        cursorGeneration: parsedCursor.generation,
+        oldestSampleOffset: base,
+        newestSampleOffset: totalSamples,
+      });
+    }
+    const sameChannels = parsedCursor.channels.length === selection.channels.length
+      && parsedCursor.channels.every((channel, index) => channel === selection.channels[index]);
+    if (!sameChannels) {
+      return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'edge cursor was issued for a different channel selection', {
+        reason: 'cursor-channels-mismatch',
+        cursorChannels: parsedCursor.channels,
+        currentChannels: selection.channels,
+        oldestSampleOffset: base,
+        newestSampleOffset: totalSamples,
+      });
     }
     if (offsetSamples !== undefined && offsetSamples !== 0 && offsetSamples !== parsedCursor.sampleIndex) {
       return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor and offsetSamples disagree', { reason: 'cursor-offset-conflict' });
@@ -478,7 +510,14 @@ export function extractEdges({
         newestSampleOffset: totalSamples,
       });
     }
-    if (startRelative > totalRelative) startRelative = totalRelative;
+    if (startRelative > totalRelative || (totalRelative > 0 && startRelative === totalRelative)) {
+      return analysisFailure(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'cursor sample index is ahead of the newest sample', {
+        reason: 'cursor-ahead',
+        cursorSampleIndex: parsedCursor.sampleIndex,
+        oldestSampleOffset: base,
+        newestSampleOffset: totalSamples,
+      });
+    }
   } else {
     const requested = offsetSamples === undefined ? base : offsetSamples;
     if (!Number.isInteger(requested) || requested < 0) {
@@ -537,7 +576,11 @@ export function extractEdges({
           if (edge === 'both' || edge === direction) {
             if (edges.length >= limit) {
               hasMore = true;
-              nextCursor = encodeEdgeCursor(base + relative, channelIndex);
+              nextCursor = encodeEdgeCursor(base + relative, channelIndex, {
+                captureId: currentCaptureId,
+                generation: currentGeneration,
+                channels: selection.channels,
+              });
               break;
             }
             edges.push(edgeTime({

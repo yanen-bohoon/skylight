@@ -101,7 +101,7 @@ test('logic face validates tools with own schema and cross-field rules before di
   assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', channels: [0, 7], edge: 'both', limit: 1024 }), null);
   assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'measure', sessionId: 's1', channelMask: 0xff }), null);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', channels: [0, 0] }), /duplicates/);
-  assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: encodeEdgeCursor(1, 0) }), null);
+  assert.equal(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: encodeEdgeCursor(1, 0, { channels: [0] }) }), null);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: 'xyz' }), /opaque edge cursor/);
   assert.match(logicToolArgumentProblem(edgesTool, { project: PROJECT, action: 'edges', sessionId: 's1', cursor: 1 }), /must be string/);
   assert.match(logicToolArgumentProblem(sessionTool, { project: PROJECT, action: 'close', sessionId: 's1', refresh: true }), /refresh is not supported/);

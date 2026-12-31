@@ -77,6 +77,7 @@ export function createFakeProbeTransport(options = {}) {
     ignoreStart: false,
     startErrorStatus: null,
     startBurstStatusState: null,
+    startStreamErrorStatus: null,
     configErrorStatus: null,
     readBurstErrorStatus: null,
     onRequest: null,
@@ -273,6 +274,10 @@ export function createFakeProbeTransport(options = {}) {
       case SKY_OPCODES.LA_START_STREAM: {
         if (config === null) { sendResponse(opcode, seq, SKY_STATUS.BAD_STATE); return; }
         if (config.clkSrc === 2) { sendResponse(opcode, seq, SKY_STATUS.BAD_REQUEST); return; }
+        if (opts.startStreamErrorStatus !== null) {
+          sendResponse(opcode, seq, opts.startStreamErrorStatus);
+          return;
+        }
         state = LA_STATE.STREAMING;
         const widthFlag = config.width === LA_WIDTH_16 ? LA_STAT_FLAGS.WIDTH16 : 0;
         const selfFlag = config.clkSrc === 3 ? LA_STAT_FLAGS.SELF_CLOCK : 0;

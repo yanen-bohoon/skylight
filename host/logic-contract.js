@@ -74,23 +74,59 @@ export const LOGIC_LIMITS = Object.freeze({
   closeTimeoutMs: 1500,
 });
 
-/** Opaque edge paging cursor: sample index plus channel offset within the selection. */
-export function encodeEdgeCursor(sampleIndex, channelOffset = 0) {
+/**
+ * Opaque edge paging cursor: bound to captureId, generation, selected channels,
+ * sample index and channel offset within that selection.
+ */
+export function encodeEdgeCursor(sampleIndex, channelOffset = 0, binding = {}) {
   if (!Number.isSafeInteger(sampleIndex) || sampleIndex < 0
     || !Number.isSafeInteger(channelOffset) || channelOffset < 0) {
     throw new RangeError('edge cursor requires non-negative integer sample and channel offsets');
   }
-  return `edge:${sampleIndex}:${channelOffset}`;
+  const source = binding !== null && typeof binding === 'object' ? binding : {};
+  const captureId = typeof source.captureId === 'string' && source.captureId !== '' ? source.captureId : null;
+  const generation = Number.isInteger(source.generation) && source.generation >= 0 ? source.generation : null;
+  const channels = Array.isArray(source.channels) ? [...source.channels] : null;
+  if (channels === null || channels.length === 0 || channels.length > 16
+    || !channels.every((channel) => Number.isInteger(channel) && channel >= 0 && channel <= 15)
+    || channels.some((channel, index) => index > 0 && channel <= channels[index - 1])) {
+    throw new RangeError('edge cursor requires a sorted unique channel selection');
+  }
+  return Buffer.from(JSON.stringify({
+    v: 2,
+    captureId,
+    generation,
+    channels,
+    sampleIndex,
+    channelOffset,
+  }), 'utf8').toString('base64url');
 }
 
 export function decodeEdgeCursor(cursor) {
-  if (typeof cursor !== 'string') return null;
-  const match = /^edge:(0|[1-9]\d*):(0|[1-9]\d*)$/.exec(cursor);
-  if (match === null) return null;
-  const sampleIndex = Number(match[1]);
-  const channelOffset = Number(match[2]);
-  if (!Number.isSafeInteger(sampleIndex) || !Number.isSafeInteger(channelOffset)) return null;
-  return { sampleIndex, channelOffset };
+  if (typeof cursor !== 'string' || cursor === '') return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 2) return null;
+  const captureId = parsed.captureId === null ? null : parsed.captureId;
+  if (captureId !== null && (typeof captureId !== 'string' || captureId.length === 0 || captureId.length > 200)) return null;
+  const generation = parsed.generation === null ? null : parsed.generation;
+  if (generation !== null && (!Number.isInteger(generation) || generation < 0)) return null;
+  if (!Array.isArray(parsed.channels) || parsed.channels.length === 0 || parsed.channels.length > 16) return null;
+  if (!parsed.channels.every((channel) => Number.isInteger(channel) && channel >= 0 && channel <= 15)) return null;
+  if (parsed.channels.some((channel, index) => index > 0 && channel <= parsed.channels[index - 1])) return null;
+  if (!Number.isSafeInteger(parsed.sampleIndex) || parsed.sampleIndex < 0) return null;
+  if (!Number.isSafeInteger(parsed.channelOffset) || parsed.channelOffset < 0) return null;
+  return {
+    captureId,
+    generation,
+    channels: parsed.channels,
+    sampleIndex: parsed.sampleIndex,
+    channelOffset: parsed.channelOffset,
+  };
 }
 
 /* ───────────────────────── SKY1 / SKYL wire constants ───────────────────────── */
