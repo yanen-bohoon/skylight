@@ -50,15 +50,21 @@ test('D4 Tcl wrapper: 真 tclsh 执行成功/错误分支，旧 $__skylight_ret 
     return;
   }
 
-  const ok = runTcl(tclsh, `proc stub_ok {} { return "value-42" }\nputs [${tclScriptFor('stub_ok')}]\n`);
+  // 白名单只允许适配器真实会发的 OpenOCD 命令；覆盖 Tcl proc 同名命令验证包装语义。
+  const ok = runTcl(tclsh, `proc regs {} { return "value-42" }\nputs [${tclScriptFor('regs')}]\n`);
   assert.equal(ok.error, undefined);
   assert.equal(ok.status, 0, `success wrapper exited ${String(ok.status)}: ${ok.stderr}`);
   assert.equal(ok.stdout.trim(), '##SKYLIGHT-OK:value-42');
 
-  const failed = runTcl(tclsh, `proc stub_err {} { error "boom" }\nputs [${tclScriptFor('stub_err')}]\n`);
+  const failed = runTcl(tclsh, `proc halt {} { error "boom" }\nputs [${tclScriptFor('halt')}]\n`);
   assert.equal(failed.error, undefined);
   assert.equal(failed.status, 0, `error wrapper exited ${String(failed.status)}: ${failed.stderr}`);
   assert.equal(failed.stdout.trim(), '##SKYLIGHT-ERR:boom');
+
+  // 任意 Tcl 命令不得经 tclScriptFor 进入包装脚本（白名单 fail-closed）。
+  assert.throws(() => tclScriptFor('stub_ok'), (error) =>
+    error instanceof TypeError && /whitelist/.test(error.message));
+  assert.throws(() => tclScriptFor('exec calc.exe'), TypeError);
 
   // 旧形状在**全新解释器**里必须报错；这是 Phase B 第一条命令的真实场景。
   // tclsh 从 stdin 逐行求值时会把错误打到 stderr 后继续，不能用退出码判断。

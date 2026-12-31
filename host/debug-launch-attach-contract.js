@@ -326,6 +326,8 @@ export function normalizeDebugLaunchAttachRequest(input) {
     ...(trimmed(openInput.workspaceDevSessionId) === null
       ? {}
       : { workspaceDevSessionId: trimmed(openInput.workspaceDevSessionId) }),
+    ...(openInput.accessPolicy === undefined ? {} : { accessPolicy: openInput.accessPolicy }),
+    ...(openInput.securityPolicy === undefined ? {} : { securityPolicy: openInput.securityPolicy }),
   };
   let flash = null;
   if (mode === 'launch' && rawFlash !== undefined && rawFlash !== null) {

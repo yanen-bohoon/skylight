@@ -24,7 +24,7 @@ import { dirname, join } from 'node:path';
 
 import { entryVisible } from './project-scope.js';
 import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
-import { targetDeviceIdProblem } from './devsession-contract.js';
+import { canonicalTargetDeviceId, targetDeviceIdProblem } from './devsession-contract.js';
 
 export const PERSISTENT_SESSIONS_VERSION = 2;
 
@@ -484,19 +484,12 @@ export function persistentSessionFilePath({ logsDir } = {}) {
  *  - 强稳定身份（非 COM、非空）归一后成对象键（serial-stable）；COM 只作定位，不参与身份；
  *  - 身份不明 → 每次打开的独立临时键（ephemeral），不猜测合并、不跨读。
  */
-const ESP32S3_TARGET_PATTERN = /^esp32s3:([0-9a-f]{2}(?::[0-9a-f]{2}){5})$/i;
-const SERIAL_TARGET_PATTERN = /^(stm32u5a5|arm-cortex-m):([A-Za-z0-9._:-]{1,128})$/i;
-
-/** 已证实逻辑目标身份归一：拒绝定位符形态；profile 前缀小写、MAC/序列号统一大写。 */
+/** 已证实逻辑目标身份归一：先由统一契约 canonicalize（前缀大小写不敏感）再校验，拒绝定位符形态。 */
 function normalizeTrustedTargetDeviceId(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (trimmed === '' || targetDeviceIdProblem(trimmed) !== null) return null;
-  const mac = ESP32S3_TARGET_PATTERN.exec(trimmed);
-  if (mac !== null) return `esp32s3:${mac[1].toUpperCase()}`;
-  const serial = SERIAL_TARGET_PATTERN.exec(trimmed);
-  if (serial !== null) return `${serial[1].toLowerCase()}:${serial[2].toUpperCase()}`;
-  return trimmed;
+  return canonicalTargetDeviceId(trimmed);
 }
 
 /**

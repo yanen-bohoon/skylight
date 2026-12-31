@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,6 +48,7 @@ import {
   buildOpenOcdArgs,
   composeOpenOcdBinding,
   createOpenOcdAdapter,
+  openOcdRegisterName,
   openOcdVersionAllowed,
   resolveOpenOcdBackendBinding,
   resolveOpenOcdChipIdentity,
@@ -61,11 +63,17 @@ import { createDebugSession } from '../host/debug-session.js';
 import { createCmsisDapV2Provider } from '../host/probe-cmsis-dap-v2.js';
 import { createDeviceClaimStore } from '../host/device-claim-store.js';
 import { persistentTargetIdentity } from '../host/persistent-session-store.js';
-import { targetDeviceIdProblem } from '../host/devsession-contract.js';
+import { canonicalTargetDeviceId, targetDeviceIdProblem } from '../host/devsession-contract.js';
 import { createOpenOcdFlashBackend } from '../host/flash-openocd-backend.js';
+import { createFlashRecordStore } from '../host/flash-records.js';
+import { createHostServices, createProductionDebugFlashCapability } from '../app/services.mjs';
+import { createMainHost } from '../app/main.mjs';
+import { rdpLevelFromFlashOptr } from '../host/target-profile-registry.js';
+import { stm32U5SecurityEvidenceDigest } from '../host/stm32u5-security-evidence.js';
 import { parseElfBuffer } from '../host/debug-elf.js';
 import { tclScriptFor } from '../host/debug-openocd-adapter.js';
 import { createDeviceService } from '../host/device-service.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { actionHarness } from './action-harness.mjs';
 
@@ -73,18 +81,78 @@ const SWD_FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd-swd.mjs
 const ESP_FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const U5_SERIAL = 'SN-U5-TEST-0001';
 const U5_UID = '0123456789ABCDEF01234567';
+
+function u5FakeOpenOcdEnv(extra = {}) {
+  return {
+    FAKE_OPENOCD_MODE: 'normal',
+    FAKE_OPENOCD_VERSION: 'v0.12.0-esp32-20240318',
+    FAKE_SWD_LOG_SERIAL: U5_SERIAL,
+    FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap.cfg',
+    FAKE_SWD_EXPECT_TARGET: DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+    FAKE_SWD_TARGET_NAME: DEBUG_OPENOCD_STM32U5_TARGET_NAME,
+    FAKE_SWD_IDENTITY_REGISTER: DEBUG_OPENOCD_STM32U5_CHIP_ID_REGISTER,
+    FAKE_SWD_CHIP_IDCODE: '0x10036481',
+    FAKE_SWD_OPTR: '0x000000aa',
+    FAKE_SWD_UID: '0x01234567,0x89abcdef,0x01234567',
+    ...extra,
+  };
+}
+
+const normVirtualPath = (filePath) => String(filePath).replace(/\\/g, '/');
+
+function createVirtualFileSystem(files = {}) {
+  const store = new Map(Object.entries(files).map(([filePath, content]) => [normVirtualPath(filePath), content]));
+  return {
+    files: store,
+    async stat(filePath) {
+      const key = normVirtualPath(filePath);
+      if (!store.has(key)) throw Object.assign(new Error('file not found'), { code: 'ENOENT' });
+      return { isFile: () => true, size: store.get(key).byteLength };
+    },
+    async readFile(filePath) {
+      const key = normVirtualPath(filePath);
+      if (!store.has(key)) throw Object.assign(new Error('file not found'), { code: 'ENOENT' });
+      return store.get(key);
+    },
+  };
+}
+
+function sha256Of(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function standardU5Probe(extra = {}) {
+  return {
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    id: CMSIS_DAP_V2_PROBE_PROFILE.id,
+    kind: 'winusb',
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    capabilities: { ...CMSIS_DAP_V2_PROBE_PROFILE.capabilities },
+    vid: '1209',
+    pid: '0001',
+    serial: U5_SERIAL,
+    serialNumber: U5_SERIAL,
+    locator: `winusb://1209:0001/${U5_SERIAL}`,
+    present: true,
+    recognized: true,
+    ...extra,
+  };
+}
 const adapters = new Set();
 after(async () => {
   for (const adapter of adapters) await adapter.close().catch(() => {});
 });
 
-function makeU5Adapter({ mode = 'normal', env = {}, ...options } = {}) {
+function makeU5Adapter({ mode = 'normal', env = {}, probe: probeBinding, rawProbe: topRawProbe, ...options } = {}) {
+  // debug-tool-service 的 adapterFactory 契约同时携带绑定探针对象（probe.rawProbe）与顶层 rawProbe。
+  const adapterProbe = topRawProbe ?? probeBinding?.rawProbe ?? probeBinding ?? CMSIS_DAP_V2_PROBE_PROFILE;
   const adapter = createOpenOcdAdapter({
     command: process.execPath,
     prefixArgs: [SWD_FIXTURE],
     scriptsDir: process.cwd(),
     targetProfile: TARGET_PROFILE_STM32U5A5,
-    probe: CMSIS_DAP_V2_PROBE_PROFILE,
+    probe: adapterProbe,
     adapterSerial: U5_SERIAL,
     expectedSerial: U5_SERIAL,
     env: {
@@ -319,11 +387,19 @@ test('STM32U5A5 访问策略：TrustZone/RDP/访问域严格 fail-closed 与结�
   assert.equal(rdp1Write.ok, false);
   assert.equal(rdp1Write.error.code, 'target/access-denied');
   assert.equal(rdp1Write.error.details.reason, 'rdp1-write-blocked');
-  const rdp1Regression = validateStm32U5A5AccessPolicy({
+  // allowRdp1Regression 不能把普通 flash 写伪装成允许；必须使用显式 regression 操作。
+  const rdp1RegressionOnFlash = validateStm32U5A5AccessPolicy({
     operation: 'flash', rdpLevel: 'rdp1', trustZone: false, accessDomain: 'secure', allowRdp1Regression: true,
   });
+  assert.equal(rdp1RegressionOnFlash.ok, false);
+  assert.equal(rdp1RegressionOnFlash.error.details.reason, 'rdp1-regression-operation-required');
+  const rdp1Regression = validateStm32U5A5AccessPolicy({
+    operation: 'regression', rdpLevel: 'rdp1', trustZone: false, accessDomain: 'secure', allowRdp1Regression: true,
+  });
   assert.equal(rdp1Regression.ok, true);
-  assert.equal(rdp1Regression.value.writeAllowed, true);
+  assert.equal(rdp1Regression.value.writeAllowed, false);
+  assert.equal(rdp1Regression.value.flashWriteAllowed, false);
+  assert.equal(rdp1Regression.value.rdp1RegressionAllowed, true);
   assert.equal(rdp1Regression.value.rdp1RegressionAuthorized, true);
 
   const rdp2 = validateStm32U5A5AccessPolicy({ operation: 'debug', rdpLevel: 'rdp2', trustZone: false, accessDomain: 'secure' });
@@ -746,6 +822,7 @@ test('生产 debug_session.open 入口：注入 CMSIS-DAP 假枚举与 SWD 假 O
     locator: `winusb://1209:0001/${U5_SERIAL}`,
     present: true,
     recognized: true,
+    rawDescriptorMarker: 'u5-raw-descriptor-1',
   };
   let created = 0;
   const devices = createDeviceService({ now: () => 1000 });
@@ -765,6 +842,10 @@ test('生产 debug_session.open 入口：注入 CMSIS-DAP 假枚举与 SWD 假 O
       created += 1;
       assert.equal(options.targetProfile.profileRef, TARGET_PROFILE_STM32U5A5);
       assert.equal(options.probeProfile.id, CMSIS_DAP_V2_PROBE_PROFILE.id);
+      // adapterFactory 包装不得丢顶层 rawProbe：原始描述符字段必须原样到达适配器。
+      assert.equal(options.rawProbe?.rawDescriptorMarker, 'u5-raw-descriptor-1');
+      assert.equal(options.probe?.rawProbe?.rawDescriptorMarker, 'u5-raw-descriptor-1');
+      assert.equal(options.probe?.probeRef, u5Probe.probeRef);
       return makeU5Adapter();
     },
     requestTimeoutMs: 1200,
@@ -1425,10 +1506,10 @@ test('P1-5/P1-6 目标 UID 与探针解耦、claim 归一与跨板/跨探针占�
     projectKey: 'p', deviceId, probe: probeA, evidence: { ...evidence, targetDeviceId: newBoardId }, at: 15,
   }), (error) => error.code === 'device/identity-changed');
 
-  assert.equal(targetDeviceIdProblem('stm32u5a5:123456'), null);
+  assert.notEqual(targetDeviceIdProblem('stm32u5a5:123456'), null);
   assert.notEqual(targetDeviceIdProblem('host:123456'), null);
   assert.equal(persistentTargetIdentity({ targetDeviceId: `stm32u5a5:${U5_UID.toLowerCase()}`, role: 'debug' }).objectKey, `serial:target:${deviceId}`);
-  assert.equal(persistentTargetIdentity({ targetDeviceId: 'stm32u5a5:123456', role: 'debug' }).objectKey, 'serial:target:stm32u5a5:123456');
+  assert.notEqual(persistentTargetIdentity({ targetDeviceId: 'stm32u5a5:123456', role: 'debug' }).objectKey, 'serial:target:stm32u5a5:123456');
 });
 
 test('P2-3 TargetProfile 校验完整性：backend 固定 openocd、chipIdentity mask 与安全语义一致性', () => {
@@ -1493,4 +1574,956 @@ test('P2-4 未知 profileRef 在 launch/attach 路径 fail-closed，不回退 ES
   assert.equal(failed.ok, false, JSON.stringify(failed));
   assert.equal(failed.error.details.reason, 'profile-unsupported', JSON.stringify(failed));
   assert.equal(created, 0);
+});
+
+function setupDefaultOpenOcdFixtureEnv(home, baseEnv = process.env) {
+  const env = {
+    ...baseEnv,
+    SKYLIGHT_DEBUG_OPENOCD: '1',
+    SKYLIGHT_HOME: home,
+    SKYLIGHT_OPENOCD_PATH: process.execPath,
+  };
+  if (process.platform !== 'win32') {
+    mkdirSync(join(home, 'bin'), { recursive: true });
+    mkdirSync(join(home, 'share', 'openocd', 'scripts'), { recursive: true });
+    const toolPath = join(home, 'bin', 'openocd');
+    copyFileSync(SWD_FIXTURE, toolPath);
+    chmodSync(toolPath, 0o755);
+    env.SKYLIGHT_OPENOCD_PATH = toolPath;
+    env.SKYLIGHT_OPENOCD_SCRIPTS = join(home, 'share', 'openocd', 'scripts');
+  }
+  Object.assign(env, u5FakeOpenOcdEnv());
+  return env;
+}
+
+test('P0-1 生产默认组合 createHostServices：仅在 WinUSB PowerShell runner 边界注入假设备，默认枚举并默认适配器打开 U5', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'u5-p01-hostservices-'));
+  const env = setupDefaultOpenOcdFixtureEnv(home);
+  let runnerCalls = 0;
+  let services = null;
+  t.after(async () => {
+    await services?.dispose?.();
+    rmSync(home, { recursive: true, force: true });
+  });
+  services = createHostServices({
+    env,
+    dataDir: join(home, 'data'),
+    logsDir: join(home, 'logs'),
+    warn: () => {},
+    platform: 'win32',
+    now: () => 1000,
+    debugCmsisDapV2Run: async (command, args, options) => {
+      runnerCalls += 1;
+      assert.match(String(command), /powershell/i, 'win32 默认 provider 应由 PowerShell runner 读取 WinUSB 描述符');
+      assert.equal(args.includes('-EncodedCommand'), true);
+      const filter = JSON.parse(options.env.SKYLIGHT_CMSIS_FILTER);
+      assert.equal(filter.vidPidWhitelist.some((entry) => entry.vendorId === '1209' && entry.productId === '0001'), true);
+      return { stdout: JSON.stringify([{ ...CMSIS_RAW_DEVICE, serial: U5_SERIAL }]), stderr: '' };
+    },
+    debugListSerialPorts: async () => [],
+    debugPnpQuery: async () => [],
+    // 只替换 OpenOCD 进程边界为离线假工具；provider/reader 仍由生产默认组合装配。
+    debugAdapterFactory: (options) => makeU5Adapter({ ...options }),
+  });
+  // 不向 createDebugToolService 注入 provider/reader；仅由 createHostServices 生产默认组合装配。
+  const ctx = {
+    scope: { level: 'project', projectKey: 'project-u5' },
+    identity: { actor: 'p0-1-host-services', kind: 'mcp' },
+    client: { kind: 'mcp', pid: 1 },
+    controlAuthorizer: createControlAuthorizer({ now: () => 1000 }),
+  };
+  const call = (action, params = {}) => services.debugTools.command({
+    ctx,
+    action: 'debug.session',
+    params: { projectKey: 'project-u5', action, ...params },
+  });
+  const probed = await call('probes');
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(runnerCalls > 0, true, '默认 win32 provider 必须真实调用注入的 WinUSB 边界读取器');
+  assert.equal(probed.value.enumeration.errors.length, 0, JSON.stringify(probed.value.enumeration.errors));
+  const probe = probed.value.probes.find((entry) => entry.probeRef === `winusb:1209:0001:${U5_SERIAL}`);
+  assert.ok(probe, `默认枚举应输出 U5 CMSIS-DAP v2 探针: ${JSON.stringify(probed.value.probes)}`);
+  assert.equal(probe.capabilities.swd, true);
+  const beforeOpenRunnerCalls = runnerCalls;
+  const opened = await call('open', {
+    requestId: 'p01-default-open',
+    profileRef: TARGET_PROFILE_STM32U5A5,
+    deviceRef: `stm32u5a5:${U5_UID}`,
+    probeRef: probe.probeRef,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(runnerCalls > beforeOpenRunnerCalls, true, 'open 预检仍应通过默认 provider 重新枚举确认物理身份');
+  assert.equal(opened.value.target.deviceId, `stm32u5a5:${U5_UID}`);
+  assert.equal(opened.value.target.uid, U5_UID);
+  assert.equal(opened.value.probe.serial, U5_SERIAL);
+  const capabilities = await call('capabilities', {
+    devSessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+  });
+  assert.equal(capabilities.ok, true, JSON.stringify(capabilities));
+  const swo = capabilities.value.traceSources.find((entry) => entry.source === 'swo');
+  assert.equal(swo.status, 'unsupported');
+  assert.match(swo.reason, /STM32U5A5/);
+  assert.equal(/Xtensa/.test(swo.reason), false, 'U5 trace capability 不得残留 ESP32/Xtensa 文本');
+  assert.match(capabilities.value.cores[1].reason, /single Cortex-M core/);
+  assert.equal(capabilities.value.cores[0].breakpointSlots.note.includes('hardware breakpoints only'), true);
+  assert.equal(capabilities.value.cores[0].watchpointSlots.note.includes('hardware watchpoints only'), true);
+  const closed = await call('close', {
+    devSessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+  });
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+});
+
+test('P0-1 生产默认组合不可用：非 win32 且无 runner/provider 时默认枚举结构化拒绝 provider-missing，open 零驱动拒绝', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'u5-p01-unavailable-'));
+  let services = null;
+  t.after(async () => {
+    await services?.dispose?.();
+    rmSync(home, { recursive: true, force: true });
+  });
+  services = createHostServices({
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    dataDir: join(home, 'data'),
+    logsDir: join(home, 'logs'),
+    warn: () => {},
+    platform: 'linux',
+    now: () => 1000,
+    debugListSerialPorts: async () => [],
+  });
+  const ctx = {
+    scope: { level: 'project', projectKey: 'project-u5' },
+    identity: { actor: 'p0-1-unavailable', kind: 'mcp' },
+    client: { kind: 'mcp', pid: 1 },
+    controlAuthorizer: createControlAuthorizer({ now: () => 1000 }),
+  };
+  const call = (action, params = {}) => services.debugTools.command({
+    ctx,
+    action: 'debug.session',
+    params: { projectKey: 'project-u5', action, ...params },
+  });
+  const probed = await call('probes');
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  const missing = probed.value.enumeration.errors.find((entry) => entry.code === 'probe/enumeration-unavailable'
+    && entry.reason === 'winusb-enumeration-provider-missing');
+  assert.ok(missing, JSON.stringify(probed.value.enumeration.errors));
+  const opened = await call('open', {
+    requestId: 'p01-unavailable-open',
+    profileRef: TARGET_PROFILE_STM32U5A5,
+    deviceRef: `stm32u5a5:${U5_UID}`,
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+  });
+  assert.equal(opened.ok, false, JSON.stringify(opened));
+  assert.equal(opened.error.code, 'permission_denied');
+  assert.equal(opened.error.details.reason, 'probe-ref-not-found');
+});
+
+test('P0-1 生产默认组合 createMainHost：默认 createHostServices 透传边界 runner 即可枚举 U5，不注入 provider', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'u5-p01-mainhost-'));
+  const home = join(root, 'home');
+  const env = setupDefaultOpenOcdFixtureEnv(home);
+  let runnerCalls = 0;
+  const host = await createMainHost({
+    directory: join(root, 'dir'),
+    env,
+    home,
+    dataDir: join(root, 'data'),
+    logsDir: join(root, 'logs'),
+    shellMode: 'never',
+    migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
+    storageMigration: null,
+    acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
+    listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    spawnShell: () => assert.fail('--shell=never 不许起壳'),
+    warn: () => {},
+    debugServiceOptions: {
+      platform: 'win32',
+      debugCmsisDapV2Run: async () => {
+        runnerCalls += 1;
+        return { stdout: JSON.stringify([{ ...CMSIS_RAW_DEVICE, serial: U5_SERIAL }]), stderr: '' };
+      },
+      debugListSerialPorts: async () => [],
+      debugPnpQuery: async () => [],
+    },
+  });
+  t.after(async () => {
+    await host.dispose?.();
+    rmSync(root, { recursive: true, force: true });
+  });
+  if (host.state !== 'running' && /P5 migration maintenance/.test(String(host.acquireError?.message ?? ''))) {
+    // WSL/无 koffi 环境无法取得 P5 维护内核锁；Windows 验收环境会继续执行完整断言。
+    t.skip('P5 kernel maintenance lock (koffi) unavailable in this environment');
+    return;
+  }
+  assert.equal(host.state, 'running', JSON.stringify(host.acquireError ?? null));
+  const ctx = {
+    scope: { level: 'project', projectKey: 'project-u5' },
+    identity: { actor: 'p0-1-mainhost', kind: 'mcp' },
+    client: { kind: 'mcp', pid: 1 },
+    controlAuthorizer: createControlAuthorizer({ now: () => 1000 }),
+  };
+  const probed = await host.services.debugTools.command({
+    ctx,
+    action: 'debug.session',
+    params: { projectKey: 'project-u5', action: 'probes' },
+  });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(runnerCalls > 0, true);
+  assert.equal(probed.value.probes.some((entry) => entry.probeRef === `winusb:1209:0001:${U5_SERIAL}`), true);
+});
+
+test('P1-2 安全策略补强：RDP 0.5 fail-closed 建模、Empty operation 拒绝、DEV_ID 别名全量一致', () => {
+  assert.equal(rdpLevelFromFlashOptr(0xaa), 'rdp0');
+  assert.equal(rdpLevelFromFlashOptr(0x55), 'rdp0.5');
+  assert.equal(rdpLevelFromFlashOptr(0xbb), 'rdp1');
+  assert.equal(rdpLevelFromFlashOptr(0xcc), 'rdp2');
+  for (const operation of ['debug', 'flash', 'erase', 'regression']) {
+    const half = validateStm32U5A5AccessPolicy({
+      operation, rdpLevel: 0x55, trustZone: false, accessDomain: 'secure', allowRdp1Regression: operation === 'regression',
+    });
+    assert.equal(half.ok, false, `${operation} must reject RDP 0.5`);
+    assert.equal(half.error.code, 'target/access-denied');
+    assert.equal(half.error.details.reason, 'rdp0.5-blocked');
+    assert.equal(half.value, undefined);
+  }
+  const emptyOperation = validateStm32U5A5AccessPolicy({
+    operation: '', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure',
+  });
+  assert.equal(emptyOperation.ok, false);
+  assert.equal(emptyOperation.error.code, 'target/invalid-access-policy');
+  assert.equal(emptyOperation.error.details.reason, 'operation-invalid');
+  const blankOperation = validateStm32U5A5AccessPolicy({
+    operation: '   ', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure',
+  });
+  assert.equal(blankOperation.ok, false);
+  assert.equal(blankOperation.error.details.reason, 'operation-invalid');
+  const aliasConflict = validateStm32U5A5AccessPolicy({
+    operation: 'debug', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure',
+    dbgmcuDevId: '0x481', observedDevId: '0x482',
+  });
+  assert.equal(aliasConflict.ok, false);
+  assert.equal(aliasConflict.error.code, 'target/device-id-mismatch');
+  assert.equal(aliasConflict.error.details.reason, 'stm32u5a5-device-id-mismatch');
+  const aliasBadLater = validateStm32U5A5AccessPolicy({
+    operation: 'debug', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure',
+    dbgmcuDevId: '0x481', chipDevId: '0x481', devId: '0x413', observedDevId: '0x481',
+  });
+  assert.equal(aliasBadLater.ok, false);
+  assert.equal(aliasBadLater.error.details.reason, 'stm32u5a5-device-id-mismatch');
+  const aliasConsistent = validateStm32U5A5AccessPolicy({
+    operation: 'debug', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure',
+    dbgmcuDevId: '0x481', chipDevId: 0x481, devId: '0x481', observedDevId: 0x481,
+  });
+  assert.equal(aliasConsistent.ok, true);
+  const regressionWithoutFlag = validateStm32U5A5AccessPolicy({
+    operation: 'regression', rdpLevel: 'rdp1', trustZone: false, accessDomain: 'secure',
+  });
+  assert.equal(regressionWithoutFlag.ok, false);
+  assert.equal(regressionWithoutFlag.error.details.reason, 'rdp1-regression-not-authorized');
+  const regressionWrongLevel = validateStm32U5A5AccessPolicy({
+    operation: 'regression', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'secure', allowRdp1Regression: true,
+  });
+  assert.equal(regressionWrongLevel.ok, false);
+  assert.equal(regressionWrongLevel.error.details.reason, 'rdp1-regression-not-authorized');
+});
+
+test('P1-2 适配器安全闭环：0x55 拒绝、UID 多词/地址回显拒绝、accessDomain 实际切换 AP、显式回归策略', async () => {
+  const deniedCases = [
+    [{ env: { FAKE_SWD_OPTR: '0x00000055' } }, 'target/access-denied', 'rdp0.5-blocked'],
+    [{ env: { FAKE_OPENOCD_MODE: 'uid-extra-word' } }, 'device/unverified', 'target-uid-malformed'],
+    [{ env: { FAKE_OPENOCD_MODE: 'uid-address-echo' } }, 'device/unverified', 'target-uid-malformed'],
+  ];
+  for (const [options, code, reason] of deniedCases) {
+    const adapter = makeU5Adapter(options);
+    const reply = await adapter.request({ method: 'open', operationId: `op-u5-${reason}` });
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.equal(reply.error.code, code, JSON.stringify(reply));
+    assert.equal(reply.error.details.reason, reason, JSON.stringify(reply));
+    await adapter.close();
+  }
+
+  const nonSecure = makeU5Adapter({
+    env: { FAKE_SWD_OPTR: '0x800000aa' },
+    accessPolicy: { operation: 'debug', rdpLevel: 'rdp0', trustZone: true, accessDomain: 'non-secure' },
+  });
+  const nonSecureOpen = await nonSecure.request({ method: 'open', operationId: 'op-u5-ns' });
+  assert.equal(nonSecureOpen.ok, true, JSON.stringify(nonSecureOpen));
+  assert.equal(nonSecureOpen.value.securityState.accessDomain, 'non-secure');
+  assert.equal(nonSecureOpen.value.securityState.accessPort, 1);
+  assert.equal(nonSecureOpen.value.securityState.apSelectionCommand, 'dap apsel 1');
+  assert.equal(nonSecureOpen.value.securityState.evidenceDigest.length, 64);
+  assert.equal(nonSecureOpen.value.securityState.policy.accessDomain, 'non-secure');
+  assert.equal(nonSecureOpen.value.securityState.rawEvidence.optr, '0x800000aa');
+  await nonSecure.close();
+
+  const secure = makeU5Adapter({
+    env: { FAKE_SWD_OPTR: '0x800000aa' },
+    accessPolicy: { operation: 'debug', rdpLevel: 'rdp0', trustZone: true, accessDomain: 'secure' },
+  });
+  const secureOpen = await secure.request({ method: 'open', operationId: 'op-u5-s' });
+  assert.equal(secureOpen.ok, true, JSON.stringify(secureOpen));
+  assert.equal(secureOpen.value.securityState.accessDomain, 'secure');
+  assert.equal(secureOpen.value.securityState.accessPort, 0);
+  assert.equal(secureOpen.value.securityState.apSelectionCommand, 'dap apsel 0');
+  await secure.close();
+
+  const apselFail = makeU5Adapter({
+    mode: 'apsel-fail',
+    env: { FAKE_SWD_OPTR: '0x800000aa' },
+    accessPolicy: { operation: 'debug', rdpLevel: 'rdp0', trustZone: true, accessDomain: 'non-secure' },
+  });
+  const apselRejected = await apselFail.request({ method: 'open', operationId: 'op-u5-apsel-fail' });
+  assert.equal(apselRejected.ok, false, JSON.stringify(apselRejected));
+  assert.equal(apselRejected.error.code, 'device/unsupported');
+  assert.equal(apselRejected.error.details.reason, 'access-domain-ap-select-failed');
+  await apselFail.close();
+
+  const regression = makeU5Adapter({
+    env: { FAKE_SWD_OPTR: '0x000000bb' },
+    accessPolicy: {
+      operation: 'regression', rdpLevel: 'rdp1', trustZone: false, accessDomain: 'secure', allowRdp1Regression: true,
+    },
+  });
+  const regressionOpen = await regression.request({ method: 'open', operationId: 'op-u5-regression' });
+  assert.equal(regressionOpen.ok, true, JSON.stringify(regressionOpen));
+  assert.equal(regressionOpen.value.securityState.rdpLevel, 'rdp1');
+  assert.equal(regressionOpen.value.securityState.policy.operation, 'regression');
+  assert.equal(regressionOpen.value.securityState.policy.writeAllowed, false);
+  assert.equal(regressionOpen.value.securityState.policy.rdp1RegressionAllowed, true);
+  await regression.close();
+});
+
+test('P1-2 生产服务 open 显式 accessPolicy 闭环：合法非安全策略到达适配器，非法策略预检零适配器拒绝', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'u5-policy-service-'));
+  let disposeTools = null;
+  t.after(async () => {
+    await disposeTools?.();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const u5Probe = standardU5Probe();
+  let created = 0;
+  let adapterModeEnv = { FAKE_SWD_OPTR: '0x800000aa' };
+  const devices = createDeviceService({ now: () => 1000 });
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    serial: null,
+    audit: null,
+    env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
+    now: () => 1000,
+    enumerateProbes: async () => [u5Probe],
+    adapterFactory: (options) => {
+      created += 1;
+      return makeU5Adapter({ ...options, env: adapterModeEnv });
+    },
+    requestTimeoutMs: 1500,
+    closeTimeoutMs: 1000,
+  });
+  disposeTools = () => debugTools.dispose();
+  const harness = actionHarness({ services: { devices, debugTools }, now: () => 1000 });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: 'project-u5' }).token;
+  const rejected = await serviceCall(harness, token, 'debug.session', {
+    action: 'open',
+    requestId: 'u5-policy-invalid',
+    profileRef: TARGET_PROFILE_STM32U5A5,
+    deviceRef: `stm32u5a5:${U5_UID}`,
+    probeRef: u5Probe.probeRef,
+    accessPolicy: { operation: 'debug', rdpLevel: 'rdp0', trustZone: false, accessDomain: 'non-secure' },
+  });
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.error.code, 'target/access-denied');
+  assert.equal(rejected.error.details.reason, 'trustzone-not-enabled');
+  assert.equal(created, 0, '非法策略必须在构造适配器前拒绝');
+  const opened = await serviceCall(harness, token, 'debug.session', {
+    action: 'open',
+    requestId: 'u5-policy-ns',
+    profileRef: TARGET_PROFILE_STM32U5A5,
+    deviceRef: `stm32u5a5:${U5_UID}`,
+    probeRef: u5Probe.probeRef,
+    accessPolicy: { operation: 'debug', rdpLevel: 'rdp0', trustZone: true, accessDomain: 'non-secure' },
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(created, 1);
+  assert.equal(opened.value.target.security.accessDomain, 'non-secure');
+  assert.equal(opened.value.target.security.accessPort, 1);
+  const closed = await serviceCall(harness, token, 'debug.session', {
+    action: 'close', devSessionId: opened.value.session.sessionId, generation: opened.value.session.generation,
+  });
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+});
+
+test('P1-3 寄存器命名契约：psr 映射到真实 OpenOCD Cortex-M xPSR，未知 Tcl 命令与未知 SWD 架构拒绝', () => {
+  assert.equal(openOcdRegisterName('psr'), 'xPSR');
+  assert.equal(openOcdRegisterName('XPSR'), 'xPSR');
+  assert.equal(openOcdRegisterName('pc'), 'pc');
+  assert.equal(openOcdRegisterName('evil; exec x'), null);
+  assert.equal(openOcdRegisterName(null), null);
+  assert.throws(() => tclScriptFor('exec calc.exe'), TypeError);
+  assert.throws(() => tclScriptFor('reg pc; exec calc.exe'), TypeError);
+  assert.throws(() => tclScriptFor('flash write_image erase "a.bin" 0x08000000 bin; exec x'), TypeError);
+  assert.match(tclScriptFor('reg xPSR'), /catch \{reg xPSR\}/);
+  assert.match(tclScriptFor('dap apsel 1'), /catch \{dap apsel 1\}/);
+  assert.match(tclScriptFor('read_memory 0x40022040 32 1'), /catch \{read_memory 0x40022040 32 1\}/);
+  assert.throws(() => createOpenOcdAdapter({
+    command: process.execPath,
+    scriptsDir: process.cwd(),
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    targetName: 'custom.cpu',
+    targetConfig: 'target/custom.cfg',
+    targetChip: 'custom-riscv',
+    interfaceConfig: 'interface/cmsis-dap.cfg',
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'openocd-target-unsupported');
+});
+
+test('P1-5/P1-6 U5 身份钉死 24-hex UID 与逻辑目标前缀大小写无关规范化', async () => {
+  const uid = U5_UID;
+  const otherUid = 'ABCDEF0123456789ABCDEF01';
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.deviceRefPattern.test(`stm32u5a5:${uid}`), true);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.deviceRefPattern.test(`STM32U5A5:${uid.toLowerCase()}`), true);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.deviceRefPattern.test(`stm32u5a5:${uid}00`), false);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.deviceRefPattern.test('stm32u5a5:SERIAL'), false);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.serialPattern.test(uid), true);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.serialPattern.test('SERIAL'), false);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.serialPattern.test('123456'), false);
+  assert.equal(STM32U5A5_TARGET_PROFILE.chip.serialPattern.test(`stm32u5a5:${uid}`), false);
+  for (const badRef of [
+    'stm32u5a5:SERIAL', 'stm32u5a5:123456', `stm32u5a5:${uid.slice(0, 23)}`,
+    `stm32u5a5:${uid}00`, 'stm32u5a5:host:123', 'stm32u5a5:00:11', 'STM32U5A5:123456',
+  ]) {
+    const checked = verifyStm32U5A5Identity({ deviceRef: badRef, probe: { serial: U5_SERIAL } });
+    assert.equal(checked.ok, false, badRef);
+    assert.equal(checked.error.details.reason, 'target-identity-incomplete', badRef);
+  }
+  const caseOk = verifyStm32U5A5Identity({
+    deviceRef: `STM32U5A5:${uid.toLowerCase()}`,
+    probe: { serial: U5_SERIAL },
+  });
+  assert.equal(caseOk.ok, true, JSON.stringify(caseOk));
+  assert.equal(caseOk.deviceId, `stm32u5a5:${uid}`);
+  assert.equal(caseOk.probeSerial, U5_SERIAL);
+  const badUidField = verifyStm32U5A5Identity({
+    deviceRef: `stm32u5a5:${uid}`, uid: 'SERIAL', probe: { serial: U5_SERIAL },
+  });
+  assert.equal(badUidField.ok, false);
+  assert.equal(badUidField.error.details.reason, 'target-identity-incomplete');
+  // 探针序列号不能冒充目标 UID（expectedSerial/uid 是目标身份字段）。
+  const probeAsExpectedSerial = verifyStm32U5A5Identity({
+    deviceRef: `stm32u5a5:${uid}`, expectedSerial: U5_SERIAL, probe: { serial: U5_SERIAL },
+  });
+  assert.equal(probeAsExpectedSerial.ok, false);
+  assert.equal(probeAsExpectedSerial.error.details.reason, 'target-identity-incomplete');
+  const uidConflict = verifyStm32U5A5Identity({
+    deviceRef: `stm32u5a5:${uid}`, uid: otherUid, probe: { serial: U5_SERIAL },
+  });
+  assert.equal(uidConflict.ok, false);
+  assert.equal(uidConflict.error.code, 'target/identity-mismatch');
+  assert.equal(uidConflict.error.details.reason, 'stm32u5a5-uid-mismatch');
+  const targetConflict = verifyStm32U5A5Identity({
+    deviceRef: `stm32u5a5:${uid}`,
+    target: { uid: otherUid },
+    probe: { serial: U5_SERIAL },
+  });
+  assert.equal(targetConflict.ok, false);
+  assert.equal(targetConflict.error.details.reason, 'stm32u5a5-uid-mismatch');
+  const devIdConflict = verifyStm32U5A5Identity({
+    deviceRef: `stm32u5a5:${uid}`,
+    dbgmcuDevId: '0x481', observedDevId: '0x482',
+    probe: { serial: U5_SERIAL },
+  });
+  assert.equal(devIdConflict.ok, false);
+  assert.equal(devIdConflict.error.details.reason, 'stm32u5a5-device-id-mismatch');
+
+  assert.equal(targetDeviceIdProblem(`STM32U5A5:${uid.toLowerCase()}`), null);
+  assert.equal(canonicalTargetDeviceId(`STM32U5A5:${uid.toLowerCase()}`), `stm32u5a5:${uid}`);
+  assert.equal(canonicalTargetDeviceId(`ESP32S3:cc:68:c7:8d:b4:0c`), 'esp32s3:CC:68:C7:8D:B4:0C');
+  for (const bad of ['stm32u5a5:123456', 'STM32U5A5:123456', 'stm32u5a5:host:123', 'stm32u5a5:00:11']) {
+    assert.notEqual(targetDeviceIdProblem(bad), null, bad);
+    assert.equal(canonicalTargetDeviceId(bad), null, bad);
+  }
+  const trustedUpper = persistentTargetIdentity({ targetDeviceId: `STM32U5A5:${uid.toLowerCase()}`, role: 'debug' });
+  assert.equal(trustedUpper.identityTrusted, true);
+  assert.equal(trustedUpper.identityKind, 'debug-target');
+  assert.equal(trustedUpper.objectKey, `serial:target:stm32u5a5:${uid}`);
+  const trustedLower = persistentTargetIdentity({ targetDeviceId: `stm32u5a5:${uid.toLowerCase()}`, role: 'serial' });
+  assert.equal(trustedLower.objectKey, trustedUpper.objectKey);
+  for (const bad of ['stm32u5a5:123456', 'STM32U5A5:123456', 'stm32u5a5:host:123', 'stm32u5a5:00:11']) {
+    const ephemeral = persistentTargetIdentity({ targetDeviceId: bad, role: 'serial' });
+    assert.equal(ephemeral.identityTrusted, false, bad);
+    assert.equal(ephemeral.objectKey.startsWith('temp:serial:'), true, bad);
+  }
+});
+
+test('P2 补强：bank 对象 selector、legacy compose 兼容校验、targetProfile 校验完整性', () => {
+  const bank1 = validateStm32U5A5FlashRange({
+    offset: '0x08000000', size: '0x2000', bank: { id: 'bank1' },
+  });
+  assert.equal(bank1.ok, true, JSON.stringify(bank1));
+  assert.equal(bank1.value.bank, 0);
+  assert.equal(bank1.value.bankName, 'bank1');
+  const bank2 = validateStm32U5A5FlashRange({
+    offset: '0x08200000', size: '0x4000', bank: { name: 'bank2', index: 1 },
+  });
+  assert.equal(bank2.ok, true, JSON.stringify(bank2));
+  assert.equal(bank2.value.bank, 1);
+  assert.equal(bank2.value.bankName, 'bank2');
+  const bankConflict = validateStm32U5A5FlashRange({
+    offset: '0x08200000', size: '0x2000', bank: { id: 'bank1', index: 1 },
+  });
+  assert.equal(bankConflict.ok, false);
+  assert.equal(bankConflict.error.details.reason, 'bank-invalid');
+  const bank0Bad = validateStm32U5A5FlashRange({
+    offset: '0x08000000', size: '0x2000', bank: { id: 'bank0' },
+  });
+  assert.equal(bank0Bad.ok, false);
+  assert.equal(bank0Bad.error.details.reason, 'bank-invalid');
+  const bankMismatch = validateStm32U5A5FlashRange({
+    offset: '0x08000000', size: '0x2000', bank: { id: 'bank2' },
+  });
+  assert.equal(bankMismatch.ok, false);
+  assert.equal(bankMismatch.error.details.reason, 'bank-mismatch');
+
+  const legacySwd = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: CMSIS_DAP_V2_PROBE_PROFILE,
+  });
+  assert.equal(legacySwd.profile, 'swd');
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: ESP32S3_PROBE_PROFILE,
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-target-mismatch');
+  assert.throws(() => composeOpenOcdBinding({
+    profile: 'esp32-jtag',
+    probe: CMSIS_DAP_V2_PROBE_PROFILE,
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-target-mismatch');
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: { transport: 'mystery', protocol: 'mystery', serial: 'SN-X' },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-profile-unknown');
+  assert.throws(() => composeOpenOcdBinding({
+    profile: 'bad-profile',
+    probe: CMSIS_DAP_V2_PROBE_PROFILE,
+  }), TypeError);
+
+  const badIndex = {
+    ...STM32U5A5_TARGET_PROFILE,
+    flash: {
+      ...STM32U5A5_TARGET_PROFILE.flash,
+      banks: [
+        { ...STM32U5A5_TARGET_PROFILE.flash.banks[0], index: 1 },
+        STM32U5A5_TARGET_PROFILE.flash.banks[1],
+      ],
+    },
+  };
+  assert.throws(() => new TargetProfileRegistry([badIndex]), (error) =>
+    error.code === 'target/invalid-profile' && error.reason === 'invalid-flash-config');
+  const badId = {
+    ...STM32U5A5_TARGET_PROFILE,
+    flash: {
+      ...STM32U5A5_TARGET_PROFILE.flash,
+      banks: [
+        { ...STM32U5A5_TARGET_PROFILE.flash.banks[0], id: 'bank2', name: 'bank2' },
+        STM32U5A5_TARGET_PROFILE.flash.banks[1],
+      ],
+    },
+  };
+  assert.throws(() => new TargetProfileRegistry([badId]), (error) =>
+    error.code === 'target/invalid-profile' && error.reason === 'invalid-flash-config');
+  const rdpWrong = {
+    ...STM32U5A5_TARGET_PROFILE,
+    security: {
+      ...STM32U5A5_TARGET_PROFILE.security,
+      rdp: {
+        ...STM32U5A5_TARGET_PROFILE.security.rdp,
+        levels: {
+          ...STM32U5A5_TARGET_PROFILE.security.rdp.levels,
+          'rdp0.5': { level: 0.5, debugAllowed: true, flashWriteAllowed: false },
+        },
+      },
+    },
+  };
+  assert.throws(() => new TargetProfileRegistry([rdpWrong]), (error) =>
+    error.code === 'target/invalid-profile' && error.reason === 'invalid-security-config');
+  const rdpMissingHalf = {
+    ...STM32U5A5_TARGET_PROFILE,
+    security: {
+      ...STM32U5A5_TARGET_PROFILE.security,
+      rdp: {
+        ...STM32U5A5_TARGET_PROFILE.security.rdp,
+        levels: {
+          rdp0: STM32U5A5_TARGET_PROFILE.security.rdp.levels.rdp0,
+          rdp1: STM32U5A5_TARGET_PROFILE.security.rdp.levels.rdp1,
+          rdp2: STM32U5A5_TARGET_PROFILE.security.rdp.levels.rdp2,
+        },
+      },
+    },
+  };
+  assert.throws(() => new TargetProfileRegistry([rdpMissingHalf]), (error) =>
+    error.code === 'target/invalid-profile' && error.reason === 'invalid-security-config');
+  const genericSerial = {
+    ...STM32U5A5_TARGET_PROFILE,
+    chip: {
+      ...STM32U5A5_TARGET_PROFILE.chip,
+      deviceRefPattern: /^stm32u5a5:(.+)$/,
+      serialPattern: /^[A-Za-z0-9._:-]{1,128}$/,
+    },
+  };
+  assert.throws(() => new TargetProfileRegistry([genericSerial]), (error) =>
+    error.code === 'target/invalid-profile' && error.reason === 'invalid-chip-description');
+});
+
+test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + 无 firmware identity reader；devSessionId 按 U5 逻辑目标比较', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'u5-launch-e2e-'));
+  let debugTools = null;
+  t.after(async () => {
+    await debugTools?.dispose?.();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const elfBuffer = makeMinimalElf(40);
+  const elfPath = join(home, 'u5.elf');
+  writeFileSync(elfPath, elfBuffer);
+  const elfSha = sha256Of(elfBuffer);
+  const firmware = Buffer.from('U5-LAUNCH-FIRMWARE-FIXTURE');
+  const firmwareSha = sha256Of(firmware);
+  const firmwarePath = 'C:\\private\\u5\\u5.bin';
+  const configPath = 'C:/private/u5/skylight-flash-config.json';
+  const manifestPath = 'C:/private/u5/flash-manifest.json';
+  const fileSystem = createVirtualFileSystem({
+    [firmwarePath]: firmware,
+    [configPath]: Buffer.from(JSON.stringify({
+      chip: 'stm32u5a5',
+      flashMode: 'dio',
+      flashSize: '4MB',
+      flashFreq: '80m',
+      flashFiles: [{ offset: '0x08200000', file: 'u5.bin' }],
+    })),
+    [manifestPath]: Buffer.from(JSON.stringify({
+      chip: 'stm32u5a5',
+      flashMode: 'dio',
+      flashSize: '4MB',
+      flashFreq: '80m',
+      sourceElfSha256: elfSha,
+      sourceElfSize: elfBuffer.length,
+      imageSha256: firmwareSha,
+      imageSize: firmware.length,
+    })),
+  });
+  const flashAdapterCalls = [];
+  const flashCapability = createProductionDebugFlashCapability({
+    env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
+    flashRecords: createFlashRecordStore(),
+    now: () => 1000,
+    fileSystem,
+    adapterFactory: (options) => {
+      flashAdapterCalls.push({
+        profile: options.profile ?? null,
+        targetName: options.targetName ?? null,
+        targetConfig: options.targetConfig ?? null,
+        targetChip: options.targetChip ?? null,
+        expectedSerial: options.expectedSerial ?? null,
+      });
+      const adapter = createOpenOcdAdapter({
+        ...options,
+        command: process.execPath,
+        prefixArgs: [SWD_FIXTURE],
+        scriptsDir: process.cwd(),
+        env: { ...process.env, ...u5FakeOpenOcdEnv() },
+        startupTimeoutMs: 5000,
+        requestTimeoutMs: 2000,
+        connectTimeoutMs: 1000,
+        connectionLogSettleMs: 50,
+        closeGraceMs: 300,
+        killWaitMs: 2000,
+      });
+      adapters.add(adapter);
+      return adapter;
+    },
+  });
+  assert.ok(flashCapability, 'createProductionDebugFlashCapability must be constructed');
+  const serialFake = {
+    getSession(id, { scope: sessionScope } = {}) {
+      assert.equal(sessionScope?.projectKey, 'project-u5');
+      if (id === 'u5-serial-session') return { getInfo: () => ({ targetDeviceId: `stm32u5a5:${U5_UID}`, deviceId: U5_SERIAL }) };
+      if (id === 'u5-serial-other') return { getInfo: () => ({ targetDeviceId: `stm32u5a5:${'B'.repeat(24)}` }) };
+      if (id === 'u5-serial-short') return { getInfo: () => ({ targetDeviceId: 'stm32u5a5:123456' }) };
+      return null;
+    },
+  };
+  const u5Probe = standardU5Probe();
+  const devices = createDeviceService({ now: () => 1000 });
+  const debugAdapters = [];
+  // 不提供 readFirmwareIdentity：U5 launch 不得依赖未注入的读取器。
+  debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    serial: serialFake,
+    audit: null,
+    env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
+    now: () => 1000,
+    elfs: { u5arm: elfPath },
+    enumerateProbes: async () => [u5Probe],
+    flashCapability,
+    adapterFactory: (options) => {
+      const { probe: probeBinding, rawProbe: topRawProbe, ...adapterOptions } = options;
+      const adapter = createOpenOcdAdapter({
+        ...adapterOptions,
+        probe: topRawProbe ?? probeBinding?.rawProbe ?? probeBinding,
+        command: process.execPath,
+        prefixArgs: [SWD_FIXTURE],
+        scriptsDir: process.cwd(),
+        env: { ...process.env, ...u5FakeOpenOcdEnv() },
+        expectedSerial: U5_SERIAL,
+        adapterSerial: U5_SERIAL,
+        startupTimeoutMs: 5000,
+        requestTimeoutMs: 1500,
+        connectTimeoutMs: 1000,
+        connectionLogSettleMs: 50,
+        closeGraceMs: 300,
+        killWaitMs: 2000,
+      });
+      adapters.add(adapter);
+      debugAdapters.push(adapter);
+      return adapter;
+    },
+    requestTimeoutMs: 1500,
+    closeTimeoutMs: 1000,
+  });
+  const harness = actionHarness({ services: { devices, debugTools }, now: () => 1000 });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: 'project-u5' }).token;
+  const base = {
+    profileRef: TARGET_PROFILE_STM32U5A5,
+    deviceRef: `stm32u5a5:${U5_UID}`,
+    probeRef: u5Probe.probeRef,
+    elfRef: 'u5arm',
+  };
+  const baseFlash = {
+    firmwarePath,
+    offset: '0x08200000',
+    format: 'bin',
+    sha256: firmwareSha,
+    verify: true,
+    timeoutMs: 3000,
+  };
+  // probeSerial 只绑定探针真实序列号；把 U5 目标 UID 当 probeSerial 必须拒绝。
+  const probeAsTarget = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-probe-as-target',
+    ...base,
+    flash: { ...baseFlash, probeSerial: U5_UID },
+  });
+  assert.equal(probeAsTarget.ok, false, JSON.stringify(probeAsTarget));
+  assert.equal(probeAsTarget.error.code, 'permission_denied');
+  assert.equal(probeAsTarget.error.details.reason, 'flash-target-mismatch');
+  // 探针序列号边界：expectedSerial/probeSerial 传探针序列号可以通过目标比较（但仍须与真实探针一致）。
+  // devSessionId 指向另一块 U5 板或非法短 UID 形态时必须拒绝。
+  const otherSession = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-session-other',
+    ...base,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-other' },
+  });
+  assert.equal(otherSession.ok, false, JSON.stringify(otherSession));
+  assert.equal(otherSession.error.details.reason, 'flash-session-target-mismatch');
+  const shortSession = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-session-short',
+    ...base,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-short' },
+  });
+  assert.equal(shortSession.ok, false, JSON.stringify(shortSession));
+  assert.equal(shortSession.error.details.reason, 'flash-session-target-mismatch');
+  const missingSession = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-session-missing',
+    ...base,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-missing' },
+  });
+  assert.equal(missingSession.ok, false, JSON.stringify(missingSession));
+  assert.equal(missingSession.error.details.reason, 'flash-session-not-found');
+  assert.equal(flashAdapterCalls.length, 0, '前置拒绝不得构造 flash 适配器');
+  // U5 不得误路由到 esptool/JTAG 后端。
+  for (const [backend, transport] of [['openocd-jtag', 'jtag'], ['esptool', 'serial'], ['openocd', 'jtag']]) {
+    const wrongRoute = await serviceCall(harness, token, 'debug.session', {
+      action: 'launch',
+      requestId: `u5-launch-route-${backend}-${transport}`,
+      ...base,
+      flash: { ...baseFlash, backend, transport },
+    });
+    assert.equal(wrongRoute.ok, false, JSON.stringify(wrongRoute));
+    assert.equal(wrongRoute.error.code, 'invalid_argument', JSON.stringify(wrongRoute));
+    assert.equal(wrongRoute.error.details.reason, 'flash-target-route-invalid', JSON.stringify(wrongRoute));
+  }
+  assert.equal(flashAdapterCalls.length, 0, '错误路由必须在构造 flash 适配器前拒绝');
+
+  const launched = await serviceCall(harness, token, 'debug.session', {
+    action: 'launch',
+    requestId: 'u5-launch-ok',
+    ...base,
+    flash: { ...baseFlash, devSessionId: 'u5-serial-session' },
+  });
+  assert.equal(launched.ok, true, JSON.stringify(launched));
+  assert.equal(launched.value.mode, 'launch');
+  assert.equal(launched.value.target.deviceId, `stm32u5a5:${U5_UID}`);
+  assert.equal(launched.value.target.uid, U5_UID);
+  assert.equal(launched.value.launch.flash.performed, true);
+  assert.equal(launched.value.launch.flash.outcome, 'succeeded');
+  assert.equal(launched.value.launch.flash.verification, 'passed');
+  assert.equal(launched.value.launch.flash.backend, 'openocd');
+  assert.equal(launched.value.launch.flash.transport, 'swd');
+  assert.equal(flashAdapterCalls.length, 1);
+  assert.equal(flashAdapterCalls[0].profile, DEBUG_OPENOCD_PROFILE_SWD);
+  assert.equal(flashAdapterCalls[0].targetName, DEBUG_OPENOCD_STM32U5_TARGET_NAME);
+  assert.equal(flashAdapterCalls[0].targetConfig, DEBUG_OPENOCD_STM32U5_TARGET_CONFIG);
+  assert.equal(flashAdapterCalls[0].targetChip, TARGET_PROFILE_STM32U5A5);
+  assert.equal(flashAdapterCalls[0].expectedSerial, U5_SERIAL);
+  assert.equal(debugAdapters.length, 1, 'flash 完成且校验通过后才打开调试适配器');
+  const launchClosed = await serviceCall(harness, token, 'debug.session', {
+    action: 'close', devSessionId: launched.value.session.sessionId, generation: launched.value.session.generation,
+  });
+  assert.equal(launchClosed.ok, true, JSON.stringify(launchClosed));
+
+  const attached = await serviceCall(harness, token, 'debug.session', {
+    action: 'attach',
+    requestId: 'u5-attach-ok',
+    ...base,
+  });
+  assert.equal(attached.ok, true, JSON.stringify(attached));
+  assert.equal(attached.value.mode, 'attach');
+  assert.equal(attached.value.attach.neverFlashes, true);
+  assert.equal(attached.value.launch?.flash?.performed ?? false, false);
+  assert.equal(attached.value.target.deviceId, `stm32u5a5:${U5_UID}`);
+  assert.equal(flashAdapterCalls.length, 1, 'attach 绝不调用 flash 能力');
+  assert.equal(debugAdapters.length, 2);
+  const attachClosed = await serviceCall(harness, token, 'debug.session', {
+    action: 'close', devSessionId: attached.value.session.sessionId, generation: attached.value.session.generation,
+  });
+  assert.equal(attachClosed.ok, true, JSON.stringify(attachClosed));
+});
+
+test('P1-4 Flash 后端不信任适配器自报 securityState：篡改原始证据/摘要/identity 关系均拒绝写入', async (t) => {
+  const firmware = Buffer.from('U5-FLASH-TAMPER-FIXTURE');
+  const firmwareSha = sha256Of(firmware);
+  const firmwarePath = 'C:\\private\\u5\\tamper.bin';
+  const fileSystem = createVirtualFileSystem({ [firmwarePath]: firmware });
+  const allow = async (request, options) => {
+    options.finalSubmit({ ok: true });
+    return { ok: true };
+  };
+  const makeBackend = (tamper) => {
+    const adapters = [];
+    const backend = createOpenOcdFlashBackend({
+      profile: DEBUG_OPENOCD_PROFILE_SWD,
+      expectedSerial: U5_SERIAL,
+      targetName: DEBUG_OPENOCD_STM32U5_TARGET_NAME,
+      targetConfig: DEBUG_OPENOCD_STM32U5_TARGET_CONFIG,
+      targetChip: TARGET_PROFILE_STM32U5A5,
+      chipIdentity: DEBUG_OPENOCD_STM32U5_CHIP_IDENTITY,
+      fileSystem,
+      now: () => 1000,
+      adapterFactory: (options) => {
+        const real = createOpenOcdAdapter({
+          ...options,
+          command: process.execPath,
+          prefixArgs: [SWD_FIXTURE],
+          scriptsDir: process.cwd(),
+          env: { ...process.env, ...u5FakeOpenOcdEnv({ FAKE_SWD_OPTR: '0x000000bb' }) },
+          startupTimeoutMs: 5000,
+          requestTimeoutMs: 2000,
+          connectTimeoutMs: 1000,
+          connectionLogSettleMs: 50,
+          closeGraceMs: 300,
+          killWaitMs: 2000,
+        });
+        adapters.push(real);
+        return {
+          capabilities: real.capabilities,
+          stats: () => (typeof real.stats === 'function' ? real.stats() : {}),
+          request: async (request) => {
+            const reply = await real.request(request);
+            if (request?.method === 'open' && reply?.ok === true && typeof tamper === 'function') {
+              return tamper(reply);
+            }
+            return reply;
+          },
+          close: () => real.close(),
+        };
+      },
+    });
+    return { backend, adapters };
+  };
+  const resignRawEvidence = (reply, changes) => {
+    const rawEvidence = { ...reply.value.securityState.rawEvidence, ...changes };
+    return {
+      ...reply,
+      value: {
+        ...reply.value,
+        securityState: {
+          ...reply.value.securityState,
+          rawEvidence,
+          evidenceDigest: stm32U5SecurityEvidenceDigest(rawEvidence),
+        },
+      },
+    };
+  };
+  const tamperCases = [
+    ['derived-field-mismatch', (reply) => ({
+      ...reply,
+      value: {
+        ...reply.value,
+        securityState: { ...reply.value.securityState, optr: '0x000000aa', rdpByte: '0xaa', rdpLevel: 'rdp0' },
+      },
+    })],
+    ['digest-mismatch', (reply) => ({
+      ...reply,
+      value: {
+        ...reply.value,
+        securityState: { ...reply.value.securityState, evidenceDigest: '0'.repeat(64) },
+      },
+    })],
+    ['uid-evidence-mismatch', (reply) => resignRawEvidence(reply, {
+      uid: 'ABCDEF0123456789ABCDEF01',
+    })],
+    ['dev-id-evidence-mismatch', (reply) => resignRawEvidence(reply, {
+      devIdRaw: '0x00000481',
+    })],
+    ['probe-serial-evidence-mismatch', (reply) => resignRawEvidence(reply, {
+      probeSerial: 'SN-U5-OTHER-9999',
+    })],
+    ['domain-without-trustzone', (reply) => ({
+      ...reply,
+      value: {
+        ...reply.value,
+        securityState: {
+          ...reply.value.securityState,
+          accessDomain: 'non-secure',
+          accessPort: 1,
+          apSelectionCommand: null,
+        },
+      },
+    })],
+  ];
+  for (const [detail, tamper] of tamperCases) {
+    const { backend, adapters } = makeBackend(tamper);
+    const result = await backend.execute({
+      action: 'flash',
+      firmwarePath,
+      offset: '0x08200000',
+      expectedChip: 'stm32u5a5',
+      verify: true,
+      sha256: firmwareSha,
+      probeSerial: U5_SERIAL,
+      expectedSerial: U5_SERIAL,
+    }, { beforeHardware: allow });
+    assert.equal(result.ok, false, `${detail}: ${JSON.stringify(result)}`);
+    assert.equal(result.error.code, 'device/unverified', `${detail}: ${JSON.stringify(result)}`);
+    assert.equal(result.error.details.reason, 'security-state-evidence-invalid', detail);
+    assert.equal(result.error.details.detail, detail);
+    assert.equal(result.executed, false, detail);
+    assert.equal(adapters.length, 1, detail);
+    await adapters[0].close();
+  }
 });

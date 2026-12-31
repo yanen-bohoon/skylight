@@ -54,6 +54,7 @@ import {
   validateStm32U5A5AccessPolicy,
   validateStm32U5A5FlashRange,
 } from './target-profile-registry.js';
+import { deriveStm32U5SecurityFromEvidence } from './stm32u5-security-evidence.js';
 import {
   FLASH_BACKEND_CAPABILITIES,
   FLASH_BACKEND_OUTPUT_LIMIT_CHARS,
@@ -1138,10 +1139,72 @@ export function createOpenOcdFlashBackend({
           },
         };
       }
+      // 不信任适配器自报的 securityState：重新核对 rawEvidence 摘要，从原始 OPTR 读数
+      // 重新推导 RDP/TZ，并交叉核对 identity.probeSerial/uid/rawValue。
+      const derived = deriveStm32U5SecurityFromEvidence(securityState.rawEvidence);
+      const identity = openReply.value?.identity;
+      const identityRawIdcode = typeof identity?.rawValue === 'string' ? identity.rawValue.trim().toLowerCase() : null;
+      const identityRegister = typeof identity?.register === 'string' ? identity.register.trim().toLowerCase() : null;
+      const identityUid = typeof identity?.uid === 'string' ? identity.uid.trim().toUpperCase() : null;
+      const observedSerial = serialFromOpen(openReply.value);
+      const evidenceProblem = (() => {
+        if (derived === null) return { reason: 'security-state-evidence-invalid', detail: 'raw-evidence-missing-or-malformed' };
+        if (typeof securityState.evidenceDigest !== 'string'
+          || securityState.evidenceDigest.toLowerCase() !== derived.evidenceDigest) {
+          return { reason: 'security-state-evidence-invalid', detail: 'digest-mismatch' };
+        }
+        if (identityRawIdcode === null || derived.rawEvidence.devIdRaw !== identityRawIdcode
+          || identityRegister === null || derived.rawEvidence.devIdRegister !== identityRegister) {
+          return { reason: 'security-state-evidence-invalid', detail: 'dev-id-evidence-mismatch' };
+        }
+        if (identityUid === null || derived.rawEvidence.uid !== identityUid) {
+          return { reason: 'security-state-evidence-invalid', detail: 'uid-evidence-mismatch' };
+        }
+        if (observedSerial === null || derived.rawEvidence.probeSerial.toLowerCase() !== observedSerial.toLowerCase()) {
+          return { reason: 'security-state-evidence-invalid', detail: 'probe-serial-evidence-mismatch' };
+        }
+        if (securityState.register !== derived.rawEvidence.optrRegister
+          || securityState.optr !== derived.optr
+          || securityState.rdpByte !== derived.rdpByte
+          || securityState.rdpLevel !== derived.rdpLevel
+          || securityState.trustZone !== derived.trustZone) {
+          return { reason: 'security-state-evidence-invalid', detail: 'derived-field-mismatch' };
+        }
+        const expectedAccessPort = securityState.accessDomain === 'non-secure' ? 1 : 0;
+        if (!Number.isInteger(securityState.accessPort) || securityState.accessPort !== expectedAccessPort) {
+          return { reason: 'security-state-evidence-invalid', detail: 'access-port-mismatch' };
+        }
+        if (derived.trustZone === false && securityState.accessDomain !== 'secure') {
+          return { reason: 'security-state-evidence-invalid', detail: 'domain-without-trustzone' };
+        }
+        if (derived.trustZone === true) {
+          const expectedCommand = `dap apsel ${expectedAccessPort}`;
+          if (securityState.apSelectionCommand !== expectedCommand) {
+            return { reason: 'security-state-evidence-invalid', detail: 'ap-selection-command-mismatch' };
+          }
+        } else if (securityState.apSelectionCommand !== null && securityState.apSelectionCommand !== undefined) {
+          return { reason: 'security-state-evidence-invalid', detail: 'unexpected-ap-selection-command' };
+        }
+        return null;
+      })();
+      if (evidenceProblem !== null) {
+        return {
+          ok: false,
+          adapter,
+          adapterCreated: true,
+          openValue: openReply.value,
+          preCommandFailure: {
+            ok: false,
+            code: 'device/unverified',
+            message: 'STM32U5A5 烧录前安全状态与原始 OPTR/硬件读取证据不一致，拒绝继续',
+            details: evidenceProblem,
+          },
+        };
+      }
       const policyCheck = validateStm32U5A5AccessPolicy({
         operation: request.action === 'erase' ? 'erase' : (request.action === 'flash' ? 'flash' : 'debug'),
-        rdpLevel: securityState.rdpLevel,
-        trustZone: securityState.trustZone,
+        rdpLevel: derived.rdpLevel,
+        trustZone: derived.trustZone,
         accessDomain: securityState.accessDomain,
       });
       if (policyCheck.ok !== true) {

@@ -103,6 +103,7 @@ if (mode === 'bind-fail') {
 
 let halted = false;
 let currentTarget = null;
+let selectedAp = 0;
 let writeCount = 0;
 let verifyCount = 0;
 let eraseCount = 0;
@@ -248,6 +249,14 @@ async function executeCommand(inner) {
     if (mode === 'dap-empty') return { ok: true, value: '' };
     return { ok: true, value: 'AP ID register 0x24770011\n    Type is MEM-AP AHB3\nMEM-AP BASE 0xe00ff003' };
   }
+  if (inner.startsWith('dap apsel ')) {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for dap apsel' };
+    const apNumber = inner.slice('dap apsel '.length).trim();
+    if (!/^[0-1]$/.test(apNumber)) return { ok: false, error: `invalid AP number ${apNumber}` };
+    if (mode === 'apsel-fail') return { ok: false, error: 'dap apsel failed (fake SWD)' };
+    selectedAp = Number(apNumber);
+    return { ok: true, value: '' };
+  }
   if (inner.startsWith('read_memory ')) {
     if (currentTarget === null) return { ok: false, error: 'no target selected for read_memory' };
     const match = /^read_memory (0x[0-9a-fA-F]+) 32 ([0-9]+)$/.exec(inner);
@@ -281,6 +290,8 @@ async function executeCommand(inner) {
       if (mode === 'uid-missing') return { ok: true, value: '' };
       if (mode === 'uid-malformed') return { ok: true, value: '0x01234567' };
       if (mode === 'uid-zero') return { ok: true, value: '0x00000000 0x00000000 0x00000000' };
+      if (mode === 'uid-extra-word') return { ok: true, value: `${uidWords.slice(0, 3).join(' ')} 0xdeadbeef` };
+      if (mode === 'uid-address-echo') return { ok: true, value: `0x0bfa0700 ${uidWords.slice(0, 3).join(' ')}` };
       return { ok: true, value: uidWords.slice(0, 3).join(' ') };
     }
     if (Number.isSafeInteger(address) && count > 0 && count <= 1024) {
@@ -331,8 +342,9 @@ async function executeCommand(inner) {
   if (inner.startsWith('reg ')) {
     if (currentTarget === null) return { ok: false, error: 'no target selected for reg' };
     const name = inner.slice('reg '.length).trim();
+    // 按真实 OpenOCD Cortex-M 寄存器命名：xPSR（不是 psr）。
     const values = {
-      pc: '0x08000000', lr: '0x08000101', sp: '0x20002000', psr: '0x01000000', xpsr: '0x01000000',
+      pc: '0x08000000', lr: '0x08000101', sp: '0x20002000', xPSR: '0x01000000',
       ps: '0x00000000', a1: '0x20002000', a0: '0x00000000',
     };
     for (let index = 0; index <= 12; index += 1) values[`r${index}`] = `0x${(0x20000000 + index * 4).toString(16)}`;

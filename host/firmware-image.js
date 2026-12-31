@@ -1169,7 +1169,11 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
     seenFiles.add(fileKey);
     flashFiles.push({ offset: entry.offset, offsetHex: formatOffsetHex(entry.offset), file: entry.file });
   }
-  if (!allowSubArgs && !isSupportedEsp32Chip(parsed.chip)) {
+  // 显式 skylight-flash-config.json 允许 U5（OpenOCD SWD 烧录绑定）；其余 ESP-IDF/espflash
+  // 配置仍只接受 ESP32 系列，避免把普通构建配置误当 ARM 目标。
+  const explicitArmChip = configName === 'skylight-flash-config.json'
+    && normalizeChipName(parsed.chip) === 'stm32u5a5';
+  if (!allowSubArgs && !isSupportedEsp32Chip(parsed.chip) && !explicitArmChip) {
     return { ok: false, unsupported: true, message: `chip ${parsed.chip} is not a supported ESP32 series chip` };
   }
   const flashSizeBytes = parseFlashSizeBytes(parsed.flashSize);

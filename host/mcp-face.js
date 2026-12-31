@@ -182,7 +182,7 @@ const debugExperimentCompareSchema = {
 const TOOL_DEFINITIONS = [
   {
     name: 'serial_status',
-    description: 'Host status; read-only. deviceId/stableId/stableIds (+from/to/sinceSeq) report cycles, flashes, firmware, unverified, evidenceRefs; no transport.',
+    description: 'Host status; read-only; cycles/flashes/firmware; no transport.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -201,7 +201,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_list',
-    description: 'List sessions; groupByWorkspace groups channels. Example: serial_list({project:"d"}).',
+    description: 'List sessions; groupByWorkspace groups channels.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -215,7 +215,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_open',
-    description: 'Open/reuse persistent session; name/stableId optional; warnings []; offline recovers. '
+    description: 'Open/reuse persistent session; name/stableId optional; offline recovers. '
       + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}).',
     inputSchema: withProject({
       type: 'object',
@@ -403,7 +403,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3|stm32u5a5; elfRef(launch/attach).',
+    description: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3|stm32u5a5; elfRef.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -420,6 +420,8 @@ const TOOL_DEFINITIONS = [
         onClose: { type: 'string', enum: ['leave', 'resume_if_host_paused'] },
         reason: { type: 'string' },
         workspaceDevSessionId: { type: 'string' },
+        accessPolicy: { type: 'object' },
+        securityPolicy: { type: 'object' },
       },
       oneOf: debugToolOneOf('debug_session'),
       required: ['action'],
@@ -446,7 +448,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Debug control; plan pure; Host auto-authorizes; reset/step/bp hw.',
+    description: 'Debug control; plan pure; token-auto.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -481,7 +483,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_trace',
-    description: 'Trace start needs source:"serial_event", streamRef, filter.contains; read gives nextCursor+gaps; stop idempotent.',
+    description: 'Trace: source serial_event, streamRef, filter.contains; read nextCursor+gaps; stop idempotent.',
     inputSchema: withProject({
       type: 'object',
       properties: {

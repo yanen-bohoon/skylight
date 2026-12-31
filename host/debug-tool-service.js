@@ -43,11 +43,13 @@ import {
   probeTargetCompatibilityProblem,
 } from './probe-registry.js';
 import { createCmsisDapV2Provider, enumerateCmsisDapV2Probes } from './probe-cmsis-dap-v2.js';
+import { createDefaultCmsisDapV2Provider } from './cmsis-dap-winusb-reader.js';
 import {
   TARGET_PROFILE_ESP32S3,
   TARGET_PROFILE_STM32U5A5,
   createDefaultTargetProfileRegistry,
   parseTargetDeviceRef,
+  validateStm32U5A5AccessPolicy,
 } from './target-profile-registry.js';
 import { assignTraceEventSeq, traceSourceLostStateOf } from './trace-event-source-contract.js';
 import {
@@ -111,6 +113,7 @@ import {
 } from './physical-port-lock.js';
 import { createDeviceClaimStore } from './device-claim-store.js';
 import { observeClientRevocations } from './client-registry.js';
+import { canonicalTargetDeviceId } from './devsession-contract.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -160,10 +163,20 @@ function probeProfileForTargetProfile(targetProfile) {
 function targetProfileOfRecord(record) {
   const ref = textOf(record?.targetProfileRef);
   if (ref !== null) {
-    const profile = TARGET_PROFILE_REGISTRY.get(ref);
-    if (profile !== null && profile !== undefined) return profile;
+    // 显式但未知的 targetProfileRef 必须 fail-closed，绝不回落 ESP32 默认。
+    return TARGET_PROFILE_REGISTRY.get(ref) ?? null;
   }
+  // 仅缺失 targetProfileRef 的历史记录保留 ESP32 兼容默认。
   return DEFAULT_TARGET_PROFILE;
+}
+
+function targetProfileFailureOfRecord(record) {
+  if (targetProfileOfRecord(record) !== null) return null;
+  return debugEnvelopeError('unsupported', `记录引用了未知目标配置 ${String(record?.targetProfileRef ?? '')}`, {
+    stage: 'preflight',
+    executed: false,
+    details: { reason: 'profile-unsupported', targetProfileRef: record?.targetProfileRef ?? null },
+  });
 }
 
 /**
@@ -515,6 +528,7 @@ export function createDebugToolService({
   debugCmsisDapProvider = null,
   debugCmsisDapV2Provider = null,
   readCmsisDapV2Devices = null,
+  cmsisDapV2Run = null,
   listSerialPorts = null,
   platform = process.platform,
   pnpQuery = null,
@@ -558,6 +572,15 @@ export function createDebugToolService({
   let resolvedCmsisProvider = cmsisDapV2Provider ?? cmsisDapProvider ?? debugCmsisDapV2Provider ?? debugCmsisDapProvider ?? null;
   if (resolvedCmsisProvider === null && typeof readCmsisDapV2Devices === 'function') {
     resolvedCmsisProvider = createCmsisDapV2Provider({ readDevices: readCmsisDapV2Devices });
+  }
+  if (resolvedCmsisProvider === null) {
+    // 生产默认：Windows 上接入真实 WinUSB/PnP 枚举 provider（不依赖测试注入）；
+    // 非 Windows 保持 null，枚举返回结构化 winusb-enumeration-provider-missing。
+    resolvedCmsisProvider = createDefaultCmsisDapV2Provider({
+      platform,
+      env,
+      ...(typeof cmsisDapV2Run === 'function' ? { run: cmsisDapV2Run } : {}),
+    });
   }
   const cmsisProviderConfigured = resolvedCmsisProvider !== null;
   let eventBus = events !== null && typeof events === 'object' && typeof events.publish === 'function' ? events : null;
@@ -2576,7 +2599,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function capabilityTable({ measured = false, record = null } = {}) {
-    const profile = targetProfileOfRecord(record);
+    const profile = targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE;
     const callable = active ? 'available' : 'unsupported';
     const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
     const core0Actions = {
@@ -2617,13 +2640,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             used: record?.breakpoints?.size ?? 0,
             total: 'unknown',
             observedAccepted: 6,
-            note: 'hardware IVA breakpoints only; software breakpoints are rejected',
+            note: profile.arch === 'arm-cortex-m'
+              ? 'hardware breakpoints only; software breakpoints are rejected'
+              : 'hardware IVA breakpoints only; software breakpoints are rejected',
           },
           watchpointSlots: {
             used: record?.watchpoints?.size ?? 0,
             total: 'unknown',
             observedAccepted: 2,
-            note: 'observed 2 hardware watchpoints accepted on S3; a third failed',
+            note: profile.arch === 'arm-cortex-m'
+              ? 'hardware watchpoints only; software watchpoints are rejected'
+              : 'observed 2 hardware watchpoints accepted on S3; a third failed',
           },
           faultRegisters: [...profile.registerSchema.faultRegisters],
           resetTypes: ['halt', 'run', 'init'],
@@ -2636,7 +2663,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             ? 'single Cortex-M core target; no CPU1 claim'
             : (record?.evidence?.cpu1Examination === 'succeeded'
               ? 'examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core'
-              : 'not examined (S3 first-pass evidence only proves CPU0)'),
+              : 'not examined (first-pass evidence only proves CPU0)'),
           actions: {},
         },
       ],
@@ -3046,14 +3073,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ? []
       : (cmsis.errors ?? []);
     const errors = [...cmsisErrors, ...(esp.errors ?? [])];
-    const bothFailed = cmsis.failed === true && esp.failed === true;
+    // 只要某个已启用的枚举来源失败，就不能把整体结果读成“已确认无探针”；
+    // 未配置 CMSIS provider 的 provider-missing 是预期的非 Windows 状态，不单独置 failed。
+    const anyFailed = esp.failed === true
+      || (cmsis.failed === true && cmsis.providerConfigured !== false);
     return {
       matched: [...esp.matched, ...cmsis.matched],
       authorized: [...esp.authorized, ...cmsis.authorized],
       unauthorized: [...esp.unauthorized, ...cmsis.unauthorized],
       unrecognized: (esp.unrecognized ?? 0) + (cmsis.unrecognized ?? 0),
       ...(errors.length === 0 ? {} : { errors }),
-      ...(bothFailed ? { failed: true } : {}),
+      ...(anyFailed ? { failed: true } : {}),
       ...(cmsis.providerConfigured ? {} : { cmsisProviderConfigured: false }),
     };
   }
@@ -3531,17 +3561,32 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         };
       }
     }
+    if (targetProfile.profileRef === 'stm32u5a5') {
+      // U5 只能走 OpenOCD SWD 烧录；防止误路由到 esptool / ESP32 JTAG 后端。
+      const backendKey = typeof flashRequest.backend === 'string' ? flashRequest.backend.trim().toLowerCase() : null;
+      const transportKey = typeof flashRequest.transport === 'string' ? flashRequest.transport.trim().toLowerCase() : null;
+      if ((backendKey !== null && backendKey !== 'openocd')
+        || (transportKey !== null && transportKey !== 'swd')) {
+        return {
+          code: 'invalid_argument',
+          reason: 'flash-target-route-invalid',
+          message: 'STM32U5A5 launch flash 只能使用 OpenOCD SWD 后端（禁止 esptool/JTAG）',
+          argument: 'flash',
+        };
+      }
+    }
+    // probeSerial/expectedSerial 只绑定探针真实序列号；绝不与目标身份（U5 UID/deviceId）混用。
     const boundSerial = flashRequest.probeSerial ?? flashRequest.expectedSerial;
     if (boundSerial !== null) {
       const provided = boundSerial.toUpperCase();
-      const candidates = [probe?.mac, probe?.adapterSerial, target?.mac, target?.deviceId]
+      const candidates = [probe?.mac, probe?.adapterSerial, probe?.serial]
         .map((value) => (typeof value === 'string' ? value.toUpperCase() : null))
         .filter((value) => value !== null);
       if (!candidates.includes(provided)) {
         return {
           code: 'permission_denied',
           reason: 'flash-target-mismatch',
-          message: 'launch flash 绑定的探针/设备序列号与本次 debug 目标不一致',
+          message: 'launch flash 绑定的探针序列号与本次 debug 探针不一致',
           argument: 'flash',
         };
       }
@@ -3570,9 +3615,25 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         };
       }
       const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
-      const sessionMac = macInText(info?.targetDeviceId) ?? macInText(info?.deviceId) ?? macInText(info?.stableId);
-      const targetMac = macInText(target?.mac) ?? macInText(target?.deviceId);
-      if (sessionMac === null || targetMac === null || sessionMac !== targetMac) {
+      const identityKind = targetProfile.chip?.deviceRefIdKind ?? 'mac';
+      let sessionTarget = null;
+      let targetIdentity = null;
+      if (identityKind === 'serial') {
+        // U5 串口会话绑定的是逻辑目标 UID（stm32u5a5:<24hex>），按 profile 归一后比较；
+        // 兼容大小写前缀，但绝不接受非 24-hex UID 或把探针序列号当目标。
+        const candidates = [info?.targetDeviceId, info?.deviceId, info?.stableId]
+          .filter((value) => typeof value === 'string' && value.trim() !== '');
+        for (const candidate of candidates) {
+          const canonical = canonicalTargetDeviceId(candidate);
+          if (canonical !== null) { sessionTarget = canonical.toUpperCase(); break; }
+        }
+        const expectedCanonical = canonicalTargetDeviceId(target?.deviceId);
+        targetIdentity = expectedCanonical === null ? null : expectedCanonical.toUpperCase();
+      } else {
+        sessionTarget = macInText(info?.targetDeviceId) ?? macInText(info?.deviceId) ?? macInText(info?.stableId);
+        targetIdentity = macInText(target?.mac) ?? macInText(target?.deviceId);
+      }
+      if (sessionTarget === null || targetIdentity === null || sessionTarget !== targetIdentity) {
         return {
           code: 'permission_denied',
           reason: 'flash-session-target-mismatch',
@@ -3684,6 +3745,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function effectiveLaunchFlashRequest(flashRequest, { target, probe, targetProfile = DEFAULT_TARGET_PROFILE }) {
     const next = { ...flashRequest };
     if (next.expectedChip === null) next.expectedChip = targetProfile.profileRef;
+    if (targetProfile.profileRef === 'stm32u5a5' && next.backend === null && next.transport === null) {
+      // 缺省即固定到生产 SWD 路由，绝不落入默认顺序里的 esptool/JTAG 后端。
+      next.backend = 'openocd';
+      next.transport = 'swd';
+    }
     let resolvedTransport = next.transport;
     if (resolvedTransport === null && launchFlashCapability !== null
       && typeof launchFlashCapability.resolve === 'function') {
@@ -4119,7 +4185,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (typeof flashResult.probeSerial === 'string' && flashResult.probeSerial !== '') {
       const observedSerial = flashResult.probeSerial.toUpperCase();
-      const candidates = [probe?.mac, probe?.adapterSerial, target?.mac, target?.deviceId]
+      // 只与探针序列号绑定字段比较，不与目标 UID/设备身份混用。
+      const candidates = [probe?.mac, probe?.adapterSerial, probe?.serial]
         .map((value) => (typeof value === 'string' ? value.toUpperCase() : null))
         .filter((value) => value !== null);
       if (!candidates.includes(observedSerial)) {
@@ -4265,10 +4332,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function probeMacOf(probe, profile = DEFAULT_TARGET_PROFILE) {
     if (!isPlainObject(probe)) return null;
-    if ((profile?.chip?.deviceRefIdKind ?? 'mac') === 'serial') {
-      const pattern = profile.chip.serialPattern instanceof RegExp
-        ? profile.chip.serialPattern
-        : /^[A-Za-z0-9._:-]{1,128}$/;
+    const probeKindIsCmsis = probeTargetProfileId(probe) === CMSIS_DAP_V2_PROBE_PROFILE.id;
+    if ((profile?.chip?.deviceRefIdKind ?? 'mac') === 'serial' || probeKindIsCmsis) {
+      // 探针序列号与 U5 目标 UID 解耦：用探针 profile 的序列号规则，而不是目标 24-hex UID 规则。
+      const probeProfile = probeProfileForTargetProfile(profile);
+      const pattern = probeProfile?.serialPattern instanceof RegExp
+        ? probeProfile.serialPattern
+        : (CMSIS_DAP_V2_PROBE_PROFILE.serialPattern instanceof RegExp
+          ? CMSIS_DAP_V2_PROBE_PROFILE.serialPattern
+          : /^[A-Za-z0-9._:-]{1,128}$/);
       for (const key of ['serial', 'serialNumber', 'probeSerial', 'mac']) {
         const value = textOf(probe[key]);
         if (value !== null && pattern.test(value)) return value;
@@ -4422,8 +4494,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
-    const discoveredIdentity = findDiscoveredProbeSelection(ctx, scope, probe);
-    if (discoveredIdentity !== null && probeIdentityChanged(discoveredIdentity, probe)) {
+    const discoveredIdentity = findDiscoveredProbeSelection(ctx, scope, probe, activeProfile);
+    if (discoveredIdentity !== null && probeIdentityChanged(discoveredIdentity, probe, activeProfile)) {
       return {
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 的物理身份自发现后已变化，拒绝连接；请重新发现稳定目标`, {
           stage: 'authorize', executed: false,
@@ -4606,12 +4678,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return [...new Set(keys)];
   }
 
-  function probeIdentityFieldsOf(probe) {
+  function probeIdentityFieldsOf(probe, profile = DEFAULT_TARGET_PROFILE) {
     const raw = isPlainObject(probe) ? probe : {};
     return {
       probeRef: canonicalProbeRefOf(raw.probeRef),
       kind: textOf(raw.kind),
-      mac: probeMacOf(raw),
+      mac: probeMacOf(raw, profile),
       locator: canonicalPortPath(textOf(raw.locator)) ?? null,
       portGroup: probePortGroupOf(raw),
       serialNumber: (textOf(raw.serialNumber) ?? textOf(raw.serial))?.toUpperCase() ?? null,
@@ -4628,8 +4700,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
-  function probeIdentityChanged(before, after) {
-    return JSON.stringify(probeIdentityFieldsOf(before)) !== JSON.stringify(probeIdentityFieldsOf(after));
+  function probeIdentityChanged(before, after, profile = DEFAULT_TARGET_PROFILE) {
+    return JSON.stringify(probeIdentityFieldsOf(before, profile)) !== JSON.stringify(probeIdentityFieldsOf(after, profile));
   }
 
   /** 可信调用方键：verified clientId 优先；root/global 令牌退回已验证 identity。 */
@@ -4651,8 +4723,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   /** 已确认的稳定目标键：同一物理目标的路径重编号/别名或容器漂移仍关联原选择。 */
-  function probeStableTargetKeyOf(probe) {
-    const mac = probeMacOf(probe);
+  function probeStableTargetKeyOf(probe, profile = DEFAULT_TARGET_PROFILE) {
+    const mac = probeMacOf(probe, profile);
     return mac === null ? null : `mac:${mac}`;
   }
 
@@ -4666,15 +4738,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 使 Windows 端口别名/路径变化和容器漂移不能丢失原身份约束；稳定目标无记录时
    * 再按规范化路径匹配同路径旧选择，防止相同路径换板后绕过复核。无匹配则保留首连行为。
    */
-  function findSelectionInMap(map, ctx, scope, probe, { countStats = false } = {}) {
+  function findSelectionInMap(map, ctx, scope, probe, { countStats = false, profile = DEFAULT_TARGET_PROFILE } = {}) {
     if (countStats) discoveryLookupStats.lookups += 1;
-    const targetKey = probeStableTargetKeyOf(probe);
+    const targetKey = probeStableTargetKeyOf(probe, profile);
     if (targetKey !== null) {
       const direct = map.get(probeSelectionKeyOf(ctx, scope, targetKey));
       if (direct !== undefined) return direct;
     }
     if (countStats) discoveryLookupStats.fallbackScans += 1;
-    const current = probeIdentityFieldsOf(probe);
+    const current = probeIdentityFieldsOf(probe, profile);
     const prefix = `${scope.projectKey}\u0000${discoveryCallerKeyOf(ctx)}\u0000`;
     for (const [key, fields] of map) {
       if (countStats) discoveryLookupStats.scannedEntries += 1;
@@ -4687,12 +4759,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return null;
   }
 
-  function findDiscoveredProbeSelection(ctx, scope, probe) {
-    const active = findSelectionInMap(discoveredProbeIdentities, ctx, scope, probe, { countStats: true });
+  function findDiscoveredProbeSelection(ctx, scope, probe, profile = DEFAULT_TARGET_PROFILE) {
+    const active = findSelectionInMap(discoveredProbeIdentities, ctx, scope, probe, { countStats: true, profile });
     if (active !== null) return active;
     // 缺席失效仅把发起调用方的快照移入墓碑；仍用原身份复核 container/身份变化，直到重发现。
     if (invalidatedProbeIdentities.size === 0) return null;
-    return findSelectionInMap(invalidatedProbeIdentities, ctx, scope, probe);
+    return findSelectionInMap(invalidatedProbeIdentities, ctx, scope, probe, { profile });
   }
 
   /**
@@ -5580,7 +5652,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         next: 'verify the project token scope, session generation and target device; no human approval is available',
       });
     }
-    if (probeIdentityChanged(probe.rawProbe ?? probe, finalRawProbe)) {
+    const openIdentityProfile = targetProfileOfParams(params) ?? DEFAULT_TARGET_PROFILE;
+    if (probeIdentityChanged(probe.rawProbe ?? probe, finalRawProbe, openIdentityProfile)) {
       const reason = 'probe-identity-changed';
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
         reason, stage: 'authorize', requestId: params.requestId, deviceId: target.deviceId,
@@ -5601,16 +5674,42 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const adapterTargetProfile = targetProfileOfParams(params);
     if (adapterTargetProfile === null) return unsupportedProfileFailure(params.profileRef);
     const adapterProbeProfile = probeProfileForTargetProfile(adapterTargetProfile);
+    const openAccessPolicy = params.accessPolicy ?? params.securityPolicy ?? null;
+    if (openAccessPolicy !== null) {
+      if (!isPlainObject(openAccessPolicy)) {
+        return debugEnvelopeError('invalid_argument', 'accessPolicy 必须是对象', {
+          stage: 'validate', executed: false, details: { reason: 'access-policy-invalid', argument: 'accessPolicy' },
+        });
+      }
+      if (adapterTargetProfile.profileRef !== TARGET_PROFILE_STM32U5A5) {
+        return debugEnvelopeError('invalid_argument', 'accessPolicy 仅支持 STM32U5A5 目标策略', {
+          stage: 'validate', executed: false,
+          details: { reason: 'access-policy-unsupported', argument: 'accessPolicy', profileRef: adapterTargetProfile.profileRef },
+        });
+      }
+      const openPolicyCheck = validateStm32U5A5AccessPolicy(openAccessPolicy);
+      if (openPolicyCheck.ok !== true) {
+        return debugEnvelopeError(openPolicyCheck.error.code, openPolicyCheck.error.message, {
+          stage: 'validate', executed: false,
+          details: { ...(openPolicyCheck.error.details ?? {}), argument: 'accessPolicy' },
+        });
+      }
+    }
+    const rawProbeForAdapter = rawProbe ?? probe.rawProbe ?? probe;
     try {
       adapter = typeof adapterFactory === 'function'
         ? adapterFactory({
           env, now, scope,
           target: { ...target },
-          probe: { ...probe },
+          // 保留绑定对象形状（probeRef/adapterSerial/rawProbe），同时显式提供顶层 rawProbe，
+          // 避免注入包装丢失原始枚举描述符。
+          probe: { ...probe, rawProbe: rawProbeForAdapter },
+          rawProbe: rawProbeForAdapter,
           targetProfile: adapterTargetProfile,
           probeProfile: adapterProbeProfile,
           expectedSerial: probe.adapterSerial,
           adapterSerial: probe.adapterSerial,
+          ...(openAccessPolicy === null ? {} : { accessPolicy: openAccessPolicy }),
         })
         : createOpenOcdDebugBackendAdapter({
           command: toolPath,
@@ -5618,12 +5717,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           scriptsDir,
           targetProfile: adapterTargetProfile,
           probeProfile: adapterProbeProfile,
-          probe: rawProbe ?? probe.rawProbe ?? probe,
+          probe: rawProbeForAdapter,
           env,
           now,
           requestTimeoutMs,
           expectedSerial: probe.adapterSerial,
           adapterSerial: probe.adapterSerial,
+          ...(openAccessPolicy === null ? {} : { accessPolicy: openAccessPolicy }),
         });
     } catch (error) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'unsupported', {
@@ -6021,17 +6121,23 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const identityPrefix = profile.chip.deviceIdPrefix;
     const probeSerialRaw = textOf(evidence.probeSerial ?? evidence.mac);
     const probeSerial = probeSerialRaw?.toUpperCase() ?? null;
-    const serialPattern = profile.profileRef === TARGET_PROFILE_ESP32S3
+    const targetPattern = profile.profileRef === TARGET_PROFILE_ESP32S3
       ? MAC_PATTERN
       : (profile.chip.serialPattern instanceof RegExp ? profile.chip.serialPattern : null);
+    // 探针序列号按探针 profile 校验（CMSIS-DAP v2 通用序列号），与 U5 目标 UID 规则分离。
+    const probeSerialPattern = profile.profileRef === TARGET_PROFILE_ESP32S3
+      ? MAC_PATTERN
+      : (probeProfileForTargetProfile(profile)?.serialPattern instanceof RegExp
+        ? probeProfileForTargetProfile(profile).serialPattern
+        : null);
     const prefixWithColon = `${identityPrefix}:`;
     const targetToken = deviceId.toUpperCase().startsWith(prefixWithColon.toUpperCase())
       ? deviceId.slice(prefixWithColon.length).toUpperCase()
       : null;
     const mac = targetToken;
-    if (targetToken === null || serialPattern === null || !serialPattern.test(targetToken)
+    if (targetToken === null || targetPattern === null || !targetPattern.test(targetToken)
       || deviceId !== `${identityPrefix}:${targetToken}`
-      || probeSerial === null || !serialPattern.test(probeSerial)
+      || probeSerial === null || probeSerialPattern === null || !probeSerialPattern.test(probeSerial)
       || probeSerial.toUpperCase() !== String(probe.mac).toUpperCase()) {
       return {
         failure: debugEnvelopeError('permission_denied', '打开证据的设备身份不完整，不能建立设备归属', {
@@ -6815,8 +6921,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         deviceId: record.deviceId,
         endpointId: record.endpointId,
         target: textOf(record.evidence?.target)
-          ?? (targetProfileOfRecord(record).arch === 'arm-cortex-m'
-            ? targetProfileOfRecord(record).debugBackend?.targetName
+          ?? ((targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE).arch === 'arm-cortex-m'
+            ? (targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE).debugBackend?.targetName
             : 'esp32s3.cpu0'),
       },
       before: capture.before ?? null,
@@ -6879,6 +6985,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   /** 把 ELF 符号解析成有界内存读取；不证明与设备固件匹配时 metadata 明确标 unverified。 */
   function resolveSymbolRead(record, kind, { name = null, frame = 0 } = {}) {
     const profile = targetProfileOfRecord(record);
+    if (profile === null) return { ok: false, reason: 'profile-unsupported', suggestion: 'session references an unknown target profile' };
     if (record?.elf === null || record?.elf === undefined) {
       return { ok: false, reason: 'elf-not-loaded', suggestion: 'open the session with a controlled elfRef before capturing variables/tasks' };
     }
@@ -7201,7 +7308,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const snapshot = snapshots.get(snapshotId) ?? null;
       const problem = snapshotProblem(snapshot, scope.projectKey);
       if (problem !== null) return problem;
-      const normalized = normalizeItems(params.items, targetProfileOfRecord(snapshot));
+      const snapshotProfile = targetProfileOfRecord(snapshot);
+      if (snapshotProfile === null) {
+        return debugEnvelopeError('unsupported', `快照引用了未知目标配置 ${String(snapshot?.targetProfileRef ?? '')}`, {
+          stage: 'validate', executed: false, details: { reason: 'profile-unsupported', targetProfileRef: snapshot?.targetProfileRef ?? null },
+        });
+      }
+      const normalized = normalizeItems(params.items, snapshotProfile);
       if (normalized.failure !== undefined) return normalized.failure;
       const items = normalized.items.map((item) => readSnapshotItem(snapshot, item));
       const okCount = items.filter((item) => item.status === 'ok').length;
@@ -7237,7 +7350,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    const normalized = normalizeItems(params.items, targetProfileOfRecord(record));
+    const liveProfile = targetProfileOfRecord(record);
+    if (liveProfile === null) {
+      return debugEnvelopeError('unsupported', `会话引用了未知目标配置 ${String(record?.targetProfileRef ?? '')}`, {
+        stage: 'validate', executed: false, details: { reason: 'profile-unsupported', targetProfileRef: record?.targetProfileRef ?? null },
+      });
+    }
+    const normalized = normalizeItems(params.items, liveProfile);
     if (normalized.failure !== undefined) return normalized.failure;
     if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
     const inspectClosing = closingProblem(record);
@@ -7349,6 +7468,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function normalizeInclude(params, record) {
     const profile = targetProfileOfRecord(record);
+    if (profile === null) {
+      return {
+        failure: debugEnvelopeError('unsupported', `记录引用了未知目标配置 ${String(record?.targetProfileRef ?? '')}`, {
+          stage: 'validate', executed: false, details: { reason: 'profile-unsupported', targetProfileRef: record?.targetProfileRef ?? null },
+        }),
+      };
+    }
     const registerSchema = profile.registerSchema;
     const defaultRegisterNames = profile.arch === 'arm-cortex-m' ? ['pc', 'lr', 'sp', 'psr'] : ['pc', 'ps', 'a1'];
     if (!Array.isArray(params.include) || params.include.length === 0) {
@@ -9538,7 +9664,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError('unsupported', `trace 来源 ${source} 不可用`, {
         stage: 'preflight',
         executed: false,
-        details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable() },
+        details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable(targetProfileOfRecord(record) ?? DEFAULT_TARGET_PROFILE) },
       });
     }
     if (params.intervalMs !== undefined) {

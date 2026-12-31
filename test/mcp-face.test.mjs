@@ -70,6 +70,7 @@ const TOOL_PARAMETERS = {
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'flash',
     'devSessionId', 'generation', 'refresh', 'onClose', 'reason', 'workspaceDevSessionId',
+    'accessPolicy', 'securityPolicy',
   ],
   debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'runId', 'stopId', 'items'],
   debug_control: [

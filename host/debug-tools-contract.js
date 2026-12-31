@@ -477,7 +477,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   debug_session: {
     probes: { allowed: [], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     open: {
-      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId', 'accessPolicy', 'securityPolicy'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
@@ -493,7 +493,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       authorization: { grantAction: 'connect', impact: 'control' },
     },
     launch: {
-      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId', 'flash'],
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId', 'flash', 'accessPolicy', 'securityPolicy'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
@@ -509,7 +509,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       authorization: { grantAction: 'connect', impact: 'control', flashGrantAction: 'flash', flashImpact: 'write' },
     },
     attach: {
-      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId', 'accessPolicy', 'securityPolicy'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },

@@ -153,13 +153,17 @@ export const STM32U5A5_TRUSTZONE_CONFIG = Object.freeze({
   nonSecureAccessPort: 1,
 });
 
-export const STM32U5A5_RDP_LEVELS = Object.freeze(['rdp0', 'rdp1', 'rdp2']);
+export const STM32U5A5_RDP_LEVELS = Object.freeze(['rdp0', 'rdp0.5', 'rdp1', 'rdp2']);
 
+// STM32U5 FLASH_OPTR.RDP 编码：0xAA=Level0，0x55=Level0.5，0xBB=Level1，0xCC=Level2。
+// Level 0.5 是独立级别，绝不折叠成 Level 1；缺少已实证的调试/回归能力前按 fail-closed
+// 建模为禁止调试与写入（仅允许后续显式回归策略）。
 export const STM32U5A5_RDP_CONFIG = Object.freeze({
   supported: true,
   register: '0x40022040',
   levels: Object.freeze({
     rdp0: Object.freeze({ level: 0, debugAllowed: true, flashWriteAllowed: true }),
+    'rdp0.5': Object.freeze({ level: 0.5, debugAllowed: false, flashWriteAllowed: false }),
     rdp1: Object.freeze({ level: 1, debugAllowed: true, flashWriteAllowed: false }),
     rdp2: Object.freeze({ level: 2, debugAllowed: false, flashWriteAllowed: false }),
   }),
@@ -329,6 +333,36 @@ function canonicalSerialOf(value, prefix) {
   return SERIAL_PATTERN.test(token) ? token : null;
 }
 
+const STM32U5A5_UID_PATTERN = /^[0-9A-Fa-f]{24}$/;
+
+/** STM32U5 96-bit UID 严格规范化：仅接受 24 位十六进制（可带 stm32u5a5: 前缀）。 */
+function canonicalUidOf(value) {
+  const text = textOf(value);
+  if (text === null) return null;
+  const upper = text.toUpperCase();
+  const withPrefix = `${TARGET_PROFILE_STM32U5A5.toUpperCase()}:`;
+  const token = upper.startsWith(withPrefix) ? upper.slice(withPrefix.length) : upper;
+  if (!STM32U5A5_UID_PATTERN.test(token)) return null;
+  return token.toUpperCase();
+}
+
+function observedDevIdOf(input, target = null) {
+  const values = [];
+  for (const key of ['dbgmcuDevId', 'observedDevId']) {
+    if (input !== null && typeof input === 'object' && input[key] !== undefined && input[key] !== null) {
+      values.push({ field: `input.${key}`, raw: input[key] });
+    }
+  }
+  if (target !== null && typeof target === 'object') {
+    for (const key of ['devId', 'dbgmcuDevId', 'observedDevId']) {
+      if (target[key] !== undefined && target[key] !== null) {
+        values.push({ field: `target.${key}`, raw: target[key] });
+      }
+    }
+  }
+  return values;
+}
+
 function targetSerialOf(target, prefix, keys) {
   if (!isPlainObject(target)) return null;
   for (const key of keys) {
@@ -403,36 +437,65 @@ export function verifyStm32U5A5Identity({
   observedDevId = null,
   uid = null,
 } = {}) {
-  const observedRaw = dbgmcuDevId ?? observedDevId ?? target?.devId ?? target?.dbgmcuDevId ?? null;
-  if (observedRaw !== null && observedRaw !== undefined) {
-    const observed = hexWordNumber(observedRaw);
+  // 所有 DEV_ID 别名全量校验；任一非法或冲突都拒绝。
+  for (const entry of observedDevIdOf({ dbgmcuDevId, observedDevId }, target)) {
+    const observed = hexWordNumber(entry.raw);
     if (observed === null || observed !== STM32U5A5_DEV_ID) {
       return targetFailure('target/device-id-mismatch', 'stm32u5a5-device-id-mismatch',
-        `STM32U5A5 requires DBGMCU DEV_ID ${STM32U5A5_DEV_ID_HEX}, observed ${String(observedRaw)}`, {
+        `STM32U5A5 requires DBGMCU DEV_ID ${STM32U5A5_DEV_ID_HEX}, observed ${String(entry.raw)} (${entry.field})`, {
           expectedDevId: STM32U5A5_DEV_ID_HEX,
           expectedDevIdValue: STM32U5A5_DEV_ID,
+          field: entry.field,
           observedDevId: observed === null ? null : `0x${observed.toString(16)}`,
-          observedDevIdRaw: observedRaw,
+          observedDevIdRaw: entry.raw,
         });
     }
   }
-  let parsedDevice = null;
+  const candidates = [];
+  const add = (source, value) => {
+    if (value === null || value === undefined) return true;
+    const text = typeof value === 'string' ? value.trim() : value;
+    if (typeof text !== 'string' || text === '') return false;
+    const normalized = canonicalUidOf(text);
+    if (normalized === null) return false;
+    candidates.push({ source, uid: normalized });
+    return true;
+  };
   if (deviceRef !== null && deviceRef !== undefined) {
-    parsedDevice = parseTargetDeviceRef(deviceRef, STM32U5A5_TARGET_PROFILE);
+    const parsedDevice = parseTargetDeviceRef(deviceRef, STM32U5A5_TARGET_PROFILE);
     if (parsedDevice === null) {
       return targetFailure('target/identity-incomplete', 'target-identity-incomplete',
-        'deviceRef is not a valid stm32u5a5:<uid> identity', { deviceRef });
+        'deviceRef is not a valid stm32u5a5:<24-hex-uid> identity', { deviceRef });
     }
-    parsedDevice = { serial: canonicalSerialOf(parsedDevice.serial, TARGET_PROFILE_STM32U5A5), deviceId: parsedDevice.deviceId };
-    if (parsedDevice.serial === null) {
-      return targetFailure('target/identity-incomplete', 'target-identity-incomplete',
-        'deviceRef is not a valid stm32u5a5:<uid> identity', { deviceRef });
+    add('deviceRef', parsedDevice.deviceId);
+  }
+  if (!add('uid', uid) || !add('expectedSerial', expectedSerial)) {
+    return targetFailure('target/identity-incomplete', 'target-identity-incomplete',
+      'STM32U5A5 target UID must be a 24-hex-digit 96-bit unique device instance', {
+        uid: uid ?? null,
+        expectedSerial: expectedSerial ?? null,
+      });
+  }
+  if (isPlainObject(target)) {
+    for (const key of ['uid', 'uidHex', 'targetUid', 'serial', 'serialNumber', 'deviceId', 'deviceRef']) {
+      if (target[key] === undefined || target[key] === null) continue;
+      if (!add(`target.${key}`, target[key])) {
+        return targetFailure('target/identity-incomplete', 'target-identity-incomplete',
+          `STM32U5A5 target.${key} must be a 24-hex-digit 96-bit UID`, {
+            field: key,
+            value: target[key],
+          });
+      }
     }
   }
-  const targetUid = parsedDevice?.serial
-    ?? canonicalSerialOf(uid, TARGET_PROFILE_STM32U5A5)
-    ?? canonicalSerialOf(expectedSerial, TARGET_PROFILE_STM32U5A5)
-    ?? targetSerialOf(target, TARGET_PROFILE_STM32U5A5, ['uid', 'uidHex', 'targetUid', 'serial', 'serialNumber', 'deviceId', 'deviceRef']);
+  const distinct = [...new Set(candidates.map((entry) => entry.uid))];
+  if (distinct.length > 1) {
+    return targetFailure('target/identity-mismatch', 'stm32u5a5-uid-mismatch',
+      'STM32U5A5 deviceRef/uid inputs disagree on the 96-bit target UID', {
+        candidates,
+      });
+  }
+  const targetUid = distinct.length === 1 ? distinct[0] : null;
   if (targetUid === null) {
     return targetFailure('target/identity-incomplete', 'target-identity-incomplete',
       'STM32U5A5 target identity requires a target UID (96-bit unique device instance)', {
@@ -534,8 +597,8 @@ export const STM32U5A5_TARGET_PROFILE = Object.freeze({
     displayName: STM32U5A5_CHIP_NAME,
     deviceIdPrefix: TARGET_PROFILE_STM32U5A5,
     deviceRefIdKind: 'serial',
-    deviceRefPattern: new RegExp(`^${TARGET_PROFILE_STM32U5A5}:([A-Za-z0-9._:-]{1,128})$`),
-    serialPattern: SERIAL_PATTERN,
+    deviceRefPattern: new RegExp(`^${TARGET_PROFILE_STM32U5A5}:([0-9A-Fa-f]{24})$`, 'i'),
+    serialPattern: /^[0-9A-Fa-f]{24}$/,
     core: 'cortex-m33',
     coreArchitecture: TARGET_ARCH_ARM_CORTEX_M,
     dbgmcuRegister: STM32U5A5_DBGMCU_REGISTER,
@@ -568,11 +631,12 @@ export const STM32U5A5_TARGET_PROFILE = Object.freeze({
 
 /* ─────────────────────────── U5 访问策略/Flash 布局校验 ─────────────────────────── */
 
-// STM32U5 FLASH_OPTR.RDP 编码：0xAA=Level0，0x55=Level0.5（fail-closed 视为 rdp1），
+// STM32U5 FLASH_OPTR.RDP 编码：0xAA=Level0，0x55=Level0.5（独立级别，fail-closed），
 // 0xBB=Level1，0xCC=Level2；其他值（含 0xEE）一律非法。
 const RDP_ALIASES = new Map([
   ['rdp0', 'rdp0'], ['level0', 'rdp0'], ['0', 'rdp0'], ['0x0', 'rdp0'], ['0x00', 'rdp0'], ['0xaa', 'rdp0'],
-  ['rdp1', 'rdp1'], ['level1', 'rdp1'], ['1', 'rdp1'], ['0x1', 'rdp1'], ['0x01', 'rdp1'], ['0xbb', 'rdp1'], ['0x55', 'rdp1'], ['level0.5', 'rdp1'],
+  ['rdp0.5', 'rdp0.5'], ['level0.5', 'rdp0.5'], ['0.5', 'rdp0.5'], ['0x55', 'rdp0.5'], ['rdp05', 'rdp0.5'],
+  ['rdp1', 'rdp1'], ['level1', 'rdp1'], ['1', 'rdp1'], ['0x1', 'rdp1'], ['0x01', 'rdp1'], ['0xbb', 'rdp1'],
   ['rdp2', 'rdp2'], ['level2', 'rdp2'], ['2', 'rdp2'], ['0x2', 'rdp2'], ['0x02', 'rdp2'], ['0xcc', 'rdp2'],
 ]);
 
@@ -580,8 +644,8 @@ export function rdpLevelFromFlashOptr(value) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return null;
   const byte = value & 0xff;
   if (byte === 0xaa) return 'rdp0';
+  if (byte === 0x55) return 'rdp0.5';
   if (byte === 0xbb) return 'rdp1';
-  if (byte === 0x55) return 'rdp1';
   if (byte === 0xcc) return 'rdp2';
   return null;
 }
@@ -590,10 +654,12 @@ function normalizeRdpLevel(value) {
   if (value === undefined || value === null || value === '') return null;
   if (typeof value === 'number') {
     if (value === 0) return 'rdp0';
+    if (value === 0.5) return 'rdp0.5';
     if (value === 1) return 'rdp1';
     if (value === 2) return 'rdp2';
     if (value === 0xaa) return 'rdp0';
-    if (value === 0xbb || value === 0x55) return 'rdp1';
+    if (value === 0x55) return 'rdp0.5';
+    if (value === 0xbb) return 'rdp1';
     if (value === 0xcc) return 'rdp2';
     return null;
   }
@@ -626,12 +692,18 @@ const OPERATION_ALIASES = Object.freeze({
   flash: 'flash',
   write: 'write',
   erase: 'erase',
+  regression: 'regression',
+  'rdp1-regression': 'regression',
+  'rdp1regression': 'regression',
+  'flash-regression': 'regression',
 });
 
 function normalizePolicyOperation(value) {
-  if (value === undefined || value === null || value === '') return 'debug';
+  if (value === undefined || value === null) return 'debug';
   if (typeof value !== 'string') return null;
-  return OPERATION_ALIASES[value.trim().toLowerCase()] ?? null;
+  const key = value.trim().toLowerCase();
+  if (key === '') return null;
+  return OPERATION_ALIASES[key] ?? null;
 }
 
 /**
@@ -693,17 +765,24 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
       'STM32U5A5 access policy operation aliases conflict', { fields: operationPick.keys });
   }
   const operation = operationPick.value;
-  const devIdRaw = input.dbgmcuDevId ?? input.observedDevId ?? input.chipDevId ?? input.devId ?? null;
-  if (devIdRaw !== null && devIdRaw !== undefined) {
-    const observed = hexWordNumber(devIdRaw);
+  // 所有提供的 DEV_ID 别名都参与一致性校验；任一别名非法或与 0x481 冲突即拒绝，
+  // 绝不按“取第一个非空”掩盖矛盾输入。
+  const devIdKeys = ['dbgmcuDevId', 'observedDevId', 'chipDevId', 'devId'];
+  const devIdPresent = devIdKeys.filter((key) => input[key] !== undefined && input[key] !== null);
+  let devIdRaw = null;
+  for (const key of devIdPresent) {
+    const raw = input[key];
+    const observed = hexWordNumber(raw);
     if (observed === null || observed !== STM32U5A5_DEV_ID) {
       return targetFailure('target/device-id-mismatch', 'stm32u5a5-device-id-mismatch',
-        `STM32U5A5 requires DBGMCU DEV_ID ${STM32U5A5_DEV_ID_HEX}, observed ${String(devIdRaw)}`, {
+        `STM32U5A5 requires DBGMCU DEV_ID ${STM32U5A5_DEV_ID_HEX}, observed ${String(raw)} (${key})`, {
           expectedDevId: STM32U5A5_DEV_ID_HEX,
+          field: key,
           observedDevId: observed === null ? null : `0x${observed.toString(16)}`,
-          observedDevIdRaw: devIdRaw,
+          observedDevIdRaw: devIdPresent.length > 1 ? { [key]: raw } : raw,
         });
     }
+    if (devIdRaw === null) devIdRaw = raw;
   }
   const rdpPick = aliasValue(['rdpLevel', 'rdp', 'readoutProtection'], normalizeRdpLevel, 'rdpLevel');
   if (rdpPick.missing) {
@@ -821,7 +900,19 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
       'STM32U5A5 allowRdp1Regression must be a boolean');
   }
   const allowRdp1Regression = input.allowRdp1Regression === true;
-  const writeOperation = operation === 'flash' || operation === 'write' || operation === 'erase';
+  if (allowRdp1Regression && operation !== 'regression') {
+    return targetFailure('target/invalid-access-policy', 'rdp1-regression-operation-required',
+      'STM32U5A5 allowRdp1Regression is only accepted with the explicit regression operation',
+      { operation, required: 'regression' });
+  }
+  // 硬件阻断级别（0.5/2）先于任何操作授权判定，任何 operation 都不能绕过 fail-closed。
+  if (rdpLevel === 'rdp0.5') {
+    return targetFailure('target/access-denied', 'rdp0.5-blocked',
+      'STM32U5A5 RDP level 0.5 is fail-closed: debug and flash access are rejected until RM capabilities are verified', {
+        operation,
+        rdpLevel,
+      });
+  }
   if (rdpLevel === 'rdp2') {
     return targetFailure('target/access-denied', 'rdp2-blocked',
       'STM32U5A5 RDP level 2 blocks debug and flash access', {
@@ -829,7 +920,13 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
         rdpLevel,
       });
   }
-  if (writeOperation && rdpLevel === 'rdp1' && !allowRdp1Regression) {
+  if (operation === 'regression' && (rdpLevel !== 'rdp1' || !allowRdp1Regression)) {
+    return targetFailure('target/access-denied', 'rdp1-regression-not-authorized',
+      'STM32U5A5 regression operation requires RDP level 1 and explicit allowRdp1Regression:true',
+      { operation, rdpLevel, allowRdp1Regression });
+  }
+  const writeOperation = operation === 'flash' || operation === 'write' || operation === 'erase';
+  if (writeOperation && rdpLevel === 'rdp1') {
     return targetFailure('target/access-denied', 'rdp1-write-blocked',
       'STM32U5A5 RDP level 1 blocks flash writes without an explicit regression authorization', {
         operation,
@@ -838,7 +935,7 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
       });
   }
   const level = STM32U5A5_RDP_CONFIG.levels[rdpLevel];
-  const rdp1RegressionAuthorized = rdpLevel === 'rdp1' && allowRdp1Regression;
+  const rdp1RegressionAuthorized = rdpLevel === 'rdp1' && allowRdp1Regression && operation === 'regression';
   return {
     ok: true,
     value: Object.freeze({
@@ -849,8 +946,11 @@ export function validateStm32U5A5AccessPolicy(input = {}) {
       accessDomain,
       allowRdp1Regression,
       rdp1RegressionAuthorized,
+      rdp1RegressionAllowed: rdp1RegressionAuthorized,
       debugAllowed: level.debugAllowed,
-      writeAllowed: level.flashWriteAllowed || rdp1RegressionAuthorized,
+      // 普通写权限只由硬件级别决定；rdp1 回归授权单独暴露，绝不伪装成普通 flash 写权限。
+      flashWriteAllowed: level.flashWriteAllowed,
+      writeAllowed: level.flashWriteAllowed,
       devId: STM32U5A5_DEV_ID,
       devIdHex: STM32U5A5_DEV_ID_HEX,
     }),
@@ -899,7 +999,6 @@ function normalizeFlashBankSelector(value) {
     const named = /^bank([0-9]+)$/i.exec(text);
     if (named !== null) {
       const number = Number.parseInt(named[1], 10);
-      if (number === 0) return 0;
       return number >= 1 && number <= STM32U5A5_FLASH_BANKS.length ? number - 1 : undefined;
     }
     if (!/^[0-9]+$/.test(text)) return undefined;
@@ -907,11 +1006,17 @@ function normalizeFlashBankSelector(value) {
     return index >= 0 && index < STM32U5A5_FLASH_BANKS.length ? index : undefined;
   }
   if (isPlainObject(value)) {
-    const index = value.index ?? value.bank ?? value.id ?? value.name;
-    if (typeof index === 'string' && /^bank[0-9]+$/i.test(index)) {
-      return normalizeFlashBankSelector(index.slice(4));
+    const selectors = [];
+    for (const key of ['index', 'bank', 'id', 'name']) {
+      if (value[key] === undefined || value[key] === null) continue;
+      const normalized = normalizeFlashBankSelector(value[key]);
+      if (normalized === undefined) return undefined;
+      if (normalized !== null) selectors.push({ key, value: normalized });
     }
-    return normalizeFlashBankSelector(index);
+    if (selectors.length === 0) return undefined;
+    const first = selectors[0].value;
+    if (selectors.some((entry) => entry.value !== first)) return undefined;
+    return first;
   }
   return undefined;
 }
@@ -1168,14 +1273,32 @@ function validateFlashConfig(flash) {
   if (!Number.isInteger(flash.pageSize) || flash.pageSize <= 0 || (flash.pageSize & (flash.pageSize - 1)) !== 0) {
     return { reason: 'invalid-flash-config', message: 'target profile flash.pageSize must be a positive power of two' };
   }
+  if (flash.bankCount !== undefined && (!Number.isInteger(flash.bankCount) || flash.bankCount !== flash.banks.length)) {
+    return { reason: 'invalid-flash-config', message: 'target profile flash.bankCount must match flash.banks length' };
+  }
+  if (flash.dualBank !== undefined && flash.dualBank !== (flash.banks.length > 1)) {
+    return { reason: 'invalid-flash-config', message: 'target profile flash.dualBank must agree with bank count' };
+  }
   let expectedStart = flash.base;
-  for (const bank of flash.banks) {
+  for (let position = 0; position < flash.banks.length; position += 1) {
+    const bank = flash.banks[position];
     if (!isPlainObject(bank)
-      || !Number.isInteger(bank.index) || !Number.isInteger(bank.start) || !Number.isInteger(bank.end)
+      || !Number.isInteger(bank.index) || bank.index !== position
+      || !Number.isInteger(bank.start) || !Number.isInteger(bank.end)
       || bank.start !== expectedStart || bank.end <= bank.start
       || !Number.isInteger(bank.pageSize) || bank.pageSize !== flash.pageSize
       || !Number.isInteger(bank.pageCount) || bank.pageCount * bank.pageSize !== bank.end - bank.start) {
-      return { reason: 'invalid-flash-config', message: 'target profile flash bank layout is invalid or non-contiguous' };
+      return { reason: 'invalid-flash-config', message: 'target profile flash bank layout is invalid or non-contiguous (index/start/page order must be consistent)' };
+    }
+    if (bank.size !== undefined && (!Number.isInteger(bank.size) || bank.size !== bank.end - bank.start)) {
+      return { reason: 'invalid-flash-config', message: 'target profile flash bank.size must equal end-start' };
+    }
+    for (const key of ['id', 'name']) {
+      if (bank[key] !== undefined) {
+        if (typeof bank[key] !== 'string' || bank[key] !== `bank${position + 1}`) {
+          return { reason: 'invalid-flash-config', message: `target profile flash bank ${position} ${key} must be bank${position + 1}` };
+        }
+      }
     }
     expectedStart = bank.end;
   }
@@ -1190,13 +1313,49 @@ function validateSecurityConfig(security) {
     return { reason: 'invalid-security-config', message: 'target profile security must be an object' };
   }
   const trustZone = security.trustZone ?? security.trustzone;
-  if (trustZone !== undefined && !isPlainObject(trustZone)) {
-    return { reason: 'invalid-security-config', message: 'target profile security.trustZone must be an object' };
+  if (trustZone !== undefined) {
+    if (!isPlainObject(trustZone)) {
+      return { reason: 'invalid-security-config', message: 'target profile security.trustZone must be an object' };
+    }
+    if (trustZone.supported !== undefined && typeof trustZone.supported !== 'boolean') {
+      return { reason: 'invalid-security-config', message: 'security.trustZone.supported must be a boolean' };
+    }
+    if (trustZone.accessDomains !== undefined) {
+      if (!Array.isArray(trustZone.accessDomains) || trustZone.accessDomains.length === 0
+        || trustZone.accessDomains.some((domain) => normalizeAccessDomain(domain) === null)
+        || new Set(trustZone.accessDomains.map((domain) => normalizeAccessDomain(domain))).size !== trustZone.accessDomains.length) {
+        return { reason: 'invalid-security-config', message: 'security.trustZone.accessDomains is invalid' };
+      }
+      if (trustZone.defaultAccessDomain !== undefined
+        && !trustZone.accessDomains.map((domain) => normalizeAccessDomain(domain)).includes(normalizeAccessDomain(trustZone.defaultAccessDomain))) {
+        return { reason: 'invalid-security-config', message: 'security.trustZone.defaultAccessDomain must be one of accessDomains' };
+      }
+    }
+    for (const key of ['secureAccessPort', 'nonSecureAccessPort']) {
+      if (trustZone[key] !== undefined && (!Number.isInteger(trustZone[key]) || trustZone[key] < 0 || trustZone[key] > 255)) {
+        return { reason: 'invalid-security-config', message: `security.trustZone.${key} must be an access port number 0..255` };
+      }
+    }
+    if (trustZone.secureAccessPort !== undefined && trustZone.nonSecureAccessPort !== undefined
+      && trustZone.secureAccessPort === trustZone.nonSecureAccessPort) {
+      return { reason: 'invalid-security-config', message: 'security.trustZone secure and non-secure access ports must be distinct' };
+    }
+    if (trustZone.tzenOptionBit !== undefined && (!Number.isInteger(trustZone.tzenOptionBit) || trustZone.tzenOptionBit < 0 || trustZone.tzenOptionBit > 31)) {
+      return { reason: 'invalid-security-config', message: 'security.trustZone.tzenOptionBit must be 0..31' };
+    }
   }
-  if (trustZone?.accessDomains !== undefined) {
-    if (!Array.isArray(trustZone.accessDomains) || trustZone.accessDomains.length === 0
-      || trustZone.accessDomains.some((domain) => normalizeAccessDomain(domain) === null)) {
-      return { reason: 'invalid-security-config', message: 'security.trustZone.accessDomains is invalid' };
+  const accessDomain = security.accessDomain;
+  if (accessDomain !== undefined) {
+    if (!isPlainObject(accessDomain)
+      || !Array.isArray(accessDomain.supportedDomains) || accessDomain.supportedDomains.length === 0
+      || accessDomain.supportedDomains.some((domain) => normalizeAccessDomain(domain) === null)
+      || normalizeAccessDomain(accessDomain.defaultDomain) === null
+      || !accessDomain.supportedDomains.map((domain) => normalizeAccessDomain(domain)).includes(normalizeAccessDomain(accessDomain.defaultDomain))) {
+      return { reason: 'invalid-security-config', message: 'security.accessDomain must describe supportedDomains and a matching defaultDomain' };
+    }
+    if (accessDomain.secureAccessPort !== undefined && accessDomain.nonSecureAccessPort !== undefined
+      && accessDomain.secureAccessPort === accessDomain.nonSecureAccessPort) {
+      return { reason: 'invalid-security-config', message: 'security.accessDomain secure and non-secure access ports must be distinct' };
     }
   }
   const rdp = security.rdp;
@@ -1204,9 +1363,23 @@ function validateSecurityConfig(security) {
     if (!isPlainObject(rdp) || !isPlainObject(rdp.levels)) {
       return { reason: 'invalid-security-config', message: 'target profile security.rdp must describe levels' };
     }
+    if (rdp.supported !== undefined && rdp.supported !== true) {
+      return { reason: 'invalid-security-config', message: 'security.rdp.supported must be true when levels are described' };
+    }
+    if (rdp.register !== undefined && hexWordOf(rdp.register) !== STM32U5A5_FLASH_OPTR_REGISTER) {
+      return { reason: 'invalid-security-config', message: `security.rdp.register must be ${STM32U5A5_FLASH_OPTR_REGISTER}` };
+    }
+    if (Object.keys(rdp.levels).some((key) => !STM32U5A5_RDP_LEVELS.includes(key))) {
+      return { reason: 'invalid-security-config', message: 'security.rdp.levels contains unsupported level names' };
+    }
     for (const level of STM32U5A5_RDP_LEVELS) {
-      if (!isPlainObject(rdp.levels[level])) {
-        return { reason: 'invalid-security-config', message: `security.rdp.levels.${level} is required` };
+      const actual = rdp.levels[level];
+      const expected = STM32U5A5_RDP_CONFIG.levels[level];
+      if (!isPlainObject(actual)
+        || actual.level !== expected.level
+        || typeof actual.debugAllowed !== 'boolean' || actual.debugAllowed !== expected.debugAllowed
+        || typeof actual.flashWriteAllowed !== 'boolean' || actual.flashWriteAllowed !== expected.flashWriteAllowed) {
+        return { reason: 'invalid-security-config', message: `security.rdp.levels.${level} must match STM32U5 RM mapping (level/debugAllowed/flashWriteAllowed)` };
       }
     }
   }
@@ -1267,7 +1440,20 @@ function validateTargetProfile(profile) {
     if (profile.chip.deviceIdPrefix !== profileRef) {
       return { ok: false, code: 'target/invalid-profile', reason: 'invalid-chip-description', message: 'chip.deviceIdPrefix must match profileRef for serial deviceRefs', details: { profileRef } };
     }
-    if (!SERIAL_PATTERN.test(`${profileRef}:SERIAL` .slice(profileRef.length + 1))
+    if (profileRef === TARGET_PROFILE_STM32U5A5) {
+      const uidSample = '0123456789ABCDEF01234567';
+      const expectedRefPattern = new RegExp(`^${TARGET_PROFILE_STM32U5A5}:([0-9A-Fa-f]{24})$`, 'i');
+      if (profile.chip.deviceRefPattern.source !== expectedRefPattern.source
+        || profile.chip.deviceRefPattern.flags.replace('i', '') !== ''
+        || !/^[0-9A-Fa-f]{24}$/.test(uidSample)
+        || !(profile.chip.serialPattern instanceof RegExp)
+        || !profile.chip.serialPattern.test(uidSample)
+        || profile.chip.serialPattern.test('SERIAL')
+        || profile.chip.serialPattern.test('123456')
+        || profile.chip.serialPattern.test('stm32u5a5:0123456789ABCDEF01234567')) {
+        return { ok: false, code: 'target/invalid-profile', reason: 'invalid-chip-description', message: 'stm32u5a5 chip.deviceRefPattern/serialPattern must require a 24-hex-digit 96-bit UID', details: { profileRef } };
+      }
+    } else if (!SERIAL_PATTERN.test(`${profileRef}:SERIAL` .slice(profileRef.length + 1))
       || profile.chip.serialPattern instanceof RegExp
         && !profile.chip.serialPattern.test('SERIAL')) {
       return { ok: false, code: 'target/invalid-profile', reason: 'invalid-chip-description', message: 'chip.serialPattern must accept canonical restricted serial identifiers', details: { profileRef } };

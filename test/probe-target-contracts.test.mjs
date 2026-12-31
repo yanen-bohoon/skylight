@@ -88,6 +88,8 @@ function makeHarness({
     now: () => T0,
     platform,
     listSerialPorts: async () => ports,
+    // OS/WinUSB 边界注入：默认 CMSIS-DAP v2 provider 不触达真实 PowerShell/WinUSB。
+    readCmsisDapV2Devices: async () => [],
     ...(enumerateProbes === undefined ? {} : { enumerateProbes }),
     ...(pnpQuery === null ? {} : { pnpQuery }),
     ...(adapterFactory === null ? {} : {

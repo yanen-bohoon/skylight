@@ -35,6 +35,8 @@ import {
   openOcdScriptsDirFor,
 } from '../host/debug-openocd-adapter.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createCmsisDapV2Provider } from '../host/probe-cmsis-dap-v2.js';
+import { createDefaultCmsisDapV2Provider } from '../host/cmsis-dap-winusb-reader.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
@@ -103,7 +105,7 @@ function createActiveSessionTable() {
  * 只构造对象，不启动进程；真实适配器在 launch 按需烧录提交前才创建。测试可通过
  * `debugFlashAdapterFactory` 替换底层适配器，仍走同一条生产组合路径。
  */
-function createProductionDebugFlashCapability({
+export function createProductionDebugFlashCapability({
   env,
   flashRecords,
   now,
@@ -214,7 +216,9 @@ export function createHostServices({
   debugCmsisDapV2Provider = null,
   debugCmsisDapProvider = null,
   debugReadCmsisDapV2Devices = null,
+  debugCmsisDapV2Run = null,
   debugListSerialPorts = null,
+  platform = process.platform,
   debugPnpQuery = null,
   debugPnpQueryTimeoutMs = null,
   debugFlashCapability = null,
@@ -443,6 +447,15 @@ export function createHostServices({
   // 零人工审批：Host 自持项目作用域/设备/动作/有效期/撤权记录，不读人工台账与 grant 文件。
   const controlAuthorizer = createControlAuthorizer({ now });
   serial.controlAuthorizer = controlAuthorizer;
+  const resolvedCmsisProvider = debugCmsisDapV2Provider ?? debugCmsisDapProvider ?? (
+    typeof debugReadCmsisDapV2Devices === 'function'
+      ? createCmsisDapV2Provider({ readDevices: debugReadCmsisDapV2Devices })
+      : createDefaultCmsisDapV2Provider({
+        platform,
+        env,
+        ...(typeof debugCmsisDapV2Run === 'function' ? { run: debugCmsisDapV2Run } : {}),
+      })
+  );
   const debugTools = createDebugToolService({
     enabled,
     deferLedger: true,
@@ -460,9 +473,11 @@ export function createHostServices({
     persistentSessions,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
-    ...(debugCmsisDapV2Provider === null || debugCmsisDapV2Provider === undefined ? {} : { cmsisDapV2Provider: debugCmsisDapV2Provider }),
-    ...(debugCmsisDapProvider === null || debugCmsisDapProvider === undefined ? {} : { cmsisDapProvider: debugCmsisDapProvider }),
-    ...(typeof debugReadCmsisDapV2Devices === 'function' ? { readCmsisDapV2Devices: debugReadCmsisDapV2Devices } : {}),
+    ...(resolvedCmsisProvider === null || resolvedCmsisProvider === undefined
+      ? {}
+      : { cmsisDapV2Provider: resolvedCmsisProvider }),
+    ...(typeof debugCmsisDapV2Run === 'function' ? { cmsisDapV2Run: debugCmsisDapV2Run } : {}),
+    platform,
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
     ...typeof debugPnpQuery === 'function' ? { pnpQuery: debugPnpQuery } : {},
     ...(debugPnpQueryTimeoutMs === null || debugPnpQueryTimeoutMs === undefined

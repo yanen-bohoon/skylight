@@ -45,6 +45,12 @@ const deviceIdentityOf = (deviceId) => {
     const token = rawToken.toUpperCase();
     return { deviceId: `${prefix}:${token}`, stableIdentity: token, prefix };
   }
+  if (prefix === 'stm32u5a5') {
+    // U5 目标身份固定为 96-bit UID（24 hex），拒绝短串/多段/前缀混入。
+    if (!/^[0-9A-Fa-f]{24}$/.test(rawToken)) return null;
+    const token = rawToken.toUpperCase();
+    return { deviceId: `${prefix}:${token}`, stableIdentity: token, prefix };
+  }
   if (!SERIAL_ID_RE.test(rawToken)) return null;
   const token = rawToken.toUpperCase();
   return { deviceId: `${prefix}:${token}`, stableIdentity: token, prefix };

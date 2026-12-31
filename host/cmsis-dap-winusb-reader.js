@@ -1,0 +1,282 @@
+/**
+ * 生产默认 CMSIS-DAP v2 (WinUSB) 设备枚举读取器（L1 外部枚举边界，纯代码）。
+ *
+ * - 只在 Windows 上通过只读 PowerShell 脚本枚举 `USB\VID_xxxx&PID_yyyy&MI_xx\...`
+ *   接口实例，并用 WinUSB API 读取真实 USB 设备描述符序列号、连接速度与批量端点
+ *   maxPacketSize，构造 `createCmsisDapV2Provider({ readDevices })` 所需的原始观测；
+ * - 本模块不直接访问 USB（由脚本在运行时读取）；测试只能在 OS/WinUSB 边界注入假的
+ *   PowerShell runner（返回假设备 JSON），不绕过 provider 封存/校验层；
+ * - 非 Windows 返回 null（由调用方保持结构化 `winusb-enumeration-provider-missing`）。
+ */
+
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+import { createCmsisDapV2Provider, CMSIS_DAP_V2_PROBE_PROFILE } from './probe-cmsis-dap-v2.js';
+import { probeProfileVidPidWhitelist } from './probe-registry.js';
+
+export const WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_DEFAULT_MS = 20_000;
+export const WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_ENV = 'SKYLIGHT_CMSIS_DAP_QUERY_TIMEOUT_MS';
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
+function defaultPowerShellPath() {
+  const systemRoot = textOf(process.env.SystemRoot) ?? textOf(process.env.WINDIR);
+  if (systemRoot === null) return 'powershell.exe';
+  return join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+function runExecFile(command, args, options) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, options, (error, stdout, stderr) => {
+      if (error !== null) {
+        reject(error);
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+    });
+  });
+}
+
+/**
+ * WinUSB 描述符查询脚本：枚举匹配过滤器的 USB 接口实例，打开对应设备接口路径，
+ * 读取 USB device descriptor / string descriptor(iSerialNumber) / DEVICE_SPEED /
+ * 批量端点最大包长。任何一步失败都返回 serialStable=false 的观测，让上层 fail-closed。
+ */
+const WINDOWS_CMSIS_ENUMERATION_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$filter = ConvertFrom-Json ([string]$env:SKYLIGHT_CMSIS_FILTER)
+$source = @"
+using System;
+using System.Runtime.InteropServices;
+public static class SkyCmsisWinUsb {
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr templ);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool CloseHandle(IntPtr h);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_Initialize(IntPtr deviceHandle, out IntPtr interfaceHandle);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_Free(IntPtr interfaceHandle);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_QueryDeviceInformation(IntPtr interfaceHandle, uint informationType, ref uint length, IntPtr buffer);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_GetDescriptor(IntPtr interfaceHandle, byte descriptorType, byte index, ushort languageId, byte[] buffer, uint bufferLength, out uint lengthTransferred);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_QueryInterfaceSettings(IntPtr interfaceHandle, byte alternateSetting, ref UsbInterfaceDescriptor descriptor);
+  [DllImport("winusb.dll", SetLastError = true)]
+  static extern bool WinUsb_QueryPipe(IntPtr interfaceHandle, byte alternateSetting, byte pipeIndex, ref WinUsbPipeInformation pipeInfo);
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct UsbInterfaceDescriptor {
+    public byte bLength; public byte bDescriptorType; public byte bInterfaceNumber; public byte bAlternateSetting;
+    public byte bNumEndpoints; public byte bInterfaceClass; public byte bInterfaceSubClass; public byte bInterfaceProtocol; public byte bInterfaceIndex;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct WinUsbPipeInformation {
+    public uint PipeType; public byte PipeId; public ushort MaximumPacketSize; public byte Interval;
+  }
+
+  public static string Query(string path) {
+    const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000;
+    IntPtr fileHandle = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+    if (fileHandle == new IntPtr(-1)) return "{\\"error\\":\\"open-failed\\"}";
+    IntPtr winUsbHandle;
+    try {
+      if (!WinUsb_Initialize(fileHandle, out winUsbHandle)) return "{\\"error\\":\\"winusb-init-failed\\"}";
+    } catch { CloseHandle(fileHandle); return "{\\"error\\":\\"winusb-init-failed\\"}"; }
+    try {
+      uint speed = 0; uint speedLen = 4;
+      IntPtr speedBuf = Marshal.AllocHGlobal(4);
+      bool speedOk = WinUsb_QueryDeviceInformation(winUsbHandle, 1, ref speedLen, speedBuf);
+      if (speedOk) speed = (uint)Marshal.ReadInt32(speedBuf);
+      Marshal.FreeHGlobal(speedBuf);
+
+      byte[] dev = new byte[18]; uint got = 0;
+      bool devOk = WinUsb_GetDescriptor(winUsbHandle, 1, 0, 0, dev, 18, out got) && got >= 18;
+      byte serialIndex = devOk ? dev[16] : (byte)0;
+      byte vidLo = devOk ? dev[8] : (byte)0, vidHi = devOk ? dev[9] : (byte)0;
+      byte pidLo = devOk ? dev[10] : (byte)0, pidHi = devOk ? dev[11] : (byte)0;
+      string serial = "";
+      bool stable = false;
+      if (devOk && serialIndex != 0) {
+        byte[] strBuf = new byte[255]; uint strLen = 0;
+        if (WinUsb_GetDescriptor(winUsbHandle, 3, serialIndex, 0x0409, strBuf, 255, out strLen) && strLen > 2) {
+          int byteCount = (int)strLen - 2;
+          if (byteCount > strBuf.Length - 2) byteCount = strBuf.Length - 2;
+          serial = System.Text.Encoding.Unicode.GetString(strBuf, 2, byteCount).TrimEnd('\\0').Trim();
+          stable = serial.Length > 0;
+        }
+      }
+      uint maxPacket = 0;
+      UsbInterfaceDescriptor iface = new UsbInterfaceDescriptor();
+      if (WinUsb_QueryInterfaceSettings(winUsbHandle, 0, ref iface)) {
+        for (byte i = 0; i < iface.bNumEndpoints; i++) {
+          WinUsbPipeInformation pipe = new WinUsbPipeInformation();
+          if (WinUsb_QueryPipe(winUsbHandle, 0, i, ref pipe)) {
+            if (pipe.PipeType == 0 && pipe.MaximumPacketSize > maxPacket) maxPacket = pipe.MaximumPacketSize;
+          }
+        }
+      }
+      string vid = ((int)vidHi << 8 | vidLo).ToString("X4");
+      string pid = ((int)pidHi << 8 | pidLo).ToString("X4");
+      return "{\\"ok\\":true,\\"vid\\":\\"" + vid + "\\",\\"pid\\":\\"" + pid + "\\",\\"serial\\":\\"" + serial.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"") + "\\",\\"serialStable\\":" + (stable ? "true" : "false") + ",\\"speed\\":" + speed + ",\\"maxPacketSize\\":" + maxPacket + "}";
+    } catch { return "{\\"error\\":\\"query-failed\\"}"; }
+    finally { WinUsb_Free(winUsbHandle); CloseHandle(fileHandle); }
+  }
+}
+"@
+if (-not ("SkyCmsisWinUsb" -as [type])) { Add-Type -TypeDefinition $source -Language CSharp }
+$results = New-Object System.Collections.ArrayList
+$devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^USB\\\\VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}&MI_[0-9A-Fa-f]{2}\\\\' })
+foreach ($device in $devices) {
+  $instanceId = [string]$device.InstanceId
+  if ($instanceId -notmatch '^USB\\\\(VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})&MI_([0-9A-Fa-f]{2}))\\\\(.+)$') { continue }
+  $vid = $Matches[2].ToUpper(); $pid = $Matches[3].ToUpper(); $mi = $Matches[4].ToUpper(); $suffix = $Matches[5]
+  $allowed = $false
+  foreach ($pair in @($filter.vidPidWhitelist)) {
+    if ($vid -eq [string]$pair.vendorId -and $pid -eq [string]$pair.productId) { $allowed = $true }
+  }
+  if (-not $allowed) { continue }
+  if (@($filter.interfaceNumbers) -notcontains $mi) { continue }
+  $path = "\\\\?\\usb#vid_" + $vid.ToLower() + "&pid_" + $pid.ToLower() + "&mi_" + $mi.ToLower() + "#" + $suffix + "#{" + [string]$filter.interfaceGuid + "}"
+  $queried = [SkyCmsisWinUsb]::Query($path)
+  $q = ConvertFrom-Json $queried
+  $entry = [ordered]@{
+    path = $path
+    vid = $vid
+    pid = $pid
+    mi = $mi
+    serial = if ($q.ok -eq $true) { [string]$q.serial } else { "" }
+    serialSource = "usb-device-descriptor"
+    serialStable = if ($q.ok -eq $true) { [bool]$q.serialStable } else { $false }
+    speed = if ($q.ok -eq $true) { [int]$q.speed } else { 0 }
+    maxPacketSize = if ($q.ok -eq $true) { [int]$q.maxPacketSize } else { 0 }
+  }
+  [void]$results.Add($entry)
+}
+ConvertTo-Json -InputObject @($results) -Depth 6 -Compress
+`.trim();
+
+const ENCODED_WINDOWS_CMSIS_SCRIPT = Buffer.from(WINDOWS_CMSIS_ENUMERATION_SCRIPT, 'utf16le').toString('base64');
+
+export function resolveWindowsCmsisDapQueryTimeoutMs({ timeoutMs = undefined, env = process.env } = {}) {
+  const fromEnv = env?.[WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_ENV];
+  const candidate = timeoutMs ?? (fromEnv === undefined || fromEnv === null || fromEnv === ''
+    ? WINDOWS_CMSIS_DAP_QUERY_TIMEOUT_DEFAULT_MS
+    : fromEnv);
+  const parsed = typeof candidate === 'number'
+    ? candidate
+    : (typeof candidate === 'string' && /^[1-9][0-9]*$/.test(candidate.trim()) ? Number(candidate.trim()) : null);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > MAX_TIMEOUT_MS) {
+    throw new TypeError(`CMSIS-DAP v2 查询超时必须是 1..${MAX_TIMEOUT_MS} 的整数毫秒`);
+  }
+  return parsed;
+}
+
+/** 解析 PowerShell 脚本 stdout 的 JSON 观测数组；格式非法抛出结构化错误。 */
+export function parseWindowsCmsisDapJson(stdout) {
+  const text = typeof stdout === 'string' ? stdout.replace(/^\uFEFF/, '').trim() : '';
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const error = new Error('CMSIS-DAP v2 Windows 枚举返回了无法解析的 JSON');
+    error.code = 'probe/enumeration-invalid';
+    error.reason = 'winusb-enumeration-output-invalid';
+    throw error;
+  }
+  const list = Array.isArray(parsed) ? parsed : (isPlainObject(parsed) ? [parsed] : null);
+  if (list === null || list.some((entry) => !isPlainObject(entry))) {
+    const error = new Error('CMSIS-DAP v2 Windows 枚举返回了非对象数组');
+    error.code = 'probe/enumeration-invalid';
+    error.reason = 'winusb-enumeration-output-invalid';
+    throw error;
+  }
+  return list;
+}
+
+function normalizeObservation(entry) {
+  const path = textOf(entry.path) ?? textOf(entry.devicePath) ?? textOf(entry.deviceInterfacePath);
+  const serial = typeof entry.serial === 'string' && entry.serial.trim() !== '' ? entry.serial.trim() : undefined;
+  const candidate = {};
+  if (path !== undefined) candidate.path = path;
+  if (serial !== undefined) candidate.serial = serial;
+  const vid = textOf(entry.vid) ?? textOf(entry.vendorId);
+  const pid = textOf(entry.pid) ?? textOf(entry.productId);
+  const mi = textOf(entry.mi) ?? textOf(entry.interfaceNumber);
+  if (vid !== null) candidate.vid = vid.toUpperCase();
+  if (pid !== null) candidate.pid = pid.toUpperCase();
+  if (mi !== null) candidate.mi = mi.toUpperCase();
+  candidate.serialSource = entry.serialSource === 'usb-device-descriptor'
+    ? 'usb-device-descriptor'
+    : (textOf(entry.serialSource) ?? null);
+  candidate.serialStable = entry.serialStable === true;
+  candidate.speed = Number.isInteger(entry.speed) ? entry.speed : null;
+  candidate.maxPacketSize = Number.isInteger(entry.maxPacketSize) ? entry.maxPacketSize : null;
+  return candidate;
+}
+
+/**
+ * Windows WinUSB CMSIS-DAP v2 观测读取入口。`run` 可在测试中替换 PowerShell 执行边界。
+ */
+export async function readWindowsCmsisDapV2Devices({
+  run = runExecFile,
+  powershellPath = defaultPowerShellPath(),
+  timeoutMs = undefined,
+  env = process.env,
+  profile = CMSIS_DAP_V2_PROBE_PROFILE,
+} = {}) {
+  const budgetMs = resolveWindowsCmsisDapQueryTimeoutMs({ timeoutMs, env });
+  const whitelist = probeProfileVidPidWhitelist(profile);
+  const filter = {
+    vidPidWhitelist: whitelist,
+    interfaceNumbers: [...profile.interfaceNumbers],
+    interfaceGuid: profile.interfaceGuids[0],
+  };
+  const result = await run(
+    powershellPath,
+    [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-EncodedCommand', ENCODED_WINDOWS_CMSIS_SCRIPT,
+    ],
+    {
+      env: { ...process.env, SKYLIGHT_CMSIS_FILTER: JSON.stringify(filter) },
+      encoding: 'utf8',
+      timeout: budgetMs,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    },
+  );
+  return parseWindowsCmsisDapJson(result?.stdout).map(normalizeObservation);
+}
+
+/**
+ * 生产默认 CMSIS-DAP v2 provider：
+ * - win32 默认使用真实 Windows WinUSB/PnP 读取器（可注入 `run` 在 OS 边界替换）；
+ * - 非 win32 返回 null，保留 `winusb-enumeration-provider-missing` 结构化拒绝。
+ */
+export function createDefaultCmsisDapV2Provider({
+  platform = process.platform,
+  env = process.env,
+  run = undefined,
+  powershellPath = undefined,
+  timeoutMs = undefined,
+  profile = CMSIS_DAP_V2_PROBE_PROFILE,
+} = {}) {
+  const hasRunner = typeof run === 'function';
+  if (platform !== 'win32' && !hasRunner) return null;
+  const readerOptions = {
+    env,
+    profile,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(typeof run === 'function' ? { run } : {}),
+    ...(typeof powershellPath === 'string' && powershellPath.trim() !== '' ? { powershellPath } : {}),
+  };
+  return createCmsisDapV2Provider({
+    readDevices: () => readWindowsCmsisDapV2Devices(readerOptions),
+  });
+}
