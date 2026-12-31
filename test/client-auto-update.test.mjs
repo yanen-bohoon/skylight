@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   copyFileSync,
   cpSync,
@@ -1694,6 +1695,146 @@ test('update builtin config: production fails closed on missing/damaged config; 
       );
     }
   }
+
+  // 路径错误只有 lstat 报 ENOENT 才算缺失；EACCES/ENOTDIR/断链（lstat 成功但读取报
+  // ENOENT）在任意模式下都 fail-closed，显式开发/演练也不得回退空占位。
+  const validPlaceholderPath = path.join(root, 'valid-placeholder.json');
+  writeFileSync(validPlaceholderPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: '',
+    publicKey: '',
+  }), 'utf8');
+  const assertPathErrorRejected = (label, pathUnderTest, messagePattern) => {
+    for (const mode of [undefined, 'production', 'development', 'rehearsal']) {
+      const options = mode === undefined ? {} : { mode };
+      assert.throws(
+        () => loadBuiltinUpdateConfig({ path: pathUnderTest, ...options }),
+        (error) => error instanceof UpdateError
+          && error.code === 'invalid-update-config'
+          && messagePattern.test(error.message),
+        `${label} 在模式 ${String(mode)} 下读取内置配置必须 fail-closed`,
+      );
+      assert.throws(
+        () => loadUpdateConfig({
+          env: { SKYLIGHT_HOME: storageRoot },
+          builtinConfigPath: pathUnderTest,
+          ...options,
+        }),
+        (error) => error instanceof UpdateError
+          && error.code === 'invalid-update-config'
+          && messagePattern.test(error.message),
+        `${label} 在模式 ${String(mode)} 下不得回退运行配置`,
+      );
+    }
+  };
+
+  // EACCES：lstat 与 read 两个阶段都覆盖（注入跨平台可复现，POSIX 另测真实权限）。
+  withPatchedFs((wrap) => {
+    wrap('lstatSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('EACCES: permission denied, lstat');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('EACCES(lstat)', validPlaceholderPath, /内置更新配置路径不可访问/);
+  });
+  withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('EACCES: permission denied, open');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('EACCES(read)', validPlaceholderPath, /内置更新配置读取失败/);
+  });
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const eaccesPath = path.join(root, 'eacces-builtin.json');
+    writeFileSync(eaccesPath, JSON.stringify({ schemaVersion: 1, feedUrl: '', publicKey: '' }), 'utf8');
+    chmodSync(eaccesPath, 0o000);
+    try {
+      let realReadCode = null;
+      try {
+        readFileSync(eaccesPath, 'utf8');
+      } catch (error) {
+        realReadCode = error?.code ?? null;
+      }
+      if (realReadCode === 'EACCES') {
+        assertPathErrorRejected('EACCES(real)', eaccesPath, /内置更新配置读取失败/);
+      }
+    } finally {
+      chmodSync(eaccesPath, 0o600);
+    }
+  }
+
+  // ENOTDIR：注入 lstat ENOTDIR 跨平台必测；POSIX 真实路径组件再测（Windows 内核把该类
+  // 路径折叠为 ENOENT，无法以真实路径构造 ENOTDIR）。
+  withPatchedFs((wrap) => {
+    wrap('lstatSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('ENOTDIR: not a directory, lstat');
+        error.code = 'ENOTDIR';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('ENOTDIR(lstat)', validPlaceholderPath, /内置更新配置路径不可访问/);
+  });
+  const notDirFile = path.join(root, 'not-a-directory');
+  writeFileSync(notDirFile, 'regular file, not a directory', 'utf8');
+  const notDirPath = path.join(notDirFile, 'builtin-config.json');
+  let realNotDirCode = null;
+  try {
+    lstatSync(notDirPath);
+  } catch (error) {
+    realNotDirCode = error?.code ?? null;
+  }
+  if (realNotDirCode === 'ENOTDIR') {
+    assertPathErrorRejected('ENOTDIR(real)', notDirPath, /内置更新配置路径不可访问/);
+  }
+
+  // 断链符号链接：lstat 成功（链接本身存在）但 read 报 ENOENT，不得当作缺失回退。
+  const danglingTarget = path.join(root, 'missing-symlink-target.json');
+  const danglingLink = path.join(root, 'dangling-builtin.json');
+  let danglingCreated = false;
+  try {
+    symlinkSync(danglingTarget, danglingLink, 'file');
+    danglingCreated = true;
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'UNKNOWN'].includes(error?.code)) throw error;
+  }
+  if (danglingCreated) {
+    assert.equal(lstatSync(danglingLink).isSymbolicLink(), true, '断链夹具必须仍是符号链接');
+    let danglingReadCode = null;
+    try {
+      readFileSync(danglingLink, 'utf8');
+    } catch (error) {
+      danglingReadCode = error?.code ?? null;
+    }
+    if (danglingReadCode === 'ENOENT') {
+      assertPathErrorRejected('断链符号链接(real)', danglingLink, /内置更新配置读取失败/);
+    }
+  }
+  // 断链/竞态模拟：lstat 能看到路径，但读取报 ENOENT，必须拒绝而非回退缺失。
+  withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('ENOENT: no such file or directory, open');
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('断链或删除竞态(read ENOENT after lstat)', validPlaceholderPath, /内置更新配置读取失败/);
+  });
+  assert.equal(loadBuiltinUpdateConfig({ path: validPlaceholderPath }).feedUrl, '', '补丁恢复后有效占位仍可正常读取');
 
   // 显式测试注入对象仍可在生产模式提供信任根，不依赖随包文件存在。
   const injected = loadUpdateConfig({
