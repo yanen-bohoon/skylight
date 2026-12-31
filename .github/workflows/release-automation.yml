@@ -8,6 +8,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -48,11 +49,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$RELEASE_REF" != "refs/heads/main" ]; then
+            echo "workflow_dispatch 仅允许 refs/heads/main（实际 ${RELEASE_REF}），拒绝" >&2
+            exit 1
+          fi
           main_sha=""
           if [ "$EVENT_NAME" != "pull_request" ]; then
             git fetch --no-tags origin main
@@ -60,6 +66,7 @@ jobs:
           fi
           node scripts/ci/release-automation.mjs verify \
             --event "$EVENT_NAME" \
+            --ref "$RELEASE_REF" \
             --tag "$RELEASE_TAG" \
             --sha "$RELEASE_SHA" \
             --main-sha "$main_sha" \
@@ -83,7 +90,7 @@ jobs:
 
   sign-only:
     needs: verify
-    if: needs.verify.outputs.publish == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    if: needs.verify.outputs.publish == 'true' && (github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: windows-latest
     timeout-minutes: 20
     environment: release

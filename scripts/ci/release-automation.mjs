@@ -40,6 +40,15 @@ export const RELEASE_WORKFLOW_FILE = 'release-automation.yml';
 export const MAIN_WORKFLOW_FILE = 'main-push-ci.yml';
 export const MAIN_BRANCH = 'main';
 export const VALIDATOR_SCRIPT = 'scripts/ci/validate-release-package.mjs';
+export const WORKFLOW_DISPATCH_REF = `refs/heads/${MAIN_BRANCH}`;
+export const WORKFLOW_DISPATCH_MAPPING = Object.freeze({
+  event: 'workflow_dispatch',
+  ref: WORKFLOW_DISPATCH_REF,
+  channel: 'nightly',
+  published: false,
+  rehearsal: false,
+  mode: 'sign-only',
+});
 
 export const MANIFEST_NAME = 'release-manifest.json';
 export const MANIFEST_SIGNATURE_NAME = [MANIFEST_NAME, 'sig'].join('.');
@@ -2468,6 +2477,7 @@ export function resolveVerifiedBundle({ bundlesRoot, ...options } = {}) {
 
 export function verifyRelease({
   event,
+  ref = null,
   sha = null,
   mainSha = null,
   tag = null,
@@ -2481,9 +2491,36 @@ export function verifyRelease({
   collectCommits = null,
   isAncestor = null,
   now = () => new Date(),
+  ...overrides
 } = {}) {
-  if (!['pull_request', 'schedule', 'push'].includes(event)) {
+  if (!['pull_request', 'schedule', 'push', 'workflow_dispatch'].includes(event)) {
     fail('INVALID_EVENT', `未知事件类型：${event ?? ''}`, { event });
+  }
+  if (event === 'workflow_dispatch') {
+    const overrideKeys = Object.keys(overrides).sort();
+    if (overrideKeys.length > 0) {
+      fail(
+        'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
+        `workflow_dispatch 拒绝覆盖参数：${overrideKeys.join(', ')}`,
+        { overrides: overrideKeys },
+      );
+    }
+    const dispatchRef = String(ref ?? '').trim();
+    if (dispatchRef !== WORKFLOW_DISPATCH_REF) {
+      fail(
+        'WORKFLOW_DISPATCH_REF_REJECTED',
+        `workflow_dispatch 仅允许 ${WORKFLOW_DISPATCH_REF}，拒绝 ${dispatchRef || '(missing)'}`,
+        { ref: dispatchRef || null, expectedRef: WORKFLOW_DISPATCH_REF },
+      );
+    }
+    const dispatchTag = String(tag ?? '').trim();
+    if (dispatchTag !== '' && dispatchTag !== MAIN_BRANCH) {
+      fail(
+        'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
+        `workflow_dispatch 不接受 tag 覆盖（收到 ${dispatchTag}），固定映射为 nightly/sign-only`,
+        { tag: dispatchTag, expectedTag: MAIN_BRANCH },
+      );
+    }
   }
   if (event === 'pull_request') {
     return {
@@ -2520,7 +2557,16 @@ export function verifyRelease({
     }
   };
 
-  if (event === 'schedule') {
+  const isManualDispatch = event === 'workflow_dispatch';
+  const dispatchFields = isManualDispatch
+    ? {
+      dispatch: WORKFLOW_DISPATCH_MAPPING,
+      published: false,
+      rehearsal: false,
+      mode: 'sign-only',
+    }
+    : {};
+  if (event === 'schedule' || isManualDispatch) {
     const day = requireDate(date ?? formatUtcDate(verifiedAt));
     const releases = listReleases({ repo: repository, runGh: gh, cwd });
     const plannedTag = nightlyTag(day, targetSha);
@@ -2615,6 +2661,7 @@ export function verifyRelease({
         tag: null,
         sourceSha: targetSha,
         latestNightly: latest,
+        ...dispatchFields,
       };
     }
     assertRemoteTagTarget({
@@ -2702,6 +2749,7 @@ export function verifyRelease({
         },
         ci,
         metadata,
+        ...dispatchFields,
       };
     } finally {
       if (typeof loaded.cleanup === 'function') loaded.cleanup();
@@ -3048,6 +3096,7 @@ export function parseArgs(argv) {
   const options = {
     command,
     event: null,
+    ref: null,
     sha: null,
     mainSha: null,
     tag: null,
@@ -3076,6 +3125,7 @@ export function parseArgs(argv) {
   while (args.length > 0) {
     const arg = args.shift();
     if (arg === '--event') options.event = take(arg);
+    else if (arg === '--ref') options.ref = take(arg);
     else if (arg === '--sha') options.sha = take(arg);
     else if (arg === '--main-sha') options.mainSha = take(arg);
     else if (arg === '--tag') options.tag = take(arg);
@@ -3099,6 +3149,30 @@ export function parseArgs(argv) {
     } else if (arg === '--max-source-age-seconds') options.maxSourceAgeSeconds = take(arg);
     else if (arg === '--rehearsal') options.rehearsal = true;
     else fail('INVALID_ARGUMENT', `未知参数：${arg}`);
+  }
+  if (options.rehearsal && command !== 'sign-without-publish') {
+    fail('INVALID_ARGUMENT', `--rehearsal 仅适用于 sign-without-publish，${command} 拒绝覆盖参数`);
+  }
+  if (command === 'verify') {
+    const disallowed = [
+      ['bundle', '--bundle'],
+      ['bundlesRoot', '--bundles-root'],
+      ['runId', '--run-id'],
+      ['runAttempt', '--run-attempt'],
+      ['downloadOutcome', '--download-outcome'],
+      ['expectedSha', '--expected-sha'],
+      ['expectedChannel', '--expected-channel'],
+      ['expectedTag', '--expected-tag'],
+      ['expectedRunId', '--expected-run-id'],
+      ['expectedRunAttempt', '--expected-run-attempt'],
+      ['expectedFingerprint', '--expected-fingerprint'],
+      ['maxSourceAgeSeconds', '--max-source-age-seconds'],
+    ];
+    for (const [key, flag] of disallowed) {
+      if (options[key] !== null) {
+        fail('INVALID_ARGUMENT', `${flag} 不适用于 verify，拒绝覆盖参数`);
+      }
+    }
   }
   return options;
 }
@@ -3124,6 +3198,7 @@ function main() {
     if (options.command === 'verify') {
       const result = verifyRelease({
         event: options.event,
+        ref: options.ref,
         sha: options.sha,
         mainSha: options.mainSha,
         tag: options.tag,

@@ -50,6 +50,8 @@ import {
   verifyMainCiGreen,
   verifyPublishedRelease,
   verifyRelease,
+  WORKFLOW_DISPATCH_MAPPING,
+  WORKFLOW_DISPATCH_REF,
 } from '../scripts/ci/release-automation.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -3979,4 +3981,389 @@ test('P2 回归：证据缺失或字段类型错误必须明确拒绝（target_c
       item.label,
     );
   }
+});
+
+test('workflow_dispatch 无 inputs：仅 refs/heads/main，固定 nightly/sign-only，保留受保护 Environment 与指纹校验', () => {
+  const source = readFileSync(WORKFLOW, 'utf8').replace(/\r\n/g, '\n');
+  const lines = source.split('\n');
+  const onIndex = lines.findIndex((line) => line === 'on:');
+  assert.notEqual(onIndex, -1, 'workflow 必须声明 on');
+  const permissionsIndex = lines.findIndex((line) => line === 'permissions:');
+  assert.notEqual(permissionsIndex, -1, 'workflow 必须声明 permissions');
+  const onSection = lines.slice(onIndex, permissionsIndex).join('\n');
+  assert.match(onSection, /^  workflow_dispatch:\s*$/m);
+  assert.match(onSection, /pull_request:\s*\n\s*branches:\s*\[main\]/);
+  assert.match(onSection, /schedule:\s*\n\s*-\s*cron:\s*'[^']+'/);
+  assert.match(onSection, /push:\s*\n\s*tags:\s*\n\s*-\s*'v\*\.\*\.\*'/);
+  assert.doesNotMatch(source, /^\s*inputs\s*:/m, 'workflow_dispatch 不得声明任何 inputs');
+  assert.doesNotMatch(source, /github\.event\.inputs/, '不得读取 workflow_dispatch inputs');
+  const dispatchIndex = lines.findIndex((line) => line === '  workflow_dispatch:');
+  assert.notEqual(dispatchIndex, -1);
+  let nextLine = dispatchIndex + 1;
+  while (nextLine < lines.length && lines[nextLine].trim() === '') nextLine += 1;
+  assert.match(lines[nextLine], /^\S/, 'workflow_dispatch 不得带子键或 inputs 覆盖项');
+  assert.match(source, /^  workflow_dispatch:\s*$/m);
+  assert.doesNotMatch(source, /^  publish:\s*$/m, '不得新增 publish job');
+
+  const verifyJob = extractJob(source, 'verify');
+  assert.match(verifyJob, /RELEASE_REF:\s*\$\{\{\s*github\.ref\s*\}\}/);
+  assert.match(verifyJob, /--ref "\$RELEASE_REF"/);
+  assert.match(
+    verifyJob,
+    /if \[ "\$EVENT_NAME" = "workflow_dispatch" \] && \[ "\$RELEASE_REF" != "refs\/heads\/main" \]/,
+  );
+  assert.doesNotMatch(verifyJob, /contents:\s*write/);
+  assert.doesNotMatch(verifyJob, /actions:\s*write/);
+  assert.doesNotMatch(verifyJob, /RELEASE_SIGNING_KEY/);
+  assert.doesNotMatch(verifyJob, /RELEASE_PUBLIC_KEY/);
+
+  const signJob = extractJob(source, 'sign-only');
+  assert.match(signJob, /needs:\s*verify/);
+  assert.match(signJob, /github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'/);
+  assert.match(signJob, /github\.event_name == 'schedule'/);
+  assert.match(signJob, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.match(signJob, /environment:\s*release/);
+  assert.match(signJob, /EXPECTED_KEY_FINGERPRINT:\s*\$\{\{\s*vars\.RELEASE_PUBLIC_KEY_FINGERPRINT\s*\}\}/);
+  assert.match(signJob, /--expected-fingerprint/);
+  assert.match(signJob, /--expected-sha/);
+  assert.match(signJob, /--expected-channel/);
+  assert.match(signJob, /--expected-tag/);
+  assert.match(signJob, /--expected-run-id/);
+  assert.match(signJob, /--expected-run-attempt/);
+  assert.doesNotMatch(signJob, /--rehearsal/);
+  assert.doesNotMatch(signJob, /release-automation\.mjs publish/);
+  assert.doesNotMatch(signJob, /\bgh\s+(?:release|api)\b/);
+  assert.match(signJob, /permissions:\s*\n\s*contents:\s*read/);
+  assert.doesNotMatch(signJob, /contents:\s*write/);
+  assert.doesNotMatch(signJob, /actions:\s*write/);
+  assert.equal(WORKFLOW_DISPATCH_REF, 'refs/heads/main');
+  assert.deepEqual(WORKFLOW_DISPATCH_MAPPING, {
+    event: 'workflow_dispatch',
+    ref: 'refs/heads/main',
+    channel: 'nightly',
+    published: false,
+    rehearsal: false,
+    mode: 'sign-only',
+  });
+});
+
+test('workflow_dispatch verify：main 固定映射 nightly/sign-only，拒绝其他 branch/tag ref 与覆盖参数', (t) => {
+  const fixture = makePackageFixture(t, { sha: SHA, version: VERSION });
+  const recorded = [];
+  const outDir = path.join(tempDir(t, 'dispatch-verify-'), 'bundle');
+  const result = verifyRelease({
+    event: 'workflow_dispatch',
+    ref: 'refs/heads/main',
+    tag: 'main',
+    sha: SHA,
+    mainSha: SHA,
+    repo: REPO,
+    outDir,
+    date: NIGHTLY_DATE,
+    repoRoot: makeRepoRoot(t),
+    runGh: makeGh({ releases: [], recorded }),
+    fetchPackage: (args) => {
+      assert.equal(args.sha, SHA);
+      return fixture.packageResult;
+    },
+    collectCommits: () => ['feat: manual nightly candidate'],
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.event, 'workflow_dispatch');
+  assert.equal(result.publish, true);
+  assert.equal(result.channel, 'nightly');
+  assert.equal(result.published, false);
+  assert.equal(result.rehearsal, false);
+  assert.equal(result.mode, 'sign-only');
+  assert.deepEqual(result.dispatch, WORKFLOW_DISPATCH_MAPPING);
+  assert.equal(result.tag, NIGHTLY_TAG);
+  assert.equal(result.version, NIGHTLY_VERSION);
+  assert.equal(result.releaseName, `Skylight Nightly ${NIGHTLY_VERSION}`);
+  assert.equal(result.prerelease, true);
+  assert.equal(result.metadata.channel, 'nightly');
+  assert.equal(result.metadata.sourceSha, SHA);
+  assert.equal(result.metadata.sourceCi.runId, '52228414005');
+  assert.equal(result.metadata.sourceCi.runAttempt, 1);
+  assert.equal(result.metadata.expiresAt, '2099-01-01T00:00:00Z');
+  assert.equal(existsSync(path.join(outDir, METADATA_NAME)), true);
+  assert.equal(recorded.some((args) => args[0] === 'release'), false, 'workflow_dispatch 不得写 Release');
+
+  const noChanges = verifyRelease({
+    event: 'workflow_dispatch',
+    ref: 'refs/heads/main',
+    tag: 'main',
+    sha: SHA,
+    mainSha: SHA,
+    repo: REPO,
+    outDir: path.join(tempDir(t, 'dispatch-no-changes-'), 'bundle'),
+    date: NIGHTLY_DATE,
+    repoRoot: makeRepoRoot(t),
+    runGh: makeGh({
+      releases: [releaseFixture({
+        tag: `nightly-20261228-${SHA}`,
+        name: `Skylight Nightly ${VERSION}-nightly.20261228`,
+        prerelease: true,
+        assets: allowedPublicAssets(`${VERSION}-nightly.20261228`),
+      })],
+    }),
+    fetchPackage: () => {
+      throw new Error('无变更时不得拉包');
+    },
+    collectCommits: () => {
+      throw new Error('无变更时不得收集提交');
+    },
+  });
+  assert.equal(noChanges.publish, false);
+  assert.equal(noChanges.reason, 'NO_MAIN_CHANGES');
+  assert.equal(noChanges.channel, 'nightly');
+  assert.equal(noChanges.published, false);
+  assert.equal(noChanges.rehearsal, false);
+  assert.equal(noChanges.mode, 'sign-only');
+
+  const rejectedRefs = [
+    'refs/heads/feature',
+    'refs/tags/v0.5.0',
+    'refs/heads/main2',
+    'main',
+    '',
+    null,
+    undefined,
+  ];
+  for (const badRef of rejectedRefs) {
+    const badRecorded = [];
+    const badOut = path.join(tempDir(t, 'dispatch-bad-ref-'), 'bundle');
+    assert.throws(
+      () => verifyRelease({
+        event: 'workflow_dispatch',
+        ref: badRef,
+        tag: 'main',
+        sha: SHA,
+        mainSha: SHA,
+        repo: REPO,
+        outDir: badOut,
+        date: NIGHTLY_DATE,
+        repoRoot: makeRepoRoot(t),
+        runGh: makeGh({ recorded: badRecorded }),
+        fetchPackage: () => {
+          throw new Error('非 main ref 不得拉包');
+        },
+        collectCommits: () => {
+          throw new Error('非 main ref 不得收集提交');
+        },
+      }),
+      (error) => error.code === 'WORKFLOW_DISPATCH_REF_REJECTED',
+      `ref=${String(badRef)}`,
+    );
+    assert.deepEqual(badRecorded, [], `ref=${String(badRef)} 不得触碰 gh`);
+    assert.equal(existsSync(badOut), false, `ref=${String(badRef)} 不得创建暂存目录`);
+  }
+
+  const rejectedTags = ['v0.5.0', NIGHTLY_TAG, 'nightly', 'feature'];
+  for (const badTag of rejectedTags) {
+    const badRecorded = [];
+    const badOut = path.join(tempDir(t, 'dispatch-bad-tag-'), 'bundle');
+    assert.throws(
+      () => verifyRelease({
+        event: 'workflow_dispatch',
+        ref: 'refs/heads/main',
+        tag: badTag,
+        sha: SHA,
+        mainSha: SHA,
+        repo: REPO,
+        outDir: badOut,
+        date: NIGHTLY_DATE,
+        repoRoot: makeRepoRoot(t),
+        runGh: makeGh({ recorded: badRecorded }),
+      }),
+      (error) => error.code === 'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
+      `tag=${badTag}`,
+    );
+    assert.deepEqual(badRecorded, [], `tag=${badTag} 不得触碰 gh`);
+    assert.equal(existsSync(badOut), false);
+  }
+
+  for (const override of [
+    { channel: 'stable' },
+    { published: true },
+    { rehearsal: true },
+    { sourceSha: OTHER_SHA },
+    { expiresAt: '2099-01-01T00:00:00Z' },
+    { publicKey: 'override' },
+  ]) {
+    const badOut = path.join(tempDir(t, 'dispatch-override-'), 'bundle');
+    assert.throws(
+      () => verifyRelease({
+        event: 'workflow_dispatch',
+        ref: 'refs/heads/main',
+        tag: 'main',
+        sha: SHA,
+        mainSha: SHA,
+        repo: REPO,
+        outDir: badOut,
+        date: NIGHTLY_DATE,
+        repoRoot: makeRepoRoot(t),
+        runGh: makeGh(),
+        ...override,
+      }),
+      (error) => error.code === 'WORKFLOW_DISPATCH_OVERRIDE_REJECTED',
+      JSON.stringify(override),
+    );
+    assert.equal(existsSync(badOut), false);
+  }
+
+  const stableFixture = makePackageFixture(t, { sha: SHA, version: VERSION });
+  const stableRecorded = [];
+  const stableOut = path.join(tempDir(t, 'dispatch-stable-push-'), 'bundle');
+  const stable = verifyRelease({
+    event: 'push',
+    tag: 'v0.5.0',
+    sha: SHA,
+    mainSha: SHA,
+    repo: REPO,
+    outDir: stableOut,
+    repoRoot: makeRepoRoot(t, VERSION),
+    runGh: makeGh({
+      recorded: stableRecorded,
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    }),
+    fetchPackage: () => stableFixture.packageResult,
+    collectCommits: () => ['feat: stable tag push'],
+    isAncestor: () => true,
+  });
+  assert.equal(stable.channel, 'stable');
+  assert.equal(stable.publish, true);
+  assert.equal(stable.tag, 'v0.5.0');
+  assert.equal(stable.prerelease, false);
+  assert.equal(Object.hasOwn(stable, 'dispatch'), false);
+  assert.equal(Object.hasOwn(stable, 'mode'), false);
+  assert.equal(stableRecorded.some((args) => args[0] === 'release'), false);
+});
+
+test('workflow_dispatch sign-only 与 CLI：禁止覆盖参数、保留指纹/来源绑定，stable tag push 不受影响', (t) => {
+  const keys = generateSigningKeys();
+  const publicKeyObj = createPublicKey(keys.publicKey);
+  const fingerprint = sha256Hex(publicKeyObj.export({ format: 'der', type: 'spki' }));
+  const otherFingerprint = sha256Hex(createPublicKey(generateSigningKeys().publicKey).export({ format: 'der', type: 'spki' }));
+  const verifiedAt = '2026-12-29T00:00:00Z';
+  const nightly = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+    expiresAt: '2099-01-01T00:00:00Z',
+    verifiedAt,
+  });
+  const baseOptions = {
+    metadata: nightly.metadata,
+    bundleDir: nightly.bundleDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+    expectedSha: SHA,
+    expectedChannel: 'nightly',
+    expectedTag: NIGHTLY_TAG,
+    expectedRunId: '52228414005',
+    expectedRunAttempt: 1,
+    expectedFingerprint: fingerprint,
+    maxSourceAgeSeconds: 604800,
+    now: '2026-12-30T00:00:00Z',
+  };
+  const outDir = path.join(tempDir(t, 'dispatch-sign-only-'), 'assets');
+  const signed = signReleaseWithoutPublish({ ...baseOptions, outDir });
+  assert.equal(signed.ok, true);
+  assert.equal(signed.mode, 'sign-without-publish');
+  assert.equal(signed.published, false);
+  assert.equal(signed.rehearsal, false);
+  assert.equal(signed.channel, 'nightly');
+  assert.equal(signed.tag, NIGHTLY_TAG);
+  assert.equal(signed.keyFingerprint, fingerprint);
+  assert.equal(signed.sourceCi.runId, '52228414005');
+  assert.equal(signed.sourceCi.runAttempt, 1);
+  assert.deepEqual(readdirSync(outDir).sort(), [...allowedPublicAssets(NIGHTLY_VERSION)].sort());
+
+  const missingFpOut = path.join(tempDir(t, 'dispatch-sign-no-fp-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, outDir: missingFpOut, expectedFingerprint: null }),
+    (error) => error.code === 'EXPECTED_FINGERPRINT_MISSING',
+  );
+  assert.equal(existsSync(missingFpOut), false);
+  const badFpOut = path.join(tempDir(t, 'dispatch-sign-bad-fp-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, outDir: badFpOut, expectedFingerprint: otherFingerprint }),
+    (error) => error.code === 'FINGERPRINT_MISMATCH',
+  );
+  assert.equal(existsSync(badFpOut), false);
+  const badChannelOut = path.join(tempDir(t, 'dispatch-sign-bad-channel-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({ ...baseOptions, outDir: badChannelOut, expectedChannel: 'stable' }),
+    (error) => error.code === 'CHANNEL_MISMATCH',
+  );
+  assert.equal(existsSync(badChannelOut), false);
+
+  const cliBase = [
+    SCRIPT, 'verify',
+    '--event', 'workflow_dispatch',
+    '--ref', 'refs/heads/main',
+    '--tag', 'main',
+    '--sha', SHA,
+    '--main-sha', SHA,
+    '--repo', REPO,
+  ];
+  const overrideArgs = [
+    ['--channel', 'stable'],
+    ['--source-sha', OTHER_SHA],
+    ['--expires-at', '2099-01-01T00:00:00Z'],
+    ['--public-key', 'override-key'],
+    ['--publish', 'true'],
+    ['--rehearsal'],
+    ['--expected-channel', 'stable'],
+    ['--expected-fingerprint', fingerprint],
+  ];
+  for (const extra of overrideArgs) {
+    const cliOut = path.join(tempDir(t, 'dispatch-cli-override-'), 'bundle');
+    const run = spawnSync(
+      process.execPath,
+      [...cliBase, '--out', cliOut, ...extra],
+      { encoding: 'utf8', windowsHide: true, env: { ...process.env } },
+    );
+    assert.notEqual(run.status, 0, `${extra.join(' ')} 必须拒绝`);
+    assert.match(run.stderr, /INVALID_ARGUMENT|未知参数|拒绝覆盖参数|仅适用于/, `${extra.join(' ')}: ${run.stderr}`);
+    assert.equal(existsSync(cliOut), false, `${extra.join(' ')} 拒绝时不得创建输出目录`);
+  }
+
+  const badTagRun = spawnSync(
+    process.execPath,
+    [
+      SCRIPT, 'verify',
+      '--event', 'workflow_dispatch',
+      '--ref', 'refs/heads/main',
+      '--tag', 'v0.5.0',
+      '--sha', SHA,
+      '--main-sha', SHA,
+      '--repo', REPO,
+      '--out', path.join(tempDir(t, 'dispatch-cli-bad-tag-'), 'bundle'),
+    ],
+    { encoding: 'utf8', windowsHide: true, env: { ...process.env } },
+  );
+  assert.equal(badTagRun.status, 1);
+  assert.match(badTagRun.stderr, /WORKFLOW_DISPATCH_OVERRIDE_REJECTED/);
+
+  const badRefRun = spawnSync(
+    process.execPath,
+    [
+      SCRIPT, 'verify',
+      '--event', 'workflow_dispatch',
+      '--ref', 'refs/tags/v0.5.0',
+      '--tag', 'main',
+      '--sha', SHA,
+      '--main-sha', SHA,
+      '--repo', REPO,
+      '--out', path.join(tempDir(t, 'dispatch-cli-bad-ref-'), 'bundle'),
+    ],
+    { encoding: 'utf8', windowsHide: true, env: { ...process.env } },
+  );
+  assert.equal(badRefRun.status, 1);
+  assert.match(badRefRun.stderr, /WORKFLOW_DISPATCH_REF_REJECTED/);
 });
