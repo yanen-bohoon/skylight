@@ -30,6 +30,14 @@ export const POWER_BUCKET_RESERVED_IDS = Object.freeze([
   'sampleCount', 'pairedCount', 'gaps', 'filtered',
 ]);
 
+/** Stream-level rejection reasons that are not codec/profile filter reasons. */
+const STREAM_FILTER_REASONS = Object.freeze(['late-sample']);
+// How many already-consumed canonical slots a late batch may trail before it
+// is rejected outright (bounded reordering tolerance; can be overridden by
+// options.lateWindowSlots or profile.limits.lateWindowSlots).
+const DEFAULT_LATE_WINDOW_SLOTS = 2;
+const MAX_LATE_WINDOW_SLOTS = 4096;
+
 const RESERVED_BUCKET_ID_SET = new Set(POWER_BUCKET_RESERVED_IDS);
 
 /** Reject profile channel ids that would overwrite reserved bucket fields. */
@@ -72,6 +80,7 @@ function normalizeChannelConfig(profile) {
  *   rateHz?: number,
  *   rawCapacity?: number,
  *   maxEvents?: number,
+ *   lateWindowSlots?: number,
  *   classifySample?: (input: {channel: string, raw: number, profile: object}) => string | null,
  * }} options
  */
@@ -82,6 +91,7 @@ export function createPowerAnalyzerStream({
   rateHz = undefined,
   rawCapacity = undefined,
   maxEvents = undefined,
+  lateWindowSlots = undefined,
   classifySample = null,
 } = {}) {
   if (profile === null || typeof profile !== 'object') throw new TypeError('stream requires a profile');
@@ -103,9 +113,19 @@ export function createPowerAnalyzerStream({
       if (first === undefined || second === undefined) return '';
       return `${first.unit}*${second.unit}`;
     })();
-  const filterReasons = [...new Set([...POWER_FILTER_REASONS, ...(Array.isArray(profile.filterReasons) ? profile.filterReasons : [])])];
+  const filterReasons = [...new Set([
+    ...POWER_FILTER_REASONS,
+    ...(Array.isArray(profile.filterReasons) ? profile.filterReasons : []),
+    ...STREAM_FILTER_REASONS,
+  ])];
   const FILTER_SET = new Set(filterReasons);
   const limits = profile.limits ?? {};
+  const requestedLateWindow = Number.isInteger(lateWindowSlots) && lateWindowSlots >= 0
+    ? lateWindowSlots
+    : (Number.isInteger(limits.lateWindowSlots) && limits.lateWindowSlots >= 0
+      ? limits.lateWindowSlots
+      : DEFAULT_LATE_WINDOW_SLOTS);
+  const lateWindowSlotsBound = Math.min(requestedLateWindow, MAX_LATE_WINDOW_SLOTS);
   const capacityBound = Math.min(
     Number.isInteger(rawCapacity) && rawCapacity > 0 ? rawCapacity : (limits.maxRawSamples ?? POWER_LIMITS.maxRawSamples),
     POWER_LIMITS.maxRawSamples,
@@ -135,8 +155,12 @@ export function createPowerAnalyzerStream({
   let nextSeq = 0;
   let lastGlobalTMs = -Infinity;
   let overwritten = 0;
+  // Per-channel canonical slot timeline (independent across channels).
   const lastSlotByChannel = new Map();
-  const lastTByChannel = new Map();
+  const lastAcceptedSlotByChannel = new Map();
+  const lastAcceptedTByChannel = new Map();
+  const occupiedSlotsByChannel = new Map();
+  const lastArrivalElapsedByChannel = new Map();
 
   // Raw ring: fixed-size circular buffer of validated pre-bucket samples.
   const rawRing = new Array(capacityBound);
@@ -206,10 +230,26 @@ export function createPowerAnalyzerStream({
       epochAnchorAt = atActual;
       epochElapsedBase = atMs;
       lastSlotByChannel.clear();
-      lastTByChannel.clear();
+      lastAcceptedSlotByChannel.clear();
+      lastAcceptedTByChannel.clear();
+      occupiedSlotsByChannel.clear();
+      lastArrivalElapsedByChannel.clear();
       lastGlobalTMs = atMs;
     }
     return event;
+  }
+
+  function canonicalTMsForSlot(slot) {
+    return epochElapsedBase + slot * periodMs;
+  }
+
+  function occupiedSlotsFor(channel) {
+    let set = occupiedSlotsByChannel.get(channel);
+    if (set === undefined) {
+      set = new Set();
+      occupiedSlotsByChannel.set(channel, set);
+    }
+    return set;
   }
 
   function classify(channel, raw, config) {
@@ -242,15 +282,6 @@ export function createPowerAnalyzerStream({
     rawOldestSeq = oldest === null || oldest === undefined ? sample.seq : oldest.seq;
   }
 
-  function slotRangeFor(channel, count, atActual) {
-    const elapsed = elapsedOf(atActual);
-    const currentSlot = Math.max(0, Math.floor((elapsed - epochElapsedBase) / periodMs));
-    const previous = lastSlotByChannel.has(channel) ? lastSlotByChannel.get(channel) : -1;
-    const desiredStart = Math.max(0, currentSlot - (count - 1));
-    const start = Math.max(desiredStart, previous + 1);
-    return { start, previous, elapsed, currentSlot };
-  }
-
   /**
    * Ingest a decoded batch of samples for one channel.
    * Returns accepted raw samples and structured rejections; the bounded ring
@@ -272,49 +303,97 @@ export function createPowerAnalyzerStream({
     const elapsed = elapsedOf(atActual);
     const accepted = [];
     const rejected = [];
-    // Filter each value first; only a bounded number per batch is expanded.
-    const valid = [];
-    for (let index = 0; index < list.length && index < maxPendingSamples; index += 1) {
+    // Original batch length and original indices define the slot span; a
+    // filtered value only leaves a hole at its own original slot.
+    const batchLength = list.length;
+    const currentSlot = Math.max(0, Math.floor((elapsed - epochElapsedBase) / periodMs));
+    const desiredStartSlot = Math.max(0, currentSlot - (batchLength - 1));
+    const nominalEndSlot = desiredStartSlot + batchLength - 1;
+    const previousBatchSlot = lastSlotByChannel.has(channel) ? lastSlotByChannel.get(channel) : -1;
+    const previousArrivalElapsed = lastArrivalElapsedByChannel.has(channel)
+      ? lastArrivalElapsedByChannel.get(channel)
+      : null;
+    const backdated = previousArrivalElapsed !== null && elapsed < previousArrivalElapsed;
+    let batchStartSlot;
+    if (backdated) {
+      // A batch arriving with a clock earlier than this channel's previous
+      // arrival is late. Inside the bounded window it keeps its nominal
+      // original slots (filling holes / matching alignKey); outside it is
+      // rejected explicitly with a gap report.
+      const lateBySlots = previousBatchSlot - nominalEndSlot;
+      if (lateBySlots > lateWindowSlotsBound) {
+        const startTMs = canonicalTMsForSlot(desiredStartSlot);
+        const endTMs = canonicalTMsForSlot(nominalEndSlot + 1);
+        filteredCounts['late-sample'] = (filteredCounts['late-sample'] ?? 0) + batchLength;
+        for (let index = 0; index < batchLength; index += 1) {
+          const slot = desiredStartSlot + index;
+          rejected.push({
+            index,
+            reason: 'late-sample',
+            slot,
+            tMs: canonicalTMsForSlot(slot),
+          });
+        }
+        pushGap({
+          kind: 'gap',
+          reason: 'late-sample',
+          atMs: startTMs,
+          startMs: startTMs,
+          endMs: endTMs,
+          durationMs: Math.max(0, endTMs - startTMs),
+          count: batchLength,
+          channel,
+          lateBySlots,
+          lateWindowSlots: lateWindowSlotsBound,
+        });
+        return { accepted, rejected };
+      }
+      batchStartSlot = desiredStartSlot;
+    } else {
+      // Normal on-time continuation: never move behind the channel's consumed
+      // slots; a clamped/early batch continues at the next free slot.
+      batchStartSlot = Math.max(desiredStartSlot, previousBatchSlot + 1);
+    }
+    const batchEndSlot = batchStartSlot + batchLength - 1;
+    const occupied = occupiedSlotsFor(channel);
+    for (let index = 0; index < batchLength; index += 1) {
+      const slot = batchStartSlot + index;
+      const tMs = canonicalTMsForSlot(slot);
+      if (index >= maxPendingSamples) {
+        noteFilter('overflow', { atMs: tMs, channel });
+        rejected.push({ index, reason: 'overflow', slot, tMs });
+        continue;
+      }
       const reason = classify(channel, list[index], config);
       if (reason !== null) {
-        noteFilter(FILTER_SET.has(reason) ? reason : 'dirty-packet', { atMs: elapsed, channel });
-        rejected.push({ index, reason });
-      } else {
-        valid.push({ index, raw: list[index] });
+        noteFilter(FILTER_SET.has(reason) ? reason : 'dirty-packet', { atMs: tMs, channel });
+        rejected.push({ index, reason, slot, tMs });
+        continue;
       }
-    }
-    if (list.length > maxPendingSamples) {
-      for (let index = maxPendingSamples; index < list.length; index += 1) {
-        noteFilter('overflow', { atMs: elapsed, channel });
-        rejected.push({ index, reason: 'overflow' });
+      if (occupied.has(slot)) {
+        // The canonical slot already holds a sample for this channel; a late
+        // duplicate inside the window cannot rewrite the accepted slot.
+        noteFilter('late-sample', { atMs: tMs, channel });
+        rejected.push({ index, reason: 'late-sample', slot, tMs });
+        continue;
       }
-    }
-    if (valid.length === 0) return { accepted, rejected };
-
-    const { start, previous } = slotRangeFor(channel, valid.length, atActual);
-    if (previous >= 0) {
-      const previousT = lastTByChannel.get(channel);
-      if (Number.isFinite(previousT) && previousT >= 0) {
-        const firstTMs = epochElapsedBase + start * periodMs;
-        if (firstTMs - previousT > periodMs * 1.5) {
+      const previousAcceptedSlot = lastAcceptedSlotByChannel.has(channel)
+        ? lastAcceptedSlotByChannel.get(channel)
+        : -1;
+      if (previousAcceptedSlot >= 0 && slot > previousAcceptedSlot + 1) {
+        const previousT = lastAcceptedTByChannel.get(channel);
+        if (Number.isFinite(previousT) && previousT >= 0) {
           pushGap({
             kind: 'gap',
             reason: 'missing-samples',
-            atMs: firstTMs,
+            atMs: tMs,
             startMs: previousT + periodMs,
-            endMs: firstTMs,
-            durationMs: Math.max(0, firstTMs - previousT - periodMs),
+            endMs: tMs,
+            durationMs: Math.max(0, tMs - previousT - periodMs),
             channel,
           });
         }
       }
-    }
-    for (let offset = 0; offset < valid.length; offset += 1) {
-      const slot = start + offset;
-      const tMs = Math.max(
-        Number.isFinite(lastGlobalTMs) ? lastGlobalTMs : 0,
-        epochElapsedBase + slot * periodMs,
-      );
       const seq = ++nextSeq;
       const sample = Object.freeze({
         seq,
@@ -323,16 +402,35 @@ export function createPowerAnalyzerStream({
         slot,
         alignKey: `${epoch}:${slot}`,
         channel,
-        raw: valid[offset].raw,
+        sourceIndex: index,
+        batchLength,
+        raw: list[index],
         scale: config.scale,
         unit: config.unit,
-        value: scaledNumber(valid[offset].raw, config.scale),
+        value: scaledNumber(list[index], config.scale),
       });
       appendRaw(sample);
       accepted.push(sample);
-      lastSlotByChannel.set(channel, slot);
-      lastTByChannel.set(channel, tMs);
-      lastGlobalTMs = tMs;
+      occupied.add(slot);
+      if (slot > previousAcceptedSlot) {
+        lastAcceptedSlotByChannel.set(channel, slot);
+        lastAcceptedTByChannel.set(channel, tMs);
+      }
+      if (Number.isFinite(tMs) && (!Number.isFinite(lastGlobalTMs) || tMs > lastGlobalTMs)) {
+        lastGlobalTMs = tMs;
+      }
+    }
+    const consumedEndSlot = Math.max(previousBatchSlot, batchEndSlot);
+    lastSlotByChannel.set(channel, consumedEndSlot);
+    lastArrivalElapsedByChannel.set(
+      channel,
+      previousArrivalElapsed === null ? elapsed : Math.max(previousArrivalElapsed, elapsed),
+    );
+    // Keep only recently occupied slots (bounded by processable batch span and
+    // the late window) so long sessions never grow memory without bound.
+    const keepFromSlot = Math.max(0, consumedEndSlot - maxPendingSamples - lateWindowSlotsBound - 1);
+    for (const staleSlot of occupied) {
+      if (staleSlot < keepFromSlot) occupied.delete(staleSlot);
     }
     return { accepted, rejected };
   }
@@ -579,17 +677,26 @@ export function createPowerAnalyzerStream({
     }
 
     // Effective query range: explicit range or the retained timeline extent.
+    // Late fills can insert earlier canonical times after later ones, so derive
+    // the retained extent from min/max canonical time rather than ring order.
     let effectiveFrom = fromMs;
     let effectiveTo = toMs;
     const retained = validSampleList(undefined, undefined);
+    let minRetainedT = Infinity;
+    let maxRetainedT = -Infinity;
+    for (const sample of retained) {
+      if (!Number.isFinite(sample.tMs)) continue;
+      if (sample.tMs < minRetainedT) minRetainedT = sample.tMs;
+      if (sample.tMs > maxRetainedT) maxRetainedT = sample.tMs;
+    }
     if (effectiveFrom === undefined) {
-      effectiveFrom = retained.length > 0 ? Math.floor(retained[0].tMs / widthInput) * widthInput : 0;
+      effectiveFrom = Number.isFinite(minRetainedT) ? Math.floor(minRetainedT / widthInput) * widthInput : 0;
     } else {
       effectiveFrom = Math.floor(effectiveFrom / widthInput) * widthInput;
     }
     if (effectiveTo === undefined) {
-      effectiveTo = retained.length > 0
-        ? Math.floor(retained[retained.length - 1].tMs / widthInput) * widthInput + widthInput
+      effectiveTo = Number.isFinite(maxRetainedT)
+        ? Math.floor(maxRetainedT / widthInput) * widthInput + widthInput
         : effectiveFrom + widthInput;
     } else {
       effectiveTo = Math.ceil(effectiveTo / widthInput) * widthInput;
@@ -616,26 +723,40 @@ export function createPowerAnalyzerStream({
     const firstBucketIndex = Math.floor(effectiveFrom / widthInput);
     for (let offset = 0; offset < bucketCount; offset += 1) bucketFor(firstBucketIndex + offset);
 
-    // Group samples by bucket/alignKey; both maps are bounded by retained samples.
-    const slotsByBucket = new Map();
+    // Pair voltage/current (all channels) by canonical epoch+slot alignKey first;
+    // then place each aligned slot into display buckets by its canonical time.
+    // Both maps are bounded by retained samples.
+    const slotsByKey = new Map();
     for (const sample of retained) {
-      if (sample.tMs < effectiveFrom || sample.tMs >= effectiveTo) continue;
-      const index = Math.floor(sample.tMs / widthInput);
-      const bucket = bucketFor(index);
-      bucket.sampleCount += 1;
-      let slots = slotsByBucket.get(index);
-      if (slots === undefined) {
-        slots = new Map();
-        slotsByBucket.set(index, slots);
-      }
-      let slot = slots.get(sample.alignKey);
+      let slot = slotsByKey.get(sample.alignKey);
       if (slot === undefined) {
-        slot = { tMs: sample.tMs, seq: sample.seq, channels: {} };
-        slots.set(sample.alignKey, slot);
+        slot = {
+          alignKey: sample.alignKey,
+          epoch: sample.epoch,
+          slot: sample.slot,
+          tMs: sample.tMs,
+          seq: sample.seq,
+          channels: {},
+        };
+        slotsByKey.set(sample.alignKey, slot);
+      } else {
+        if (sample.seq < slot.seq) slot.seq = sample.seq;
+        if (sample.tMs < slot.tMs) slot.tMs = sample.tMs;
       }
       slot.channels[sample.channel] = sample;
-      if (sample.seq < slot.seq) slot.seq = sample.seq;
-      if (sample.tMs < slot.tMs) slot.tMs = sample.tMs;
+    }
+    const slotsByBucket = new Map();
+    for (const slot of slotsByKey.values()) {
+      if (slot.tMs < effectiveFrom || slot.tMs >= effectiveTo) continue;
+      const index = Math.floor(slot.tMs / widthInput);
+      const bucket = bucketFor(index);
+      bucket.sampleCount += Object.keys(slot.channels).length;
+      let slots = slotsByBucket.get(index);
+      if (slots === undefined) {
+        slots = [];
+        slotsByBucket.set(index, slots);
+      }
+      slots.push(slot);
     }
 
     for (const [index, bucket] of bucketsByIndex) {
@@ -651,8 +772,13 @@ export function createPowerAnalyzerStream({
         unit: powerUnit,
       };
       const snapshots = [];
-      for (const slot of [...slots.values()].sort((left, right) => (left.tMs - right.tMs) || (left.seq - right.seq))) {
-        const snapshot = { seq: slot.seq, tMs: slot.tMs };
+      for (const slot of [...slots].sort((left, right) => (left.tMs - right.tMs) || (left.seq - right.seq))) {
+        const snapshot = {
+          seq: slot.seq,
+          tMs: slot.tMs,
+          slot: slot.slot,
+          alignKey: slot.alignKey,
+        };
         for (const [channelId, sample] of Object.entries(slot.channels)) {
           const meta = channels.get(channelId);
           if (meta === undefined) continue;
@@ -670,6 +796,9 @@ export function createPowerAnalyzerStream({
           snapshot[`${channelId}Raw`] = sample.raw;
           snapshot[`${channelId}Value`] = value;
           snapshot[`${channelId}${snapshotSuffix(meta)}`] = value;
+          if (Number.isInteger(sample.sourceIndex)) {
+            snapshot[`${channelId}SourceIndex`] = sample.sourceIndex;
+          }
         }
         const pairA = powerPair[0] === null ? null : (slot.channels[powerPair[0]] ?? null);
         const pairB = powerPair[1] === null ? null : (slot.channels[powerPair[1]] ?? null);
