@@ -30,14 +30,14 @@ pub const MAX_GRID_TICKS: usize = 200;
 pub const MAX_SAMPLES: usize = 65_536;
 pub const MAX_AUDIT_EVENTS: usize = 4_096;
 pub const MAX_VISIBLE_MARKERS: usize = 16;
-pub const AUDIT_VISIBLE_LINES_NORMAL: usize = 4;
-pub const AUDIT_VISIBLE_LINES_COMPACT: usize = 2;
+pub const AUDIT_VISIBLE_LINES_NORMAL: usize = 3;
+pub const AUDIT_VISIBLE_LINES_COMPACT: usize = 3;
 
 const PLOT_AXIS_L_W: f32 = 52.0;
 const PLOT_AXIS_R_W: f32 = 48.0;
 const PLOT_PAD_T: f32 = 6.0;
 const PLOT_PAD_B: f32 = 6.0;
-const PLOT_X_AXIS_H: f32 = 16.0;
+const PLOT_X_AXIS_H: f32 = 14.0;
 const DEFAULT_VOLT_LO: f32 = 9.42;
 const DEFAULT_VOLT_HI: f32 = 9.72;
 
@@ -479,7 +479,6 @@ pub struct PowerPanel {
     pub linked_serial_session_id: Option<String>,
     pub linked_serial_marker_t: Option<f64>,
     stats_cache: Cell<Option<StatsCache>>,
-    samples_arc_cache: Cell<Option<(u64, u64)>>,
     samples_arc: std::cell::RefCell<Option<(u64, Arc<[PowerSample]>)>>,
 }
 
@@ -529,7 +528,9 @@ fn parse_hhmmss_secs(ts: &str) -> Option<u64> {
     let m = parts.next()?.parse::<u64>().ok()?;
     let s = parts.next()?.parse::<u64>().ok()?;
     if m < 60 && s < 60 {
-        Some(h * 3600 + m * 60 + s)
+        h.checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(s)
     } else {
         None
     }
@@ -581,7 +582,6 @@ impl PowerPanel {
             linked_serial_session_id: None,
             linked_serial_marker_t: None,
             stats_cache: Cell::new(None),
-            samples_arc_cache: Cell::new(None),
             samples_arc: std::cell::RefCell::new(None),
         };
         panel.load_source_data(source, true);
@@ -659,7 +659,6 @@ impl PowerPanel {
     fn bump_data_rev(&mut self) {
         self.data_rev = self.data_rev.wrapping_add(1);
         self.stats_cache.set(None);
-        self.samples_arc_cache.set(None);
         *self.samples_arc.borrow_mut() = None;
     }
 
@@ -973,11 +972,11 @@ impl PowerPanel {
         self.hover_t_s = None;
     }
 
-    /// 采集流暂停/恢复（0x70/0x71）：与链路状态分离，断连时不可切换。
+    /// 采集流暂停/恢复（0x70/0x71）：与链路状态分离，断连或写阻塞时不可切换。
     pub fn toggle_pause(&mut self) -> Result<bool, &'static str> {
-        if !self.link_state.is_writable() {
-            self.status_notice = Some("链路不可用，无法切换暂停".into());
-            return Err("链路不可用，无法切换暂停");
+        if self.write_blocked || !self.link_state.is_writable() {
+            self.status_notice = Some("链路不可用或写阻塞，无法切换暂停".into());
+            return Err("链路不可用或写阻塞，无法切换暂停");
         }
         self.paused = !self.paused;
         if self.paused {
@@ -1245,11 +1244,11 @@ impl PowerPanel {
 
     pub fn try_cycle_sample_rate(&mut self) -> Result<u32, &'static str> {
         self.ensure_writable("切换采样率请求 (0xF5)")?;
-        let idx = RATE_OPTIONS_HZ
+        let next = RATE_OPTIONS_HZ
             .iter()
-            .position(|&r| r == self.sample_rate_hz)
-            .unwrap_or(0);
-        let next = RATE_OPTIONS_HZ[(idx + 1) % RATE_OPTIONS_HZ.len()];
+            .copied()
+            .find(|&r| r > self.sample_rate_hz)
+            .unwrap_or(RATE_OPTIONS_HZ[0]);
         self.sample_rate_hz = next;
         self.append_audit(
             AuditActor::Human,
@@ -1794,8 +1793,9 @@ fn chip_button(
     row()
         .key(key)
         .h(22.0)
-        .px(7.0)
-        .radius(7.0)
+        .min_w(22.0)
+        .px(5.0)
+        .radius(6.0)
         .border(0.5, border)
         .fill(bg)
         .center()
@@ -1870,23 +1870,23 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
         },
     };
     let stop_disabled = matches!(p.link_state, LinkState::Disconnected | LinkState::Closed);
-    row()
+    let mut header = row()
         .key("power-header")
         .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
         .items_center()
         .fill(t.bg0)
         .child(
             row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(6.0)
                 .items_center()
                 .child(
                     text(p.meta.title.clone())
-                        .font(tokens::UI_13_MED)
+                        .font(tokens::UI_12_MED)
                         .color(t.text1)
                         .max_lines(1)
                         .truncate(),
@@ -1898,7 +1898,18 @@ fn header_row(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         .max_lines(1)
                         .truncate(),
                 ),
-        )
+        );
+    if let Some(notice) = p.status_notice.as_deref() {
+        header = header.child(
+            text(notice)
+                .key("power-notice")
+                .font(tokens::UI_11)
+                .color(t.accent_ink)
+                .max_lines(1)
+                .truncate(),
+        );
+    }
+    header
         // Fail-safe 停止输出 0x5F：始终常驻，不受只读锁限制，单次明确操作即可。
         .child(
             row()
@@ -2141,15 +2152,17 @@ fn pane_actions_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .max_h(34.0)
         .fill(t.bg2)
         .border_sides([0.5, 0.0, 0.5, 0.0], t.border1)
-        .px(8.0)
-        .gap(6.0)
+        .px(6.0)
+        .gap(4.0)
         .items_center()
         .clip_rounded(0.0)
         .child(
             row()
-                .gap(6.0)
-                .items_center()
+                .grow(1.0)
                 .min_w(0.0)
+                .gap(5.0)
+                .items_center()
+                .clip_rounded(0.0)
                 .child(text(rd.label).font(tokens::UI_11).color(t.text3).max_lines(1))
                 .child(text(i_text).font(tokens::MONO_12_STRONG).color(t.accent).max_lines(1))
                 .child(text(v_text).font(tokens::MONO_11).color(t.warn_ink).max_lines(1))
@@ -2169,10 +2182,10 @@ fn pane_actions_bar(p: &PowerPanel, t: &tokens::Tokens) -> El {
                         .truncate(),
                 ),
         )
-        .child(el().grow(1.0).min_w(0.0))
         .child(
             row()
-                .gap(4.0)
+                .key("power-action-chips")
+                .gap(3.0)
                 .items_center()
                 .child(chip_button(
                     "power-scale-toggle",
@@ -2336,7 +2349,7 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
         p.sel_start_s.max(p.sel_end_s),
     );
 
-    let mut stage = col()
+    let stage = col()
         .key("power-wave-stage")
         .w_full()
         .grow(1.0)
@@ -2346,15 +2359,15 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
         .clip_rounded(0.0);
 
-    // 顶部有界事实标点条（最多 MAX_VISIBLE_MARKERS 个，防溢出）
+    // 顶部有界事实标点条（横向可滚动，防止窄分栏裁切不可达）
     let mut strip = row()
         .key("power-marker-strip")
         .w_full()
-        .h(20.0)
-        .px(PLOT_AXIS_L_W)
-        .gap(5.0)
+        .h(18.0)
+        .px(4.0)
+        .gap(4.0)
         .items_center()
-        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .scroll_x()
         .clip_rounded(0.0);
     let ev_len = p.audit_events.len();
     let ev_start = ev_len.saturating_sub(MAX_VISIBLE_MARKERS);
@@ -2391,7 +2404,6 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
                 ),
         );
     }
-    stage = stage.child(strip);
 
     // 左侧 Y 轴标签（弹性列布局，永不溢出）
     let mut left_axis = col()
@@ -2473,7 +2485,7 @@ fn waveform_stage(p: &PowerPanel, t: &tokens::Tokens) -> El {
         .min_h(48.0)
         .min_w(0.0)
         .child(left_axis)
-        .child(plot_area);
+        .child(plot_area.child(strip.absolute(0.0, 2.0)));
 
     // 右侧电压副轴标签（弹性列布局，永不画到邻近分栏）
     if p.show_voltage {
@@ -2552,8 +2564,8 @@ fn audit_trail(p: &PowerPanel, t: &tokens::Tokens, compact: bool) -> El {
         .key("power-audit-trail")
         .w_full()
         .px(10.0)
-        .py(3.0)
-        .gap(2.0)
+        .py(2.0)
+        .gap(1.0)
         .fill(t.bg0)
         .clip_rounded(0.0);
     for (offset, ev) in p.audit_events.iter().skip(start).enumerate() {
@@ -2578,7 +2590,7 @@ fn audit_trail(p: &PowerPanel, t: &tokens::Tokens, compact: bool) -> El {
             row()
                 .key(format!("power-audit-row-{idx}"))
                 .w_full()
-                .h(18.0)
+                .h(if compact { 15.0 } else { 16.0 })
                 .px(5.0)
                 .radius(4.0)
                 .fill(if active { t.accent_soft } else { Color::TRANSPARENT })
@@ -3026,6 +3038,7 @@ mod tests {
         let mut spike_samples = base_src.samples.clone();
         spike_samples[1].avg_ma = 999.0;
         spike_samples[1].max_ma = 1000.0;
+        spike_samples[3].min_ma = 0.001;
         let spike_src = SingleSampleSource {
             meta: base_src.meta.clone(),
             samples: spike_samples,
@@ -3046,8 +3059,16 @@ mod tests {
         );
         let max_base = b_base.iter().map(|b| b.max_ma).fold(0.0_f32, f32::max);
         let max_spike = b_spike.iter().map(|b| b.max_ma).fold(0.0_f32, f32::max);
+        let min_spike = b_spike.iter().map(|b| b.min_ma).fold(f32::INFINITY, f32::min);
         assert!((max_base - 46.50).abs() < 1e-2, "奇数索引 345 的 46.5mA 尖峰必须保留");
         assert!((max_spike - 1000.0).abs() < 1e-2, "奇数索引 1 的 1000mA 尖峰必须保留");
+        assert!((min_spike - 0.001).abs() < 1e-4, "奇数索引 3 的 0.001mA 下界谷值必须保留");
+        // 确认每桶 min <= avg <= max（防止 min 错误聚合自 max）
+        for b in &b_spike {
+            let avg = (b.avg_sum / b.avg_count.max(1) as f64) as f32;
+            assert!(b.min_ma <= avg + 1e-3, "桶 min={} 不得高于 avg={}", b.min_ma, avg);
+            assert!(b.max_ma >= avg - 1e-3, "桶 max={} 不得低于 avg={}", b.max_ma, avg);
+        }
         let s_base = build_waveform_shape(&p_base, 360.0, 200.0, &t);
         let s_spike = build_waveform_shape(&p_spike, 360.0, 200.0, &t);
         assert_ne!(s_base.retained_bytes(), s_spike.retained_bytes());
@@ -3205,7 +3226,56 @@ mod tests {
 
     #[test]
     fn offscreen_layout_bounds_fixed_bars_no_overlap_and_locked_stop_visible() {
-        // 1) 1280x820 单栏：验证 34px/36px 固定高、锁定下仍显示停止按钮、视口占比高
+        let action_keys = [
+            "power-scale-toggle",
+            "power-volt-toggle",
+            "power-baseline-toggle",
+            "power-rate-toggle",
+            "power-observe-toggle",
+            "power-pause-toggle",
+            "power-reset-view",
+            "power-stop-output",
+            "power-lock-pill",
+        ];
+        let assert_controls_visible = |els: &[rune::ElementInfo], pane: [f32; 4], tag: &str| {
+            for key in action_keys {
+                let info = els
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{tag}: missing control {key}"));
+                let r = info.rect;
+                assert!(
+                    r[0] >= pane[0] - 0.5 && r[0] + r[2] <= pane[0] + pane[2] + 0.5,
+                    "{tag}: control {key} rect={r:?} overflows pane={pane:?}"
+                );
+                assert!(
+                    r[2] >= 18.0 && r[3] >= 18.0,
+                    "{tag}: control {key} collapsed rect={r:?}"
+                );
+                let vis = info.visible;
+                assert!(
+                    vis[2] >= r[2] - 1.0,
+                    "{tag}: control {key} clipped horizontally visible={vis:?} rect={r:?}"
+                );
+            }
+            let axis_r = rect_of(els, "power-axis-right");
+            assert!(
+                axis_r[0] + axis_r[2] <= pane[0] + pane[2] + 0.5,
+                "{tag}: power-axis-right={axis_r:?} overflows pane={pane:?}"
+            );
+            let audit_rows = els
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("power-audit-row-"))
+                })
+                .count();
+            assert!(audit_rows >= 3, "{tag}: audit trail must show >=3 rows, got {audit_rows}");
+        };
+
+        // 1) 1280x820 单栏：34/36 固定高、78–80% 主波形区、所有按钮可见、status_notice 可见
         let mut s = State::default();
         s.host_mode = false;
         s.scene = crate::Scene::PowerAnalyzer;
@@ -3213,19 +3283,39 @@ mod tests {
         s.appearance_choice = crate::theme::MODE_DARK;
         s.selected = true;
         s.tab_open = true;
+        s.power.status_notice = Some("NOTICE_VISIBLE_TEST".into());
         let rt = render_rt(s, 1280.0, 820.0);
         let els = rt.elements();
         let pane = rect_of(&els, "power-pane");
         let actions = rect_of(&els, "power-pane-actions");
         let bottom = rect_of(&els, "power-bottom-bar");
         let stage = rect_of(&els, "power-wave-stage");
-        let _stop = rect_of(&els, "power-stop-output");
+        let vp = rect_of(&els, "power-waveform-viewport");
+        let notice = els
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("power-notice"))
+            .expect("status_notice must render as power-notice");
+        assert_eq!(notice.text.as_deref(), Some("NOTICE_VISIBLE_TEST"));
         assert!((actions[3] - 34.0).abs() <= 1.0, "actions 高={}", actions[3]);
         assert!((bottom[3] - 36.0).abs() <= 1.0, "bottom 高={}", bottom[3]);
-        assert!(stage[3] / pane[3] >= 0.72, "主波形区占比过低: {}/{}", stage[3], pane[3]);
+        assert!(
+            stage[3] / pane[3] >= 0.78,
+            "1280x820 stage 占比需>=78%: {}/{} ({:.1}%)",
+            stage[3],
+            pane[3],
+            stage[3] / pane[3] * 100.0
+        );
+        assert!(
+            vp[3] / pane[3] >= 0.76,
+            "1280x820 viewport 占比过低: {}/{} ({:.1}%)",
+            vp[3],
+            pane[3],
+            vp[3] / pane[3] * 100.0
+        );
         assert!(bottom[1] + bottom[3] <= pane[1] + pane[3] + 1.0);
+        assert_controls_visible(&els, pane, "1280x820 single");
 
-        // 2) 1024x640 单栏：固定高且无溢出
+        // 2) 1024x640 单栏：固定高、无溢出、所有按钮可见、3 行审计
         let mut s_min = State::default();
         s_min.host_mode = false;
         s_min.scene = crate::Scene::PowerAnalyzerLight;
@@ -3238,12 +3328,11 @@ mod tests {
         let pane_min = rect_of(&els_min, "power-pane");
         let act_min = rect_of(&els_min, "power-pane-actions");
         let bot_min = rect_of(&els_min, "power-bottom-bar");
-        let axis_r = rect_of(&els_min, "power-axis-right");
         assert!((act_min[3] - 34.0).abs() <= 1.0);
         assert!((bot_min[3] - 36.0).abs() <= 1.0);
-        assert!(axis_r[0] + axis_r[2] <= pane_min[0] + pane_min[2] + 1.0, "右轴不得溢出 pane");
+        assert_controls_visible(&els_min, pane_min, "1024x640 single");
 
-        // 3) 横向与纵向分栏在 1024x640 与 1280x820 下均不重叠遮挡
+        // 3) 横向与纵向分栏在 1024x640 与 1280x820 下均不重叠、按钮不裁切、3 行审计可见
         for (w, h, vert) in [
             (1280.0, 820.0, false),
             (1024.0, 640.0, false),
@@ -3256,33 +3345,118 @@ mod tests {
             let sp = rect_of(&els_sp, "split-pane-serial-1");
             let bot = rect_of(&els_sp, "power-bottom-bar");
             let act = rect_of(&els_sp, "power-pane-actions");
-            assert!((act[3] - 34.0).abs() <= 1.0, "{w}x{h} vert={vert} act_h={}", act[3]);
-            assert!((bot[3] - 36.0).abs() <= 1.0, "{w}x{h} vert={vert} bot_h={}", bot[3]);
+            let tag = format!("{w}x{h} vert={vert}");
+            assert!((act[3] - 34.0).abs() <= 1.0, "{tag} act_h={}", act[3]);
+            assert!((bot[3] - 36.0).abs() <= 1.0, "{tag} bot_h={}", bot[3]);
             if vert {
                 assert!(
                     bot[1] + bot[3] <= sp[1] + 1.0,
-                    "{w}x{h} 纵向分栏 bottom({:?}) 不得遮挡 serial({:?})",
-                    bot,
-                    sp
+                    "{tag} 纵向分栏 bottom({bot:?}) 不得遮挡 serial({sp:?})"
                 );
             } else {
                 assert!(
                     pp[0] + pp[2] <= sp[0] + 1.0,
-                    "{w}x{h} 横向分栏 power({:?}) 不得溢出到 serial({:?})",
-                    pp,
-                    sp
+                    "{tag} 横向分栏 power({pp:?}) 不得溢出到 serial({sp:?})"
                 );
             }
+            assert_controls_visible(&els_sp, pp, &tag);
         }
     }
 
     #[test]
     fn serial_row_click_syncs_power_marker_via_ui_handler() {
-        let mut s = split_state(false);
-        assert_eq!(s.power.linked_serial_session_id, None);
-        assert_eq!(s.power.linked_serial_marker_t, None);
-        s.power.sync_from_serial_row("serial-1", "[3.45s] UART2 tx done", 1);
-        assert_eq!(s.power.linked_serial_session_id.as_deref(), Some("serial-1"));
-        assert_eq!(s.power.linked_serial_marker_t, Some(3.45));
+        let mut rt = render_rt(split_state(false), 1280.0, 820.0);
+        assert_eq!(rt.state.power.linked_serial_session_id, None);
+        assert_eq!(rt.state.power.linked_serial_marker_t, None);
+        rt.try_click("split-line-serial-1-0")
+            .expect("串口分栏行必须可真实点击");
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.power.linked_serial_session_id.as_deref(),
+            Some("serial-1")
+        );
+        assert_eq!(rt.state.power.linked_serial_marker_t, Some(3.45));
+    }
+
+    #[test]
+    fn runtime_pointer_drag_wheel_and_escape_use_real_viewport_geometry() {
+        let mut s = State::default();
+        s.host_mode = false;
+        s.scene = crate::Scene::PowerAnalyzer;
+        s.dark = true;
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.selected = true;
+        s.tab_open = true;
+        let mut rt = render_rt(s, 1280.0, 820.0);
+        let vp = rect_of(&rt.elements(), "power-waveform-viewport");
+        let y_mid = vp[1] + vp[3] * 0.5;
+        let x25 = vp[0] + vp[2] * 0.25;
+        let x75 = vp[0] + vp[2] * 0.75;
+        let (lo, hi) = rt.state.power.data_time_bounds();
+        let span = hi - lo;
+
+        // 指针移动到真实 75% 处必须映射为精确 0.75*span（杀死硬编码 760 宽度变异）
+        rt.pointer_move(x75, y_mid);
+        rt.frame(0.016);
+        let ht = rt.state.power.hover_t_s.expect("hover_t_s 应被写入");
+        assert!((ht - (lo + span * 0.75)).abs() < 0.05, "ht={ht}");
+
+        // 真实拖拽框选 25% -> 75%
+        rt.pointer_down(x25, y_mid);
+        rt.frame(0.016);
+        rt.pointer_move(x75, y_mid);
+        rt.frame(0.016);
+        rt.pointer_up(x75, y_mid);
+        rt.frame(0.016);
+        assert!(
+            (rt.state.power.sel_start_s - (lo + span * 0.25)).abs() < 0.05,
+            "sel_start_s={} expected={}",
+            rt.state.power.sel_start_s,
+            lo + span * 0.25
+        );
+        assert!(
+            (rt.state.power.sel_end_s - (lo + span * 0.75)).abs() < 0.05,
+            "sel_end_s={} expected={}",
+            rt.state.power.sel_end_s,
+            lo + span * 0.75
+        );
+
+        // 滚轮缩放
+        rt.pointer_move(x75, y_mid);
+        rt.frame(1.0 / 60.0);
+        let before_span = rt.state.power.view_end_s - rt.state.power.view_start_s;
+        let _ = rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x75, y_mid));
+        rt.frame(1.0 / 60.0);
+        let after_span = rt.state.power.view_end_s - rt.state.power.view_start_s;
+        assert!(
+            (after_span / before_span - 0.72).abs() < 0.05,
+            "before={before_span} after={after_span}"
+        );
+
+        // 锁定态点击解锁 -> Escape 取消
+        rt.try_click("power-lock-pill").expect("lock pill 可点击");
+        assert!(rt.state.power.unlock_confirm_open);
+        assert!(rt.state.power.cancel_pending_confirm());
+        assert!(!rt.state.power.unlock_confirm_open);
+    }
+
+    #[test]
+    fn pause_checks_write_blocked_and_rate_and_hhmmss_edge_cases() {
+        let mut p = PowerPanel::default();
+        p.link_state = LinkState::Ready;
+        p.write_blocked = true;
+        assert!(p.toggle_pause().is_err(), "write_blocked 时禁止切换暂停");
+        p.write_blocked = false;
+        assert_eq!(p.toggle_pause(), Ok(true));
+
+        // 非预设速率 50Hz 下一次应升至 100Hz，而不是跳到 1000Hz
+        p.sample_rate_hz = 50;
+        p.request_unlock();
+        assert!(p.confirm_unlock().is_ok());
+        assert_eq!(p.try_cycle_sample_rate(), Ok(100));
+
+        // parse_hhmmss_secs 对 u64::MAX 安全返回 None 不溢出
+        assert_eq!(parse_hhmmss_secs(&format!("{}:00:00", u64::MAX)), None);
+        assert_eq!(parse_hhmmss_secs("16:48:07"), Some(16 * 3600 + 48 * 60 + 7));
     }
 }
