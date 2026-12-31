@@ -108,6 +108,20 @@ function makeHarness({
   return { debugTools, devices, created, call, home };
 }
 
+function permutationsOf(items) {
+  if (items.length <= 1) return [items];
+  const result = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const rest = [...items.slice(0, index), ...items.slice(index + 1)];
+    for (const tail of permutationsOf(rest)) result.push([items[index], ...tail]);
+  }
+  return result;
+}
+
+function probePort(path, serialNumber) {
+  return { path, vendorId: '303A', productId: '1001', serialNumber };
+}
+
 function fakeOpenOcdAdapter(options = {}) {
   const adapter = createOpenOcdAdapter({
     command: process.execPath,
@@ -267,6 +281,116 @@ test('生产入口 debug_session.probes：defaultEnumerateProbes 经 ProbeRegist
   assert.equal(pathAmbiguous.ok, true, JSON.stringify(pathAmbiguous));
   assert.equal(pathAmbiguous.value.enumeration.matched, 0);
   assert.equal(pathAmbiguous.value.enumeration.unrecognized, 2);
+});
+
+test('生产入口 debug_session.probes：组合冲突按完整候选集统计，任意遍历顺序结果一致', async (t) => {
+  const triple = [
+    probePort('COM31', MAC),
+    probePort('COM31', OTHER_MAC),
+    probePort('COM32', OTHER_MAC),
+  ];
+  for (const order of permutationsOf(triple)) {
+    const label = order.map((port) => `${port.path}/${port.serialNumber}`).join(',');
+    const harness = makeHarness({ platform: 'linux', ports: order });
+    t.after(async () => { await harness.debugTools.dispose().catch(() => {}); });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label} ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 0, label);
+    assert.equal(probes.value.enumeration.authorized, 0, label);
+    assert.equal(probes.value.enumeration.unrecognized, 3, label);
+    assert.deepEqual(probes.value.probes, [], label);
+  }
+
+  const cross = [
+    probePort('COM31', MAC),
+    probePort('COM31', OTHER_MAC),
+    probePort('COM32', OTHER_MAC),
+    probePort('COM33', MAC),
+  ];
+  for (const order of permutationsOf(cross)) {
+    const label = order.map((port) => `${port.path}/${port.serialNumber}`).join(',');
+    const harness = makeHarness({ platform: 'linux', ports: order });
+    t.after(async () => { await harness.debugTools.dispose().catch(() => {}); });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label} ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 0, label);
+    assert.equal(probes.value.enumeration.authorized, 0, label);
+    assert.equal(probes.value.enumeration.unrecognized, 4, label);
+    assert.deepEqual(probes.value.probes, [], label);
+  }
+});
+
+test('生产入口 debug_session.probes：同路径两条均为合法 MAC 时全部排除', async (t) => {
+  const ports = [probePort('COM41', MAC), probePort('COM41', OTHER_MAC)];
+  for (const order of permutationsOf(ports)) {
+    const label = order.map((port) => `${port.path}/${port.serialNumber}`).join(',');
+    const harness = makeHarness({ platform: 'linux', ports: order });
+    t.after(async () => { await harness.debugTools.dispose().catch(() => {}); });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label} ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 0, label);
+    assert.equal(probes.value.enumeration.authorized, 0, label);
+    assert.equal(probes.value.enumeration.unrecognized, 2, label);
+    assert.deepEqual(probes.value.probes, [], label);
+  }
+});
+
+test('生产入口 debug_session.open：路径/物理身份冲突在任意顺序下拒绝且不构造适配器', async (t) => {
+  const cases = [
+    {
+      label: 'triple',
+      ports: [
+        probePort('COM31', MAC),
+        probePort('COM31', OTHER_MAC),
+        probePort('COM32', OTHER_MAC),
+      ],
+      attempts: [
+        { probeRef: 'usb-serial:COM32', deviceRef: `esp32s3:${OTHER_MAC}` },
+        { probeRef: 'usb-serial:COM31', deviceRef: `esp32s3:${MAC}` },
+      ],
+    },
+    {
+      label: 'cross',
+      ports: [
+        probePort('COM31', MAC),
+        probePort('COM31', OTHER_MAC),
+        probePort('COM32', OTHER_MAC),
+        probePort('COM33', MAC),
+      ],
+      attempts: [
+        { probeRef: 'usb-serial:COM32', deviceRef: `esp32s3:${OTHER_MAC}` },
+        { probeRef: 'usb-serial:COM33', deviceRef: `esp32s3:${MAC}` },
+      ],
+    },
+    {
+      label: 'duplicate-path-legal-mac',
+      ports: [probePort('COM41', MAC), probePort('COM41', OTHER_MAC)],
+      attempts: [
+        { probeRef: 'usb-serial:COM41', deviceRef: `esp32s3:${MAC}` },
+        { probeRef: 'usb-serial:COM41', deviceRef: `esp32s3:${OTHER_MAC}` },
+      ],
+    },
+  ];
+  let requestIndex = 0;
+  for (const testCase of cases) {
+    for (const order of permutationsOf(testCase.ports)) {
+      const label = `${testCase.label}:${order.map((port) => `${port.path}/${port.serialNumber}`).join(',')}`;
+      const harness = makeHarness({ platform: 'linux', ports: order, adapterFactory: fakeOpenOcdAdapter });
+      t.after(async () => { await harness.debugTools.dispose().catch(() => {}); });
+      for (const attempt of testCase.attempts) {
+        requestIndex += 1;
+        const open = await harness.call('debug.session', {
+          action: 'open',
+          requestId: `open-conflict-${requestIndex}`,
+          deviceRef: attempt.deviceRef,
+          probeRef: attempt.probeRef,
+          profileRef: 'esp32s3',
+        });
+        assert.equal(open.ok, false, `${label} ${JSON.stringify(open)}`);
+        assert.equal(harness.created.length, 0, `${label} 不得构造适配器`);
+      }
+    }
+  }
 });
 
 test('生产入口 debug_session.probes（Windows PnP）：默认枚举经 PnP 计划与 ProbeRegistry 输出既有形状', async (t) => {

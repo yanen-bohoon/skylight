@@ -2862,17 +2862,30 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const conflicted = new Set();
       const pathCounts = new Map();
       for (const port of candidates) {
-        pathCounts.set(port.path, (pathCounts.get(port.path) ?? 0) + 1);
+        const path = textOf(port.path);
+        pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
       }
+      const normalizedCandidates = [];
       for (const port of candidates) {
         const mac = textOf(port.serialNumber)?.toUpperCase();
         if (!mac || !MAC_PATTERN.test(mac)) continue;
         const probe = toProbe(port);
         const descriptor = discoveryProbeDescriptorOf(probe);
         if (!descriptor.ok) continue;
+        normalizedCandidates.push({ probe, mac, descriptor: descriptor.value });
+      }
+      // 唯一性必须按完整候选集统计：重复路径或物理身份的任何一项都排除全部相关候选，
+      // 不能只依赖注册成功项（先注册者会遮住后注册者，导致结果依赖遍历顺序）。
+      const refCounts = new Map();
+      const physicalCounts = new Map();
+      for (const { descriptor } of normalizedCandidates) {
+        refCounts.set(descriptor.probeRef, (refCounts.get(descriptor.probeRef) ?? 0) + 1);
+        physicalCounts.set(descriptor.physicalId, (physicalCounts.get(descriptor.physicalId) ?? 0) + 1);
+      }
+      for (const { probe, mac, descriptor } of normalizedCandidates) {
         try {
-          registry.register(descriptor.value);
-          byRef.set(descriptor.value.probeRef, { probe, mac });
+          registry.register(descriptor);
+          byRef.set(descriptor.probeRef, { probe, mac });
         } catch (error) {
           if (error?.code === 'probe/duplicate') {
             conflicted.add(error.details?.probeRef);
@@ -2882,8 +2895,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       const authorized = [];
       const unauthorized = [];
-      const usableDescriptor = (descriptor) => !conflicted.has(descriptor.probeRef)
-        && (pathCounts.get(byRef.get(descriptor.probeRef).probe.locator) ?? 0) === 1;
+      const usableDescriptor = (descriptor) => {
+        const kept = byRef.get(descriptor.probeRef);
+        if (kept === undefined) return false;
+        return !conflicted.has(descriptor.probeRef)
+          && (refCounts.get(descriptor.probeRef) ?? 0) === 1
+          && (physicalCounts.get(descriptor.physicalId) ?? 0) === 1
+          && (pathCounts.get(textOf(kept.probe.locator)) ?? 0) === 1;
+      };
       const matchedProbes = registry.list()
         .filter(usableDescriptor)
         .map((descriptor) => byRef.get(descriptor.probeRef).probe);
