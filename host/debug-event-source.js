@@ -12,6 +12,8 @@
  * L3：不 import 服务，只调用传入的 serial 小接口（listSessions/subscribe）。
  */
 
+import { traceEventOf } from './trace-event-source-contract.js';
+
 export const SERIAL_EVENT_SOURCE = 'serial_event';
 
 /** 会话状态帧里视为“源丢失”的状态。 */
@@ -139,7 +141,7 @@ export function serialTraceEventOf(line, { streamRef, generation, runId, evidenc
     ? monotonic
     : (Number.isFinite(line?.hostMonotonic) ? line.hostMonotonic : null);
   // 时钟域与真实携带的时间一致：有单调时间才标 host-monotonic，否则如实标 host-observed 墙钟。
-  return {
+  return traceEventOf({
     source: SERIAL_EVENT_SOURCE,
     streamRef,
     generation,
@@ -150,5 +152,5 @@ export function serialTraceEventOf(line, { streamRef, generation, runId, evidenc
     deviceTime: null,
     evidenceRef,
     text: typeof line?.text === 'string' ? line.text : String(line?.text ?? ''),
-  };
+  });
 }
