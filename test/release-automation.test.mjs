@@ -2,13 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, verify as cryptoVerify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  BUNDLE_ARTIFACT_PREFIX,
   CHECKSUMS_NAME,
   CONCURRENCY_SERIALIZATION_BOUNDARY,
   EXPECTED_MAIN_CI_JOBS,
@@ -32,11 +33,14 @@ import {
   nightlyTag,
   nightlyVersion,
   packageAssetName,
+  parseBundleArtifactAttempt,
   parseNightlyTag,
   parseStableTag,
   planReleaseRecovery,
   publishRelease,
   requireSigningKeys,
+  resolveVerifiedBundle,
+  resolveVerifiedBundleCandidates,
   selectLatestNightlyRelease,
   serializeManifest,
   sha256Hex,
@@ -326,6 +330,12 @@ function makeBundle(t, {
   return { ...fixture, bundleDir, metadata };
 }
 
+function placeBundle(root, artifactName, bundle) {
+  const dir = path.join(root, artifactName);
+  cpSync(bundle.bundleDir, dir, { recursive: true });
+  return dir;
+}
+
 function extractJob(source, jobName) {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const start = lines.findIndex((line) => line === `  ${jobName}:`);
@@ -485,7 +495,19 @@ test('workflow 秘密作用域：仅 sign-only job 引用签名材料且挂 envi
   assert.doesNotMatch(signJob, /contents:\s*write/);
   assert.doesNotMatch(signJob, /actions:\s*write/);
   assert.doesNotMatch(signJob, /actions:\s*read/);
-  assert.match(signJob, /skylight-release-bundle-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(signJob, /pattern:\s*skylight-release-bundle-\$\{\{\s*github\.run_id\s*\}\}-\*/);
+  assert.doesNotMatch(signJob, /name:\s*skylight-release-bundle-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(signJob, /id:\s*download-bundle/);
+  assert.match(signJob, /continue-on-error:\s*true/);
+  assert.match(signJob, /merge-multiple:\s*false/);
+  assert.match(signJob, /id:\s*resolve-bundle/);
+  assert.match(signJob, /release-automation\.mjs resolve-bundle/);
+  assert.match(signJob, /--bundles-root/);
+  assert.match(signJob, /--run-id/);
+  assert.match(signJob, /--run-attempt/);
+  assert.match(signJob, /--download-outcome/);
+  assert.match(signJob, /--bundle "\$BUNDLE_DIR"/);
+  assert.match(signJob, /BUNDLE_DIR:\s*\$\{\{\s*steps\.resolve-bundle\.outputs\.bundle_dir\s*\}\}/);
   assert.match(signJob, /--expected-sha/);
   assert.match(signJob, /--expected-channel/);
   assert.match(signJob, /--expected-tag/);
@@ -1938,6 +1960,345 @@ test('CLI sign-without-publish 来源绑定：--expected-* 正例输出 keyFinge
     assert.match(run.stderr, new RegExp(code), label);
     assert.equal(existsSync(out), false, `${label}: 拒绝时不得创建输出目录`);
   }
+});
+
+test('部分重跑边界：单独重跑 sign-only 解析旧 attempt bundle，verify 重跑/attempt 变化选最新 attempt', (t) => {
+  const keys = generateSigningKeys();
+  const publicKeyObj = createPublicKey(keys.publicKey);
+  const fingerprint = sha256Hex(publicKeyObj.export({ format: 'der', type: 'spki' }));
+  const now = '2026-12-30T00:00:00Z';
+  const RUN = '90000000001';
+  const CI_RUN = '52228414005';
+  const baseExpect = {
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedCiRunId: CI_RUN,
+    expectedCiRunAttempt: 1,
+    now,
+  };
+
+  assert.equal(parseBundleArtifactAttempt(`${BUNDLE_ARTIFACT_PREFIX}${RUN}-1`, RUN), 1);
+  assert.equal(parseBundleArtifactAttempt(`${BUNDLE_ARTIFACT_PREFIX}${RUN}-12`, RUN), 12);
+  assert.equal(parseBundleArtifactAttempt(`${BUNDLE_ARTIFACT_PREFIX}${RUN}-0`, RUN), null);
+  assert.equal(parseBundleArtifactAttempt(`${BUNDLE_ARTIFACT_PREFIX}${RUN}-1-extra`, RUN), null);
+  assert.equal(parseBundleArtifactAttempt(`${BUNDLE_ARTIFACT_PREFIX}99999999999-1`, RUN), null);
+  assert.equal(parseBundleArtifactAttempt('skylight-signed-release-1-1', RUN), null);
+
+  const root1 = tempDir(t, 'release-bundle-normal-');
+  const artifact1 = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-1`;
+  const bundle1 = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T00:00:00Z' });
+  const dir1 = placeBundle(root1, artifact1, bundle1);
+  const normal = resolveVerifiedBundle({ bundlesRoot: root1, runId: RUN, runAttempt: 1, ...baseExpect });
+  assert.equal(normal.ok, true);
+  assert.equal(normal.artifactName, artifact1);
+  assert.equal(normal.attempt, 1);
+  assert.equal(normal.reusedPreviousAttempt, false);
+  assert.equal(path.resolve(normal.bundleDir), path.resolve(dir1));
+  assert.equal(normal.metadata.sourceSha, SHA);
+  assert.equal(normal.metadata.sourceCi.runId, CI_RUN);
+  assert.equal(normal.metadata.sourceCi.runAttempt, 1);
+  assert.deepEqual(normal.candidates.map((candidate) => candidate.name), [artifact1]);
+
+  // 只重跑 sign-only：run_attempt=2，但 verify 只在 attempt 1 上传过 bundle。
+  const partial = resolveVerifiedBundle({ bundlesRoot: root1, runId: RUN, runAttempt: 2, ...baseExpect });
+  assert.equal(partial.artifactName, artifact1);
+  assert.equal(partial.attempt, 1);
+  assert.equal(partial.reusedPreviousAttempt, true);
+  assert.equal(partial.metadata.packageAsset.sha256, bundle1.metadata.packageAsset.sha256);
+  const outDir = path.join(tempDir(t, 'release-bundle-partial-sign-'), 'assets');
+  const signed = signReleaseWithoutPublish({
+    metadata: partial.metadata,
+    bundleDir: partial.bundleDir,
+    outDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedRunId: CI_RUN,
+    expectedRunAttempt: 1,
+    expectedFingerprint: fingerprint,
+    maxSourceAgeSeconds: 604800,
+    now,
+  });
+  assert.equal(signed.ok, true);
+  assert.equal(signed.sourceCi.runAttempt, 1);
+  assert.equal(signed.keyFingerprint, fingerprint);
+  for (const name of allowedPublicAssets(VERSION)) {
+    assert.equal(signed.artifactSha256[name], sha256Hex(readFileSync(path.join(outDir, name))), name);
+  }
+  const otherFingerprint = sha256Hex(createPublicKey(generateSigningKeys().publicKey).export({ format: 'der', type: 'spki' }));
+  const badFpOut = path.join(tempDir(t, 'release-bundle-partial-bad-fp-'), 'assets');
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      metadata: partial.metadata,
+      bundleDir: partial.bundleDir,
+      outDir: badFpOut,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      expectedSha: SHA,
+      expectedChannel: 'stable',
+      expectedTag: 'v0.5.0',
+      expectedRunId: CI_RUN,
+      expectedRunAttempt: 1,
+      expectedFingerprint: otherFingerprint,
+      maxSourceAgeSeconds: 604800,
+      now,
+    }),
+    (error) => error.code === 'FINGERPRINT_MISMATCH',
+  );
+  assert.equal(existsSync(badFpOut), false);
+  const tamperedOut = path.join(tempDir(t, 'release-bundle-partial-tampered-'), 'assets');
+  const zipPath = path.join(dir1, packageAssetName(VERSION));
+  writeFileSync(zipPath, Buffer.concat([readFileSync(zipPath), Buffer.from('tamper')]));
+  assert.throws(
+    () => signReleaseWithoutPublish({
+      metadata: partial.metadata,
+      bundleDir: partial.bundleDir,
+      outDir: tamperedOut,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      expectedSha: SHA,
+      expectedChannel: 'stable',
+      expectedTag: 'v0.5.0',
+      expectedRunId: CI_RUN,
+      expectedRunAttempt: 1,
+      expectedFingerprint: fingerprint,
+      maxSourceAgeSeconds: 604800,
+      now,
+    }),
+    (error) => error.code === 'PACKAGE_ASSET_MISMATCH',
+  );
+  assert.equal(existsSync(tamperedOut), false);
+
+  // verify 重跑：attempt 1 与 attempt 2 的 bundle 都在，按当前 attempt 取最新。
+  const root2 = tempDir(t, 'release-bundle-rerun-');
+  const artifact2 = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-2`;
+  const bundleAttempt1 = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T00:00:00Z' });
+  const bundleAttempt2 = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T12:00:00Z' });
+  placeBundle(root2, artifact1, bundleAttempt1);
+  placeBundle(root2, artifact2, bundleAttempt2);
+  const rerun = resolveVerifiedBundle({ bundlesRoot: root2, runId: RUN, runAttempt: 2, ...baseExpect });
+  assert.equal(rerun.artifactName, artifact2);
+  assert.equal(rerun.attempt, 2);
+  assert.equal(rerun.reusedPreviousAttempt, false);
+  assert.equal(rerun.metadata.verifiedAt, '2026-12-29T12:00:00Z');
+  assert.deepEqual(rerun.candidates.map((candidate) => candidate.name), [artifact2, artifact1]);
+
+  // attempt 继续递增时仍回落到实际存在的最新 verify bundle。
+  const changed = resolveVerifiedBundle({ bundlesRoot: root2, runId: RUN, runAttempt: 3, ...baseExpect });
+  assert.equal(changed.artifactName, artifact2);
+  assert.equal(changed.attempt, 2);
+  assert.equal(changed.reusedPreviousAttempt, true);
+
+  // 按来源 CI run/attempt 过滤：旧 sourceCi 的 bundle 不参与选择。
+  const root3 = tempDir(t, 'release-bundle-sourceci-');
+  const oldCi = makeBundle(t, {
+    expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T00:00:00Z', runAttempt: 1, attempt: 1,
+  });
+  const newCi = makeBundle(t, {
+    expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T12:00:00Z', runAttempt: 2, attempt: 2,
+  });
+  placeBundle(root3, artifact1, oldCi);
+  placeBundle(root3, artifact2, newCi);
+  const byCi = resolveVerifiedBundle({
+    bundlesRoot: root3,
+    runId: RUN,
+    runAttempt: 2,
+    ...baseExpect,
+    expectedCiRunAttempt: 2,
+  });
+  assert.equal(byCi.artifactName, artifact2);
+  const staleCandidate = byCi.candidates.find((candidate) => candidate.name === artifact1);
+  assert.equal(staleCandidate.eligible, false);
+  assert.ok(staleCandidate.reasons.some((reason) => reason.includes('sourceCi.runAttempt=')));
+});
+
+test('部分重跑边界：bundle 解析对错误来源/未来 attempt/过期/缺 metadata/下载失败/歧义给出结构化拒绝', (t) => {
+  const now = '2026-12-30T00:00:00Z';
+  const RUN = '90000000002';
+  const artifact1 = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-1`;
+  const artifact2 = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-2`;
+  const base = {
+    runId: RUN,
+    expectedSha: SHA,
+    expectedChannel: 'stable',
+    expectedTag: 'v0.5.0',
+    expectedCiRunId: '52228414005',
+    expectedCiRunAttempt: 1,
+    now,
+  };
+  const valid = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T00:00:00Z' });
+
+  const emptyRoot = tempDir(t, 'release-bundle-empty-');
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: emptyRoot, ...base, runAttempt: 2, downloadOutcome: 'failure',
+    }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.reason === 'DOWNLOAD_FAILED_NO_BUNDLE'
+      && error.details.downloadOutcome === 'failure'
+      && error.details.runAttempt === 2
+      && Array.isArray(error.details.candidates)
+      && error.details.candidates.length === 0
+      && /仅重跑了 sign-only/.test(error.message)
+      && /重跑 verify 或整个 run/.test(error.message),
+  );
+
+  const root = tempDir(t, 'release-bundle-errors-');
+  placeBundle(root, artifact1, valid);
+  assert.throws(
+    () => resolveVerifiedBundle({
+      bundlesRoot: root, ...base, runAttempt: 2, downloadOutcome: 'failure',
+    }),
+    (error) => error.code === 'RELEASE_BUNDLE_DOWNLOAD_FAILED'
+      && error.details.candidates.some((candidate) => candidate.name === artifact1 && candidate.eligible === true),
+  );
+
+  const sourceMismatchCases = [
+    { override: { expectedTag: 'v0.5.1' }, reason: /tag=/ },
+    { override: { expectedChannel: 'nightly' }, reason: /channel=/ },
+    { override: { expectedSha: OTHER_SHA }, reason: /sourceSha=/ },
+    { override: { expectedCiRunId: '52228414006' }, reason: /sourceCi\.runId=/ },
+    { override: { expectedCiRunAttempt: 2 }, reason: /sourceCi\.runAttempt=/ },
+  ];
+  for (const entry of sourceMismatchCases) {
+    assert.throws(
+      () => resolveVerifiedBundle({ bundlesRoot: root, ...base, ...entry.override, runAttempt: 1 }),
+      (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+        && error.details.reason === 'NO_USABLE_BUNDLE_ARTIFACT'
+        && error.details.candidates.length === 1
+        && error.details.candidates[0].eligible === false
+        && error.details.candidates[0].reasons.some((reason) => entry.reason.test(reason))
+        && error.message.includes(artifact1),
+      `expect source mismatch code for ${entry.reason}`,
+    );
+  }
+
+  const futureRoot = tempDir(t, 'release-bundle-future-');
+  placeBundle(futureRoot, artifact2, valid);
+  assert.throws(
+    () => resolveVerifiedBundle({ bundlesRoot: futureRoot, ...base, runAttempt: 1 }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.candidates[0].attempt === 2
+      && error.details.candidates[0].reasons.some((reason) => /超过当前 run\.attempt 1/.test(reason)),
+  );
+
+  const expiredRoot = tempDir(t, 'release-bundle-expired-');
+  const expiredDir = placeBundle(expiredRoot, artifact1, valid);
+  const expiredMetadata = {
+    ...valid.metadata,
+    sourceCi: { ...valid.metadata.sourceCi, expiresAt: '2020-01-01T00:00:00Z' },
+    expiresAt: '2020-01-01T00:00:00Z',
+  };
+  writeFileSync(path.join(expiredDir, METADATA_NAME), `${JSON.stringify(expiredMetadata, null, 2)}\n`);
+  assert.throws(
+    () => resolveVerifiedBundle({ bundlesRoot: expiredRoot, ...base, runAttempt: 1 }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.reason === 'BUNDLE_EXPIRED'
+      && error.details.candidates[0].reasons.includes('bundle 已过期'),
+  );
+
+  const missingMetaRoot = tempDir(t, 'release-bundle-missing-meta-');
+  mkdirSync(path.join(missingMetaRoot, artifact1), { recursive: true });
+  assert.throws(
+    () => resolveVerifiedBundle({ bundlesRoot: missingMetaRoot, ...base, runAttempt: 1 }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.reason === 'NO_USABLE_BUNDLE_ARTIFACT'
+      && error.details.candidates[0].reasons.includes('缺少或无法解析 metadata.json'),
+  );
+
+  const badNameRoot = tempDir(t, 'release-bundle-bad-name-');
+  mkdirSync(path.join(badNameRoot, `${BUNDLE_ARTIFACT_PREFIX}${RUN}-bad`), { recursive: true });
+  assert.throws(
+    () => resolveVerifiedBundle({ bundlesRoot: badNameRoot, ...base, runAttempt: 1 }),
+    (error) => error.code === 'RELEASE_BUNDLE_UNAVAILABLE'
+      && error.details.candidates[0].attempt === null
+      && error.details.candidates[0].reasons.some((reason) => /产物名不匹配/.test(reason)),
+  );
+
+  assert.throws(
+    () => resolveVerifiedBundleCandidates([
+      { name: artifact1, metadata: valid.metadata, bundleDir: '/candidate-a' },
+      { name: artifact1, metadata: valid.metadata, bundleDir: '/candidate-b' },
+    ], { ...base, runAttempt: 1 }),
+    (error) => error.code === 'AMBIGUOUS_RELEASE_BUNDLE'
+      && error.details.candidates.length === 2
+      && error.details.attempt === 1
+      && /多个 verified release bundle 候选/.test(error.message),
+  );
+});
+
+test('CLI resolve-bundle：写出选中 bundle 路径与来源报告，失败时 stderr 输出结构化诊断', (t) => {
+  const RUN = '90000000003';
+  const root = tempDir(t, 'release-bundle-cli-');
+  const artifact = `${BUNDLE_ARTIFACT_PREFIX}${RUN}-1`;
+  const bundle = makeBundle(t, { expiresAt: '2099-01-01T00:00:00Z', verifiedAt: '2026-12-29T00:00:00Z' });
+  placeBundle(root, artifact, bundle);
+  const outputFile = path.join(tempDir(t, 'release-bundle-cli-out-'), 'github-output.txt');
+  const ok = spawnSync(
+    process.execPath,
+    [
+      SCRIPT, 'resolve-bundle',
+      '--bundles-root', root,
+      '--run-id', RUN,
+      '--run-attempt', '2',
+      '--expected-sha', SHA,
+      '--expected-channel', 'stable',
+      '--expected-tag', 'v0.5.0',
+      '--expected-run-id', '52228414005',
+      '--expected-run-attempt', '1',
+      '--download-outcome', 'success',
+    ],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, GITHUB_OUTPUT: outputFile },
+    },
+  );
+  assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
+  const result = JSON.parse(ok.stdout);
+  assert.equal(result.artifactName, artifact);
+  assert.equal(result.attempt, 1);
+  assert.equal(result.reusedPreviousAttempt, true);
+  const outputs = readFileSync(outputFile, 'utf8').split(/\r?\n/);
+  assert.ok(outputs.includes(`bundle_artifact=${artifact}`));
+  assert.ok(outputs.includes('bundle_attempt=1'));
+  assert.ok(outputs.includes('bundle_reused_previous_attempt=true'));
+  assert.ok(outputs.some((line) => line.startsWith('bundle_dir=') && line.endsWith(artifact)));
+
+  const emptyRoot = tempDir(t, 'release-bundle-cli-empty-');
+  const failed = spawnSync(
+    process.execPath,
+    [
+      SCRIPT, 'resolve-bundle',
+      '--bundles-root', emptyRoot,
+      '--run-id', RUN,
+      '--run-attempt', '2',
+      '--expected-sha', SHA,
+      '--expected-channel', 'stable',
+      '--expected-tag', 'v0.5.0',
+      '--expected-run-id', '52228414005',
+      '--expected-run-attempt', '1',
+      '--download-outcome', 'failure',
+    ],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, GITHUB_OUTPUT: path.join(emptyRoot, 'never-written.txt') },
+    },
+  );
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /RELEASE_BUNDLE_UNAVAILABLE/);
+  const detailsLine = failed.stderr.split(/\r?\n/).find((line) => line.startsWith('release-automation-details: '));
+  assert.ok(detailsLine, failed.stderr);
+  const details = JSON.parse(detailsLine.slice('release-automation-details: '.length));
+  assert.equal(details.reason, 'DOWNLOAD_FAILED_NO_BUNDLE');
+  assert.equal(details.runId, RUN);
+  assert.equal(details.runAttempt, 2);
+  assert.equal(details.downloadOutcome, 'failure');
+  assert.deepEqual(details.candidates, []);
 });
 
 test('ZIP 夹具：确定性目录归档保留 UTF-8 路径与文件内容', (t) => {

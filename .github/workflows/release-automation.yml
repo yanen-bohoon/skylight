@@ -98,13 +98,41 @@ jobs:
         with:
           node-version: '24.x'
       - name: Download verified release bundle from same run
+        id: download-bundle
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: skylight-release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-bundle
+          pattern: skylight-release-bundle-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/release-bundles
+          merge-multiple: false
+      - name: Resolve verified release bundle for partial rerun
+        id: resolve-bundle
+        shell: bash
+        env:
+          BUNDLE_ROOT: ${{ runner.temp }}/release-bundles
+          DOWNLOAD_OUTCOME: ${{ steps.download-bundle.outcome }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          EXPECTED_CHANNEL: ${{ needs.verify.outputs.channel }}
+          EXPECTED_TAG: ${{ needs.verify.outputs.tag }}
+          EXPECTED_CI_RUN_ID: ${{ needs.verify.outputs.ci_run_id }}
+          EXPECTED_CI_RUN_ATTEMPT: ${{ needs.verify.outputs.ci_run_attempt }}
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/release-automation.mjs
+          node scripts/ci/release-automation.mjs resolve-bundle \
+            --bundles-root "$BUNDLE_ROOT" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --expected-sha "$CHECKOUT_SHA" \
+            --expected-channel "$EXPECTED_CHANNEL" \
+            --expected-tag "$EXPECTED_TAG" \
+            --expected-run-id "$EXPECTED_CI_RUN_ID" \
+            --expected-run-attempt "$EXPECTED_CI_RUN_ATTEMPT" \
+            --download-outcome "$DOWNLOAD_OUTCOME"
       - name: Sign verified release bundle without publishing
         shell: bash
         env:
+          BUNDLE_DIR: ${{ steps.resolve-bundle.outputs.bundle_dir }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
           EXPECTED_KEY_FINGERPRINT: ${{ vars.RELEASE_PUBLIC_KEY_FINGERPRINT }}
@@ -118,7 +146,7 @@ jobs:
           set -euo pipefail
           test -s scripts/ci/release-automation.mjs
           node scripts/ci/release-automation.mjs sign-without-publish \
-            --bundle "$RUNNER_TEMP/release-bundle" \
+            --bundle "$BUNDLE_DIR" \
             --out "$RUNNER_TEMP/release-assets" \
             --expected-sha "$EXPECTED_SHA" \
             --expected-channel "$EXPECTED_CHANNEL" \
