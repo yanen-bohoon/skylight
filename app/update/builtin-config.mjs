@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,6 +20,11 @@ import {
  *   非空公钥必须是合法 Ed25519 公钥；
  * - 运行期边界：内置配置一旦非空即锁定为信任根，运行配置/环境变量只在占位为空时
  *   作为开发/演练回退；任何非法结构、重复键或非字符串值都 fail-closed。
+ * - 生产启用路径（默认 `production` 模式）下随包内置配置缺失或损坏一律 fail-closed，
+ *   不得回退为空占位；仅显式 `development` / `rehearsal` 模式允许缺失时回退空占位，
+ *   且损坏文件在任意模式下都拒绝；
+ * - 仅 `ENOENT` 视为缺失；`EACCES` / `ENOTDIR` / 断链符号链接等其余路径错误在任意模式
+ *   下都 fail-closed（不跟随 `existsSync` 把不可访问路径误判为缺失）。
  */
 
 export const PRODUCTION_UPDATE_FEED_URL = '';
@@ -33,9 +38,24 @@ export const BUILTIN_UPDATE_CONFIG_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'builtin-config.json',
 );
+export const UPDATE_CONFIG_MODES = Object.freeze(['production', 'development', 'rehearsal']);
+export const DEFAULT_UPDATE_CONFIG_MODE = 'production';
 
 function configError(message, details = null) {
   return new UpdateError('invalid-update-config', message, details);
+}
+
+/** 仅接受显式且精确的模式；缺省视为生产模式（fail-closed 拒绝缺失配置）。 */
+export function resolveUpdateConfigMode(mode) {
+  if (mode === undefined || mode === null) return DEFAULT_UPDATE_CONFIG_MODE;
+  if (typeof mode === 'string' && UPDATE_CONFIG_MODES.includes(mode)) return mode;
+  throw configError(`不支持的内置更新配置模式：${String(mode)}（仅允许 production/development/rehearsal）`);
+}
+
+/** 空占位判定：要求已经过 normalize 的配置对象，feed 与公钥均必须为空。 */
+export function isEmptyBuiltinUpdateConfig(config) {
+  return config !== null && typeof config === 'object' && !Array.isArray(config)
+    && config.feedUrl === '' && config.publicKey === '';
 }
 
 /**
@@ -219,6 +239,16 @@ export function normalizeBuiltinUpdateConfig(raw, { label = '内置更新配置'
   return Object.freeze({ feedUrl, publicKey, channel });
 }
 
+function builtinPathState(filePath) {
+  try {
+    lstatSync(filePath);
+    return 'present';
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 'missing';
+    throw configError(`内置更新配置路径不可访问：${error.message}`);
+  }
+}
+
 function readBuiltinFile(filePath, label) {
   let text;
   try {
@@ -234,21 +264,33 @@ function readBuiltinFile(filePath, label) {
  * 读取内置更新配置（只读）。
  *
  * 显式 `injected` 对象（构建/测试注入）> `path` 指定的 JSON > 随包
- * `app/update/builtin-config.json` > 空占位。不读取环境变量路径，避免本地环境
- * 变量替换未来生产信任根。
+ * `app/update/builtin-config.json`。不读取环境变量路径，避免本地环境变量替换未来
+ * 生产信任根。
+ *
+ * 默认 `production` 模式：随包内置配置缺失或损坏都 fail-closed，不得回退为空占位。
+ * 仅显式 `mode: 'development' | 'rehearsal'` 时，路径确实缺失（`lstat` 报 `ENOENT`）
+ * 才允许回退到空占位；`EACCES` / `ENOTDIR` / 断链符号链接（`lstat` 成功但读取报
+ * `ENOENT`）以及其他路径/读取错误在任何模式下都拒绝。
  */
 export function loadBuiltinUpdateConfig({
   path: configPath = null,
   injected = null,
+  mode = DEFAULT_UPDATE_CONFIG_MODE,
 } = {}) {
+  const resolvedMode = resolveUpdateConfigMode(mode);
   if (injected !== null && injected !== undefined) {
     return normalizeBuiltinUpdateConfig(injected, { label: '注入的内置更新配置' });
   }
   const source = typeof configPath === 'string' && configPath.trim() !== ''
     ? configPath.trim()
     : BUILTIN_UPDATE_CONFIG_PATH;
-  if (!existsSync(source)) {
-    return normalizeBuiltinUpdateConfig(PRODUCTION_UPDATE_CONFIG, { label: '生产内置更新配置' });
+  if (builtinPathState(source) === 'missing') {
+    if (resolvedMode === 'production') {
+      throw configError(
+        `内置更新配置缺失：${source}（生产模式 fail-closed；仅显式 development/rehearsal 模式允许空占位回退）`,
+      );
+    }
+    return normalizeBuiltinUpdateConfig(PRODUCTION_UPDATE_CONFIG, { label: '内置更新配置空占位' });
   }
   return readBuiltinFile(source, '内置更新配置');
 }

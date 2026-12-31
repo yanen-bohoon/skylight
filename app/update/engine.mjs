@@ -35,7 +35,7 @@ import {
   withUpdateActivityLock,
 } from '../../host/update-activity-lease.js';
 import { extractZip, findPackageRoot } from './archive.mjs';
-import { loadBuiltinUpdateConfig, parseStrictJson } from './builtin-config.mjs';
+import { isEmptyBuiltinUpdateConfig, loadBuiltinUpdateConfig, parseStrictJson } from './builtin-config.mjs';
 import {
   DEFAULT_CHANNEL,
   MAX_ASSET_BYTES,
@@ -352,7 +352,8 @@ function isDirectory(filePath) {
  * 变量 `SKYLIGHT_UPDATE_FEED_URL` / `SKYLIGHT_UPDATE_PUBLIC_KEY` 覆盖。通道优先级为
  * 环境变量 `SKYLIGHT_UPDATE_CHANNEL` > 运行配置 > 内置配置 > `stable`。配置 JSON 拒绝
  * 重复键与非字符串值；`SKYLIGHT_UPDATE_TEST_MODE=1` 仅允许本机回环 HTTP 假发布源，
- * 配置文件自身不能开启测试模式。
+ * 配置文件自身不能开启测试模式。内置配置默认按生产模式读取（缺失/损坏都 fail-closed），
+ * 仅显式 `mode: 'development' | 'rehearsal'` 时缺失才允许空占位回退。
  */
 export function loadUpdateConfig({
   env = process.env,
@@ -362,6 +363,7 @@ export function loadUpdateConfig({
   storageRoot = null,
   builtinConfigPath = null,
   builtinConfig = null,
+  mode = undefined,
 } = {}) {
   const root = storageRoot !== null && String(storageRoot).trim() !== ''
     ? path.resolve(String(storageRoot))
@@ -404,6 +406,7 @@ export function loadUpdateConfig({
   const builtin = loadBuiltinUpdateConfig({
     path: builtinConfigPath,
     injected: builtinConfig,
+    mode,
   });
 
   const pick = (envValue, fileValue, fallback) => {
@@ -411,7 +414,7 @@ export function loadUpdateConfig({
     if (typeof fileValue === 'string' && fileValue.trim() !== '') return fileValue.trim();
     return fallback;
   };
-  const builtinTrustRoot = builtin.feedUrl !== '' || builtin.publicKey !== '';
+  const builtinTrustRoot = !isEmptyBuiltinUpdateConfig(builtin);
   const feedUrl = builtinTrustRoot
     ? builtin.feedUrl
     : pick(env?.SKYLIGHT_UPDATE_FEED_URL, fileConfig.feedUrl, '');

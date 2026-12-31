@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   copyFileSync,
   cpSync,
@@ -54,8 +55,10 @@ import {
   PRODUCTION_UPDATE_CONFIG,
   PRODUCTION_UPDATE_FEED_URL,
   PRODUCTION_UPDATE_PUBLIC_KEY,
+  isEmptyBuiltinUpdateConfig,
   loadBuiltinUpdateConfig,
   parseStrictJson,
+  resolveUpdateConfigMode,
 } from '../app/update/builtin-config.mjs';
 import {
   applyStagedUpdate,
@@ -1346,11 +1349,21 @@ test('update builtin config: production placeholders stay empty, read-only and f
   const defaults = loadBuiltinUpdateConfig({});
   assert.deepEqual({ ...defaults }, { feedUrl: '', publicKey: '', channel: 'stable' });
   assert.equal(Object.isFrozen(defaults), true);
-  assert.deepEqual({ ...loadBuiltinUpdateConfig({ path: path.join(root, 'missing-builtin.json') }) }, {
-    feedUrl: '',
-    publicKey: '',
-    channel: 'stable',
-  });
+  const missingBuiltinPath = path.join(root, 'missing-builtin.json');
+  assert.throws(
+    () => loadBuiltinUpdateConfig({ path: missingBuiltinPath }),
+    (error) => error instanceof UpdateError
+      && error.code === 'invalid-update-config'
+      && /内置更新配置缺失/.test(error.message),
+    '生产模式（默认）缺失内置配置必须 fail-closed',
+  );
+  for (const mode of ['development', 'rehearsal']) {
+    assert.deepEqual({ ...loadBuiltinUpdateConfig({ path: missingBuiltinPath, mode }) }, {
+      feedUrl: '',
+      publicKey: '',
+      channel: 'stable',
+    });
+  }
 
   const cleanStorage = path.join(root, 'clean-storage');
   const cleanConfig = loadUpdateConfig({ env: { SKYLIGHT_HOME: cleanStorage } });
@@ -1517,16 +1530,26 @@ test('update config boundary: non-empty builtin trust root is immutable; runtime
   assert.equal(partial.feedUrl, 'https://builtin.example.invalid/feed');
 
   // 内置占位为空时保留开发/演练回退：环境变量 > 运行配置 JSON > 空占位。
+  // 缺失的内置配置文件在生产模式 fail-closed，仅显式 development/rehearsal 允许回退。
   const missingBuiltin = path.join(root, 'missing-builtin.json');
   write(storageRoot, 'update/config.json', JSON.stringify({
     feedUrl: 'https://file.example.invalid/feed',
     publicKey: publicKeyPem(keysFile),
     channel: 'nightly',
   }));
-  const runtimeFile = loadUpdateConfig({ env: envBase, builtinConfigPath: missingBuiltin });
-  assert.equal(runtimeFile.feedUrl, 'https://file.example.invalid/feed');
-  assert.equal(runtimeFile.publicKey, publicKeyPem(keysFile).trim());
-  assert.equal(runtimeFile.channel, 'nightly');
+  assert.throws(
+    () => loadUpdateConfig({ env: envBase, builtinConfigPath: missingBuiltin }),
+    (error) => error instanceof UpdateError
+      && error.code === 'invalid-update-config'
+      && /内置更新配置缺失/.test(error.message),
+    '生产模式缺失内置配置不得回退到运行配置',
+  );
+  for (const mode of ['development', 'rehearsal']) {
+    const runtimeFile = loadUpdateConfig({ env: envBase, builtinConfigPath: missingBuiltin, mode });
+    assert.equal(runtimeFile.feedUrl, 'https://file.example.invalid/feed');
+    assert.equal(runtimeFile.publicKey, publicKeyPem(keysFile).trim());
+    assert.equal(runtimeFile.channel, 'nightly');
+  }
   const runtimeEnv = loadUpdateConfig({
     env: {
       ...envBase,
@@ -1535,10 +1558,297 @@ test('update config boundary: non-empty builtin trust root is immutable; runtime
       SKYLIGHT_UPDATE_CHANNEL: 'stable',
     },
     builtinConfigPath: missingBuiltin,
+    mode: 'development',
   });
   assert.equal(runtimeEnv.feedUrl, 'https://env.example.invalid/feed');
   assert.equal(runtimeEnv.publicKey, publicKeyPem(keysEnv).trim());
   assert.equal(runtimeEnv.channel, 'stable');
+});
+
+test('update builtin config: production fails closed on missing/damaged config; only explicit development/rehearsal may fall back to empty placeholder', (t) => {
+  const keys = testKeys();
+  const keyPem = publicKeyPem(keys);
+  const root = tempDir(t, 'update-builtin-failclosed-');
+  const storageRoot = path.join(root, 'storage');
+  const missingBuiltin = path.join(root, 'missing-builtin.json');
+  const repoPlaceholder = path.join(ROOT, 'app', 'update', 'builtin-config.json');
+  const runtimeConfigPath = path.join(storageRoot, 'update', 'config.json');
+  write(storageRoot, 'update/config.json', JSON.stringify({
+    feedUrl: 'https://runtime.example.invalid/feed',
+    publicKey: keyPem,
+  }));
+
+  // 空占位判定：仅当 feed 与公钥均为空时才算空占位；空白字段按 trim 后为空。
+  assert.equal(resolveUpdateConfigMode(undefined), 'production');
+  assert.equal(resolveUpdateConfigMode('production'), 'production');
+  assert.equal(resolveUpdateConfigMode('development'), 'development');
+  assert.equal(resolveUpdateConfigMode('rehearsal'), 'rehearsal');
+  for (const badMode of ['', 'dev', 'Development', 'test', 1, {}]) {
+    assert.throws(
+      () => loadBuiltinUpdateConfig({ path: repoPlaceholder, mode: badMode }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+      `非法模式 ${JSON.stringify(badMode)} 必须拒绝`,
+    );
+    assert.throws(
+      () => loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot }, builtinConfigPath: repoPlaceholder, mode: badMode }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+    );
+  }
+  const placeholder = loadBuiltinUpdateConfig({ path: repoPlaceholder });
+  assert.equal(isEmptyBuiltinUpdateConfig(placeholder), true);
+  assert.equal(isEmptyBuiltinUpdateConfig({ feedUrl: '', publicKey: '', channel: 'nightly' }), true);
+  assert.equal(isEmptyBuiltinUpdateConfig({ feedUrl: 'https://x.example.invalid/feed', publicKey: '' }), false);
+  assert.equal(isEmptyBuiltinUpdateConfig({ feedUrl: '', publicKey: keyPem }), false);
+  assert.equal(isEmptyBuiltinUpdateConfig(null), false);
+  assert.equal(isEmptyBuiltinUpdateConfig([]), false);
+  const whitespacePlaceholder = path.join(root, 'whitespace-placeholder.json');
+  writeFileSync(whitespacePlaceholder, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: '   ',
+    publicKey: '\t ',
+  }), 'utf8');
+  const normalizedWhitespace = loadBuiltinUpdateConfig({ path: whitespacePlaceholder });
+  assert.equal(isEmptyBuiltinUpdateConfig(normalizedWhitespace), true);
+
+  // 合法空占位文件在生产模式下仍是空占位（允许运行配置回退），与“缺失”明确区分。
+  const withPlaceholder = loadUpdateConfig({ env: { SKYLIGHT_HOME: storageRoot }, builtinConfigPath: repoPlaceholder });
+  assert.equal(withPlaceholder.feedUrl, 'https://runtime.example.invalid/feed');
+  assert.equal(withPlaceholder.publicKey, keyPem.trim());
+
+  // 生产模式（默认/显式）缺失随包内置配置一律 fail-closed，即使运行配置或环境变量齐全。
+  assert.throws(
+    () => loadBuiltinUpdateConfig({ path: missingBuiltin }),
+    (error) => error instanceof UpdateError
+      && error.code === 'invalid-update-config'
+      && /内置更新配置缺失/.test(error.message),
+  );
+  for (const mode of [undefined, 'production']) {
+    const options = mode === undefined ? {} : { mode };
+    assert.throws(
+      () => loadBuiltinUpdateConfig({ path: missingBuiltin, ...options }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /内置更新配置缺失/.test(error.message),
+      `生产模式 ${String(mode)} 缺失内置配置必须拒绝`,
+    );
+    assert.throws(
+      () => loadUpdateConfig({
+        env: {
+          SKYLIGHT_HOME: storageRoot,
+          SKYLIGHT_UPDATE_FEED_URL: 'https://env.example.invalid/feed',
+          SKYLIGHT_UPDATE_PUBLIC_KEY: keyPem,
+        },
+        builtinConfigPath: missingBuiltin,
+        ...options,
+      }),
+      (error) => error instanceof UpdateError && error.code === 'invalid-update-config' && /内置更新配置缺失/.test(error.message),
+      `生产模式 ${String(mode)} 缺失内置配置不得回退到运行配置/环境变量`,
+    );
+  }
+
+  // 仅显式开发/演练模式允许缺失时回退为空占位，并保留运行配置回退。
+  for (const mode of ['development', 'rehearsal']) {
+    const fallback = loadBuiltinUpdateConfig({ path: missingBuiltin, mode });
+    assert.deepEqual({ ...fallback }, { feedUrl: '', publicKey: '', channel: 'stable' });
+    assert.equal(isEmptyBuiltinUpdateConfig(fallback), true);
+    assert.equal(Object.isFrozen(fallback), true);
+    const config = loadUpdateConfig({
+      env: { SKYLIGHT_HOME: storageRoot },
+      builtinConfigPath: missingBuiltin,
+      mode,
+    });
+    assert.equal(config.feedUrl, 'https://runtime.example.invalid/feed');
+    assert.equal(config.publicKey, keyPem.trim());
+    assert.equal(config.channel, 'stable');
+  }
+
+  // 已存在但损坏（空文件、非法/截断 JSON、结构非法、重复键等）在任意模式下都 fail-closed，
+  // 开发/演练模式也不得把损坏配置当成空占位回退。
+  const damagedCases = [
+    ['empty-file', ''],
+    ['truncated-json', '{"schemaVersion":1,"feedUrl":"https://updates.example.invalid/feed",'],
+    ['not-json', '{not-json'],
+    ['non-object-array', '[]'],
+    ['non-object-null', 'null'],
+    ['duplicate-keys', `{"schemaVersion":1,"feedUrl":"https://a.example.invalid/feed","feedUrl":"https://b.example.invalid/feed","publicKey":${JSON.stringify(keyPem)}}`],
+    ['missing-schema', JSON.stringify({ feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+    ['wrong-schema', JSON.stringify({ schemaVersion: 2, feedUrl: 'https://updates.example.invalid/feed', publicKey: keyPem })],
+    ['non-string-feed', JSON.stringify({ schemaVersion: 1, feedUrl: 123, publicKey: keyPem })],
+    ['invalid-key', JSON.stringify({ schemaVersion: 1, feedUrl: 'https://updates.example.invalid/feed', publicKey: 'not-a-public-key' })],
+  ];
+  for (const [label, text] of damagedCases) {
+    const damagedPath = path.join(root, `damaged-${label}.json`);
+    writeFileSync(damagedPath, text, 'utf8');
+    for (const mode of [undefined, 'production', 'development', 'rehearsal']) {
+      const options = mode === undefined ? {} : { mode };
+      assert.throws(
+        () => loadBuiltinUpdateConfig({ path: damagedPath, ...options }),
+        (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+        `损坏内置配置 ${label} 在模式 ${String(mode)} 下必须 fail-closed`,
+      );
+      assert.throws(
+        () => loadUpdateConfig({
+          env: { SKYLIGHT_HOME: storageRoot },
+          builtinConfigPath: damagedPath,
+          ...options,
+        }),
+        (error) => error instanceof UpdateError && error.code === 'invalid-update-config',
+        `检测到损坏内置配置 ${label} 时不得回退运行配置（模式 ${String(mode)}）`,
+      );
+    }
+  }
+
+  // 路径错误只有 lstat 报 ENOENT 才算缺失；EACCES/ENOTDIR/断链（lstat 成功但读取报
+  // ENOENT）在任意模式下都 fail-closed，显式开发/演练也不得回退空占位。
+  const validPlaceholderPath = path.join(root, 'valid-placeholder.json');
+  writeFileSync(validPlaceholderPath, JSON.stringify({
+    schemaVersion: 1,
+    feedUrl: '',
+    publicKey: '',
+  }), 'utf8');
+  const assertPathErrorRejected = (label, pathUnderTest, messagePattern) => {
+    for (const mode of [undefined, 'production', 'development', 'rehearsal']) {
+      const options = mode === undefined ? {} : { mode };
+      assert.throws(
+        () => loadBuiltinUpdateConfig({ path: pathUnderTest, ...options }),
+        (error) => error instanceof UpdateError
+          && error.code === 'invalid-update-config'
+          && messagePattern.test(error.message),
+        `${label} 在模式 ${String(mode)} 下读取内置配置必须 fail-closed`,
+      );
+      assert.throws(
+        () => loadUpdateConfig({
+          env: { SKYLIGHT_HOME: storageRoot },
+          builtinConfigPath: pathUnderTest,
+          ...options,
+        }),
+        (error) => error instanceof UpdateError
+          && error.code === 'invalid-update-config'
+          && messagePattern.test(error.message),
+        `${label} 在模式 ${String(mode)} 下不得回退运行配置`,
+      );
+    }
+  };
+
+  // EACCES：lstat 与 read 两个阶段都覆盖（注入跨平台可复现，POSIX 另测真实权限）。
+  withPatchedFs((wrap) => {
+    wrap('lstatSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('EACCES: permission denied, lstat');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('EACCES(lstat)', validPlaceholderPath, /内置更新配置路径不可访问/);
+  });
+  withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('EACCES: permission denied, open');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('EACCES(read)', validPlaceholderPath, /内置更新配置读取失败/);
+  });
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const eaccesPath = path.join(root, 'eacces-builtin.json');
+    writeFileSync(eaccesPath, JSON.stringify({ schemaVersion: 1, feedUrl: '', publicKey: '' }), 'utf8');
+    chmodSync(eaccesPath, 0o000);
+    try {
+      let realReadCode = null;
+      try {
+        readFileSync(eaccesPath, 'utf8');
+      } catch (error) {
+        realReadCode = error?.code ?? null;
+      }
+      if (realReadCode === 'EACCES') {
+        assertPathErrorRejected('EACCES(real)', eaccesPath, /内置更新配置读取失败/);
+      }
+    } finally {
+      chmodSync(eaccesPath, 0o600);
+    }
+  }
+
+  // ENOTDIR：注入 lstat ENOTDIR 跨平台必测；POSIX 真实路径组件再测（Windows 内核把该类
+  // 路径折叠为 ENOENT，无法以真实路径构造 ENOTDIR）。
+  withPatchedFs((wrap) => {
+    wrap('lstatSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('ENOTDIR: not a directory, lstat');
+        error.code = 'ENOTDIR';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('ENOTDIR(lstat)', validPlaceholderPath, /内置更新配置路径不可访问/);
+  });
+  const notDirFile = path.join(root, 'not-a-directory');
+  writeFileSync(notDirFile, 'regular file, not a directory', 'utf8');
+  const notDirPath = path.join(notDirFile, 'builtin-config.json');
+  let realNotDirCode = null;
+  try {
+    lstatSync(notDirPath);
+  } catch (error) {
+    realNotDirCode = error?.code ?? null;
+  }
+  if (realNotDirCode === 'ENOTDIR') {
+    assertPathErrorRejected('ENOTDIR(real)', notDirPath, /内置更新配置路径不可访问/);
+  }
+
+  // 断链符号链接：lstat 成功（链接本身存在）但 read 报 ENOENT，不得当作缺失回退。
+  const danglingTarget = path.join(root, 'missing-symlink-target.json');
+  const danglingLink = path.join(root, 'dangling-builtin.json');
+  let danglingCreated = false;
+  try {
+    symlinkSync(danglingTarget, danglingLink, 'file');
+    danglingCreated = true;
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'UNKNOWN'].includes(error?.code)) throw error;
+  }
+  if (danglingCreated) {
+    assert.equal(lstatSync(danglingLink).isSymbolicLink(), true, '断链夹具必须仍是符号链接');
+    let danglingReadCode = null;
+    try {
+      readFileSync(danglingLink, 'utf8');
+    } catch (error) {
+      danglingReadCode = error?.code ?? null;
+    }
+    if (danglingReadCode === 'ENOENT') {
+      assertPathErrorRejected('断链符号链接(real)', danglingLink, /内置更新配置读取失败/);
+    }
+  }
+  // 断链/竞态模拟：lstat 能看到路径，但读取报 ENOENT，必须拒绝而非回退缺失。
+  withPatchedFs((wrap) => {
+    wrap('readFileSync', (orig, p, ...rest) => {
+      if (String(p) === validPlaceholderPath) {
+        const error = new Error('ENOENT: no such file or directory, open');
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return orig(p, ...rest);
+    });
+  }, () => {
+    assertPathErrorRejected('断链或删除竞态(read ENOENT after lstat)', validPlaceholderPath, /内置更新配置读取失败/);
+  });
+  assert.equal(loadBuiltinUpdateConfig({ path: validPlaceholderPath }).feedUrl, '', '补丁恢复后有效占位仍可正常读取');
+
+  // 显式测试注入对象仍可在生产模式提供信任根，不依赖随包文件存在。
+  const injected = loadUpdateConfig({
+    env: { SKYLIGHT_HOME: storageRoot },
+    builtinConfigPath: missingBuiltin,
+    builtinConfig: {
+      schemaVersion: 1,
+      feedUrl: 'https://injected.example.invalid/feed',
+      publicKey: keyPem,
+    },
+  });
+  assert.equal(injected.feedUrl, 'https://injected.example.invalid/feed');
+  assert.equal(injected.publicKey, keyPem.trim());
+  assert.equal(readFileSync(runtimeConfigPath, 'utf8').includes('runtime.example.invalid'), true);
 });
 
 test('update config: duplicate keys in runtime and builtin JSON are rejected fail-closed', (t) => {
