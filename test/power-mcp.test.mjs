@@ -30,7 +30,7 @@ const PROJECT = 'project-mcp-test';
 const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
 
 /* Recorded budget facts (measured separately; asserts use actual serialized bytes). */
-const CORE_TOOLS_BASELINE_BYTES = 18388;
+const CORE_TOOLS_BASELINE_BYTES = 18418;
 const CORE_TOOLS_CAP_BYTES = 18432;
 const POWER_TOOLS_BASELINE_BYTES = 4583;
 const POWER_TOOLS_CAP_BYTES = 6000;
