@@ -20,6 +20,48 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+
+export const CMSIS_DAP_V2_READER_SPEED_ERRORS = Object.freeze([
+  'device-speed-query-failed',
+  'device-speed-length-invalid',
+  'device-speed-value-invalid',
+  'device-speed-buffer-invalid',
+]);
+export const CMSIS_DAP_V2_READER_ERRORS = Object.freeze([
+  'open-failed',
+  'winusb-init-failed',
+  'query-failed',
+  ...CMSIS_DAP_V2_READER_SPEED_ERRORS,
+]);
+
+/** 仅保留白名单内的受限 reader 诊断字段；非法类型/值域返回 null。 */
+export function normalizeCmsisDapV2ReaderDiagnostics(value) {
+  if (!isPlainObject(value)) return null;
+  const diagnostics = {};
+  for (const key of ['speedOk', 'speedLen', 'speedValue']) {
+    if (!hasOwn(value, key)) continue;
+    let raw;
+    try {
+      raw = value[key];
+    } catch {
+      return null;
+    }
+    if (key === 'speedOk') {
+      if (typeof raw !== 'boolean') return null;
+      diagnostics.speedOk = raw;
+    } else if (key === 'speedLen') {
+      if (!Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) return null;
+      diagnostics.speedLen = raw;
+    } else if (raw === null) {
+      diagnostics.speedValue = null;
+    } else {
+      if (!Number.isInteger(raw) || raw < 0 || raw > 0xff) return null;
+      diagnostics.speedValue = raw;
+    }
+  }
+  return Object.keys(diagnostics).length > 0 ? diagnostics : null;
+}
 
 function defaultPowerShellPath() {
   const systemRoot = textOf(process.env.SystemRoot) ?? textOf(process.env.WINDIR);
@@ -245,7 +287,7 @@ foreach ($device in $devices) {
     pid = $pid
     mi = $mi
     serial = if ($q.ok -eq $true) { [string]$q.serial } else { "" }
-    serialSource = "usb-device-descriptor"
+    serialSource = if ($q.ok -eq $true) { "usb-device-descriptor" } else { $null }
     serialStable = if ($q.ok -eq $true) { [bool]$q.serialStable } else { $false }
     speed = if ($q.ok -eq $true) { [int]$q.speed } else { 0 }
     maxPacketSize = if ($q.ok -eq $true) { [int]$q.maxPacketSize } else { 0 }
@@ -313,8 +355,24 @@ function normalizeObservation(entry) {
     ? 'usb-device-descriptor'
     : (textOf(entry.serialSource) ?? null);
   candidate.serialStable = entry.serialStable === true;
-  candidate.speed = Number.isInteger(entry.speed) ? entry.speed : null;
   candidate.maxPacketSize = Number.isInteger(entry.maxPacketSize) ? entry.maxPacketSize : null;
+  const readerError = textOf(entry.error);
+  if (readerError !== null) {
+    // 失败条目保留原数值字段形状（由 error/diagnostics 驱动 fail-closed），不再伪装稳定序列号证据。
+    candidate.speed = Number.isInteger(entry.speed) ? entry.speed : null;
+    candidate.error = CMSIS_DAP_V2_READER_ERRORS.includes(readerError) ? readerError : 'query-failed';
+    const diagnostics = normalizeCmsisDapV2ReaderDiagnostics(entry.diagnostics);
+    if (diagnostics !== null) candidate.diagnostics = diagnostics;
+  } else {
+    const decodedSpeed = Number.isInteger(entry.speed)
+      ? decodeWinUsbDeviceSpeed({
+        speedOk: true,
+        speedLen: 1,
+        speedBuffer: [entry.speed],
+      })
+      : null;
+    candidate.speed = decodedSpeed !== null && decodedSpeed.ok ? decodedSpeed.speed : null;
+  }
   return candidate;
 }
 
