@@ -2,6 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import {
   FLASH_BACKEND_CAPABILITIES,
   FLASH_BACKEND_IDS,
@@ -169,7 +170,12 @@ test('OpenOCD 适配器 characterization：外部参数、板级配置、版本�
   assert.equal(DEBUG_OPENOCD_SOURCE, 'openocd');
   assert.equal(DEBUG_OPENOCD_BOARD_CONFIG, 'board/esp32s3-builtin.cfg');
   assert.equal(DEBUG_OPENOCD_EXPECTED_VERSION, 'v0.12.0-esp32-20240318');
-  assert.equal(openOcdScriptsDirFor('/opt/openocd/bin/openocd'), '/opt/openocd/share/openocd/scripts');
+  const openocdRoot = path.resolve('openocd-root-fixture');
+  const openocdBinary = path.join(openocdRoot, 'bin', process.platform === 'win32' ? 'openocd.exe' : 'openocd');
+  assert.equal(
+    openOcdScriptsDirFor(openocdBinary),
+    path.join(openocdRoot, 'share', 'openocd', 'scripts'),
+  );
   assert.deepEqual(buildOpenOcdArgs({ scriptsDir: '/opt/scripts', adapterSerial: MAC }), [
     '-s', '/opt/scripts',
     '-c', 'gdb_port disabled',
