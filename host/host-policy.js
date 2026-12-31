@@ -28,4 +28,7 @@ export const ACTION_IMPACTS = Object.freeze({
   // Optional logic analyzer tools (item 326): session/capture control and reads
   // stay inside the same Host authorization vocabulary.
   logic: ['read', 'control'],
+  // Low-power analyzer tools (item 321): open/telemetry control, output power,
+  // and read/events all stay inside the same Host authorization vocabulary.
+  power: ['read', 'control', 'power'],
 });

@@ -25,6 +25,7 @@ import {
 } from './architecture-guards.mjs';
 import { ACTION_LIST, ACTION_NAMES, EVENT_NAMES } from '../host/protocol.js';
 import { DEBUG_ACTION_LIST, DEBUG_ACTIONS, DEBUG_TOOL_ACTIONS } from '../host/debug-tools-contract.js';
+import { POWER_ACTION_LIST } from '../host/power-contract.js';
 import { DEBUG_ROWS } from '../host/debug-tool-actions.js';
 import {
   LOGIC_ACTION_LIST,
@@ -620,6 +621,7 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
     ...DEBUG_ACTION_LIST,
     ...LOGIC_ACTION_LIST,
     ...logicSubActions,
+    ...POWER_ACTION_LIST,
     ...debugSubActions,
     `experiment.${DEBUG_ACTIONS.debug_experiment[1]}`,
     ...DEBUG_ROWS.map((row) => row.action),

@@ -99,6 +99,9 @@ import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 // item 326: optional logic analyzer tools share the same dispatch pipeline.
 import { LOGIC_ROWS } from './logic-tool-actions.js';
 import { LOGIC_ACTION_LIST, LOGIC_TOOL_ACTIONS } from './logic-contract.js';
+// item 321: optional independent power tools share the same dispatch pipeline.
+import { POWER_ROWS } from './power-tool-actions.js';
+import { POWER_ACTION_LIST, POWER_CONTROL_ACTION } from './power-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
 import { observeSessionsWithDebug } from './session-observation.js';
@@ -970,13 +973,27 @@ if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
   throw new TypeError('五工具动作名重复或缺失');
 }
 
+/** Optional power module actions (4 tools): independent from the public 30 and debug 5. */
+const POWER_BOUND = new Map(POWER_ROWS.map((row) => [row.action, Object.freeze(row)]));
+for (const action of POWER_BOUND.keys()) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action) || DEBUG_BOUND.has(action)) {
+    throw new TypeError(`power action ${action} collides with public/internal/shell/debug actions`);
+  }
+}
+if (POWER_BOUND.size !== POWER_ACTION_LIST.length) {
+  throw new TypeError('power action names are duplicated or missing');
+}
+
+/** Frozen parameter table for the optional power module actions. */
+export const POWER_ACTION_PARAMS = Object.freeze(Object.fromEntries(POWER_ROWS.map(({ action, P }) => [action, P])));
+
 /** 五工具动作的冻结参数表（仅供阅读/测试；不在 30 个公开动作表里）。 */
 export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
 /** item 326: optional logic analyzer action rows (four tools, not public actions). */
 const LOGIC_BOUND = new Map(LOGIC_ROWS.map((row) => [row.action, Object.freeze(row)]));
 for (const action of LOGIC_BOUND.keys()) {
-  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action) || DEBUG_BOUND.has(action)) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action) || DEBUG_BOUND.has(action) || POWER_BOUND.has(action)) {
     throw new TypeError(`logic action ${action} conflicts with another action row`);
   }
 }
@@ -998,12 +1015,14 @@ const UPDATE_BLOCKED_ACTIONS = new Set([
   ...DEBUG_ROWS.map((row) => row.action),
   LOGIC_TOOL_ACTIONS.logic_session,
   LOGIC_TOOL_ACTIONS.logic_capture,
+  ...POWER_ROWS.map((row) => row.action),
 ]);
 
-/** Fail-safe logic stop stays executable during an update/rollback lease. */
+/** Fail-safe stop stays executable during an update/rollback lease (logic stop / power stop_output). */
 export function isUpdateBlockedAction(action, params) {
   if (!UPDATE_BLOCKED_ACTIONS.has(action)) return false;
   if (action === LOGIC_TOOL_ACTIONS.logic_capture && params?.action === 'stop') return false;
+  if (action === POWER_CONTROL_ACTION && params?.action === 'stop_output') return false;
   return true;
 }
 
@@ -1854,6 +1873,9 @@ function highImpactActionOf(action, params) {
     return ['open', 'launch', 'attach', 'close'].includes(params?.action) ? action : null;
   }
   if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
+  if (action === POWER_CONTROL_ACTION) {
+    return params?.action === 'start' || params?.action === 'set_voltage' ? action : null;
+  }
   return null;
 }
 
@@ -3728,6 +3750,14 @@ export function createActionDispatcher({
     return runRequest(body, options, LOGIC_BOUND, { internal: true });
   }
 
+  /**
+   * Optional power module action surface (power_session / power_control /
+   * power_read / power_events). Same pipeline and authorization as debug.
+   */
+  function dispatchPower(body, options = {}) {
+    return runRequest(body, options, POWER_BOUND, { internal: true });
+  }
+
   return {
     dispatch,
     clientRegistry,
@@ -3739,8 +3769,12 @@ export function createActionDispatcher({
     /** 名字是否属于可选 logic 动作面（`/rpc` 与 `/mcp/logic` 用它选路；不是授权判据）。 */
     handlesLogic: (action) => typeof action === 'string' && LOGIC_BOUND.has(action),
     logicActions: () => [...LOGIC_BOUND.keys()],
+    dispatchPower,
     /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
     handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
+    /** 可选低功耗分析仪动作面（独立 power MCP 模块使用；不是授权判据）。 */
+    handlesPower: (action) => typeof action === 'string' && POWER_BOUND.has(action),
+    powerActions: () => [...POWER_BOUND.keys()],
     /** 五工具动作名（阅读顺序 = 工具顺序）。 */
     debugActions: () => [...DEBUG_BOUND.keys()],
     /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */

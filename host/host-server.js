@@ -314,6 +314,11 @@ export function createHostServer({
   // item 326: optional independent logic analyzer MCP namespace (/mcp/logic).
   // Off by default; when off neither the face module nor any device transport loads.
   logicMcp = false,
+  // item 321: optional independent power MCP namespace (`/mcp/power`). Off by
+  // default; when off, no power schema module is loaded and the core /mcp
+  // tools/list stays byte-identical to the baseline.
+  powerMcp = false,
+  powerProfile = null,
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
@@ -517,6 +522,17 @@ export function createHostServer({
           details: { reason: 'logic-module-disabled' },
         }));
       }
+      const powerAction = typeof body?.action === 'string'
+        && typeof dispatcher.handlesPower === 'function'
+        && dispatcher.handlesPower(body.action) === true
+        && typeof dispatcher.dispatchPower === 'function';
+      // Disabled power actions must reject before any transient liveness operation
+      // is registered; otherwise a root cli/mcp client leaks an unreleased op.
+      if (powerAction && powerMcp !== true) {
+        return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, '低功耗分析仪模块未启用', {
+          details: { reason: 'power-module-disabled' },
+        }));
+      }
       // 先确认令牌能解析出作用域，再登记占用；非法令牌交给分派器回 401，不留下占用。
       const callerScope = scopeOfToken(token);
       if (callerScope !== null) touchClient(token, { claimedKind: body?.client?.kind });
@@ -537,7 +553,8 @@ export function createHostServer({
         && typeof dispatcher.dispatchShell === 'function';
       const run = shellAction
         ? dispatcher.dispatchShell
-        : logicAction ? dispatcher.dispatchLogic : dispatcher.dispatch;
+        : logicAction ? dispatcher.dispatchLogic
+          : powerAction ? dispatcher.dispatchPower : dispatcher.dispatch;
       let result;
       try {
         result = await run.call(dispatcher, body, {
@@ -712,6 +729,103 @@ export function createHostServer({
         return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
       }
       const answer = await answerLogicMcpMessage(message, token, operation);
+      if (answer === null) {
+        if (response.writableEnded !== true && response.destroyed !== true) {
+          response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
+          response.end();
+        }
+        return null;
+      }
+      return sendJson(response, STATUS_OK, answer);
+    } finally {
+      operation.dispose();
+    }
+  }
+
+  let powerFacePromise = null;
+  function loadPowerFace() {
+    if (powerFacePromise === null) powerFacePromise = import('./power-mcp-face.js');
+    return powerFacePromise;
+  }
+
+  async function answerPowerMcpMessage(message, token, operation) {
+    if (message === null || typeof message !== 'object' || Array.isArray(message)) {
+      return mcpProtocolError(null, JSONRPC_INVALID_REQUEST, 'invalid request');
+    }
+    const isRequest = Object.hasOwn(message, 'id');
+    const { id, method, params } = message;
+    if (typeof method !== 'string') {
+      return isRequest ? mcpProtocolError(id, JSONRPC_INVALID_REQUEST, 'invalid request: missing method') : null;
+    }
+    const face = await loadPowerFace();
+    const powerTools = typeof face.createPowerTools === 'function' && powerProfile !== null
+      ? face.createPowerTools(powerProfile)
+      : face.POWER_TOOLS;
+    switch (method) {
+      case 'initialize':
+        return mcpReply(id, initializeResult(params));
+      case 'ping':
+        return mcpReply(id, {});
+      case 'tools/list':
+        return mcpReply(id, { tools: powerTools });
+      case 'tools/call': {
+        const args = params?.arguments ?? {};
+        const tool = powerTools.find((entry) => entry.name === params?.name);
+        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+        const argFailure = face.powerToolArgumentFailure(tool, args);
+        if (argFailure !== null) return mcpReply(id, face.powerMcpResult(argFailure, tool.name));
+        if (dispatcher === null || typeof dispatcher !== 'object') {
+          return mcpReply(id, face.powerMcpResult(failure(INTERNAL, '动作面尚未装配'), tool.name));
+        }
+        try {
+          const request = { ...face.powerRpcRequest(tool.name, args), client: { kind: 'mcp' } };
+          const run = typeof dispatcher.handlesPower === 'function'
+            && dispatcher.handlesPower(request.action) === true
+            && typeof dispatcher.dispatchPower === 'function'
+            ? dispatcher.dispatchPower
+            : dispatcher.dispatch;
+          const result = await run.call(dispatcher, request, {
+            token,
+            operationId: operation?.operationId,
+            deadlineAt: operation?.deadlineAt,
+            signal: operation?.signal,
+          });
+          return mcpReply(id, face.powerMcpResult(result, tool.name));
+        } catch (error) {
+          return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
+        }
+      }
+      default:
+        return isRequest && !method.startsWith('notifications/')
+          ? mcpProtocolError(id, JSONRPC_METHOD_NOT_FOUND, `unknown method ${method}`)
+          : null;
+    }
+  }
+
+  async function handlePowerMcp(request, response) {
+    const token = clientTokenOf(request);
+    if (scopeOfToken(token) === null) {
+      return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+    }
+    if (liveness !== null && !liveness.admitsNewConnection()) {
+      return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+    }
+    touchClient(token, { claimedKind: 'mcp' });
+    const operation = requestOperationOf(request, response);
+    try {
+      let raw;
+      try {
+        raw = await readBody(request);
+      } catch (error) {
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+      }
+      let message;
+      try {
+        message = JSON.parse(raw);
+      } catch {
+        return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
+      }
+      const answer = await answerPowerMcpMessage(message, token, operation);
       if (answer === null) {
         if (response.writableEnded !== true && response.destroyed !== true) {
           response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
@@ -1092,6 +1206,12 @@ export function createHostServer({
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
       }
       return handleLogicMcp(request, response);
+    }
+    if (request.method === 'POST' && pathname === '/mcp/power') {
+      if (powerMcp !== true) {
+        return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
+      }
+      return handlePowerMcp(request, response);
     }
     if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REGISTER) return handleRegister(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REVOKE) return handleRevoke(request, response);
