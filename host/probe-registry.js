@@ -628,6 +628,112 @@ function descriptorCapabilityError(code, reason, message, details = {}) {
   return { ok: false, code, reason, message, details: { ...details, reason } };
 }
 
+function normalizeVerifiedCapabilityEntries(rawCapabilities, allowed, subject = 'probe descriptor') {
+  const normalized = {};
+  for (const key of Object.keys(allowed)) normalized[key] = PROBE_CAPABILITY_UNKNOWN;
+  if (rawCapabilities !== null) {
+    for (const [key, rawValue] of Object.entries(rawCapabilities)) {
+      if (!hasOwn(allowed, key)) {
+        return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
+          `${subject} capability ${key} is not allowed by its profile`,
+          { capability: key, allowedCapabilities: { ...allowed } });
+      }
+      const value = capabilityValueOf(rawValue);
+      if (value === undefined) {
+        return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-verified-capabilities',
+          `${subject} verified capability ${key} must be true, false, unknown or unverified`,
+          { field: 'verifiedCapabilities', capability: key });
+      }
+      normalized[key] = value;
+    }
+  }
+  const frozen = Object.freeze(normalized);
+  return {
+    ok: true,
+    value: frozen,
+    hasBoolean: Object.values(frozen).some((value) => typeof value === 'boolean'),
+  };
+}
+
+/**
+ * 统一 CMSIS 能力证据状态域校验（描述符与兼容性判定共用）。
+ * - 布尔 verified 能力必须显式 capabilityVerification=verified 且带合法 capabilitySource；
+ * - 非法/空白 verification、非法 source、无证据 source、全 unknown 却声称 verified 一律拒绝；
+ * - 绝不把旧 capabilities 别名当成已验证证据。
+ */
+function validateCapabilityStateFields(input, allowed, { subject = 'probe descriptor' } = {}) {
+  const hasVerified = present(input, 'verifiedCapabilities');
+  const hasVerification = present(input, 'capabilityVerification');
+  const hasSource = present(input, 'capabilitySource');
+  let rawCapabilities = null;
+  if (hasVerified) {
+    if (!isPlainObject(input.verifiedCapabilities)) {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-verified-capabilities',
+        `${subject} verifiedCapabilities must be a plain object`);
+    }
+    rawCapabilities = input.verifiedCapabilities;
+  }
+  const normalized = normalizeVerifiedCapabilityEntries(rawCapabilities, allowed, subject);
+  if (!normalized.ok) return normalized;
+  const frozen = normalized.value;
+  const hasBoolean = normalized.hasBoolean;
+  let verification = null;
+  if (hasVerification) {
+    const rawVerification = input.capabilityVerification;
+    if (typeof rawVerification !== 'string') {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-verification',
+        `${subject} capabilityVerification must be verified, unverified or unknown`);
+    }
+    const text = rawVerification.trim().toLowerCase();
+    if (![PROBE_CAPABILITY_VERIFIED, PROBE_CAPABILITY_UNVERIFIED, PROBE_CAPABILITY_UNKNOWN].includes(text)) {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-verification',
+        `${subject} capabilityVerification must be verified, unverified or unknown`,
+        { capabilityVerification: rawVerification });
+    }
+    verification = text;
+  }
+  let source = null;
+  if (hasSource && input.capabilitySource !== null && input.capabilitySource !== undefined) {
+    if (typeof input.capabilitySource !== 'string' || !PROBE_CAPABILITY_SOURCES.includes(input.capabilitySource)) {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-source',
+        `${subject} capabilitySource must be dap-info, measured or null`,
+        { capabilitySource: input.capabilitySource });
+    }
+    source = input.capabilitySource;
+  }
+  if (hasBoolean) {
+    if (verification === null) {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-verification',
+        `${subject} boolean verifiedCapabilities require explicit capabilityVerification=verified`);
+    }
+    if (verification !== PROBE_CAPABILITY_VERIFIED) {
+      return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
+        `${subject} capabilityVerification=${verification} conflicts with boolean verified capabilities`);
+    }
+    if (source === null) {
+      return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
+        `${subject} verified capabilities require capabilitySource dap-info or measured`);
+    }
+  } else {
+    if (verification === PROBE_CAPABILITY_VERIFIED) {
+      return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
+        `${subject} capabilityVerification=verified requires boolean verified capabilities`);
+    }
+    if (source !== null) {
+      return descriptorCapabilityError('probe/capability-evidence-invalid', 'capability-source-without-evidence',
+        `${subject} capabilitySource requires verified capability evidence`);
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      verifiedCapabilities: frozen,
+      capabilityVerification: verification ?? (hasBoolean ? PROBE_CAPABILITY_VERIFIED : PROBE_CAPABILITY_UNVERIFIED),
+      capabilitySource: source,
+    },
+  };
+}
+
 function normalizeDescriptorCapabilityState(input, profile) {
   const allowed = protocolCapabilitiesOf(profile) ?? {};
   const hasVerified = present(input, 'verifiedCapabilities');
@@ -646,90 +752,51 @@ function normalizeDescriptorCapabilityState(input, profile) {
       },
     };
   }
-  let rawCapabilities = null;
-  if (hasVerified) {
-    if (!isPlainObject(input.verifiedCapabilities)) {
-      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-verified-capabilities',
-        'probe descriptor verifiedCapabilities must be a plain object');
-    }
-    rawCapabilities = input.verifiedCapabilities;
-    if (hasCapabilities && (!isPlainObject(input.capabilities) || !sameCapabilities(input.capabilities, rawCapabilities))) {
-      return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
-        'probe descriptor capabilities conflicts with verifiedCapabilities',
-        { fields: ['capabilities', 'verifiedCapabilities'] });
-    }
-  } else if (hasCapabilities) {
+  if (hasCapabilities) {
     if (!isPlainObject(input.capabilities)) {
       return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-verified-capabilities',
         'probe descriptor capabilities must be a plain object');
     }
-    rawCapabilities = input.capabilities;
-  }
-  const normalized = {};
-  for (const key of Object.keys(allowed)) normalized[key] = PROBE_CAPABILITY_UNKNOWN;
-  if (rawCapabilities !== null) {
-    for (const [key, rawValue] of Object.entries(rawCapabilities)) {
-      if (!hasOwn(allowed, key)) {
-        return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
-          `probe descriptor capability ${key} is not allowed by its profile`,
-          { capability: key, allowedCapabilities: { ...allowed } });
-      }
-      const value = capabilityValueOf(rawValue);
-      if (value === undefined) {
-        return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-verified-capabilities',
-          `probe descriptor verified capability ${key} must be true, false, unknown or unverified`,
-          { field: 'verifiedCapabilities', capability: key });
-      }
-      normalized[key] = value;
-    }
-  }
-  const frozen = Object.freeze(normalized);
-  const hasBoolean = Object.values(frozen).some((value) => typeof value === 'boolean');
-  let verification;
-  if (hasVerification) {
-    if (typeof input.capabilityVerification !== 'string') {
-      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-verification',
-        'probe descriptor capabilityVerification must be verified, unverified or unknown');
-    }
-    const text = input.capabilityVerification.trim().toLowerCase();
-    if (![PROBE_CAPABILITY_VERIFIED, PROBE_CAPABILITY_UNVERIFIED, PROBE_CAPABILITY_UNKNOWN].includes(text)) {
-      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-verification',
-        'probe descriptor capabilityVerification must be verified, unverified or unknown',
-        { capabilityVerification: input.capabilityVerification });
-    }
-    if (text === PROBE_CAPABILITY_VERIFIED && !hasBoolean) {
+    if (hasVerified && (!isPlainObject(input.verifiedCapabilities)
+      || !sameCapabilities(input.capabilities, input.verifiedCapabilities))) {
       return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
-        'probe descriptor capabilityVerification=verified requires boolean verified capabilities');
+        'probe descriptor capabilities conflicts with verifiedCapabilities',
+        { fields: ['capabilities', 'verifiedCapabilities'] });
     }
-    if (text !== PROBE_CAPABILITY_VERIFIED && hasBoolean) {
-      return descriptorCapabilityError('probe/capability-conflict', 'probe-capability-conflict',
-        `probe descriptor capabilityVerification=${text} conflicts with boolean verified capabilities`);
+    if (!hasVerified) {
+      return descriptorCapabilityError('probe/capability-injected', 'injected-probe-capability',
+        'probe descriptor must not inject capability field capabilities',
+        { field: 'capabilities', fields: ['capabilities'] });
     }
-    verification = text;
-  } else {
-    verification = hasBoolean ? PROBE_CAPABILITY_VERIFIED : PROBE_CAPABILITY_UNVERIFIED;
   }
-  let source = null;
-  if (hasSource && input.capabilitySource !== null && input.capabilitySource !== undefined) {
-    if (typeof input.capabilitySource !== 'string' || !PROBE_CAPABILITY_SOURCES.includes(input.capabilitySource)) {
-      return descriptorCapabilityError('probe/capability-evidence-invalid', 'invalid-capability-source',
-        'probe descriptor capabilitySource must be dap-info, measured or null',
-        { capabilitySource: input.capabilitySource });
-    }
-    source = input.capabilitySource;
-  }
+  const state = validateCapabilityStateFields(input, allowed, { subject: 'probe descriptor' });
+  if (!state.ok) return state;
   return {
     ok: true,
     value: {
-      capabilities: frozen,
-      verifiedCapabilities: frozen,
-      capabilityVerification: verification,
-      capabilitySource: source,
+      capabilities: state.value.verifiedCapabilities,
+      verifiedCapabilities: state.value.verifiedCapabilities,
+      capabilityVerification: state.value.capabilityVerification,
+      capabilitySource: state.value.capabilitySource,
     },
   };
 }
 
 function validateProbeDescriptor(input, profile) {
+  try {
+    return validateProbeDescriptorUnsafe(input, profile);
+  } catch {
+    return {
+      ok: false,
+      code: 'probe/invalid',
+      reason: 'candidate-read-failed',
+      message: 'probe descriptor fields could not be read',
+      details: { reason: 'candidate-read-failed' },
+    };
+  }
+}
+
+function validateProbeDescriptorUnsafe(input, profile) {
   if (!isPlainObject(input)) {
     return { ok: false, code: 'probe/invalid', reason: 'invalid-descriptor', message: 'probe descriptor must be an object' };
   }
@@ -1107,6 +1174,19 @@ export function discoveryProbeDescriptorOf(raw, { profile = ESP32S3_PROBE_PROFIL
  * 返回 null 表示兼容，否则返回结构化问题 `{ code, reason, message, details }`。
  */
 export function probeTargetCompatibilityProblem(probe, targetProfile) {
+  try {
+    return probeTargetCompatibilityProblemUnsafe(probe, targetProfile);
+  } catch {
+    return {
+      code: 'device/unsupported',
+      reason: 'probe-invalid',
+      message: 'probe or target profile fields could not be read',
+      details: { reason: 'probe-invalid' },
+    };
+  }
+}
+
+function probeTargetCompatibilityProblemUnsafe(probe, targetProfile) {
   const mismatch = (reason, message, details = {}) => ({
     code: 'device/unsupported',
     reason,
@@ -1229,10 +1309,9 @@ export function probeTargetCompatibilityProblem(probe, targetProfile) {
   const profileAllowedCapabilities = protocolCapabilitiesOf(expectedProfile);
   const isStaticProfile = (() => {
     try {
-      if (probe === expectedProfile) return true;
-      if (textOf(probe.probeRef) !== null) return false;
-      const declared = textOf(probe.id) ?? textOf(probe.probeProfileId) ?? textOf(probe.probeProfileRef);
-      return declared === expectedProfile.id && isPlainObject(probe.protocolCapabilities);
+      // 只允许规范静态 profile 常量本身享受协议允许能力豁免；普通无 probeRef 对象
+      // 即使伪装 id/protocolCapabilities 也必须走设备已验证能力判定。
+      return probe === expectedProfile;
     } catch {
       return false;
     }
@@ -1240,50 +1319,40 @@ export function probeTargetCompatibilityProblem(probe, targetProfile) {
 
   if (profileId === CMSIS_DAP_V2_PROBE_PROFILE.id && !isStaticProfile) {
     // 设备能力必须来自 DAP_Info/实测的已验证能力；profile 的 protocolCapabilities 只表示
-    // 协议允许范围，绝不作为设备已验证能力兜底。
-    const verifiedField = present(probe, 'verifiedCapabilities') && isPlainObject(probe.verifiedCapabilities)
+    // 协议允许范围，绝不作为设备已验证能力兜底；旧 capabilities 别名也绝不升级为已验证。
+    const hasVerifiedField = present(probe, 'verifiedCapabilities');
+    const verifiedField = hasVerifiedField && isPlainObject(probe.verifiedCapabilities)
       ? probe.verifiedCapabilities
       : null;
-    if (present(probe, 'verifiedCapabilities') && verifiedField === null) {
+    if (hasVerifiedField && verifiedField === null) {
       return mismatch('probe-capability-conflict', `probe ${profileId} verifiedCapabilities must be a plain object`, {
         probeProfileRef: profileId,
         targetProfileRef: targetRef,
       });
     }
-    const verificationText = textOf(probe.capabilityVerification);
-    const verification = verificationText === null ? null : verificationText.toLowerCase();
-    if (verification !== null
-      && ![PROBE_CAPABILITY_VERIFIED, PROBE_CAPABILITY_UNVERIFIED, PROBE_CAPABILITY_UNKNOWN].includes(verification)) {
-      return mismatch('probe-capability-conflict', `probe ${profileId} has unsupported capabilityVerification ${verificationText}`, {
+    let legacyCapabilities = null;
+    if (present(probe, 'capabilities')) {
+      if (!isPlainObject(probe.capabilities)) {
+        return mismatch('probe-capability-conflict', `probe ${profileId} capabilities must be a plain object`, {
+          probeProfileRef: profileId,
+          targetProfileRef: targetRef,
+        });
+      }
+      legacyCapabilities = probe.capabilities;
+    }
+    if (verifiedField !== null && legacyCapabilities !== null && !sameCapabilities(legacyCapabilities, verifiedField)) {
+      const differing = [...new Set([...Object.keys(legacyCapabilities), ...Object.keys(verifiedField)])]
+        .find((key) => legacyCapabilities[key] !== verifiedField[key]);
+      return mismatch('probe-capability-conflict', `probe ${profileId} capabilities conflict with verifiedCapabilities`, {
         probeProfileRef: profileId,
         targetProfileRef: targetRef,
-        capabilityVerification: verificationText,
+        ...(differing === undefined ? {} : { capability: differing }),
+        probeCapabilities: { ...legacyCapabilities },
+        verifiedCapabilities: { ...verifiedField },
       });
     }
-    const legacyCapabilities = capabilities;
-    const verified = verifiedField !== null
-      ? verifiedField
-      : (verification === PROBE_CAPABILITY_VERIFIED && legacyCapabilities !== null ? legacyCapabilities : null);
-    if (verifiedField !== null && legacyCapabilities !== null) {
-      const keys = new Set([...Object.keys(verifiedField), ...Object.keys(legacyCapabilities)]);
-      for (const key of keys) {
-        const legacyValue = legacyCapabilities[key];
-        const verifiedValue = verifiedField[key];
-        if ((legacyValue === true) !== (verifiedValue === true)
-          || (legacyValue !== undefined && verifiedValue !== undefined && legacyValue !== verifiedValue)) {
-          return mismatch('probe-capability-conflict', `probe ${profileId} capabilities conflict with verifiedCapabilities`, {
-            probeProfileRef: profileId,
-            targetProfileRef: targetRef,
-            capability: key,
-            probeCapabilities: { ...legacyCapabilities },
-            verifiedCapabilities: { ...verifiedField },
-          });
-        }
-      }
-    }
-    for (const source of [legacyCapabilities, verifiedField]) {
-      if (source === null) continue;
-      for (const [capability, rawValue] of Object.entries(source)) {
+    if (legacyCapabilities !== null) {
+      for (const [capability, rawValue] of Object.entries(legacyCapabilities)) {
         if (!isPlainObject(profileAllowedCapabilities) || !hasOwn(profileAllowedCapabilities, capability)) {
           return mismatch('probe-capability-conflict', `probe ${profileId} capability ${capability} is not allowed by its registered profile`, {
             probeProfileRef: profileId,
@@ -1292,34 +1361,31 @@ export function probeTargetCompatibilityProblem(probe, targetProfile) {
             allowedCapabilities: isPlainObject(profileAllowedCapabilities) ? { ...profileAllowedCapabilities } : null,
           });
         }
-        if (source === verifiedField) {
-          const value = capabilityValueOf(rawValue);
-          if (value === undefined) {
-            return mismatch('probe-capability-conflict', `probe ${profileId} verified capability ${capability} must be true, false, unknown or unverified`, {
-              probeProfileRef: profileId,
-              targetProfileRef: targetRef,
-              capability,
-              value: rawValue,
-            });
-          }
-          if (verification !== null && verification !== PROBE_CAPABILITY_VERIFIED && value === true) {
-            return mismatch('probe-capability-conflict', `probe ${profileId} capabilityVerification=${verification} conflicts with verified capability ${capability}=true`, {
-              probeProfileRef: profileId,
-              targetProfileRef: targetRef,
-              capability,
-              capabilityVerification: verification,
-            });
-          }
+        if (capabilityValueOf(rawValue) === undefined) {
+          return mismatch('probe-capability-conflict', `probe ${profileId} capability ${capability} must be true, false, unknown or unverified`, {
+            probeProfileRef: profileId,
+            targetProfileRef: targetRef,
+            capability,
+            value: rawValue,
+          });
         }
       }
     }
+    const state = validateCapabilityStateFields(probe, isPlainObject(profileAllowedCapabilities) ? profileAllowedCapabilities : {},
+      { subject: `probe ${profileId}` });
+    if (!state.ok) {
+      return mismatch(state.reason, state.message, {
+        probeProfileRef: profileId,
+        targetProfileRef: targetRef,
+        ...(state.details ?? {}),
+      });
+    }
+    const verifiedCapabilities = state.value.verifiedCapabilities;
     if (requiredCaps !== null) {
       for (const [capability, required] of Object.entries(requiredCaps)) {
         if (required !== true) continue;
-        const verifiedValue = verified !== null
-          && verification !== PROBE_CAPABILITY_UNVERIFIED
-          && verification !== PROBE_CAPABILITY_UNKNOWN
-          ? capabilityValueOf(verified[capability])
+        const verifiedValue = state.value.capabilityVerification === PROBE_CAPABILITY_VERIFIED
+          ? capabilityValueOf(verifiedCapabilities[capability])
           : undefined;
         if (verifiedValue !== true) {
           return mismatch('probe-capability-missing', `probe ${profileId} does not have verified required capability ${capability} for ${targetRef}`, {
@@ -1328,8 +1394,8 @@ export function probeTargetCompatibilityProblem(probe, targetProfile) {
             requiredCapability: capability,
             probeCapabilities: legacyCapabilities === null ? null : { ...legacyCapabilities },
             verifiedCapabilities: verifiedField === null ? null : { ...verifiedField },
-            capabilityVerification: verification,
-            capabilitySource: textOf(probe.capabilitySource),
+            capabilityVerification: state.value.capabilityVerification,
+            capabilitySource: state.value.capabilitySource,
           });
         }
       }

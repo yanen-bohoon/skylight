@@ -500,6 +500,7 @@ function parseDapCapabilityNameList(value, allowedMap, field) {
     return { ok: false, error: capabilityEvidenceInvalid('dap-info-invalid', `${field} must be an array of capability names`) };
   }
   const capabilities = {};
+  const seen = new Set();
   for (const key of Object.keys(allowedMap)) capabilities[key] = false;
   for (const rawName of value) {
     if (typeof rawName !== 'string' || !hasOwn(allowedMap, rawName)) {
@@ -512,6 +513,16 @@ function parseDapCapabilityNameList(value, allowedMap, field) {
         }),
       };
     }
+    if (seen.has(rawName)) {
+      return {
+        ok: false,
+        error: capabilityConflict(`${field} contains duplicate capability name ${rawName}`, {
+          field,
+          capability: rawName,
+        }),
+      };
+    }
+    seen.add(rawName);
     capabilities[rawName] = true;
   }
   return { ok: true, capabilities };
@@ -714,6 +725,10 @@ function applyDeclaredCapabilityVerification(result, declaredVerification) {
       }),
     };
   }
+  if (result.capabilityVerification !== PROBE_CAPABILITY_VERIFIED
+    && declaredVerification === PROBE_CAPABILITY_UNKNOWN) {
+    return { ...result, capabilityVerification: PROBE_CAPABILITY_UNKNOWN };
+  }
   return result;
 }
 
@@ -736,7 +751,7 @@ function collectCapabilityEvidence(readField, profile) {
     declaredSource = sourceRead.value;
   }
   let declaredVerification = null;
-  if (verificationRead.present && verificationRead.value !== null && verificationRead.value !== undefined) {
+  if (verificationRead.present) {
     if (typeof verificationRead.value !== 'string'
       || ![PROBE_CAPABILITY_VERIFIED, PROBE_CAPABILITY_UNVERIFIED, PROBE_CAPABILITY_UNKNOWN].includes(verificationRead.value.trim().toLowerCase())) {
       return {
@@ -761,6 +776,15 @@ function collectCapabilityEvidence(readField, profile) {
   }
   const measured = parseVerifiedCapabilitiesEvidence(measuredRead.present ? measuredRead.value : undefined, allowedMap);
   if (!measured.ok) return { ...state, error: measured.error };
+  if (!dap.present && declaredSource === 'dap-info' && measured.present) {
+    return finish({
+      ...state,
+      error: capabilityConflict('capabilitySource=dap-info conflicts with measured capability evidence without dapInfo', {
+        fields: ['capabilitySource', 'dapInfo'],
+        capabilitySource: declaredSource,
+      }),
+    });
+  }
   if (dap.present && measured.present) {
     const merged = {};
     for (const key of Object.keys(allowedMap)) {
@@ -795,12 +819,22 @@ function collectCapabilityEvidence(readField, profile) {
   }
   if (measured.present) {
     const hasBoolean = Object.values(measured.capabilities).some((value) => typeof value === 'boolean');
-    if (!hasBoolean) return finish(state);
+    if (!hasBoolean) {
+      if (declaredSource !== null) {
+        return finish({
+          ...state,
+          error: capabilityEvidenceInvalid('capability-source-without-evidence',
+            'capabilitySource requires verified capability evidence'),
+        });
+      }
+      return finish(state);
+    }
     return finish({
       error: null,
       verifiedCapabilities: measured.capabilities,
       capabilityVerification: PROBE_CAPABILITY_VERIFIED,
-      capabilitySource: declaredSource ?? 'measured',
+      // 仅实测证据（无 dapInfo）：上面的反向冲突检查已保证 declaredSource 只可能为 null 或 'measured'。
+      capabilitySource: 'measured',
     });
   }
   if (declaredSource !== null) {

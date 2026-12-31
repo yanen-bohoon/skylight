@@ -2243,6 +2243,77 @@ test('P2 补强：bank 对象 selector、legacy compose 兼容校验、targetPro
     error.code === 'target/invalid-profile' && error.reason === 'invalid-chip-description');
 });
 
+test('P2-4 OpenOCD legacy SWD 路径按新契约：接受 verified SWD-only，拒绝自报 capabilities 与非法能力状态', () => {
+  const verifiedSwdOnly = {
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+    serial: U5_SERIAL,
+  };
+  const accepted = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: verifiedSwdOnly,
+  });
+  assert.equal(accepted.profile, 'swd');
+  assert.equal(accepted.transport, 'swd');
+  const acceptedMeasured = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      ...verifiedSwdOnly,
+      capabilitySource: 'measured',
+    },
+  });
+  assert.equal(acceptedMeasured.profile, 'swd');
+  // 仅自报 legacy capabilities 不得被信任。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      transport: 'winusb',
+      protocol: 'cmsis-dap-v2',
+      capabilities: { swd: true, jtag: true },
+      serial: U5_SERIAL,
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-missing');
+  // 自报 capabilities + capabilityVerification=verified 仍 fail-closed。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      transport: 'winusb',
+      protocol: 'cmsis-dap-v2',
+      capabilities: { swd: true, jtag: true },
+      capabilityVerification: 'verified',
+      serial: U5_SERIAL,
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-conflict');
+  // 非法/空白 verification 不得当作缺省放行。
+  for (const verification of [123, '', '   ', 'bogus']) {
+    assert.throws(() => composeOpenOcdBinding({
+      profile: DEBUG_OPENOCD_PROFILE_SWD,
+      probe: {
+        ...verifiedSwdOnly,
+        capabilityVerification: verification,
+      },
+    }), (error) => error.code === 'device/unsupported' && error.reason === 'invalid-capability-verification');
+  }
+  // 未验证/无 swd 的 verified 描述符仍按缺能力拒绝。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      ...verifiedSwdOnly,
+      verifiedCapabilities: { swd: false, jtag: true },
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-missing');
+  // ESP32 legacy JTAG 路径保持既有行为。
+  const espLegacy = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+    probe: ESP32S3_PROBE_PROFILE,
+  });
+  assert.equal(espLegacy.profile, DEBUG_OPENOCD_PROFILE_ESP32_JTAG);
+});
+
 test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + 无 firmware identity reader；devSessionId 按 U5 逻辑目标比较', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'u5-launch-e2e-'));
   let debugTools = null;

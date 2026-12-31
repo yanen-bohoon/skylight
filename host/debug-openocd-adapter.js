@@ -576,8 +576,27 @@ export function composeOpenOcdBinding(options = {}) {
             requiredProbeProfileRef: expectedProbeProfile.id,
           });
       }
-      const capabilities = isPlainObject(candidate.capabilities) ? candidate.capabilities : null;
       const requiredCapability = legacyProfileName === DEBUG_OPENOCD_PROFILE_SWD ? 'swd' : 'jtag';
+      if (expectedProbeProfile === CMSIS_DAP_V2_PROBE_PROFILE) {
+        // CMSIS-DAP legacy SWD 路径按新契约只消费已验证能力：接受 verified SWD-only，
+        // 拒绝仅自报 capabilities 的探针，且不与 profile 的固定 jtag:true 做精确等值比较。
+        const legacyTargetProfile = {
+          profileRef: CMSIS_DAP_V2_PROBE_PROFILE.targetProfileRefs[0],
+          debugBackend: {
+            probeProfileRefs: [CMSIS_DAP_V2_PROBE_PROFILE.id],
+            requiredProbeCapabilities: { [requiredCapability]: true },
+          },
+        };
+        const compatibility = probeTargetCompatibilityProblem(candidate, legacyTargetProfile);
+        if (compatibility !== null) {
+          throw openOcdBindingError(compatibility.code, compatibility.reason, compatibility.message, {
+            ...(compatibility.details ?? {}),
+            profile: legacyProfileName,
+          });
+        }
+        continue;
+      }
+      const capabilities = isPlainObject(candidate.capabilities) ? candidate.capabilities : null;
       if (capabilities === null || capabilities[requiredCapability] !== true) {
         throw openOcdBindingError('device/unsupported', 'probe-capability-missing',
           `OpenOCD legacy probe ${id} lacks required capability ${requiredCapability}`, {
