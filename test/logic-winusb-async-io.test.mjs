@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { createWinUsbLogicTransport } from '../host/logic-winusb-transport.js';
+import { MAX_PIPE_TIMEOUT_MS, normalizePipeTimeoutMs } from '../host/logic-winusb-io.js';
 import { LogicSession } from '../host/logic-session.js';
 import { normalizeLogicDevice } from '../host/logic-sky-adapter.js';
 import { LOGIC_ERROR_CODES } from '../host/logic-contract.js';
@@ -402,5 +404,307 @@ test('STOP and close stay bounded when the native WinUsb_WritePipe blocks in the
     harness.unblockWrite();
     await session.close().catch(() => {});
     await nativeTransport.close({ timeoutMs: 100 }).catch(() => {});
+  }
+});
+
+function createManualWorker({ respondOpen = true, terminateHangs = false } = {}) {
+  const worker = new EventEmitter();
+  const sent = [];
+  worker.sent = sent;
+  worker.terminated = 0;
+  worker.postMessage = (message) => {
+    sent.push(message);
+    if (message.op === 'open' && respondOpen === true) {
+      queueMicrotask(() => worker.emit('message', { id: message.id, ok: true }));
+    }
+  };
+  worker.terminate = () => {
+    worker.terminated += 1;
+    return terminateHangs ? new Promise(() => {}) : Promise.resolve(1);
+  };
+  worker.unref = () => {};
+  return worker;
+}
+
+function makeManualTransport(worker, overrides = {}) {
+  return createWinUsbLogicTransport({
+    device: normalizedDevice(),
+    platform: 'win32',
+    readBufferBytes: 512,
+    readTimeoutMs: 25,
+    readDeadlineSlackMs: 5,
+    writeTimeoutMs: 100,
+    writeDeadlineSlackMs: 5,
+    closeTimeoutMs: 150,
+    workerFactory: () => worker,
+    ...overrides,
+  });
+}
+
+test('production WinUSB worker entry links as ESM and completes open/read/write/close through the real worker path with fake native API', async () => {
+  const workerModule = await import('../host/logic-winusb-worker.js');
+  assert.equal(typeof workerModule.startWinUsbWorker, 'function');
+  assert.equal(typeof workerModule.loadWinUsbNativeApi, 'function');
+  const nativeApiModule = new URL('./fixtures/logic-winusb-native-api-module.mjs', import.meta.url).href;
+  const errors = [];
+  const transport = createWinUsbLogicTransport({
+    device: normalizedDevice(),
+    platform: 'win32',
+    readBufferBytes: 512,
+    readTimeoutMs: 25,
+    writeTimeoutMs: 100,
+    closeTimeoutMs: 200,
+    nativeApiModule,
+  });
+  transport.onError((error) => errors.push(error));
+  try {
+    await transport.open();
+    assert.equal(await transport.write(Uint8Array.from([0x53, 0x4b])), 2);
+    const first = await transport.read({ timeoutMs: 25 });
+    assert.deepEqual([...first], [0x11, 0x22, 0x33]);
+    const timedOut = await transport.read({ timeoutMs: 25 });
+    assert.equal(timedOut.length, 0);
+    assert.equal(timedOut.timeout, true, 'worker timeout flag is propagated to the host read result');
+    const third = await transport.read({ timeoutMs: 25 });
+    assert.deepEqual([...third], [0x44, 0x55]);
+    await assert.rejects(() => transport.read({ timeoutMs: 25 }), (error) => {
+      assert.equal(error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(error.reason, 'device-not-connected');
+      assert.equal(error.win32Error, 1167);
+      return true;
+    });
+    await assert.rejects(() => transport.write(Uint8Array.from([0x53, 0x4b])), (error) => {
+      assert.equal(error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(error.reason, 'device-not-connected');
+      assert.equal(error.win32Error, 1167);
+      return true;
+    });
+    assert.equal(errors.length, 2);
+  } finally {
+    await transport.close();
+  }
+});
+
+test('zero/negative/Infinity timeout inputs normalize to finite bounded PIPE_TRANSFER_TIMEOUT values', async () => {
+  assert.equal(normalizePipeTimeoutMs(0, 25), 1);
+  assert.equal(normalizePipeTimeoutMs(-10, 25), 1);
+  assert.equal(normalizePipeTimeoutMs(Infinity, 25), 25);
+  assert.equal(normalizePipeTimeoutMs(NaN, 25), 25);
+  assert.equal(normalizePipeTimeoutMs(0xffffffff, 25), MAX_PIPE_TIMEOUT_MS);
+  const harness = createFakeWinUsbHarness({
+    readResults: [{ ok: false, errno: 121 }, { ok: false, errno: 121 }],
+  });
+  const transport = makeTransport(harness, {
+    readTimeoutMs: 0,
+    writeTimeoutMs: Infinity,
+    readDeadlineSlackMs: 50,
+    writeDeadlineSlackMs: 50,
+  });
+  try {
+    await transport.open();
+    assert.equal(harness.slot('policyInTimeout'), 1, '0 read timeout becomes the 1ms finite floor');
+    assert.equal(harness.slot('policyOutTimeout'), 1000, 'Infinity write timeout falls back to the finite default');
+    const chunk = await transport.read({ timeoutMs: 0 });
+    assert.equal(chunk.length, 0);
+    assert.equal(chunk.timeout, true);
+    assert.equal(harness.slot('policyInTimeout'), 1);
+    const negative = await transport.read({ timeoutMs: -5 });
+    assert.equal(negative.length, 0);
+    assert.equal(negative.timeout, true);
+    assert.equal(harness.slot('policyInTimeout'), 1);
+  } finally {
+    await transport.close();
+  }
+});
+
+test('write direction maps WinUSB error 1167 to LOGIC_DISCONNECTED like the read direction', async () => {
+  const harness = createFakeWinUsbHarness({ writeResults: [{ ok: false, errno: 1167 }] });
+  const transport = makeTransport(harness);
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  try {
+    await transport.open();
+    await assert.rejects(() => transport.write(Uint8Array.from([1, 2])), (error) => {
+      assert.equal(error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(error.reason, 'device-not-connected');
+      assert.equal(error.win32Error, 1167);
+      return true;
+    });
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'LOGIC_DISCONNECTED');
+  } finally {
+    await transport.close();
+  }
+});
+
+test('timed-out queued reads are cancelled without reaching ReadPipe or consuming device data', async () => {
+  const harness = createFakeWinUsbHarness({
+    readResults: [
+      { ok: true, bytes: [0xaa, 0xaa] },
+      { ok: true, bytes: [0xbb] },
+      { ok: true, bytes: [0xcc] },
+    ],
+  });
+  const transport = makeTransport(harness, { readTimeoutMs: 30, readDeadlineSlackMs: 20, closeTimeoutMs: 150 });
+  try {
+    await transport.open();
+    harness.blockRead();
+    const pending = Array.from({ length: 5 }, () => transport.read({ timeoutMs: 30 }).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error }),
+    ));
+    await waitForSlot(harness, 'blockedReadStarted', 1000);
+    await wait(90);
+    const results = await Promise.all(pending);
+    for (const result of results) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, 'LOGIC_READ_TIMEOUT');
+      assert.equal(result.error.timeout, true);
+    }
+    harness.unblockRead();
+    await wait(80);
+    assert.equal(harness.slot('readCalls'), 1, 'only the already in-flight read reached WinUsb_ReadPipe');
+    const next = await transport.read({ timeoutMs: 30 });
+    assert.deepEqual([...next], [0xbb], 'timed-out queued reads did not consume later device data');
+    assert.equal(harness.slot('readCalls'), 2);
+  } finally {
+    harness.unblockRead();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('a queued write whose deadline expires behind a stalled read is cancelled and never sent', async () => {
+  const harness = createFakeWinUsbHarness({ readResults: [{ ok: true, bytes: [1] }] });
+  const transport = makeTransport(harness, { readTimeoutMs: 500, readDeadlineSlackMs: 500, closeTimeoutMs: 150 });
+  try {
+    await transport.open();
+    harness.blockRead();
+    const pendingRead = transport.read({ timeoutMs: 500 }).catch((error) => error);
+    await waitForSlot(harness, 'blockedReadStarted', 1000);
+    const started = Date.now();
+    const writeError = await transport.write(Uint8Array.from([1, 2, 3]), { timeoutMs: 30 }).then(() => null, (error) => error);
+    const elapsed = Date.now() - started;
+    assert.ok(writeError !== null);
+    assert.equal(writeError.code, 'LOGIC_WRITE_TIMEOUT');
+    assert.equal(writeError.timeout, true);
+    assert.ok(elapsed >= 15 && elapsed < 200, `queued write timed out in ${elapsed}ms`);
+    harness.unblockRead();
+    assert.equal((await pendingRead).length, 1);
+    await wait(30);
+    assert.equal(harness.slot('writeCalls'), 0, 'expired queued write must never reach WinUsb_WritePipe');
+  } finally {
+    harness.unblockRead();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('aborting a queued write signal cancels it before it reaches WinUsb_WritePipe', async () => {
+  const harness = createFakeWinUsbHarness({ readResults: [{ ok: true, bytes: [1] }] });
+  const transport = makeTransport(harness, { readTimeoutMs: 500, readDeadlineSlackMs: 500, closeTimeoutMs: 150 });
+  try {
+    await transport.open();
+    harness.blockRead();
+    const pendingRead = transport.read({ timeoutMs: 500 }).catch((error) => error);
+    await waitForSlot(harness, 'blockedReadStarted', 1000);
+    const controller = new AbortController();
+    const pendingWrite = transport.write(Uint8Array.from([9, 8]), {
+      timeoutMs: 1000,
+      signal: controller.signal,
+    }).then(() => null, (error) => error);
+    await wait(10);
+    controller.abort();
+    const writeError = await pendingWrite;
+    assert.ok(writeError !== null);
+    assert.equal(writeError.code, 'LOGIC_WRITE_TIMEOUT');
+    assert.equal(writeError.timeout, true);
+    harness.unblockRead();
+    assert.equal((await pendingRead).length, 1);
+    await wait(30);
+    assert.equal(harness.slot('writeCalls'), 0);
+  } finally {
+    harness.unblockRead();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('late and unknown worker responses never mis-bind to another pending request', async () => {
+  const worker = createManualWorker();
+  const transport = makeManualTransport(worker);
+  try {
+    await transport.open();
+    const first = transport.read({ timeoutMs: 25 }).then(() => null, (error) => error);
+    await wait(45);
+    const firstError = await first;
+    assert.equal(firstError.code, 'LOGIC_READ_TIMEOUT');
+    const readMessages = () => worker.sent.filter((message) => message.op === 'read');
+    assert.equal(readMessages().length, 1);
+    const second = transport.read({ timeoutMs: 500 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
+    await wait(10);
+    assert.equal(readMessages().length, 1, 'the next request waits until the worker slot is free');
+    worker.emit('message', { id: 987654, ok: true, data: new Uint8Array([0x66]) });
+    worker.emit('message', { id: readMessages()[0].id, ok: true, data: new Uint8Array([0xaa]) });
+    for (let index = 0; index < 100 && readMessages().length < 2; index += 1) await wait(2);
+    assert.equal(readMessages().length, 2, 'late response frees the slot for the next request');
+    worker.emit('message', { id: 999999, ok: true, data: new Uint8Array([0x77]) });
+    worker.emit('message', { id: readMessages()[1].id, ok: true, data: new Uint8Array([0xbb]) });
+    const secondResult = await second;
+    assert.equal(secondResult.ok, true);
+    assert.deepEqual([...secondResult.data], [0xbb], 'unknown/late responses never leak into the next request');
+    const third = transport.read({ timeoutMs: 500 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
+    for (let index = 0; index < 100 && readMessages().length < 3; index += 1) await wait(2);
+    assert.equal(readMessages().length, 3);
+    worker.emit('message', { id: 123, ok: true, data: new Uint8Array([0x66]) });
+    worker.emit('message', { id: readMessages()[2].id, ok: true, data: new Uint8Array([0xcc]) });
+    const thirdResult = await third;
+    assert.equal(thirdResult.ok, true);
+    assert.deepEqual([...thirdResult.data], [0xcc], 'unknown id responses must not resolve a live pending request');
+  } finally {
+    await transport.close();
+  }
+});
+
+test('worker error and unexpected exit reject pending work as LOGIC_DISCONNECTED and emit error', async () => {
+  for (const mode of ['error', 'exit']) {
+    const worker = createManualWorker();
+    const transport = makeManualTransport(worker);
+    const errors = [];
+    transport.onError((error) => errors.push(error));
+    try {
+      await transport.open();
+      const pending = transport.read({ timeoutMs: 500 }).then(() => null, (error) => error);
+      await wait(5);
+      assert.equal(worker.sent.filter((message) => message.op === 'read').length, 1);
+      if (mode === 'error') worker.emit('error', new Error('native worker crashed'));
+      else worker.emit('exit', 23);
+      const error = await pending;
+      assert.ok(error instanceof Error, mode);
+      assert.equal(error.code, 'LOGIC_DISCONNECTED', mode);
+      assert.equal(error.reason, mode === 'error' ? 'worker-failure' : 'worker-exit', mode);
+      assert.equal(error.workerFailure, true, mode);
+      assert.equal(errors.length, 1, mode);
+      assert.equal(errors[0].code, 'LOGIC_DISCONNECTED', mode);
+      assert.equal(worker.terminated, 1, mode);
+      await assert.rejects(() => transport.read({ timeoutMs: 10 }), (nextError) => {
+        assert.equal(nextError.code, 'LOGIC_DISCONNECTED', mode);
+        return true;
+      });
+    } finally {
+      await transport.close();
+    }
+  }
+});
+
+test('transport close keeps total duration within the requested budget even when close and terminate stall', async () => {
+  const worker = createManualWorker({ terminateHangs: true });
+  const transport = makeManualTransport(worker, { closeTimeoutMs: 400 });
+  try {
+    await transport.open();
+    const started = Date.now();
+    await transport.close({ timeoutMs: 200 });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 150 && elapsed < 280, `close used ${elapsed}ms for a 200ms budget`);
+    assert.equal(worker.terminated, 1);
+  } finally {
+    await transport.close().catch(() => {});
   }
 });

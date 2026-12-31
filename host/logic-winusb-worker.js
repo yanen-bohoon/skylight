@@ -11,15 +11,47 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { createWinUsbApi, importKoffi } from './logic-winusb-transport.js';
 import { runWinUsbIoWorker, serializeWinUsbError } from './logic-winusb-io.js';
 
-const config = workerData !== null && typeof workerData === 'object' ? workerData : {};
+function normalizeWorkerConfig(value) {
+  return value !== null && typeof value === 'object' ? value : {};
+}
 
-try {
-  const api = createWinUsbApi(await importKoffi());
-  runWinUsbIoWorker(parentPort, api, config);
-} catch (error) {
+export async function loadWinUsbNativeApi(config = {}) {
+  if (typeof config.nativeApiModule === 'string' && config.nativeApiModule !== '') {
+    const imported = await import(config.nativeApiModule);
+    const factory = imported?.createNativeApi ?? imported?.default ?? imported;
+    if (typeof factory !== 'function') {
+      throw new Error('nativeApiModule must export createNativeApi()');
+    }
+    const api = await factory({ ...config });
+    if (api === null || typeof api !== 'object') {
+      throw new Error('nativeApiModule did not return a native API object');
+    }
+    return api;
+  }
+  return createWinUsbApi(await importKoffi());
+}
+
+export async function startWinUsbWorker({
+  port = parentPort,
+  config = workerData,
+  loadApi = loadWinUsbNativeApi,
+} = {}) {
+  const normalized = normalizeWorkerConfig(config);
   try {
-    parentPort.postMessage({ type: 'fatal', error: serializeWinUsbError(error) });
-  } catch { /* main thread already gone */ }
-  try { parentPort.close(); } catch { /* best effort */ }
-  process.exitCode = 1;
+    const api = await loadApi(normalized);
+    if (port === null || typeof port?.on !== 'function') {
+      throw new Error('WinUSB worker requires a parent port');
+    }
+    runWinUsbIoWorker(port, api, normalized);
+  } catch (error) {
+    try {
+      port?.postMessage?.({ type: 'fatal', error: serializeWinUsbError(error) });
+    } catch { /* main thread already gone */ }
+    try { port?.close?.(); } catch { /* best effort */ }
+    process.exitCode = 1;
+  }
+}
+
+if (parentPort !== null) {
+  await startWinUsbWorker();
 }

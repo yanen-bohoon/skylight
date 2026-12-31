@@ -304,6 +304,12 @@ export function createWinUsbIoSession({
             win32Error: errorCode,
           });
         }
+        if (errorCode === ERROR_DEVICE_NOT_CONNECTED) {
+          throw ioError(`WinUsb_WritePipe disconnected (${errorCode})`, 'LOGIC_DISCONNECTED', {
+            reason: 'device-not-connected',
+            win32Error: errorCode,
+          });
+        }
         throw ioError(`WinUsb_WritePipe failed (${errorCode ?? 'unknown'})`, 'LOGIC_WRITE_FAILED', {
           reason: 'write-failed',
           ...(errorCode === null ? {} : { win32Error: errorCode }),
