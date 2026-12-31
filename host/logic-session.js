@@ -1,0 +1,1945 @@
+/**
+ * One logic-analyzer session: transport pump, SKY1 control state machine,
+ * Mode A burst capture, Mode B bounded streaming, fail-safe STOP, integrity
+ * accounting, event ring and read/edge/measure views.
+ *
+ * Invariants:
+ * - every START_BURST / START_STREAM sends a full CONFIG immediately first;
+ * - all write commands are single-flight and never auto-retried;
+ * - STOP is one-call fail-safe: it still attempts the device STOP when the
+ *   session is dirty/write-blocked; a response timeout/disconnect leaves
+ *   captureState=unknown and dirty=true until a read-only LA_STATUS reconciles;
+ * - bad frames never enter the sample store;
+ * - sample indices are exact; seconds only for TIM4 / calibrated external rate.
+ */
+
+import {
+  LA_STATE,
+  LA_STATE_NAMES,
+  LA_WIDTH_16,
+  LA_WIDTH_8,
+  LOGIC_ERROR_CODES,
+  LOGIC_LIMITS,
+  LOGIC_SERIAL_PATTERN,
+  SKY_OPCODES,
+  SKY_STATUS,
+  firmwareStatusError,
+  logicError,
+  logicOk,
+} from './logic-contract.js';
+import {
+  LogicStreamParser,
+  createSeqTracker,
+  decodeControlStatus,
+  decodeHelloCaps,
+  decodeLaStatus,
+  decodeSkylFrame,
+  decodeStartResponseBody,
+  decodeSky1Response,
+} from './logic-codec.js';
+import {
+  buildIntegrity,
+  buildTimeAxis,
+  extractEdges,
+  getRateInfo,
+  measureChannels,
+  unpackSamples,
+} from './logic-analysis.js';
+import {
+  createBurstStore,
+  createLogicEventRing,
+  createStreamRing,
+} from './logic-stream.js';
+import { SKY_ADAPTER, sideEffectsForWidth } from './logic-sky-adapter.js';
+
+const readU16 = (bytes, offset) => (bytes[offset] | (bytes[offset + 1] << 8)) >>> 0;
+
+function encodeCursor(captureId, generation, offsetBytes) {
+  return Buffer.from(JSON.stringify({ v: 1, captureId, generation, offsetBytes }), 'utf8').toString('base64url');
+}
+
+function decodeCursor(cursor) {
+  if (typeof cursor !== 'string' || cursor === '') return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || parsed.v !== 1) return null;
+    if (typeof parsed.captureId !== 'string' || !Number.isInteger(parsed.generation) || !Number.isInteger(parsed.offsetBytes) || parsed.offsetBytes < 0) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parserDelta(current, base) {
+  const diff = (key) => Math.max(0, (current[key] ?? 0) - (base[key] ?? 0));
+  const badMagic = diff('badMagic');
+  const badLength = diff('badLength');
+  const badHeaderCrc = diff('badHeaderCrc');
+  const shortFrames = diff('shortFrames');
+  return {
+    badMagic,
+    badLength,
+    badHeaderCrc,
+    shortFrames,
+    badFrames: badMagic + badLength + badHeaderCrc + shortFrames,
+    badMagicBytes: diff('badMagicBytes'),
+  };
+}
+
+function mapValidity(logicErrorObject, { executed, outcome }) {
+  return {
+    ...logicErrorObject,
+    ...(executed === undefined ? {} : { executed }),
+    ...(outcome === undefined ? {} : { outcome }),
+  };
+}
+
+function withReadEnvelope(result) {
+  if (result !== null && typeof result === 'object' && result.ok === false
+    && (result.executed === undefined || result.outcome === undefined)) {
+    return {
+      ...result,
+      executed: result.executed ?? false,
+      outcome: result.outcome ?? 'not-executed',
+    };
+  }
+  return result;
+}
+
+export class LogicSession {
+  #adapter;
+  #transport;
+  #parser = new LogicStreamParser();
+  #events;
+  #now;
+  #timeouts;
+  #calibratedExternalHz;
+  #ringCapacityBytes;
+  #readPollMs;
+  #sessionId;
+  #scope;
+  #projectKey;
+  #device;
+  #leaseId;
+  #revision = 0;
+  #linkState = 'opening';
+  #captureState = 'idle';
+  #dirty = false;
+  #writeBlocked = false;
+  #closed = false;
+  #generation = 0;
+  #capture = null;
+  #pendingStreamCapture = null;
+  #burstCollector = null;
+  #lastDeviceStatus = null;
+  #firmware = null;
+  #capabilities = null;
+  #controlStatus = null;
+  #lastConfig = null;
+  #cmdSeq = 0;
+  #writeChain = Promise.resolve();
+  #waiters = new Map();
+  #pumpTask = null;
+  #unsubscribeData = null;
+  #unsubscribeClose = null;
+  #unsubscribeError = null;
+  #lastError = null;
+  #staleDataFrames = 0;
+  #unexpectedBytes = 0;
+  #lockOwnerId = null;
+  #lockToken = null;
+  #leaseReleased = false;
+
+  constructor({
+    sessionId,
+    scope = null,
+    projectKey = null,
+    device,
+    transport,
+    adapter = SKY_ADAPTER,
+    now = Date.now,
+    commandTimeoutMs = LOGIC_LIMITS.commandTimeoutMs,
+    handshakeTimeoutMs = LOGIC_LIMITS.handshakeTimeoutMs,
+    startBurstTimeoutMs = LOGIC_LIMITS.startBurstTimeoutMs,
+    stopTimeoutMs = LOGIC_LIMITS.stopTimeoutMs,
+    readBurstTimeoutMs = LOGIC_LIMITS.readBurstTimeoutMs,
+    closeTimeoutMs = LOGIC_LIMITS.closeTimeoutMs,
+    ringCapacityBytes = LOGIC_LIMITS.defaultHostRingBytes,
+    maxEvents = LOGIC_LIMITS.maxEventsRing,
+    calibratedExternalHz = null,
+    readPollMs = 25,
+  } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('LogicSession needs sessionId');
+    if (device === null || typeof device !== 'object') throw new TypeError('LogicSession needs device');
+    if (transport === null || typeof transport !== 'object') throw new TypeError('LogicSession needs transport');
+    this.#sessionId = sessionId;
+    this.#scope = scope;
+    this.#projectKey = projectKey ?? (scope?.level === 'project' ? scope.projectKey : null);
+    this.#device = device;
+    this.#adapter = adapter;
+    this.#transport = transport;
+    this.#now = now;
+    this.#timeouts = {
+      command: commandTimeoutMs,
+      handshake: handshakeTimeoutMs,
+      startBurst: startBurstTimeoutMs,
+      stop: stopTimeoutMs,
+      readBurst: readBurstTimeoutMs,
+      close: closeTimeoutMs,
+    };
+    this.#ringCapacityBytes = ringCapacityBytes;
+    this.#calibratedExternalHz = calibratedExternalHz;
+    this.#readPollMs = readPollMs;
+    this.#events = createLogicEventRing({ capacity: maxEvents, now });
+    this.#leaseId = `logic-lease-${sessionId}-${now().toString(36)}`;
+  }
+
+  get sessionId() { return this.#sessionId; }
+  get deviceRef() { return this.#device.deviceRef; }
+  get device() { return this.#device; }
+  get projectKey() { return this.#projectKey; }
+  get scope() { return this.#scope; }
+  get leaseId() { return this.#leaseId; }
+  get revision() { return this.#revision; }
+  get linkState() { return this.#linkState; }
+  get captureState() { return this.#captureState; }
+  get dirty() { return this.#dirty; }
+  get writeBlocked() { return this.#writeBlocked; }
+  get closed() { return this.#closed; }
+  get generation() { return this.#generation; }
+  get currentCapture() { return this.#capture; }
+  get lastDeviceStatus() { return this.#lastDeviceStatus; }
+  get firmware() { return this.#firmware; }
+  get capabilities() { return this.#capabilities; }
+  get controlStatus() { return this.#controlStatus; }
+  get lastConfig() { return this.#lastConfig; }
+  get eventRing() { return this.#events; }
+  get lockToken() { return this.#lockToken; }
+  get lockOwnerId() { return this.#lockOwnerId; }
+  get leaseReleased() { return this.#leaseReleased; }
+  get transport() { return this.#transport; }
+
+  attachLock({ ownerId, token } = {}) {
+    this.#lockOwnerId = ownerId ?? null;
+    this.#lockToken = token ?? null;
+  }
+
+  markLeaseReleased() {
+    this.#leaseReleased = true;
+  }
+
+  #appendEvent(type, data = {}) {
+    try {
+      return this.#events.append(type, data, {
+        captureId: this.#capture?.captureId ?? null,
+        generation: this.#generation,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  #parserSnapshot() {
+    return this.#parser.counters;
+  }
+
+  #markUnknown(reason, { disconnect = false } = {}) {
+    this.#captureState = 'unknown';
+    this.#dirty = true;
+    this.#writeBlocked = true;
+    if (disconnect) this.#linkState = 'disconnected';
+    if (this.#capture !== null && this.#capture.final !== true) {
+      this.#capture.stopUnknown = true;
+      this.#capture.unknownReason = reason;
+    }
+    this.#appendEvent('capture_unknown', { reason, captureState: 'unknown', dirty: true });
+  }
+
+  #unsubscribeAll() {
+    try { this.#unsubscribeData?.(); } catch { /* best effort */ }
+    try { this.#unsubscribeClose?.(); } catch { /* best effort */ }
+    try { this.#unsubscribeError?.(); } catch { /* best effort */ }
+    this.#unsubscribeData = null;
+    this.#unsubscribeClose = null;
+    this.#unsubscribeError = null;
+  }
+
+  #handleDisconnect(error) {
+    if (this.#closed) return;
+    this.#lastError = error instanceof Error ? error.message : String(error ?? 'disconnected');
+    const active = this.#capture !== null && this.#capture.final !== true;
+    const pending = this.#pendingStreamCapture !== null;
+    this.#linkState = 'disconnected';
+    if (active || pending || this.#burstCollector !== null) {
+      this.#markUnknown('disconnected', { disconnect: true });
+    } else {
+      this.#writeBlocked = true;
+      this.#appendEvent('session_disconnected', { reason: 'transport-disconnected' });
+    }
+    this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected', { reason: 'disconnected' }) });
+    this.#failBurstCollector({ kind: 'disconnected' });
+  }
+
+  #failAllWaiters(result) {
+    for (const [key, waiter] of this.#waiters) {
+      clearTimeout(waiter.timer);
+      this.#waiters.delete(key);
+      waiter.resolve(result);
+    }
+  }
+
+  #failBurstCollector(result) {
+    if (this.#burstCollector === null) return;
+    const collector = this.#burstCollector;
+    this.#burstCollector = null;
+    clearTimeout(collector.timer);
+    collector.resolve(result);
+  }
+
+  #startPump() {
+    const onClose = typeof this.#transport.onClose === 'function'
+      ? this.#transport.onClose
+      : (typeof this.#transport.on === 'function' ? null : null);
+    if (onClose !== null) {
+      this.#unsubscribeClose = this.#transport.onClose((reason) => this.#handleDisconnect(reason));
+    } else if (typeof this.#transport.on === 'function') {
+      this.#transport.on('close', (reason) => this.#handleDisconnect(reason));
+      this.#transport.on('error', (error) => this.#handleDisconnect(error));
+    }
+    if (typeof this.#transport.onError === 'function') {
+      this.#unsubscribeError = this.#transport.onError((error) => this.#handleDisconnect(error));
+    }
+    if (typeof this.#transport.read === 'function') {
+      this.#pumpTask = this.#pumpLoop();
+      this.#pumpTask.catch(() => {});
+    } else if (typeof this.#transport.onData === 'function') {
+      this.#unsubscribeData = this.#transport.onData((chunk) => this.#ingestChunk(chunk));
+    }
+  }
+
+  async #pumpLoop() {
+    while (!this.#closed && this.#linkState === 'open') {
+      let chunk;
+      try {
+        chunk = await this.#transport.read({ timeoutMs: this.#readPollMs });
+      } catch (error) {
+        if (this.#closed || this.#linkState !== 'open') break;
+        if (error?.code === 'ETIMEDOUT' || error?.code === 'LOGIC_READ_TIMEOUT' || error?.timeout === true) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          continue;
+        }
+        this.#handleDisconnect(error);
+        break;
+      }
+      if (this.#closed || this.#linkState !== 'open') break;
+      if (chunk !== null && chunk !== undefined && chunk.length > 0) {
+        try {
+          this.#ingestChunk(chunk);
+        } catch (error) {
+          this.#lastError = error instanceof Error ? error.message : String(error);
+          this.#appendEvent('protocol-error', { reason: 'ingest-exception', detail: this.#lastError });
+        }
+      } else {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+  }
+
+  #ingestChunk(chunk) {
+    const before = this.#parserSnapshot();
+    const events = this.#parser.feed(chunk);
+    const after = this.#parserSnapshot();
+    const delta = parserDelta(after, before);
+    if (delta.badFrames > 0) {
+      this.#appendEvent('protocol-error', {
+        badMagic: delta.badMagic,
+        badLength: delta.badLength,
+        badHeaderCrc: delta.badHeaderCrc,
+        shortFrames: delta.shortFrames,
+        badFrames: delta.badFrames,
+      });
+    }
+    for (const event of events) {
+      if (event.type === 'sky1') this.#handleControlFrame(event);
+      else if (event.type === 'skyl') this.#handleDataFrame(event);
+    }
+  }
+
+  #handleControlFrame(event) {
+    if (event.kind !== 2) return;
+    let decoded;
+    try {
+      decoded = decodeSky1Response(event.frame);
+    } catch {
+      return;
+    }
+    if (decoded.ok !== true) return;
+    const key = `${decoded.opcode}:${decoded.seq >>> 0}`;
+    const waiter = this.#waiters.get(key);
+    if (waiter === undefined) {
+      return;
+    }
+    clearTimeout(waiter.timer);
+    this.#waiters.delete(key);
+    waiter.resolve({
+      kind: 'response',
+      opcode: decoded.opcode,
+      seq: decoded.seq,
+      status: decoded.status,
+      statusName: decoded.statusName,
+      body: decoded.body,
+      frame: decoded.frame,
+    });
+  }
+
+  #handleDataFrame(event) {
+    if (event.ok !== true) return;
+    const payload = event.payload;
+    // Burst READ_BURST collector.
+    if (this.#burstCollector !== null) {
+      const collector = this.#burstCollector;
+      collector.receivedBytes += payload.length;
+      collector.store.append(payload);
+      const observed = collector.seqTracker.observe(event.seq);
+      if (observed.gap) {
+        this.#appendEvent('seq-gap', {
+          captureId: collector.captureId,
+          generation: collector.generation,
+          previousSeq: observed.event.previousSeq,
+          seq: observed.event.seq,
+          expectedSeq: observed.event.expectedSeq,
+          missingFrames: observed.event.missingFrames,
+          wrapAmbiguous: observed.event.wrapAmbiguous,
+        });
+      }
+      if (collector.expected !== null && collector.receivedBytes >= collector.expected) {
+        const done = this.#burstCollector;
+        this.#burstCollector = null;
+        clearTimeout(done.timer);
+        done.resolve({ kind: 'complete', receivedBytes: done.receivedBytes, seqStats: done.seqTracker.stats(), storeStats: done.store.stats() });
+      }
+      return;
+    }
+    const target = this.#pendingStreamCapture ?? (this.#capture !== null && this.#capture.mode === 'stream' && this.#capture.final !== true ? this.#capture : null);
+    if (target === null) {
+      this.#staleDataFrames += 1;
+      this.#unexpectedBytes += payload.length;
+      return;
+    }
+    const beforeStats = target.store.stats();
+    target.receivedBytes += payload.length;
+    target.store.append(payload);
+    const afterStats = target.store.stats();
+    if (afterStats.overwrittenBytes > beforeStats.overwrittenBytes) {
+      this.#appendEvent('host-ring-overwritten', {
+        captureId: target.captureId,
+        generation: target.generation,
+        overwrittenBytes: afterStats.overwrittenBytes,
+        bufferedBytes: afterStats.bufferedBytes,
+        capacityBytes: afterStats.capacityBytes,
+      });
+    }
+    const observed = target.seqTracker.observe(event.seq);
+    if (observed.gap) {
+      this.#appendEvent('seq-gap', {
+        captureId: target.captureId,
+        generation: target.generation,
+        previousSeq: observed.event.previousSeq,
+        seq: observed.event.seq,
+        expectedSeq: observed.event.expectedSeq,
+        missingFrames: observed.event.missingFrames,
+        wrapAmbiguous: observed.event.wrapAmbiguous,
+      });
+    }
+  }
+
+  #withWriteLock(task) {
+    const run = this.#writeChain.then(task, task);
+    this.#writeChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async #sendLocked({ opcode, payload = new Uint8Array(0), timeoutMs }) {
+    if (this.#closed || this.#linkState === 'closed') {
+      return { kind: 'not-open', error: logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' }) };
+    }
+    if (this.#linkState !== 'open') {
+      return { kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport is not connected', { reason: 'disconnected' }) };
+    }
+    const seq = (this.#cmdSeq + 1) >>> 0;
+    this.#cmdSeq = seq;
+    const frame = this.#adapter.buildRequest(opcode, seq, payload);
+    const key = `${opcode}:${seq}`;
+    let resolveWaiter;
+    const promise = new Promise((resolve) => { resolveWaiter = resolve; });
+    const timer = setTimeout(() => {
+      if (this.#waiters.get(key) !== undefined) {
+        this.#waiters.delete(key);
+        resolveWaiter({ kind: 'timeout' });
+      }
+    }, Math.max(1, timeoutMs));
+    this.#waiters.set(key, { resolve: resolveWaiter, timer, opcode, seq });
+    try {
+      if (typeof this.#transport.write !== 'function') throw new Error('transport has no write()');
+      await this.#transport.write(frame);
+    } catch (error) {
+      clearTimeout(timer);
+      this.#waiters.delete(key);
+      this.#lastError = error instanceof Error ? error.message : String(error);
+      if (this.#capture !== null && this.#capture.final !== true) {
+        this.#markUnknown('write-error');
+      }
+      return {
+        kind: 'write-error',
+        error: logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'logic transport write failed', {
+          reason: 'write-error',
+          detail: this.#lastError,
+        }),
+      };
+    }
+    const result = await promise;
+    if (result.kind === 'timeout') {
+      return { kind: 'timeout' };
+    }
+    return result;
+  }
+
+  #responseStatus(result, opcode, { timeoutMs, client = null } = {}) {
+    if (result.kind === 'response') return result;
+    if (result.kind === 'timeout') {
+      const active = this.#capture !== null && this.#capture.final !== true;
+      if (active || opcode === SKY_OPCODES.LA_START_BURST || opcode === SKY_OPCODES.LA_START_STREAM || opcode === SKY_OPCODES.LA_STOP) {
+        this.#markUnknown('command-timeout');
+      }
+      this.#appendEvent('timeout', { opcode, captureState: this.#captureState, dirty: this.#dirty });
+      return {
+        kind: 'timeout',
+        error: logicError(LOGIC_ERROR_CODES.TIMEOUT, `logic command timed out after ${timeoutMs}ms`, {
+          reason: 'command-timeout',
+          opcode,
+          captureState: this.#captureState,
+          dirty: this.#dirty,
+        }),
+        executed: opcode !== SKY_OPCODES.LA_STATUS,
+        outcome: 'unknown',
+      };
+    }
+    if (result.kind === 'disconnected') {
+      return {
+        kind: 'disconnected',
+        error: result.error ?? logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected'),
+        executed: opcode !== SKY_OPCODES.LA_STATUS,
+        outcome: 'unknown',
+      };
+    }
+    if (result.kind === 'not-open') {
+      return { kind: 'not-open', error: result.error, executed: false, outcome: 'not-executed' };
+    }
+    return {
+      kind: 'write-error',
+      error: result.error ?? logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'logic transport write failed'),
+      executed: false,
+      outcome: 'unknown',
+    };
+  }
+
+  async #command({ opcode, payload, timeoutMs, client = null }) {
+    const result = await this.#sendLocked({ opcode, payload, timeoutMs });
+    const failure = this.#responseStatus(result, opcode, { timeoutMs, client });
+    if (failure.kind !== 'response') return failure;
+    return result;
+  }
+
+  async initialize({ client = null } = {}) {
+    if (this.#linkState !== 'opening') {
+      return logicError(LOGIC_ERROR_CODES.BUSY, 'logic session was already initialized', { reason: 'already-initialized' });
+    }
+    try {
+      if (typeof this.#transport.open === 'function') await this.#transport.open();
+    } catch (error) {
+      this.#linkState = 'disconnected';
+      return mapValidity(logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'failed to open logic transport', {
+        reason: 'transport-open-failed',
+        detail: error instanceof Error ? error.message : String(error),
+      }), { executed: false, outcome: 'not-executed' });
+    }
+    this.#linkState = 'open';
+    this.#startPump();
+    try {
+      const hello = await this.#withWriteLock(() => this.#command({
+        opcode: SKY_OPCODES.HELLO,
+        timeoutMs: this.#timeouts.handshake,
+      }));
+      if (hello.kind !== 'response') {
+        await this.#abortInitialization();
+        return mapValidity(hello.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'HELLO handshake failed'), {
+          executed: hello.executed ?? true,
+          outcome: hello.outcome ?? 'unknown',
+        });
+      }
+      if (hello.status !== SKY_STATUS.OK) {
+        await this.#abortInitialization();
+        return mapValidity(firmwareStatusError(SKY_OPCODES.HELLO, hello.status, { reason: 'handshake-failed' }), {
+          executed: true,
+          outcome: 'failed',
+        });
+      }
+      const decodedHello = decodeHelloCaps(hello.body);
+      if (decodedHello === null) {
+        await this.#abortInitialization();
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'HELLO response body is not 20 bytes', {
+          reason: 'short-hello',
+        }), { executed: true, outcome: 'failed' });
+      }
+      this.#firmware = decodedHello;
+      const caps = await this.#withWriteLock(() => this.#command({
+        opcode: SKY_OPCODES.CAPABILITIES,
+        timeoutMs: this.#timeouts.handshake,
+      }));
+      if (caps.kind !== 'response' || caps.status !== SKY_STATUS.OK) {
+        await this.#abortInitialization();
+        if (caps.kind !== 'response') return mapValidity(caps.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'CAPABILITIES handshake failed'));
+        return mapValidity(firmwareStatusError(SKY_OPCODES.CAPABILITIES, caps.status), { executed: true, outcome: 'failed' });
+      }
+      const decodedCaps = decodeHelloCaps(caps.body);
+      if (decodedCaps === null) {
+        await this.#abortInitialization();
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'CAPABILITIES response body is not 20 bytes', {
+          reason: 'short-capabilities',
+        }), { executed: true, outcome: 'failed' });
+      }
+      this.#capabilities = decodedCaps;
+      const status = await this.#withWriteLock(() => this.#command({
+        opcode: SKY_OPCODES.STATUS,
+        timeoutMs: this.#timeouts.handshake,
+      }));
+      if (status.kind !== 'response' || status.status !== SKY_STATUS.OK) {
+        await this.#abortInitialization();
+        if (status.kind !== 'response') return mapValidity(status.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'STATUS handshake failed'));
+        return mapValidity(firmwareStatusError(SKY_OPCODES.STATUS, status.status), { executed: true, outcome: 'failed' });
+      }
+      const decodedStatus = decodeControlStatus(status.body);
+      if (decodedStatus === null) {
+        await this.#abortInitialization();
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'STATUS response body is not 16 bytes', {
+          reason: 'short-status',
+        }), { executed: true, outcome: 'failed' });
+      }
+      this.#controlStatus = decodedStatus;
+      this.#captureState = 'idle';
+      this.#dirty = false;
+      this.#writeBlocked = false;
+      this.#appendEvent('session.opened', {
+        sessionId: this.#sessionId,
+        deviceRef: this.#device.deviceRef,
+        firmware: this.#firmware,
+        capabilities: this.#capabilities,
+        controlStatus: this.#controlStatus,
+      });
+      return logicOk(this.#snapshotValue({ client }));
+    } catch (error) {
+      await this.#abortInitialization();
+      return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'logic handshake failed', {
+        reason: 'handshake-exception',
+        detail: error instanceof Error ? error.message : String(error),
+      }), { executed: true, outcome: 'unknown' });
+    }
+  }
+
+  async #abortInitialization() {
+    this.#linkState = 'closing';
+    this.#closed = true;
+    this.#unsubscribeAll();
+    try { await this.#transport.close?.(); } catch { /* best effort */ }
+    this.#linkState = 'closed';
+  }
+
+  #captureSummary(capture, extra = {}) {
+    if (capture === null) return null;
+    const stats = capture.store.stats();
+    const status = capture.finalStatus ?? capture.status;
+    const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
+    const timeAxis = buildTimeAxis(status ?? {}, {
+      calibratedExternalHz: this.#calibratedExternalHz,
+      hostDurationMs: capture.finalizedAt !== null ? Math.max(0, capture.finalizedAt - capture.createdAt) : null,
+    });
+    return {
+      sessionId: this.#sessionId,
+      captureId: capture.captureId,
+      generation: capture.generation,
+      mode: capture.mode,
+      captureState: capture.captureState,
+      final: capture.final === true,
+      createdAt: capture.createdAt,
+      finalizedAt: capture.finalizedAt,
+      config: capture.config,
+      status: status ?? null,
+      complete: capture.complete === true,
+      integrity: capture.integrity ?? null,
+      bytesCaptured: status?.bytes_captured ?? 0,
+      samplesCaptured: status?.samples_captured ?? 0,
+      bytesReceived: capture.receivedBytes,
+      expectedBytes: capture.expectedBytes,
+      totalBytes: stats.totalBytes,
+      bufferedBytes: stats.bufferedBytes,
+      oldestOffset: stats.oldestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
+      sampleCount: capture.config.width === LA_WIDTH_16
+        ? Math.floor(stats.bufferedBytes / 2)
+        : stats.bufferedBytes,
+      width: capture.config.width,
+      rate,
+      timeAxis,
+      sideEffects: sideEffectsForWidth(capture.config.width),
+      ...extra,
+    };
+  }
+
+  #snapshotValue(extra = {}) {
+    const baseStatus = this.#lastDeviceStatus;
+    const capture = this.#capture;
+    return {
+      sessionId: this.#sessionId,
+      deviceRef: this.#device.deviceRef,
+      stableId: this.#device.stableId,
+      serialNumber: this.#device.serialNumber,
+      profile: this.#device.profile,
+      interfacePath: this.#device.path,
+      if5Path: this.#device.if5Path,
+      if0Path: this.#device.if0Path,
+      cdcParent: this.#device.cdcParent,
+      vendorId: this.#device.vendorId,
+      productId: this.#device.productId,
+      interfaceNumber: this.#device.interfaceNumber,
+      interfaceClass: this.#device.interfaceClass,
+      endpoints: this.#device.endpoints,
+      leaseId: this.#leaseId,
+      revision: this.#revision,
+      linkState: this.#linkState,
+      captureState: this.#captureState,
+      dirty: this.#dirty,
+      writeBlocked: this.#writeBlocked,
+      lastConfig: this.#lastConfig,
+      lastDeviceStatus: baseStatus,
+      firmware: this.#firmware,
+      capabilities: this.#capabilities,
+      controlStatus: this.#controlStatus,
+      capture: capture === null ? null : this.#captureSummary(capture),
+      latestCaptureId: capture?.captureId ?? null,
+      generation: this.#generation,
+      events: this.#events.stats(),
+      transportStats: {
+        staleDataFrames: this.#staleDataFrames,
+        unexpectedBytes: this.#unexpectedBytes,
+      },
+      ...extra,
+    };
+  }
+
+  snapshot() {
+    return this.#snapshotValue();
+  }
+
+  #requireOpen() {
+    if (this.#closed || this.#linkState === 'closed') {
+      return logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' });
+    }
+    if (this.#linkState !== 'open') {
+      return logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport is disconnected', { reason: 'disconnected' });
+    }
+    return null;
+  }
+
+  #requireWritableControl() {
+    const openProblem = this.#requireOpen();
+    if (openProblem !== null) return openProblem;
+    if (this.#dirty) {
+      return logicError(LOGIC_ERROR_CODES.STATE_UNKNOWN, 'capture state is unknown/dirty; reconcile with read-only STATUS before writing', {
+        reason: 'state-unknown-dirty',
+        captureState: this.#captureState,
+        dirty: true,
+      });
+    }
+    if (this.#captureState === 'streaming' || this.#captureState === 'burst_running') {
+      return logicError(LOGIC_ERROR_CODES.BUSY, 'a capture is already running', {
+        reason: 'capture-active',
+        captureState: this.#captureState,
+      });
+    }
+    return null;
+  }
+
+  #configFromParams(config, { required = true } = {}) {
+    if (config !== undefined && config !== null) {
+      const checked = this.#adapter.validateConfig(config);
+      if (checked.ok !== true) {
+        return {
+          error: logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, `invalid logic config: ${checked.message}`, {
+            reason: checked.reason,
+          }),
+        };
+      }
+      return { config: checked.config, sideEffects: sideEffectsForWidth(checked.config.width) };
+    }
+    if (this.#lastConfig !== null) {
+      return { config: this.#lastConfig, sideEffects: sideEffectsForWidth(this.#lastConfig.width) };
+    }
+    if (required) {
+      return {
+        error: logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'config is required (width, clkSrc, sampleCount)', {
+          reason: 'missing-config',
+        }),
+      };
+    }
+    return { config: null, sideEffects: null };
+  }
+
+  async #sendConfigLocked(config, client = null) {
+    const framePayload = this.#adapter.encodeConfig(config);
+    const result = await this.#command({
+      opcode: SKY_OPCODES.LA_CONFIG,
+      payload: framePayload,
+      timeoutMs: this.#timeouts.command,
+      client,
+    });
+    if (result.kind !== 'response') {
+      return {
+        ok: false,
+        ...result.error,
+        executed: result.executed ?? true,
+        outcome: result.outcome ?? 'unknown',
+      };
+    }
+    if (result.status !== SKY_STATUS.OK) {
+      const error = firmwareStatusError(SKY_OPCODES.LA_CONFIG, result.status, {
+        reason: result.status === SKY_STATUS.BAD_REQUEST ? 'config-rejected' : undefined,
+      });
+      return { ok: false, ...error, executed: true, outcome: 'failed', firmwareStatus: result.status };
+    }
+    this.#lastConfig = config;
+    return { ok: true };
+  }
+
+  async config(configParams, { client = null } = {}) {
+    const problem = this.#requireWritableControl();
+    if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
+    const selected = this.#configFromParams(configParams, { required: true });
+    if (selected.error !== undefined) {
+      return mapValidity(selected.error, { executed: false, outcome: 'not-executed' });
+    }
+    return this.#withWriteLock(async () => {
+      const sent = await this.#sendConfigLocked(selected.config, client);
+      if (sent.ok !== true) return sent;
+      this.#revision += 1;
+      const sideEffects = selected.sideEffects;
+      this.#appendEvent('config_applied', {
+        config: selected.config,
+        revision: this.#revision,
+        sideEffects,
+      });
+      return logicOk({
+        ...this.#snapshotValue({ client }),
+        configured: true,
+        config: selected.config,
+        sideEffects,
+        revision: this.#revision,
+      });
+    });
+  }
+
+  async #performReadBurstLocked({
+    capture,
+    offset,
+    len,
+    capturedBytes,
+    state,
+    timeoutMs,
+    client = null,
+  }) {
+    const plan = this.#adapter.readBurstPlan({
+      offset,
+      len,
+      width: capture.config.width,
+      state,
+      capturedBytes,
+    });
+    if (plan.ok !== true) return plan;
+    const collector = {
+      captureId: capture.captureId,
+      generation: capture.generation,
+      store: createBurstStore({ maxBytes: Math.max(plan.expectedTotal, 1) }),
+      seqTracker: createSeqTracker(),
+      expected: null,
+      receivedBytes: 0,
+      timer: null,
+      resolve: null,
+    };
+    const promise = new Promise((resolve) => { collector.resolve = resolve; });
+    collector.timer = setTimeout(() => {
+      if (this.#burstCollector === collector) {
+        this.#burstCollector = null;
+        collector.resolve({ kind: 'timeout' });
+      }
+    }, Math.max(1, timeoutMs));
+    this.#burstCollector = collector;
+    const payload = this.#adapter.encodeReadBurst(offset, len);
+    const request = await this.#sendLocked({
+      opcode: SKY_OPCODES.LA_READ_BURST,
+      payload,
+      timeoutMs,
+    });
+    if (request.kind !== 'response') {
+      this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      const failure = this.#responseStatus(request, SKY_OPCODES.LA_READ_BURST, { timeoutMs, client });
+      if (failure.error === undefined) {
+        return mapValidity(logicError(LOGIC_ERROR_CODES.TIMEOUT, 'READ_BURST failed'), {
+          executed: failure.executed ?? true,
+          outcome: failure.outcome ?? 'unknown',
+        });
+      }
+      return mapValidity(failure.error, {
+        executed: failure.executed ?? true,
+        outcome: failure.outcome ?? 'unknown',
+      });
+    }
+    if (request.status !== SKY_STATUS.OK) {
+      this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      return firmwareStatusError(SKY_OPCODES.LA_READ_BURST, request.status, { reason: 'read-rejected' });
+    }
+    const classified = this.#adapter.classifyReadBurstResult({
+      status: request.status,
+      body: request.body,
+      offset,
+      len,
+      capturedBytes,
+    });
+    if (classified.ok !== true) {
+      this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      return logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'READ_BURST response body is inconsistent', {
+        reason: classified.reason,
+        offset,
+        len,
+        capturedBytes,
+      }, { executed: true, outcome: 'failed' });
+    }
+    collector.expected = classified.total;
+    if (collector.expected === 0 || collector.receivedBytes >= collector.expected) {
+      if (this.#burstCollector === collector) this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      // If expected===0 there are no SKYL frames to wait for.
+      if (collector.expected === 0) {
+        return {
+          ok: true,
+          offset,
+          len,
+          total: classified.total,
+          truncated: classified.truncated,
+          truncatedBytes: classified.truncatedBytes,
+          reserved: classified.reserved,
+          bytes: collector.store.allBytes(),
+          store: collector.store,
+          seqStats: collector.seqTracker.stats(),
+          receivedBytes: collector.receivedBytes,
+        };
+      }
+    }
+    // The completion may have raced ahead of the classified response; wait only
+    // if the collector has not already been resolved/cleared.
+    let completion;
+    if (collector.receivedBytes >= collector.expected) {
+      if (this.#burstCollector === collector) this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      completion = { kind: 'complete' };
+    } else {
+      completion = await promise;
+    }
+    if (completion.kind !== 'complete') {
+      this.#burstCollector = null;
+      clearTimeout(collector.timer);
+      if (completion.kind === 'timeout') {
+        this.#markUnknown('read-burst-timeout');
+        return logicError(LOGIC_ERROR_CODES.TIMEOUT, `READ_BURST SKYL data timed out after ${timeoutMs}ms`, {
+          reason: 'read-burst-timeout',
+          offset,
+          len,
+          expectedTotal: classified.total,
+          receivedBytes: collector.receivedBytes,
+          captureState: this.#captureState,
+          dirty: true,
+        }, { executed: true, outcome: 'unknown' });
+      }
+      this.#markUnknown('read-burst-disconnected');
+      return logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected while reading burst data', {
+        reason: 'read-burst-disconnected',
+        receivedBytes: collector.receivedBytes,
+      }, { executed: true, outcome: 'unknown' });
+    }
+    return {
+      ok: true,
+      offset,
+      len,
+      total: classified.total,
+      truncated: classified.truncated,
+      truncatedBytes: classified.truncatedBytes,
+      reserved: classified.reserved,
+      bytes: collector.store.allBytes(),
+      store: collector.store,
+      seqStats: collector.seqTracker.stats(),
+      receivedBytes: collector.receivedBytes,
+    };
+  }
+
+  #captureHostCounters(capture) {
+    const parserDiff = parserDelta(this.#parserSnapshot(), capture.parserBaseline);
+    const seqStats = capture.mode === 'burst' && capture.readSeqStats !== null
+      ? capture.readSeqStats
+      : capture.seqTracker.stats();
+    const storeStats = capture.store.stats();
+    const oddSampleBytes = capture.config.width === LA_WIDTH_16 && capture.readTruncatedBytes === 0
+      ? (capture.receivedBytes % 2)
+      : 0;
+    const truncatedBytes = capture.readTruncatedBytes + oddSampleBytes + (storeStats.overflowBytes ?? 0);
+    return {
+      seqGaps: seqStats.seqGaps,
+      gapFrames: seqStats.gapFrames,
+      badMagic: parserDiff.badMagic,
+      badLength: parserDiff.badLength,
+      badHeaderCrc: parserDiff.badHeaderCrc,
+      shortFrames: parserDiff.shortFrames,
+      badFrames: parserDiff.badFrames,
+      badMagicBytes: parserDiff.badMagicBytes,
+      truncatedBytes,
+      hostRingOverwritten: storeStats.overwrittenBytes,
+      receivedBytes: capture.receivedBytes,
+      expectedBytes: capture.expectedBytes,
+      overflowBytes: storeStats.overflowBytes ?? 0,
+    };
+  }
+
+  #finalizeCapture(capture, {
+    status,
+    expectedState,
+    unknownReason = null,
+    extraReasons = [],
+    expectedBytes = undefined,
+  } = {}) {
+    const previousSeqStats = capture.seqTracker.stats();
+    if (capture.mode === 'burst' && capture.readSeqStats !== undefined && capture.readSeqStats !== null) {
+      // Burst collector used a dedicated seq tracker; keep its stats.
+    } else {
+      capture.readSeqStats = null;
+    }
+    const seqStats = capture.mode === 'burst' && capture.readSeqStats !== null ? capture.readSeqStats : previousSeqStats;
+    capture.seqStats = seqStats;
+    if (expectedBytes !== undefined) capture.expectedBytes = expectedBytes;
+    const host = this.#captureHostCounters(capture);
+    const integrity = buildIntegrity({
+      mode: capture.mode,
+      status,
+      host,
+      config: capture.config,
+      expectedState,
+      expectedBytes: capture.expectedBytes,
+      receivedBytes: capture.receivedBytes,
+      extraReasons: [
+        ...(unknownReason === null ? [] : [unknownReason]),
+        ...extraReasons,
+      ],
+    });
+    capture.final = true;
+    capture.finalizedAt = this.#now();
+    capture.finalStatus = status;
+    capture.integrity = integrity;
+    capture.complete = integrity.ok === true;
+    capture.captureState = unknownReason === null
+      ? (capture.mode === 'burst' ? 'burst_done' : 'stream_stopped')
+      : 'unknown';
+    return integrity;
+  }
+
+  async startBurst({ config = undefined, client = null } = {}) {
+    const problem = this.#requireWritableControl();
+    if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
+    const selected = this.#configFromParams(config, { required: true });
+    if (selected.error !== undefined) {
+      return mapValidity(selected.error, { executed: false, outcome: 'not-executed' });
+    }
+    return this.#withWriteLock(async () => {
+      const priorCaptureState = this.#captureState;
+      this.#captureState = 'configuring';
+      const configured = await this.#sendConfigLocked(selected.config, client);
+      if (configured.ok !== true) {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return configured;
+      }
+      this.#captureState = 'burst_running';
+      const started = await this.#command({
+        opcode: SKY_OPCODES.LA_START_BURST,
+        timeoutMs: this.#timeouts.startBurst,
+        client,
+      });
+      if (started.kind !== 'response') {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return mapValidity(started.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'START_BURST failed'), {
+          executed: true,
+          outcome: started.outcome ?? 'unknown',
+        });
+      }
+      if (started.status !== SKY_STATUS.OK) {
+        const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_BURST, started.status, started.body);
+        const error = firmwareStatusError(SKY_OPCODES.LA_START_BURST, started.status, {
+          laStatus: decoded.laStatus ?? undefined,
+        });
+        if (started.status === SKY_STATUS.TIMEOUT) {
+          this.#captureState = 'error';
+          this.#dirty = false;
+        } else {
+          this.#captureState = priorCaptureState;
+        }
+        return mapValidity(error, { executed: true, outcome: 'failed' });
+      }
+      const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_BURST, started.status, started.body);
+      if (decoded.laStatus === null) {
+        this.#markUnknown('start-burst-missing-status');
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'START_BURST success response is missing the 80-byte LaStatus', {
+          reason: 'missing-la-status',
+          bodyLength: started.body?.length ?? 0,
+        }), { executed: true, outcome: 'unknown' });
+      }
+      const status = decoded.laStatus;
+      this.#lastDeviceStatus = status;
+      this.#generation += 1;
+      const capture = {
+        captureId: `logic-cap-${this.#sessionId}-${this.#generation}`,
+        generation: this.#generation,
+        sessionId: this.#sessionId,
+        mode: 'burst',
+        config: selected.config,
+        status,
+        finalStatus: null,
+        captureState: 'readback',
+        createdAt: this.#now(),
+        finalizedAt: null,
+        final: false,
+        store: createBurstStore({ maxBytes: Math.max(1, Math.min(LOGIC_LIMITS.maxCaptureBytes, selected.config.bytes)) }),
+        seqTracker: createSeqTracker(),
+        readSeqStats: null,
+        parserBaseline: this.#parserSnapshot(),
+        receivedBytes: 0,
+        expectedBytes: null,
+        readTruncatedBytes: 0,
+        complete: false,
+        integrity: null,
+        stopUnknown: false,
+        unknownReason: null,
+      };
+      this.#capture = capture;
+      this.#pendingStreamCapture = null;
+      this.#burstCollector = null;
+      this.#appendEvent('capture_started', {
+        captureId: capture.captureId,
+        generation: capture.generation,
+        mode: 'burst',
+        config: selected.config,
+        status,
+        sideEffects: selected.sideEffects,
+      });
+      // Reset sequence tracking at capture start; burst read uses its own tracker.
+      const capturedBytes = status.bytes_captured;
+      if (capturedBytes > 0) {
+        // Ask for the full configured length: the firmware truncates to the
+        // actually captured bytes as a success, which exposes truncation as
+        // an explicit integrity fact instead of hiding a short capture.
+        const readLen = selected.config.bytes;
+        const readResult = await this.#performReadBurstLocked({
+          capture,
+          offset: 0,
+          len: readLen,
+          capturedBytes,
+          state: status.state,
+          timeoutMs: this.#timeouts.readBurst,
+          client,
+        });
+        if (readResult.ok !== true) {
+          // Keep a readable capture with complete:false and an explicit reason.
+          capture.receivedBytes = readResult.receivedBytes ?? 0;
+          capture.expectedBytes = readResult.expectedTotal ?? readLen;
+          capture.readSeqStats = { seqGaps: 0, gapFrames: 0 };
+          this.#finalizeCapture(capture, {
+            status,
+            expectedState: LA_STATE.BURST_DONE,
+            unknownReason: this.#dirty ? 'capture-state-unknown' : null,
+            extraReasons: [readResult.error?.details?.reason ?? 'read-burst-failed'].filter(Boolean),
+          });
+          const finalCaptureState = this.#dirty ? 'unknown' : (LA_STATE_NAMES[status.state] ?? 'burst_done');
+          capture.captureState = finalCaptureState;
+          this.#captureState = finalCaptureState;
+          this.#revision += 1;
+          const error = {
+            ...readResult,
+            executed: true,
+            outcome: this.#dirty ? 'unknown' : 'failed',
+            capture: this.#captureSummary(capture),
+            sideEffects: selected.sideEffects,
+          };
+          return error;
+        }
+        capture.receivedBytes = readResult.receivedBytes;
+        capture.expectedBytes = readResult.total;
+        capture.readSeqStats = readResult.seqStats;
+        if (readResult.bytes.length > 0) capture.store.append(readResult.bytes);
+        if (readResult.truncated) capture.readTruncatedBytes += readResult.truncatedBytes;
+      } else {
+        capture.expectedBytes = 0;
+        capture.readSeqStats = { seqGaps: 0, gapFrames: 0 };
+        if (selected.config.bytes > 0) {
+          capture.readTruncatedBytes += selected.config.bytes;
+        }
+      }
+      const integrity = this.#finalizeCapture(capture, {
+        status,
+        expectedState: LA_STATE.BURST_DONE,
+        extraReasons: [],
+      });
+      this.#captureState = 'burst_done';
+      this.#dirty = false;
+      this.#writeBlocked = false;
+      this.#revision += 1;
+      this.#appendEvent(capture.complete ? 'capture_complete' : 'capture_incomplete', {
+        captureId: capture.captureId,
+        generation: capture.generation,
+        integrity,
+        sideEffects: selected.sideEffects,
+      });
+      return logicOk({
+        ...this.#captureSummary(capture, { sideEffects: selected.sideEffects }),
+        revision: this.#revision,
+        leaseId: this.#leaseId,
+      });
+    });
+  }
+
+  async startStream({ config = undefined, client = null } = {}) {
+    const problem = this.#requireWritableControl();
+    if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
+    const selected = this.#configFromParams(config, { required: true });
+    if (selected.error !== undefined) {
+      return mapValidity(selected.error, { executed: false, outcome: 'not-executed' });
+    }
+    if (selected.config.clkSrc === 2) {
+      return mapValidity(logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'START_STREAM does not support clkSrc=2 (SW toggle)', {
+        reason: 'clk-src-unsupported-for-stream',
+        clkSrc: 2,
+      }), { executed: false, outcome: 'not-executed' });
+    }
+    return this.#withWriteLock(async () => {
+      const priorCaptureState = this.#captureState;
+      this.#captureState = 'configuring';
+      const configured = await this.#sendConfigLocked(selected.config, client);
+      if (configured.ok !== true) {
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return configured;
+      }
+      this.#generation += 1;
+      const pending = {
+        captureId: `logic-cap-${this.#sessionId}-${this.#generation}`,
+        generation: this.#generation,
+        sessionId: this.#sessionId,
+        mode: 'stream',
+        config: selected.config,
+        status: null,
+        finalStatus: null,
+        captureState: 'streaming',
+        createdAt: this.#now(),
+        finalizedAt: null,
+        final: false,
+        store: createStreamRing({
+          capacityBytes: this.#ringCapacityBytes,
+          sampleBytes: selected.config.width === LA_WIDTH_16 ? 2 : 1,
+        }),
+        seqTracker: createSeqTracker(),
+        readSeqStats: null,
+        parserBaseline: this.#parserSnapshot(),
+        receivedBytes: 0,
+        expectedBytes: null,
+        readTruncatedBytes: 0,
+        complete: false,
+        integrity: null,
+        stopUnknown: false,
+        unknownReason: null,
+      };
+      this.#pendingStreamCapture = pending;
+      const started = await this.#command({
+        opcode: SKY_OPCODES.LA_START_STREAM,
+        timeoutMs: this.#timeouts.startBurst,
+        client,
+      });
+      if (started.kind !== 'response') {
+        if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
+        this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
+        return mapValidity(started.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'START_STREAM failed'), {
+          executed: true,
+          outcome: started.outcome ?? 'unknown',
+        });
+      }
+      if (started.status !== SKY_STATUS.OK) {
+        if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
+        if (started.status === SKY_STATUS.TIMEOUT) {
+          this.#captureState = 'error';
+          this.#dirty = false;
+        } else {
+          this.#captureState = priorCaptureState;
+        }
+        const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_STREAM, started.status, started.body);
+        return mapValidity(firmwareStatusError(SKY_OPCODES.LA_START_STREAM, started.status, {
+          laStatus: decoded.laStatus ?? undefined,
+        }), { executed: true, outcome: 'failed' });
+      }
+      const decoded = decodeStartResponseBody(SKY_OPCODES.LA_START_STREAM, started.status, started.body);
+      if (decoded.laStatus === null) {
+        if (this.#pendingStreamCapture === pending) this.#pendingStreamCapture = null;
+        this.#markUnknown('start-stream-missing-status');
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'START_STREAM success response is missing the 80-byte LaStatus', {
+          reason: 'missing-la-status',
+          bodyLength: started.body?.length ?? 0,
+        }), { executed: true, outcome: 'unknown' });
+      }
+      pending.status = decoded.laStatus;
+      this.#lastDeviceStatus = decoded.laStatus;
+      this.#pendingStreamCapture = null;
+      this.#capture = pending;
+      this.#captureState = 'streaming';
+      this.#dirty = false;
+      this.#writeBlocked = false;
+      this.#revision += 1;
+      // Provisional (in-progress) integrity snapshot; final verdict comes after STOP.
+      const host = this.#captureHostCounters(pending);
+      const provisional = buildIntegrity({
+        mode: 'stream',
+        status: decoded.laStatus,
+        host,
+        config: pending.config,
+        expectedState: LA_STATE.STREAMING,
+        extraReasons: ['capture-in-progress'],
+      });
+      pending.integrity = provisional;
+      pending.complete = false;
+      this.#appendEvent('capture_started', {
+        captureId: pending.captureId,
+        generation: pending.generation,
+        mode: 'stream',
+        config: selected.config,
+        status: decoded.laStatus,
+        sideEffects: selected.sideEffects,
+      });
+      return logicOk({
+        ...this.#captureSummary(pending, { sideEffects: selected.sideEffects }),
+        complete: false,
+        final: false,
+        revision: this.#revision,
+        leaseId: this.#leaseId,
+      });
+    });
+  }
+
+  async stop({ client = null } = {}) {
+    if (this.#closed || this.#linkState === 'closed') {
+      return mapValidity(logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' }), {
+        executed: false,
+        outcome: 'not-executed',
+      });
+    }
+    if (this.#linkState !== 'open') {
+      return mapValidity(logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport is disconnected; STOP cannot be delivered', {
+        reason: 'disconnected',
+        captureState: this.#captureState,
+      }), { executed: false, outcome: 'unknown' });
+    }
+    return this.#withWriteLock(async () => {
+      const result = await this.#sendLocked({
+        opcode: SKY_OPCODES.LA_STOP,
+        timeoutMs: this.#timeouts.stop,
+      });
+      if (result.kind !== 'response') {
+        if (result.kind === 'timeout') {
+          this.#markUnknown('stop-timeout');
+          const active = this.#capture !== null && this.#capture.final !== true ? this.#capture : null;
+          if (active !== null) {
+            this.#finalizeCapture(active, {
+              status: active.finalStatus ?? active.status,
+              expectedState: active.mode === 'stream' ? LA_STATE.STREAM_STOPPED : LA_STATE.BURST_DONE,
+              unknownReason: 'stop-timeout',
+            });
+            active.captureState = 'unknown';
+          }
+          this.#captureState = 'unknown';
+          this.#dirty = true;
+          this.#writeBlocked = true;
+          this.#appendEvent('stop_timeout', { captureState: 'unknown', dirty: true });
+          return mapValidity(logicError(LOGIC_ERROR_CODES.TIMEOUT, `STOP response timed out after ${this.#timeouts.stop}ms; capture state is unknown`, {
+            reason: 'stop-timeout',
+            captureState: 'unknown',
+            dirty: true,
+            captureId: active?.captureId ?? null,
+          }), { executed: true, outcome: 'unknown' });
+        }
+        const failure = this.#responseStatus(result, SKY_OPCODES.LA_STOP, { timeoutMs: this.#timeouts.stop, client });
+        return mapValidity(failure.error ?? logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'STOP failed'), {
+          executed: failure.executed ?? true,
+          outcome: failure.outcome ?? 'unknown',
+        });
+      }
+      if (result.status !== SKY_STATUS.OK) {
+        this.#markUnknown('stop-rejected');
+        return mapValidity(firmwareStatusError(SKY_OPCODES.LA_STOP, result.status, { reason: 'stop-rejected' }), {
+          executed: true,
+          outcome: 'failed',
+        });
+      }
+      const decoded = decodeStartResponseBody(SKY_OPCODES.LA_STOP, result.status, result.body);
+      if (decoded.laStatus === null) {
+        this.#markUnknown('stop-missing-status');
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'STOP success response is missing the 80-byte LaStatus', {
+          reason: 'missing-la-status',
+          bodyLength: result.body?.length ?? 0,
+        }), { executed: true, outcome: 'unknown' });
+      }
+      const status = decoded.laStatus;
+      this.#lastDeviceStatus = status;
+      const active = this.#capture !== null && this.#capture.final !== true ? this.#capture : null;
+      let integrity = null;
+      if (active !== null) {
+        const expectedState = active.mode === 'stream' ? LA_STATE.STREAM_STOPPED : LA_STATE.BURST_DONE;
+        const expectedBytes = active.mode === 'stream'
+          ? (status.stream_bytes_sent > 0 ? status.stream_bytes_sent : null)
+          : (status.bytes_captured > 0 ? status.bytes_captured : active.expectedBytes);
+        integrity = this.#finalizeCapture(active, {
+          status,
+          expectedState,
+          expectedBytes,
+        });
+        active.captureState = status.state === LA_STATE.STREAM_STOPPED
+          ? 'stream_stopped'
+          : status.state === LA_STATE.BURST_DONE
+            ? 'burst_done'
+            : status.state === LA_STATE.ERROR
+              ? 'error'
+              : (active.mode === 'stream' ? 'stream_stopped' : 'burst_done');
+      }
+      if (status.state === LA_STATE.STREAM_STOPPED) this.#captureState = 'stream_stopped';
+      else if (status.state === LA_STATE.BURST_DONE) this.#captureState = 'burst_done';
+      else if (status.state === LA_STATE.IDLE) this.#captureState = active !== null ? this.#captureState : 'idle';
+      else this.#captureState = active !== null ? this.#capture?.captureState ?? 'stream_stopped' : 'idle';
+      this.#dirty = false;
+      this.#writeBlocked = false;
+      this.#revision += 1;
+      this.#appendEvent('capture_stopped', {
+        captureId: active?.captureId ?? this.#capture?.captureId ?? null,
+        generation: active?.generation ?? this.#generation,
+        status,
+        integrity,
+        sideEffects: active !== null ? sideEffectsForWidth(active.config.width) : null,
+      });
+      const value = {
+        ...this.#snapshotValue({ client }),
+        stopped: true,
+        status,
+        captureId: active?.captureId ?? this.#capture?.captureId ?? null,
+        generation: active?.generation ?? this.#generation,
+        captureState: this.#captureState,
+        complete: active?.complete ?? null,
+        integrity: integrity ?? active?.integrity ?? this.#capture?.integrity ?? null,
+        capture: this.#capture === null ? null : this.#captureSummary(this.#capture),
+        sideEffects: active !== null ? sideEffectsForWidth(active.config.width) : (this.#lastConfig !== null ? sideEffectsForWidth(this.#lastConfig.width) : null),
+        revision: this.#revision,
+        leaseId: this.#leaseId,
+      };
+      return logicOk(value);
+    });
+  }
+
+  /** Read-only LA_STATUS query used for post-timeout/disconnect reconciliation. */
+  async queryStatus({ refresh = true, client = null } = {}) {
+    const problem = this.#requireOpen();
+    if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
+    if (refresh !== true) {
+      return logicOk({
+        ...this.#snapshotValue({ client }),
+        refreshed: false,
+        captureState: this.#captureState,
+        dirty: this.#dirty,
+        captureId: this.#capture?.captureId ?? null,
+        complete: this.#capture?.complete ?? null,
+        integrity: this.#capture?.integrity ?? null,
+        capture: this.#capture === null ? null : this.#captureSummary(this.#capture),
+      });
+    }
+    return this.#withWriteLock(async () => {
+      const result = await this.#command({
+        opcode: SKY_OPCODES.LA_STATUS,
+        timeoutMs: this.#timeouts.command,
+        client,
+      });
+      if (result.kind !== 'response') {
+        return mapValidity(result.error ?? logicError(LOGIC_ERROR_CODES.TIMEOUT, 'LA_STATUS failed'), {
+          executed: false,
+          outcome: 'unknown',
+        });
+      }
+      if (result.status !== SKY_STATUS.OK) {
+        return mapValidity(firmwareStatusError(SKY_OPCODES.LA_STATUS, result.status), {
+          executed: true,
+          outcome: 'failed',
+        });
+      }
+      const status = decodeLaStatus(result.body);
+      if (status === null) {
+        return mapValidity(logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'LA_STATUS response body is not 80 bytes', {
+          reason: 'short-la-status',
+          bodyLength: result.body?.length ?? 0,
+        }), { executed: true, outcome: 'failed' });
+      }
+      this.#lastDeviceStatus = status;
+      let reconciled = false;
+      if (this.#dirty) {
+        const running = status.state === LA_STATE.STREAMING || status.state === LA_STATE.BURST_RUNNING;
+        if (!running) {
+          this.#dirty = false;
+          this.#writeBlocked = false;
+          reconciled = true;
+          const active = this.#capture !== null && (this.#capture.final !== true || this.#capture.stopUnknown) ? this.#capture : null;
+          if (active !== null) {
+            const expectedState = active.mode === 'stream' ? LA_STATE.STREAM_STOPPED : LA_STATE.BURST_DONE;
+            const expectedBytes = active.mode === 'stream'
+              ? (status.stream_bytes_sent > 0 ? status.stream_bytes_sent : active.expectedBytes)
+              : (status.bytes_captured > 0 ? status.bytes_captured : active.expectedBytes);
+            this.#finalizeCapture(active, {
+              status,
+              expectedState,
+              expectedBytes,
+              unknownReason: null,
+            });
+            active.stopUnknown = false;
+            active.unknownReason = null;
+          }
+          if (status.state === LA_STATE.STREAM_STOPPED) this.#captureState = 'stream_stopped';
+          else if (status.state === LA_STATE.BURST_DONE) this.#captureState = 'burst_done';
+          else if (status.state === LA_STATE.ERROR) this.#captureState = 'error';
+          else this.#captureState = 'idle';
+          this.#appendEvent('status_reconciled', {
+            state: status.state,
+            stateName: LA_STATE_NAMES[status.state] ?? 'unknown',
+            captureState: this.#captureState,
+          });
+        } else {
+          this.#captureState = status.state === LA_STATE.STREAMING ? 'streaming' : 'burst_running';
+        }
+      } else if (status.state === LA_STATE.IDLE && this.#captureState !== 'streaming') {
+        this.#captureState = 'idle';
+      }
+      return logicOk({
+        ...this.#snapshotValue({ client }),
+        status,
+        refreshed: true,
+        reconciled,
+        captureState: this.#captureState,
+        dirty: this.#dirty,
+        captureId: this.#capture?.captureId ?? null,
+        complete: this.#capture?.complete ?? null,
+        integrity: this.#capture?.integrity ?? null,
+        capture: this.#capture === null ? null : this.#captureSummary(this.#capture),
+        revision: this.#revision,
+        leaseId: this.#leaseId,
+      });
+    });
+  }
+
+  async close() {
+    if (this.#closed) {
+      return logicOk({
+        sessionId: this.#sessionId,
+        closed: true,
+        captureState: this.#captureState,
+        stopAttempted: false,
+        stopSucceeded: null,
+        leaseReleased: false,
+      });
+    }
+    let stopAttempted = false;
+    let stopSucceeded = null;
+    const active = this.#capture !== null && this.#capture.final !== true;
+    if (this.#linkState === 'open' && (active || this.#captureState === 'streaming' || this.#dirty)) {
+      stopAttempted = true;
+      try {
+        const stopped = await this.#withWriteLock(() => this.#sendLocked({
+          opcode: SKY_OPCODES.LA_STOP,
+          timeoutMs: this.#timeouts.close,
+        }));
+        stopSucceeded = stopped.kind === 'response' && stopped.status === SKY_STATUS.OK;
+      } catch {
+        stopSucceeded = false;
+      }
+      if (stopSucceeded !== true) this.#markUnknown('close-stop-failed');
+    }
+    this.#linkState = 'closing';
+    this.#closed = true;
+    this.#unsubscribeAll();
+    this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic session closed') });
+    this.#failBurstCollector({ kind: 'disconnected' });
+    try { await this.#transport.close?.(); } catch { /* best effort */ }
+    this.#linkState = 'closed';
+    if (this.#captureState !== 'unknown') this.#captureState = 'closed';
+    this.#appendEvent('session.closed', {
+      sessionId: this.#sessionId,
+      stopAttempted,
+      stopSucceeded,
+      captureState: this.#captureState,
+    });
+    return logicOk({
+      sessionId: this.#sessionId,
+      closed: true,
+      captureState: this.#captureState,
+      stopAttempted,
+      stopSucceeded,
+      dirty: this.#dirty,
+      revision: this.#revision,
+      leaseId: this.#leaseId,
+      capture: this.#capture === null ? null : this.#captureSummary(this.#capture),
+    });
+  }
+
+  async dispose() {
+    try { await this.close(); } catch { /* best effort */ }
+  }
+
+  /* ───────────────────────── read / edges / measure ───────────────────────── */
+
+  #captureProblem(captureId, generation) {
+    if (this.#capture === null) {
+      return logicError(LOGIC_ERROR_CODES.NOT_FOUND, 'no logic capture is available in this session', { reason: 'no-capture' });
+    }
+    if (captureId !== undefined && captureId !== null) {
+      if (typeof captureId !== 'string' || captureId !== this.#capture.captureId) {
+        return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'captureId refers to an older or unknown capture', {
+          reason: 'capture-changed',
+          captureId: String(captureId),
+          currentCaptureId: this.#capture.captureId,
+          currentGeneration: this.#generation,
+        });
+      }
+    }
+    if (generation !== undefined && generation !== null && generation !== this.#capture.generation) {
+      return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'generation has changed since the cursor was issued', {
+        reason: 'generation-changed',
+        generation,
+        currentGeneration: this.#generation,
+      });
+    }
+    return null;
+  }
+
+  #readSamplesSync(params = {}) {
+    const limitDefault = LOGIC_LIMITS.defaultPageBytes;
+    const limitMax = LOGIC_LIMITS.maxPageBytes;
+    let offsetBytes = params.offsetBytes;
+    let cursorData = null;
+    if (params.cursor !== undefined && params.cursor !== null) {
+      cursorData = decodeCursor(params.cursor);
+      if (cursorData === null) {
+        return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor is not a valid logic sample cursor', {
+          reason: 'invalid-cursor',
+        });
+      }
+      if (offsetBytes !== undefined && offsetBytes !== cursorData.offsetBytes) {
+        return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'cursor and offsetBytes disagree', {
+          reason: 'cursor-offset-conflict',
+        });
+      }
+      const cursorProblem = this.#captureProblem(cursorData.captureId, cursorData.generation);
+      if (cursorProblem !== null) return cursorProblem;
+      offsetBytes = cursorData.offsetBytes;
+    } else {
+      const captureProblem = this.#captureProblem(params.captureId, params.generation);
+      if (captureProblem !== null) return captureProblem;
+    }
+    const capture = this.#capture;
+    if (capture === null) {
+      return logicError(LOGIC_ERROR_CODES.NOT_FOUND, 'no logic capture is available in this session', { reason: 'no-capture' });
+    }
+    const limit = params.limit === undefined || params.limit === null ? limitDefault : params.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > limitMax) {
+      return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, `limit must be an integer 1..${limitMax}`, {
+        reason: 'invalid-limit',
+      });
+    }
+    const stats = capture.store.stats();
+    if (offsetBytes === undefined || offsetBytes === null) {
+      offsetBytes = stats.oldestOffset;
+    }
+    if (!Number.isInteger(offsetBytes) || offsetBytes < 0) {
+      return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'offsetBytes must be a non-negative integer', {
+        reason: 'invalid-offset',
+      });
+    }
+    if (capture.config.width === LA_WIDTH_16 && offsetBytes % 2 !== 0) {
+      return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, '16-bit sample offset must be even', {
+        reason: 'unaligned-16bit',
+      });
+    }
+    const read = capture.store.read(offsetBytes, limit);
+    if (read.ok !== true) {
+      return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'requested samples were overwritten in the host ring', {
+        reason: read.reason ?? 'overwritten',
+        oldestOffset: read.oldestOffset ?? stats.oldestOffset,
+        newestOffset: read.newestOffset ?? stats.newestOffset,
+        capacityBytes: stats.capacityBytes,
+        overwrittenBytes: read.overwrittenBytes ?? stats.overwrittenBytes,
+        captureId: capture.captureId,
+        generation: capture.generation,
+      });
+    }
+    let bytes = read.bytes;
+    if (capture.config.width === LA_WIDTH_16 && bytes.length % 2 !== 0 && read.eof !== true) {
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+    const unpacked = unpackSamples(bytes, capture.config.width);
+    const nextOffset = offsetBytes + bytes.length;
+    const nextCursor = read.eof === true ? null : encodeCursor(capture.captureId, capture.generation, nextOffset);
+    const status = capture.finalStatus ?? capture.status;
+    const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
+    return logicOk({
+      sessionId: this.#sessionId,
+      captureId: capture.captureId,
+      generation: capture.generation,
+      mode: capture.mode,
+      captureState: capture.captureState,
+      width: capture.config.width,
+      offsetBytes,
+      byteLength: bytes.length,
+      totalBytes: stats.totalBytes,
+      bufferedBytes: stats.bufferedBytes,
+      oldestOffset: stats.oldestOffset,
+      newestOffset: stats.newestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
+      dataBase64: Buffer.from(bytes).toString('base64'),
+      encoding: 'base64',
+      samples: unpacked.samples,
+      sampleStart: capture.config.width === LA_WIDTH_16 ? Math.floor(offsetBytes / 2) : offsetBytes,
+      sampleCount: unpacked.sampleCount,
+      leftoverBytes: unpacked.truncatedBytes,
+      eof: read.eof === true,
+      nextOffset: read.eof === true ? null : nextOffset,
+      nextCursor,
+      complete: capture.complete === true,
+      final: capture.final === true,
+      integrity: capture.integrity,
+      rate,
+      timeAxis: buildTimeAxis(status ?? {}, {
+        calibratedExternalHz: this.#calibratedExternalHz,
+        hostDurationMs: capture.finalizedAt !== null ? Math.max(0, capture.finalizedAt - capture.createdAt) : null,
+      }),
+      capture: this.#captureSummary(capture),
+      revision: this.#revision,
+      leaseId: this.#leaseId,
+    });
+  }
+
+  readSamples(params = {}) {
+    return withReadEnvelope(this.#readSamplesSync(params));
+  }
+
+  readEvents(params = {}) {
+    const currentCapture = this.#capture;
+    if (params.captureId !== undefined && params.captureId !== null) {
+      if (currentCapture === null || params.captureId !== currentCapture.captureId) {
+        return withReadEnvelope(logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'captureId refers to an older or unknown capture', {
+          reason: 'capture-changed',
+          captureId: String(params.captureId),
+          currentCaptureId: currentCapture?.captureId ?? null,
+          currentGeneration: this.#generation,
+        }));
+      }
+    }
+    if (params.generation !== undefined && params.generation !== null && params.generation !== this.#generation) {
+      return withReadEnvelope(logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'generation has changed since the event cursor was issued', {
+        reason: 'generation-changed',
+        generation: params.generation,
+        currentGeneration: this.#generation,
+      }));
+    }
+    const afterCursor = params.afterCursor !== undefined ? params.afterCursor : params.cursor;
+    const result = this.#events.read({
+      afterCursor,
+      limit: params.limit,
+      captureId: currentCapture?.captureId,
+      generation: this.#generation,
+      fromMs: params.fromMs,
+      toMs: params.toMs,
+    });
+    if (result.ok !== true) {
+      const code = result.code ?? LOGIC_ERROR_CODES.INVALID_ARGUMENT;
+      return withReadEnvelope(logicError(code, code === LOGIC_ERROR_CODES.CURSOR_EXPIRED
+        ? 'event cursor has expired or belongs to an older capture generation'
+        : `invalid event read: ${result.reason}`, {
+        reason: result.reason,
+        oldestSeq: result.oldestSeq,
+        newestSeq: result.newestSeq,
+        capacity: result.capacity,
+        dropped: result.dropped,
+        captureId: currentCapture?.captureId ?? null,
+        generation: this.#generation,
+      }));
+    }
+    return logicOk({
+      ...result,
+      sessionId: this.#sessionId,
+      captureId: currentCapture?.captureId ?? null,
+      generation: this.#generation,
+    });
+  }
+
+  #captureBytesForAnalysis(captureId, generation) {
+    const problem = this.#captureProblem(captureId, generation);
+    if (problem !== null) return { error: withReadEnvelope(problem) };
+    const capture = this.#capture;
+    if (capture === null) {
+      return { error: withReadEnvelope(logicError(LOGIC_ERROR_CODES.NOT_FOUND, 'no logic capture is available in this session', { reason: 'no-capture' })) };
+    }
+    const stats = capture.store.stats();
+    const bytes = capture.store.allBytes();
+    const status = capture.finalStatus ?? capture.status;
+    const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
+    const sampleBytes = capture.config.width === LA_WIDTH_16 ? 2 : 1;
+    const sampleBaseOffset = Math.floor(stats.oldestOffset / sampleBytes);
+    return { capture, bytes, stats, rate, status, sampleBytes, sampleBaseOffset };
+  }
+
+  readEdges(params = {}) {
+    const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
+    if (selected.error !== undefined) return selected.error;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
+    const cursor = params.cursor;
+    const result = extractEdges({
+      bytes,
+      width: capture.config.width,
+      channels: params.channels,
+      channelMask: params.channelMask,
+      edge: params.edge ?? 'both',
+      ...(params.offsetSamples === undefined ? {} : { offsetSamples: params.offsetSamples }),
+      ...(cursor === undefined || cursor === null ? {} : { cursor }),
+      ...(params.sampleCount === undefined ? {} : { sampleCount: params.sampleCount }),
+      limit: params.limit === undefined ? LOGIC_LIMITS.maxEdgesPage : params.limit,
+      rate,
+      captureId: capture.captureId,
+      generation: capture.generation,
+      complete: capture.complete === true,
+      integrity: capture.integrity,
+      sampleBaseOffset,
+    });
+    if (result.ok !== true) {
+      if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {
+        return withReadEnvelope({
+          ...result,
+          error: {
+            ...result.error,
+            details: {
+              ...result.error.details,
+              oldestOffset: stats.oldestOffset,
+              newestOffset: stats.newestOffset,
+              capacityBytes: stats.capacityBytes,
+              overwrittenBytes: stats.overwrittenBytes,
+              captureId: capture.captureId,
+              generation: capture.generation,
+            },
+          },
+        });
+      }
+      return withReadEnvelope(result);
+    }
+    return logicOk({
+      ...result.value,
+      sessionId: this.#sessionId,
+      oldestOffset: stats.oldestOffset,
+      newestOffset: stats.newestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
+      captureState: capture.captureState,
+      final: capture.final === true,
+      timeAxis: buildTimeAxis(status ?? {}, {
+        calibratedExternalHz: this.#calibratedExternalHz,
+        hostDurationMs: capture.finalizedAt !== null ? Math.max(0, capture.finalizedAt - capture.createdAt) : null,
+      }),
+      capture: this.#captureSummary(capture),
+      revision: this.#revision,
+      leaseId: this.#leaseId,
+    });
+  }
+
+  measure(params = {}) {
+    const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
+    if (selected.error !== undefined) return selected.error;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
+    const result = measureChannels({
+      bytes,
+      width: capture.config.width,
+      channels: params.channels,
+      channelMask: params.channelMask,
+      ...(params.offsetSamples === undefined ? {} : { offsetSamples: params.offsetSamples }),
+      ...(params.sampleCount === undefined ? {} : { sampleCount: params.sampleCount }),
+      rate,
+      captureId: capture.captureId,
+      generation: capture.generation,
+      complete: capture.complete === true,
+      integrity: capture.integrity,
+      sampleBaseOffset,
+    });
+    if (result.ok !== true) {
+      if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {
+        return withReadEnvelope({
+          ...result,
+          error: {
+            ...result.error,
+            details: {
+              ...result.error.details,
+              oldestOffset: stats.oldestOffset,
+              newestOffset: stats.newestOffset,
+              capacityBytes: stats.capacityBytes,
+              overwrittenBytes: stats.overwrittenBytes,
+              captureId: capture.captureId,
+              generation: capture.generation,
+            },
+          },
+        });
+      }
+      return withReadEnvelope(result);
+    }
+    return logicOk({
+      ...result.value,
+      sessionId: this.#sessionId,
+      oldestOffset: stats.oldestOffset,
+      newestOffset: stats.newestOffset,
+      hostRingOverwritten: stats.overwrittenBytes,
+      captureState: capture.captureState,
+      final: capture.final === true,
+      timeAxis: buildTimeAxis(status ?? {}, {
+        calibratedExternalHz: this.#calibratedExternalHz,
+        hostDurationMs: capture.finalizedAt !== null ? Math.max(0, capture.finalizedAt - capture.createdAt) : null,
+      }),
+      capture: this.#captureSummary(capture),
+      revision: this.#revision,
+      leaseId: this.#leaseId,
+    });
+  }
+
+}
+
+export function createLogicSession(options) {
+  return new LogicSession(options);
+}
+
+// Re-export helpers useful to service/tests without duplicating codec knowledge.
+export { encodeCursor, decodeCursor, decodeSkylFrame, readU16 };

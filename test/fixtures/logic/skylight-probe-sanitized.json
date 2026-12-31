@@ -1,0 +1,35 @@
+{
+  "fixture": "logic-skylight-probe-u5-sanitized",
+  "note": "Synthetic sanitized fixture; no real device capture, serial, path or sample content.",
+  "device": {
+    "vendorId": "1209",
+    "productId": "0001",
+    "interfaceNumber": 5,
+    "interfaceClass": 255,
+    "interfaceGuid": "56ebf96a-6d25-4d98-9f08-b55f47d5ae1c",
+    "interfacePath": "\\\\?\\usb#vid_1209&pid_0001&mi_05#0123456789abcdef01234567#{56ebf96a-6d25-4d98-9f08-b55f47d5ae1c}",
+    "serialNumber": "0123456789ABCDEF01234567",
+    "endpoints": [
+      { "address": 6, "type": "bulk", "maxPacketSize": 512 },
+      { "address": 134, "type": "bulk", "maxPacketSize": 512 }
+    ],
+    "if0Path": "\\\\?\\usb#vid_1209&pid_0001&mi_00#0123456789abcdef01234567#{a5dcbf10-6530-11d2-901f-00c04fb951ed}",
+    "cdcPath": "\\\\?\\usb#vid_1209&pid_0001&mi_04#0123456789abcdef01234567#{86e0d1e0-8089-11d0-9ce4-08003e301f73}",
+    "parentDeviceId": "USB\\VID_1209&PID_0001\\0123456789ABCDEF01234567",
+    "containerId": "{11111111-2222-3333-4444-555555555555}"
+  },
+  "config": {
+    "width": 8,
+    "clkSrc": 1,
+    "sampleCount": 16,
+    "flags": 0,
+    "clkParam": 0,
+    "patternMask": 0
+  },
+  "sampleHex": "0001020304070f1f3f7f7f3f1f0f0703",
+  "expected": {
+    "bytes": 16,
+    "clkSrcName": "tim4",
+    "rateKnown": true
+  }
+}
