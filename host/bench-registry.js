@@ -9,6 +9,17 @@
  *   `createSshStorage` 的 `<root>/ssh` 目录。
  * - 消费方只注入依赖：`path`、可替换 `fs`、`platform`、`now`、`tmpIdFactory`、`serialize`。
  *
+ * 写准入
+ * - `put` 与 `updateBench` 必须携带 Host 签发的 `hostEvidence`，并统一走 P1 live
+ *   `validateBenchRecord`；缺失、`undefined`、`null` 或空证据列表都 fail-closed。
+ * - 离线 `validatePersistedBenchRecord` 只用于磁盘重载与 `restoreProject` 归档恢复。
+ * - 持久文档的 `projects` / 项目桶 / 规范化输出映射均为 null-prototype 字典，动态项目键
+ *   （含 `toString` / `valueOf` / `hasOwnProperty` 等合法名称）不会命中原型属性。
+ * - 所有项目间共享同一 canonical `targetId` 与 `stableDeviceId` 的全局占用检查；`targetId`
+ *   是持久记录可重建的权威目标身份，跨越绑定角色/身份来源的物理等价别名无法仅凭持久
+ *   记录重建，因此不另外臆造等价关系。跨项目冲突错误不携带另一项目的键或 benchId。
+ * - 字节读取使用 fatal UTF-8 解码；非法 UTF-8 返回稳定 `bench-registry/invalid-json`。
+ *
  * 持久模型（封闭 schema，未知/派生/运行时字段一律拒绝）
  * ```
  * {
@@ -33,10 +44,16 @@
  *   自动修复或覆盖写；后续写入事务同样先读取并校验，损坏时拒绝写入。
  *
  * 单队列事务与 revision
- * - 所有公开读/写都进入同一个串行事务队列。每个事务都在队列内重新读取磁盘文本、严格解析、
- *   校验、比较 revision、检查冲突、构造私有副本、原子写入；只有写入成功后才把结果返回给调用方。
- *   本模块不保留跨事务的权威内存副本，因此失败事务不可能留下“内存已变、磁盘未变”的状态；
- *   同实例/冷启动读取都只能看到完整的旧版或完整的新版。
+ * - 所有公开读/写都进入按规范化绝对路径共享的串行事务资源。路径键在构造时固化绝对路径，
+ *   解析符号链接（文件不存在时解析最近存在的祖先再拼回余段），Windows 路径折叠大小写；
+ *   同进程内不同实例/相对路径/大小写/符号链接别名都落到同一条队列。跨进程并发不由本模块
+ *   串行化，组合根必须保证单一写入 Host 进程或在外层加文件锁。
+ * - 每个事务都在队列内重新读取磁盘文本、严格解析、校验、比较 revision、检查冲突、构造私有
+ *   副本、原子写入；只有写入成功后才把结果返回给调用方。本模块不保留跨事务的权威内存副本，
+ *   因此失败事务不可能留下“内存已变、磁盘未变”的状态；同实例/冷启动读取都只能看到完整的
+ *   旧版或完整的新版。
+ * - 写前将独立 canonical 克隆冻结后交给 serializer；回环校验以独立 expected 克隆为准，成功
+ *   响应从序列化文本的严格回读文档构造，保证响应 revision/记录与落盘同版。
  * - bench 写事务（`put` / `updateBench` / `removeBench`）的 `expectedRevision` 比较对象是该 bench
  *   记录的 `bindingRevision`（新建记录从 0 开始；更新/删除必须与当前 `bindingRevision` 相等，
  *   更新后的 `bindingRevision` 必须等于 `nextRevision(actual)`）。同一 bench 的并发 CAS 只会有
@@ -47,8 +64,9 @@
  *
  * 原子可见 vs 抗掉电持久性（不夸大）
  * - 所有平台承诺“原子可见”：临时文件写完后用 rename 覆盖目标，读者只能看到完整旧文档或完整新文档。
- * - POSIX：写入临时文件后先 `chmod 0600`、`fsync` 文件，再 rename，最后 `fsync` 父目录；任何步骤
- *   失败都回滚（目标旧内容保留，或对首次创建删除新目标），成功提交在支持目录 fsync 的本地文件系统上
+ * - POSIX：写入临时文件后先 `chmod 0600`、`fsync` 文件，再 rename；`mkdir` 返回首个新建目录时，
+ *   从叶目录向根逐级 `fsync` 新建目录及其父目录（否则仅同步目标目录）。任何步骤失败都回滚
+ *   （目标旧内容保留，或对首次创建删除新目标），成功提交在支持目录 fsync 的本地文件系统上
  *   具备文件+目录持久性。目录 fsync 失败的极端情况见 `#writeDocument` 的回滚约定。
  * - Windows：Node 的 `mode`/`chmod` 不设置 Windows ACL；本模块不调用 `chmod`，文档继承父目录 ACL。
  *   同用户进程、管理员/备份操作员等能读父目录的主体都能读该文件；文档按 P1 契约不含私钥/口令
@@ -60,8 +78,8 @@
  *   传 `releaseBenches: true` 时在**同一个事务**里删除项目桶并解除全部 bench/设备占用，返回被释放的
  *   bench 记录（可用于归档/`restoreProject`）。不存在/空项目删除为幂等结果，不递增 revision。
  * - `restoreProject` 原子恢复归档记录：只允许恢复到不存在或空的项目桶；逐条复核 schema、benchId
- *   派生、项目作用域、target 唯一与全局 stableDeviceId 唯一；任何冲突整笔失败、不落盘；旧项目键
- *   恢复不会复活已被释放/被其它项目重新占用的设备。
+ *   派生、项目作用域、项目内 target 唯一与全局 targetId/stableDeviceId 唯一；任何冲突整笔失败、
+ *   不落盘；旧项目键恢复不会复活已被释放/被其它项目重新占用的目标或设备。
  * - `pruneOrphanProjects` 按调用方给出的已知项目键集合清理孤立项目键（例如项目注册表里已删但
  *   benches.json 仍有桶的键），在同一事务中释放这些桶及其全部 bench，确保不存在没有入口清理的
  *   永久全局占用。模块自身每次移除最后一条 bench 时会剪掉空项目桶；手工编辑产生的空项目桶视为
@@ -70,17 +88,17 @@
  *   文件路径按传入值原样使用，不改变大小写，也不假设磁盘大小写语义。
  */
 
-import { Buffer } from 'node:buffer';
 import {
   chmod as nodeChmod,
   mkdir as nodeMkdir,
   open as nodeOpen,
   readFile as nodeReadFile,
+  realpath as nodeRealpath,
   rename as nodeRename,
   unlink as nodeUnlink,
   writeFile as nodeWriteFile,
 } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import pathModule from 'node:path';
 import {
   BENCH_ERROR_CODES,
   BENCH_ID_PATTERN,
@@ -141,8 +159,9 @@ export const BENCH_REGISTRY_SECURITY_CONTRACT = Object.freeze({
   windowsAcl: 'inherited-from-parent-directory',
   windowsPerFileAcl: false,
   windowsSameUserReadable: true,
-  powerLossDurability: 'posix-file-and-directory-fsync; windows-file-only-no-directory-guarantee',
+  powerLossDurability: 'posix-file-and-created-directory-chain-fsync; windows-file-only-no-directory-guarantee',
   persistedSecretFields: 'forbidden-by-P1-contract',
+  concurrencyScope: 'single-process-shared-queue-by-canonical-path; cross-process-lock-not-provided',
 });
 
 const DOCUMENT_FIELD_SET = new Set(BENCH_REGISTRY_DOCUMENT_FIELDS);
@@ -304,7 +323,13 @@ function clonePlain(value) {
   }
   const entries = ownDataEntries(value);
   if (entries === null) return null;
-  const out = {};
+  let proto = Object.prototype;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    proto = Object.prototype;
+  }
+  const out = proto === null ? Object.create(null) : {};
   for (const [key, child] of entries) defineDataProperty(out, key, clonePlain(child));
   return out;
 }
@@ -333,7 +358,7 @@ function freezeClone(value) {
 }
 
 function emptyDocument() {
-  return { version: BENCH_REGISTRY_VERSION, revision: 0, projects: {} };
+  return { version: BENCH_REGISTRY_VERSION, revision: 0, projects: Object.create(null) };
 }
 
 /* ─────────────────────────── 严格 JSON 解析（重复键检测） ─────────────────────────── */
@@ -519,7 +544,46 @@ function parseJsonStrict(text) {
 
 /* ─────────────────────────── 持久模型校验 ─────────────────────────── */
 
-/** 递归扫描运行时/派生/保留字段（不执行 getter、带环检测）。 */
+/** 字段名归类失败（保留键 / 运行时 / 派生字段）；通过返回 null。 */
+function forbiddenFieldNameFailure(key, childPath) {
+  if (RESERVED_KEYS.has(key)) {
+    return registryFailure(
+      BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
+      'persisted document contains a reserved object key',
+      { path: safePath(childPath), field: safeLabel(key, 128) },
+      'reserved-key',
+    );
+  }
+  const normalized = key.toLowerCase().replace(/[-_]/gu, '');
+  if (RUNTIME_FIELD_NAMES.has(normalized)) {
+    return registryFailure(
+      BENCH_REGISTRY_ERROR_CODES.RUNTIME_FIELD,
+      `persisted document must not contain runtime field ${safeLabel(key, 64)}`,
+      { path: safePath(childPath), field: safeLabel(key, 128) },
+      'runtime-field',
+    );
+  }
+  if (DERIVED_FIELD_NAMES.has(normalized)) {
+    return registryFailure(
+      BENCH_REGISTRY_ERROR_CODES.DERIVED_FIELD,
+      `persisted document must not contain derived field ${safeLabel(key, 64)}`,
+      { path: safePath(childPath), field: safeLabel(key, 128) },
+      'derived-field',
+    );
+  }
+  return null;
+}
+
+function unreadableObjectFailure(currentPath) {
+  return registryFailure(
+    BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
+    'persisted document contains a non-plain or unreadable object',
+    { path: safePath(currentPath) },
+    'unreadable-object',
+  );
+}
+
+/** 递归扫描 schema 对象字段层（记录/绑定及其中嵌套值）的运行时/派生/保留字段。 */
 function scanForbiddenFields(value, currentPath, seen) {
   if (value === null || typeof value !== 'object') return null;
   if (seen.has(value)) return null;
@@ -545,41 +609,11 @@ function scanForbiddenFields(value, currentPath, seen) {
       return null;
     }
     const entries = ownDataEntries(value);
-    if (entries === null) {
-      return registryFailure(
-        BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
-        'persisted document contains a non-plain or unreadable object',
-        { path: safePath(currentPath) },
-        'unreadable-object',
-      );
-    }
+    if (entries === null) return unreadableObjectFailure(currentPath);
     for (const [key, child] of entries) {
       const childPath = currentPath === '' ? key : `${currentPath}.${key}`;
-      if (RESERVED_KEYS.has(key)) {
-        return registryFailure(
-          BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
-          'persisted document contains a reserved object key',
-          { path: safePath(childPath), field: safeLabel(key, 128) },
-          'reserved-key',
-        );
-      }
-      const normalized = key.toLowerCase().replace(/[-_]/gu, '');
-      if (RUNTIME_FIELD_NAMES.has(normalized)) {
-        return registryFailure(
-          BENCH_REGISTRY_ERROR_CODES.RUNTIME_FIELD,
-          `persisted document must not contain runtime field ${safeLabel(key, 64)}`,
-          { path: safePath(childPath), field: safeLabel(key, 128) },
-          'runtime-field',
-        );
-      }
-      if (DERIVED_FIELD_NAMES.has(normalized)) {
-        return registryFailure(
-          BENCH_REGISTRY_ERROR_CODES.DERIVED_FIELD,
-          `persisted document must not contain derived field ${safeLabel(key, 64)}`,
-          { path: safePath(childPath), field: safeLabel(key, 128) },
-          'derived-field',
-        );
-      }
+      const nameFailure = forbiddenFieldNameFailure(key, childPath);
+      if (nameFailure !== null) return nameFailure;
       const failure = scanForbiddenFields(child, childPath, seen);
       if (failure !== null) return failure;
     }
@@ -587,6 +621,68 @@ function scanForbiddenFields(value, currentPath, seen) {
   } finally {
     seen.delete(value);
   }
+}
+
+/**
+ * 项目桶与 benchId 是文档 map key 层，不是 schema 字段名：跳过运行时/派生字段名归类
+ * （例如合法项目键 `path` / `status`），只保留保留键检查；记录与绑定字段仍按 schema 层扫描。
+ */
+function scanProjectBucketForbidden(bucket, currentPath, seen) {
+  if (bucket === null || typeof bucket !== 'object' || Array.isArray(bucket)) return null;
+  const entries = ownDataEntries(bucket);
+  if (entries === null) return unreadableObjectFailure(currentPath);
+  for (const [benchId, record] of entries) {
+    const childPath = `${currentPath}.${benchId}`;
+    if (RESERVED_KEYS.has(benchId)) {
+      return registryFailure(
+        BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
+        'persisted document contains a reserved object key',
+        { path: safePath(childPath), field: safeLabel(benchId, 128) },
+        'reserved-key',
+      );
+    }
+    const failure = scanForbiddenFields(record, childPath, seen);
+    if (failure !== null) return failure;
+  }
+  return null;
+}
+
+function scanProjectsMapForbidden(projectsValue, seen) {
+  if (projectsValue === null || typeof projectsValue !== 'object' || Array.isArray(projectsValue)) return null;
+  const entries = ownDataEntries(projectsValue);
+  if (entries === null) return unreadableObjectFailure('projects');
+  for (const [projectKey, bucket] of entries) {
+    const projectPath = `projects.${projectKey}`;
+    if (RESERVED_KEYS.has(projectKey)) {
+      return registryFailure(
+        BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA,
+        'persisted document contains a reserved object key',
+        { path: safePath(projectPath), field: safeLabel(projectKey, 128) },
+        'reserved-key',
+      );
+    }
+    const failure = scanProjectBucketForbidden(bucket, projectPath, seen);
+    if (failure !== null) return failure;
+  }
+  return null;
+}
+
+/** 递归扫描运行时/派生/保留字段（schema-aware：项目 map key 不按 schema 字段名误判）。 */
+function scanDocumentForbiddenFields(raw, seen) {
+  const entries = ownDataEntries(raw);
+  if (entries === null) return null;
+  for (const [key, child] of entries) {
+    if (key === 'projects') {
+      const failure = scanProjectsMapForbidden(child, seen);
+      if (failure !== null) return failure;
+      continue;
+    }
+    const nameFailure = forbiddenFieldNameFailure(key, key);
+    if (nameFailure !== null) return nameFailure;
+    const failure = scanForbiddenFields(child, key, seen);
+    if (failure !== null) return failure;
+  }
+  return null;
 }
 
 /**
@@ -606,7 +702,7 @@ function normalizeBenchRegistryDocument(raw) {
       ),
     };
   }
-  const forbidden = scanForbiddenFields(raw, '', new Set());
+  const forbidden = scanDocumentForbiddenFields(raw, new Set());
   if (forbidden !== null) return { ok: false, failure: forbidden };
   const fields = new Map(topEntries);
   for (const key of fields.keys()) {
@@ -688,8 +784,9 @@ function normalizeBenchRegistryDocument(raw) {
   }
   projectEntries.sort(([left], [right]) => compareStrings(left, right));
 
-  const projects = {};
+  const projects = Object.create(null);
   const stableOwners = new Map();
+  const targetOwners = new Map();
   for (const [projectKey, bucketRaw] of projectEntries) {
     const projectFailure = benchProjectKeyFailure(projectKey);
     if (projectFailure !== null) {
@@ -720,7 +817,7 @@ function normalizeBenchRegistryDocument(raw) {
       };
     }
     bucketEntries.sort(([left], [right]) => compareStrings(left, right));
-    const bucket = {};
+    const bucket = Object.create(null);
     const previousRecords = [];
     for (const [benchId, rawRecord] of bucketEntries) {
       if (!BENCH_ID_PATTERN.test(benchId)) {
@@ -786,8 +883,6 @@ function normalizeBenchRegistryDocument(raw) {
                 stableDeviceId: binding.stableDeviceId,
                 projectKey,
                 benchId,
-                existingProjectKey: owner.projectKey,
-                existingBenchId: owner.benchId,
               },
               'device-already-bound',
             ),
@@ -795,6 +890,19 @@ function normalizeBenchRegistryDocument(raw) {
         }
         stableOwners.set(binding.stableDeviceId, { projectKey, benchId });
       }
+      const targetOwner = targetOwners.get(bench.targetId);
+      if (targetOwner !== undefined && (targetOwner.projectKey !== projectKey || targetOwner.benchId !== benchId)) {
+        return {
+          ok: false,
+          failure: benchFailure(
+            BENCH_ERROR_CODES.DUPLICATE_TARGET,
+            'persisted document binds one targetId to more than one bench record',
+            { targetId: bench.targetId, projectKey },
+            'duplicate-target',
+          ),
+        };
+      }
+      targetOwners.set(bench.targetId, { projectKey, benchId });
       previousRecords.push(bench);
       defineDataProperty(bucket, benchId, bench);
     }
@@ -888,10 +996,10 @@ function canonicalizeRecord(record) {
 }
 
 function canonicalizeDocument(document) {
-  const projects = {};
+  const projects = Object.create(null);
   for (const projectKey of Object.keys(document.projects).sort(compareStrings)) {
     const source = document.projects[projectKey];
-    const bucket = {};
+    const bucket = Object.create(null);
     for (const benchId of Object.keys(source).sort(compareStrings)) {
       defineDataProperty(bucket, benchId, canonicalizeRecord(source[benchId]));
     }
@@ -934,6 +1042,7 @@ const DEFAULT_FILE_SYSTEM = Object.freeze({
   mkdir: nodeMkdir,
   chmod: nodeChmod,
   unlink: nodeUnlink,
+  realpath: nodeRealpath,
   fsyncFile: defaultFsyncFile,
   fsyncDirectory: defaultFsyncDirectory,
 });
@@ -962,10 +1071,33 @@ function assertNonEmptyString(value, name) {
 
 let fallbackTmpCounter = 0;
 
+/**
+ * 进程内共享串行资源：键为规范化后的绝对路径（解析相对路径、`.`/`..`、符号链接与
+ * Windows 大小写别名）。同进程内所有指向同一文档的实例共享同一条 Promise 队列，
+ * 因此并发 RMW/CAS 不会因路径拼写或重复实例而丢更新。跨进程并发不由本模块串行化；
+ * 组合根必须保证同一文档只有一个写入 Host 进程（或在外层提供文件锁）。
+ */
+const SHARED_PATH_QUEUES = new Map();
+
+function enqueueSharedPath(key, operation) {
+  const previous = SHARED_PATH_QUEUES.get(key) ?? Promise.resolve();
+  const next = previous.then(operation, operation);
+  const settled = next.catch(() => {});
+  SHARED_PATH_QUEUES.set(key, settled);
+  settled.then(() => {
+    if (SHARED_PATH_QUEUES.get(key) === settled) SHARED_PATH_QUEUES.delete(key);
+  });
+  return next;
+}
+
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 /* ─────────────────────────── 事务式注册表 ─────────────────────────── */
 
 export class BenchRegistry {
   #path;
+  #resolvedPath;
+  #pathModule;
   #fs;
   #platform;
   #tmpIdFactory;
@@ -992,6 +1124,9 @@ export class BenchRegistry {
     }
     this.#fs = fs;
     this.#platform = platform;
+    this.#pathModule = platform === 'win32' ? pathModule.win32 : pathModule.posix;
+    // 构造时固化规范化绝对路径，避免后续 chdir 让相对路径漂移到另一个文件。
+    this.#resolvedPath = this.#resolveInitialPath(this.#path);
     this.#serialize = serialize;
     this.#tmpIdFactory = tmpIdFactory ?? (() => {
       fallbackTmpCounter += 1;
@@ -1011,10 +1146,53 @@ export class BenchRegistry {
     return this.#path;
   }
 
+  #resolveInitialPath(raw) {
+    if (/^[A-Za-z]:/u.test(raw) || raw.startsWith('\\\\')) {
+      return pathModule.win32.resolve(raw);
+    }
+    if (raw.startsWith('/')) return pathModule.posix.normalize(raw);
+    if (this.#platform === 'win32') return pathModule.win32.resolve(process.cwd(), raw);
+    return pathModule.posix.resolve(process.cwd(), raw);
+  }
+
+  /**
+   * 解析真实路径：绝对化/规范化 → 解析符号链接（文件或父目录不存在时逐级解析最近存在的
+   * 祖先，再拼回剩余段）。失败时退回规范化绝对路径，不阻断存储错误语义。
+   */
+  async #resolveCanonicalPath() {
+    let resolved = this.#resolvedPath;
+    const realpath = this.#fs.realpath;
+    if (typeof realpath === 'function') {
+      let probe = resolved;
+      const suffix = [];
+      const pathOps = /^[A-Za-z]:/u.test(resolved) || resolved.startsWith('\\\\') ? pathModule.win32 : pathModule.posix;
+      for (let depth = 0; depth < 256; depth += 1) {
+        try {
+          const real = await realpath.call(this.#fs, probe);
+          if (typeof real === 'string' && real.length > 0) {
+            resolved = suffix.length === 0 ? real : pathOps.join(real, ...suffix);
+          }
+          break;
+        } catch (error) {
+          if (!isEnoent(error)) break;
+          const parent = pathOps.dirname(probe);
+          if (parent === probe) break;
+          suffix.unshift(pathOps.basename(probe));
+          probe = parent;
+        }
+      }
+    }
+    return resolved;
+  }
+
   #enqueue(operation) {
-    const next = this.#queue.then(operation, operation);
-    this.#queue = next.catch(() => {});
-    return next;
+    const ready = this.#queue.then(async () => {
+      const canonicalPath = await this.#resolveCanonicalPath();
+      const key = this.#platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
+      return enqueueSharedPath(key, () => operation(canonicalPath));
+    });
+    this.#queue = ready.catch(() => {});
+    return ready;
   }
 
   /** 等待当前排队事务全部结束（测试/关闭用）。 */
@@ -1022,10 +1200,10 @@ export class BenchRegistry {
     return this.#queue;
   }
 
-  async #readState() {
+  async #readState(canonicalPath) {
     let raw;
     try {
-      raw = await this.#fs.readFile(this.#path, 'utf8');
+      raw = await this.#fs.readFile(canonicalPath);
     } catch (error) {
       if (isEnoent(error)) {
         return { ok: true, exists: false, rawText: null, document: emptyDocument() };
@@ -1041,9 +1219,24 @@ export class BenchRegistry {
       };
     }
     let text;
-    if (typeof raw === 'string') text = raw;
-    else if (raw instanceof Uint8Array) text = Buffer.from(raw).toString('utf8');
-    else {
+    if (typeof raw === 'string') {
+      // 注入 fs 已返回字符串时无法再检查原始字节；默认适配器与新注入 fs 返回字节并走 fatal 解码。
+      text = raw;
+    } else if (raw instanceof Uint8Array) {
+      try {
+        text = UTF8_DECODER.decode(raw);
+      } catch {
+        return {
+          ok: false,
+          failure: registryFailure(
+            BENCH_REGISTRY_ERROR_CODES.INVALID_JSON,
+            'benches.json is not valid UTF-8',
+            { path: safePath(this.#path), cause: 'invalid-utf8' },
+            'invalid-utf8',
+          ),
+        };
+      }
+    } else {
       return {
         ok: false,
         failure: registryFailure(
@@ -1082,7 +1275,7 @@ export class BenchRegistry {
     );
   }
 
-  async #rollbackDirectorySyncFailure(previous, cause, isWindows, directory) {
+  async #rollbackDirectorySyncFailure(previous, cause, isWindows, directory, canonicalPath) {
     const causeText = errorCodeOf(cause);
     const failed = (extra) => registryFailure(
       BENCH_REGISTRY_ERROR_CODES.WRITE_FAILED,
@@ -1103,7 +1296,7 @@ export class BenchRegistry {
         || rollbackId.includes('/') || rollbackId.includes('\\')) {
         rollbackId = 'rollback';
       }
-      const rollbackPath = `${this.#path}.${rollbackId}.rollback.tmp`;
+      const rollbackPath = `${canonicalPath}.${rollbackId}.rollback.tmp`;
       try {
         const options = isWindows
           ? { encoding: 'utf8' }
@@ -1111,7 +1304,7 @@ export class BenchRegistry {
         await this.#fs.writeFile(rollbackPath, previous.rawText, options);
         if (!isWindows) await this.#fs.chmod(rollbackPath, BENCH_REGISTRY_FILE_MODE);
         await this.#fs.fsyncFile(rollbackPath);
-        await this.#fs.rename(rollbackPath, this.#path);
+        await this.#fs.rename(rollbackPath, canonicalPath);
         if (!isWindows) {
           try {
             await this.#fs.fsyncDirectory(directory);
@@ -1131,7 +1324,7 @@ export class BenchRegistry {
       }
     }
     try {
-      await this.#fs.unlink(this.#path);
+      await this.#fs.unlink(canonicalPath);
       if (!isWindows) {
         try {
           await this.#fs.fsyncDirectory(directory);
@@ -1153,15 +1346,53 @@ export class BenchRegistry {
     }
   }
 
-  async #writeDocument(document, previous) {
+  /**
+   * 从叶目录向根构造需要 fsync 的目录链：若 recursive mkdir 返回首个新建目录，
+   * 则同步叶目录、各级新建父目录，以及首个新建目录的父目录（以持久化其目录项）；
+   * 未报告新建目录时仅同步目标目录（既有行为）。
+   */
+  #directoryFsyncChain(directory, firstCreated) {
+    const directories = [directory];
+    if (typeof firstCreated !== 'string' || firstCreated.length === 0) return directories;
+    let stop;
+    try {
+      stop = this.#pathModule.resolve(process.cwd(), firstCreated);
+    } catch {
+      return directories;
+    }
+    let current = directory;
+    for (let depth = 0; depth < 256; depth += 1) {
+      let currentResolved;
+      try {
+        currentResolved = this.#pathModule.resolve(process.cwd(), current);
+      } catch {
+        return directories;
+      }
+      if (currentResolved === stop) {
+        const parent = this.#pathModule.dirname(current);
+        if (parent !== current) directories.push(parent);
+        return directories;
+      }
+      const parent = this.#pathModule.dirname(current);
+      if (parent === current) return directories;
+      directories.push(parent);
+      current = parent;
+    }
+    return directories;
+  }
+
+  async #writeDocument(canonicalPath, document, previous) {
     const isWindows = this.#platform === 'win32';
-    const directory = dirname(this.#path);
-    const canonical = canonicalizeDocument(document);
+    const directory = this.#pathModule.dirname(canonicalPath);
+    const expectedCanonical = canonicalizeDocument(document);
+    // 传入 serializer 的是一份独立的冻结副本：serializer 不能改 expected 克隆，
+    // 回环校验和响应都只以序列化文本的严格回读结果为准。
+    const serializerInput = deepFreeze(clonePlain(expectedCanonical));
 
     // 1) 序列化 + 回环校验：序列化失败或产物不是精确的新文档时，磁盘保持不变。
     let text;
     try {
-      text = this.#serialize(canonical);
+      text = this.#serialize(serializerInput);
     } catch (error) {
       return {
         ok: false,
@@ -1201,7 +1432,7 @@ export class BenchRegistry {
         ),
       };
     }
-    if (JSON.stringify(canonicalizeDocument(reparsed.document)) !== JSON.stringify(canonical)) {
+    if (JSON.stringify(canonicalizeDocument(reparsed.document)) !== JSON.stringify(expectedCanonical)) {
       return {
         ok: false,
         failure: registryFailure(
@@ -1213,11 +1444,12 @@ export class BenchRegistry {
       };
     }
 
-    // 2) 临时文件 → 权限 → fsync 文件 → rename → fsync 目录。
+    // 2) 临时文件 → 权限 → fsync 文件 → rename → fsync 目录链。
     let tempPath = null;
+    let firstCreated;
     let stage = 'mkdir';
     try {
-      await this.#fs.mkdir(directory, { recursive: true, ...(isWindows ? {} : { mode: 0o700 }) });
+      firstCreated = await this.#fs.mkdir(directory, { recursive: true, ...(isWindows ? {} : { mode: 0o700 }) });
       stage = 'temp-path';
       const tmpId = this.#tmpIdFactory();
       if (typeof tmpId !== 'string' || tmpId.length === 0
@@ -1226,7 +1458,7 @@ export class BenchRegistry {
         invalid.code = 'EINVAL';
         throw invalid;
       }
-      tempPath = `${this.#path}.${tmpId}.tmp`;
+      tempPath = `${canonicalPath}.${tmpId}.tmp`;
       stage = 'write-temp';
       const writeOptions = isWindows
         ? { encoding: 'utf8' }
@@ -1239,17 +1471,19 @@ export class BenchRegistry {
       stage = 'fsync-file';
       await this.#fs.fsyncFile(tempPath);
       stage = 'rename';
-      await this.#fs.rename(tempPath, this.#path);
+      await this.#fs.rename(tempPath, canonicalPath);
       tempPath = null;
       if (!isWindows) {
         stage = 'fsync-directory';
-        await this.#fs.fsyncDirectory(directory);
+        for (const directoryPath of this.#directoryFsyncChain(directory, firstCreated)) {
+          await this.#fs.fsyncDirectory(directoryPath);
+        }
       }
-      return { ok: true };
+      return { ok: true, document: reparsed.document };
     } catch (error) {
       if (tempPath !== null) await this.#safeUnlink(tempPath);
       if (stage === 'fsync-directory') {
-        const failure = await this.#rollbackDirectorySyncFailure(previous, error, isWindows, directory);
+        const failure = await this.#rollbackDirectorySyncFailure(previous, error, isWindows, directory, canonicalPath);
         return { ok: false, failure };
       }
       return { ok: false, failure: this.#writeFailure(stage, error) };
@@ -1336,11 +1570,35 @@ export class BenchRegistry {
     return { ok: true, expectedRevision };
   }
 
-  #validateRecordCandidate(bench, hostEvidence) {
-    if (hostEvidence !== undefined) {
-      return validateBenchRecord(bench, hostEvidence);
+  /**
+   * 写事务准入：只接受 live P1 校验（绑定身份必须有 Host 签发证据背书）。
+   * `hostEvidence` 缺失、显式 undefined、null 或空数组都 fail-closed；离线
+   * `validatePersistedBenchRecord` 只用于磁盘重载与 restoreProject 归档恢复。
+   */
+  #validateWriteRecordCandidate(bench, hostEvidence) {
+    const live = validateBenchRecord(bench, hostEvidence);
+    if (!live.ok) return live;
+    let missingEvidence = hostEvidence === undefined || hostEvidence === null;
+    if (!missingEvidence) {
+      try {
+        if (Array.isArray(hostEvidence)) {
+          const descriptor = Object.getOwnPropertyDescriptor(hostEvidence, 'length');
+          const length = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+          if (Number.isInteger(length) && length === 0) missingEvidence = true;
+        }
+      } catch {
+        missingEvidence = true;
+      }
     }
-    return validatePersistedBenchRecord(bench);
+    if (missingEvidence) {
+      return benchFailure(
+        BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
+        'binding identitySource is caller-asserted; binding validation requires Host-issued evidence',
+        { reason: 'host-evidence-required' },
+        'identity-source-not-host-evidence',
+      );
+    }
+    return live;
   }
 
   #projectKeyFailure(projectKey) {
@@ -1359,25 +1617,38 @@ export class BenchRegistry {
     return null;
   }
 
+  /**
+   * 全局设备占用冲突：任何项目桶里已有同一 stableDeviceId 或同一 canonical targetId
+   * 的记录都拒绝。错误 details 只回显调用方输入（projectKey/benchId/目标或稳定 ID），
+   * 不泄露冲突记录所属的另一项目键或 benchId（避免跨项目枚举）；内部审计如需要应由
+   * 上层从持久文档独立重建，不进入外部错误字段。
+   */
   #checkStableDeviceConflicts(document, projectKey, benchId, candidate) {
     const candidateIds = new Set(candidate.bindings.map((binding) => binding.stableDeviceId));
-    if (candidateIds.size === 0) return null;
     for (const [otherProjectKey, bucket] of Object.entries(document.projects)) {
       for (const [otherBenchId, other] of Object.entries(bucket)) {
         if (otherProjectKey === projectKey && otherBenchId === benchId) continue;
-        for (const binding of other.bindings) {
-          if (!candidateIds.has(binding.stableDeviceId)) continue;
+        if (candidateIds.size > 0) {
+          for (const binding of other.bindings) {
+            if (!candidateIds.has(binding.stableDeviceId)) continue;
+            return benchFailure(
+              BENCH_ERROR_CODES.DEVICE_ALREADY_BOUND,
+              'stableDeviceId is already bound to another bench record',
+              {
+                stableDeviceId: binding.stableDeviceId,
+                projectKey,
+                benchId,
+              },
+              'device-already-bound',
+            );
+          }
+        }
+        if (other.targetId === candidate.targetId) {
           return benchFailure(
-            BENCH_ERROR_CODES.DEVICE_ALREADY_BOUND,
-            'stableDeviceId is already bound to another bench record',
-            {
-              stableDeviceId: binding.stableDeviceId,
-              projectKey,
-              benchId,
-              existingProjectKey: otherProjectKey,
-              existingBenchId: otherBenchId,
-            },
-            'device-already-bound',
+            BENCH_ERROR_CODES.DUPLICATE_TARGET,
+            'targetId is already bound to another bench record',
+            { targetId: candidate.targetId, projectKey, benchId },
+            'duplicate-target',
           );
         }
       }
@@ -1422,17 +1693,17 @@ export class BenchRegistry {
    * @param {{ expectedRevision?: number }} [options]
    */
   async list(projectKey, options = undefined) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const projectFailure = this.#projectKeyFailure(projectKey);
         if (projectFailure !== null) return projectFailure;
         const readOptions = this.#readReadOptions(options);
         if (!readOptions.ok) return readOptions.failure;
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const revisionCheck = compareOptionalRevision(readOptions.expectedRevision, state.document.revision);
         if (!revisionCheck.ok) return revisionCheck;
-        const bucket = state.document.projects[projectKey];
+        const bucket = Object.hasOwn(state.document.projects, projectKey) ? state.document.projects[projectKey] : undefined;
         const benches = bucket === undefined
           ? []
           : Object.keys(bucket).sort(compareStrings).map((benchId) => freezeClone(bucket[benchId]));
@@ -1455,7 +1726,7 @@ export class BenchRegistry {
    * @param {{ expectedRevision?: number }} [options]
    */
   async get(projectKey, benchId, options = undefined) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const projectFailure = this.#projectKeyFailure(projectKey);
         if (projectFailure !== null) return projectFailure;
@@ -1463,11 +1734,11 @@ export class BenchRegistry {
         if (benchIdFailure !== null) return benchIdFailure;
         const readOptions = this.#readReadOptions(options);
         if (!readOptions.ok) return readOptions.failure;
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const revisionCheck = compareOptionalRevision(readOptions.expectedRevision, state.document.revision);
         if (!revisionCheck.ok) return revisionCheck;
-        const bucket = state.document.projects[projectKey];
+        const bucket = Object.hasOwn(state.document.projects, projectKey) ? state.document.projects[projectKey] : undefined;
         const record = bucket !== undefined && Object.hasOwn(bucket, benchId) ? bucket[benchId] : null;
         return Object.freeze({
           ok: true,
@@ -1488,11 +1759,11 @@ export class BenchRegistry {
    * - 新建：`expectedRevision` 必须为 0，且 `bench.bindingRevision` 必须为 0；
    * - 更新：`expectedRevision` 必须等于现有 `bindingRevision`，且 `bench.bindingRevision`
    *   必须等于 `nextRevision(actual)`。
-   * 传入 `hostEvidence` 时使用 P1 live 校验（要求 Host 签发的证据匹配）；省略时使用
-   * P1 持久记录离线校验（schema/秘密字段/身份形状），绑定准入仍由上游服务负责。
+   * `hostEvidence` 必填并使用 P1 live 校验（要求 Host 签发的证据匹配）；缺失、undefined、
+   * null 或空数组都 fail-closed。离线持久记录校验只用于磁盘重载与 restoreProject。
    */
   async put(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1505,17 +1776,17 @@ export class BenchRegistry {
         const projectFailure = this.#projectKeyFailure(projectKey);
         if (projectFailure !== null) return projectFailure;
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
 
-        const validated = this.#validateRecordCandidate(bench, hostEvidence);
+        const validated = this.#validateWriteRecordCandidate(bench, hostEvidence);
         if (!validated.ok) return validated;
         const record = validated.bench;
         const scopeFailure = this.#assertRecordScope(record, projectKey, undefined);
         if (scopeFailure !== null) return scopeFailure;
 
-        const existingBucket = document.projects[projectKey];
+        const existingBucket = Object.hasOwn(document.projects, projectKey) ? document.projects[projectKey] : undefined;
         const existing = existingBucket !== undefined && Object.hasOwn(existingBucket, record.benchId)
           ? existingBucket[record.benchId]
           : null;
@@ -1553,19 +1824,21 @@ export class BenchRegistry {
         const nextDocumentRevision = nextRevision(document.revision);
         if (!nextDocumentRevision.ok) return nextDocumentRevision;
 
-        const bucket = existingBucket ?? {};
+        const bucket = existingBucket ?? Object.create(null);
         if (existingBucket === undefined) defineDataProperty(document.projects, projectKey, bucket);
         defineDataProperty(bucket, record.benchId, record);
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
+        const persistedDocument = committed.document;
+        const persistedRecord = persistedDocument.projects[projectKey]?.[record.benchId];
         return Object.freeze({
           ok: true,
           projectKey,
-          revision: document.revision,
+          revision: persistedDocument.revision,
           created: existing === null,
-          bench: freezeClone(record),
+          bench: freezeClone(persistedRecord),
         });
       } catch {
         return registryFailure(BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA, 'bench registry transaction failed', {}, 'transaction-failed');
@@ -1578,9 +1851,10 @@ export class BenchRegistry {
    * 读取当前记录 → 比较 `expectedRevision` 与 `bindingRevision` → 调用 `apply(clone)` →
    * 校验返回记录并把 `bindingRevision` 设为 `nextRevision(actual)` → 检查冲突 → 原子写入。
    * 两笔并发更新不同 bench 都不会丢更新；同一 bench 的并发 CAS 只有一方成功。
+   * `hostEvidence` 必填并走 P1 live 校验（缺失/undefined/null 均 fail-closed）。
    */
   async updateBench(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1603,10 +1877,10 @@ export class BenchRegistry {
           );
         }
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
-        const bucket = document.projects[projectKey];
+        const bucket = Object.hasOwn(document.projects, projectKey) ? document.projects[projectKey] : undefined;
         const existing = bucket !== undefined && Object.hasOwn(bucket, benchId) ? bucket[benchId] : null;
         if (existing === null) {
           return registryFailure(
@@ -1648,7 +1922,7 @@ export class BenchRegistry {
         }
         defineDataProperty(candidateInput, 'bindingRevision', next.revision);
 
-        const validated = this.#validateRecordCandidate(candidateInput, hostEvidence);
+        const validated = this.#validateWriteRecordCandidate(candidateInput, hostEvidence);
         if (!validated.ok) return validated;
         const record = validated.bench;
         const scopeFailure = this.#assertRecordScope(record, projectKey, benchId);
@@ -1665,13 +1939,15 @@ export class BenchRegistry {
         defineDataProperty(bucket, benchId, record);
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
+        const persistedDocument = committed.document;
+        const persistedRecord = persistedDocument.projects[projectKey]?.[benchId];
         return Object.freeze({
           ok: true,
           projectKey,
-          revision: document.revision,
-          bench: freezeClone(record),
+          revision: persistedDocument.revision,
+          bench: freezeClone(persistedRecord),
         });
       } catch {
         return registryFailure(BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA, 'bench registry transaction failed', {}, 'transaction-failed');
@@ -1681,7 +1957,7 @@ export class BenchRegistry {
 
   /** 删除一条 bench 记录（记录级 CAS）；移除最后一条后剪掉空项目桶。 */
   async removeBench(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1696,10 +1972,10 @@ export class BenchRegistry {
         const benchIdFailure = this.#benchIdArgumentFailure(benchId);
         if (benchIdFailure !== null) return benchIdFailure;
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
-        const bucket = document.projects[projectKey];
+        const bucket = Object.hasOwn(document.projects, projectKey) ? document.projects[projectKey] : undefined;
         const existing = bucket !== undefined && Object.hasOwn(bucket, benchId) ? bucket[benchId] : null;
         if (existing === null) {
           return registryFailure(
@@ -1718,12 +1994,12 @@ export class BenchRegistry {
         if (Object.keys(bucket).length === 0) delete document.projects[projectKey];
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
         return Object.freeze({
           ok: true,
           projectKey,
-          revision: document.revision,
+          revision: committed.document.revision,
           removed: freezeClone(existing),
         });
       } catch {
@@ -1742,7 +2018,7 @@ export class BenchRegistry {
    * - 空项目桶：直接删除并递增 revision。
    */
   async deleteProject(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1764,7 +2040,7 @@ export class BenchRegistry {
         const projectFailure = this.#projectKeyFailure(projectKey);
         if (projectFailure !== null) return projectFailure;
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
         const revisionCheck = compareExpectedRevision(expectedRevision, document.revision);
@@ -1794,12 +2070,12 @@ export class BenchRegistry {
         delete document.projects[projectKey];
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
         return Object.freeze({
           ok: true,
           projectKey,
-          revision: document.revision,
+          revision: committed.document.revision,
           deleted: true,
           releasedBenches: Object.freeze(released),
         });
@@ -1814,7 +2090,7 @@ export class BenchRegistry {
    * 只允许恢复到不存在或空的项目桶；任何记录/目标/设备冲突使整笔事务失败且不写盘。
    */
   async restoreProject(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1844,12 +2120,12 @@ export class BenchRegistry {
           );
         }
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
         const revisionCheck = compareExpectedRevision(expectedRevision, document.revision);
         if (!revisionCheck.ok) return revisionCheck;
-        const existingBucket = document.projects[projectKey];
+        const existingBucket = Object.hasOwn(document.projects, projectKey) ? document.projects[projectKey] : undefined;
         if (existingBucket !== undefined && Object.keys(existingBucket).length > 0) {
           return registryFailure(
             BENCH_REGISTRY_ERROR_CODES.PROJECT_NOT_EMPTY,
@@ -1867,10 +2143,11 @@ export class BenchRegistry {
           });
         }
 
-        const bucket = {};
+        const bucket = Object.create(null);
         const restored = [];
         const previousRecords = [];
         const batchStableOwners = new Map();
+        const batchTargetOwners = new Map();
         for (const rawBench of benchesSnapshot.value) {
           const validated = validatePersistedBenchRecord(rawBench);
           if (!validated.ok) return validated;
@@ -1887,6 +2164,16 @@ export class BenchRegistry {
           }
           const duplicateTarget = checkDuplicateTarget(previousRecords, record);
           if (!duplicateTarget.ok) return duplicateTarget;
+          const batchTargetOwner = batchTargetOwners.get(record.targetId);
+          if (batchTargetOwner !== undefined) {
+            return benchFailure(
+              BENCH_ERROR_CODES.DUPLICATE_TARGET,
+              'restoreProject contains records that bind the same targetId',
+              { projectKey, targetId: record.targetId },
+              'duplicate-target',
+            );
+          }
+          batchTargetOwners.set(record.targetId, record.benchId);
           const stableConflict = this.#checkStableDeviceConflicts(document, projectKey, record.benchId, record);
           if (stableConflict !== null) return stableConflict;
           for (const binding of record.bindings) {
@@ -1916,13 +2203,15 @@ export class BenchRegistry {
         defineDataProperty(document.projects, projectKey, bucket);
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
+        const persistedDocument = committed.document;
+        const persistedBucket = persistedDocument.projects[projectKey];
         return Object.freeze({
           ok: true,
           projectKey,
-          revision: document.revision,
-          restored: Object.freeze(restored.map((record) => freezeClone(record))),
+          revision: persistedDocument.revision,
+          restored: Object.freeze(restored.map((record) => freezeClone(persistedBucket[record.benchId]))),
         });
       } catch {
         return registryFailure(BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA, 'bench registry transaction failed', {}, 'transaction-failed');
@@ -1935,7 +2224,7 @@ export class BenchRegistry {
    * 项目键逐字、大小写敏感比较；返回被删除键和被释放的 bench（含 projectKey）以便归档/恢复。
    */
   async pruneOrphanProjects(args) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
           args,
@@ -1977,7 +2266,7 @@ export class BenchRegistry {
           known.add(key);
         }
 
-        const state = await this.#readState();
+        const state = await this.#readState(canonicalPath);
         if (!state.ok) return state.failure;
         const document = state.document;
         const revisionCheck = compareExpectedRevision(expectedRevision, document.revision);
@@ -2005,11 +2294,11 @@ export class BenchRegistry {
         for (const projectKey of orphanKeys) delete document.projects[projectKey];
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(document, { exists: state.exists, rawText: state.rawText });
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText });
         if (!committed.ok) return committed.failure;
         return Object.freeze({
           ok: true,
-          revision: document.revision,
+          revision: committed.document.revision,
           removedProjectKeys: Object.freeze(orphanKeys),
           releasedBenches: Object.freeze(released),
         });

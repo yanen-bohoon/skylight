@@ -35,6 +35,7 @@ import {
   PROJECT_B,
   createFakeClock,
   createFakeFileSystem,
+  hostEvidenceFor,
   makeBench,
   makeDocument,
   withBindingRevision,
@@ -295,7 +296,9 @@ test('文件缺失是首次空状态且不落盘；空文件/非 JSON/重复键/
     assertFailure(await store.list(PROJECT_A), code, reason);
     assertFailure(await store.get(PROJECT_A, makeBench().benchId), code, reason);
     const bench = makeBench();
-    assertFailure(await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 }), code, reason);
+    assertFailure(await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  }), code, reason);
     assert.equal(fs.readText(PATH), text, 'corrupt document is never auto-repaired or overwritten');
     assert.equal(fs.writes.length, 0);
     assert.equal(fs.renames.length, 0);
@@ -308,7 +311,9 @@ test('存储读错误 fail-closed：非 ENOENT 读取失败不是空状态、不
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = makeBench();
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const before = fs.readText(PATH);
   const writesBefore = fs.writes.length;
 
@@ -319,7 +324,9 @@ test('存储读错误 fail-closed：非 ENOENT 读取失败不是空状态、不
     assert.equal(failed.details.cause, code);
     fs.failNext('readFile', { code });
     assertFailure(
-      await store.put({ projectKey: PROJECT_A, bench: makeBench({ mac: MAC_B, serial: 'XYZ789' }), expectedRevision: 0 }),
+      await store.put({ projectKey: PROJECT_A, bench: makeBench({ mac: MAC_B, serial: 'XYZ789' }), expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(makeBench({ mac: MAC_B, serial: 'XYZ789' })),
+  }),
       BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE,
       'read-failed',
     );
@@ -336,7 +343,9 @@ test('持久文档拒绝运行时/派生字段并保持原文件不变（doc/rec
   const base = makeDocument({ [PROJECT_A]: { [bench.benchId]: bench } });
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
-  const seeded = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const seeded = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(seeded.ok, true);
   const persistedText = fs.readText(PATH);
 
@@ -371,7 +380,9 @@ test('持久文档拒绝运行时/派生字段并保持原文件不变（doc/rec
     const failure = await fresh.list(PROJECT_A);
     assert.equal(failure.ok, false, label);
     assert.equal(failure.code, expectedCode, `${label}: ${JSON.stringify(failure)}`);
-    assert.equal((await fresh.put({ projectKey: PROJECT_A, bench, expectedRevision: 1 })).ok, false, label);
+    assert.equal((await fresh.put({ projectKey: PROJECT_A, bench, expectedRevision: 1,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, false, label);
     assert.equal(fs.readText(PATH), JSON.stringify(doc), `${label}: document unchanged`);
   }
 });
@@ -433,7 +444,9 @@ test('bench 写事务：create/update/remove 的记录级 CAS 与失败零副作
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
 
-  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(created.ok, true, JSON.stringify(created));
   assert.equal(created.created, true);
   assert.equal(created.revision, 1);
@@ -443,7 +456,9 @@ test('bench 写事务：create/update/remove 的记录级 CAS 与失败零副作
   assert.deepEqual(disk.projects[PROJECT_A][bench.benchId], bench);
 
   // 同一 bench 重复 create（expected 0，但记录仍为 rev 0）→ 稳定冲突，不覆盖。
-  const duplicateCreate = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const duplicateCreate = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assertFailure(duplicateCreate, BENCH_ERROR_CODES.REVISION_CONFLICT, 'binding-revision-mismatch');
   assert.equal(fs.readText(PATH), JSON.stringify(disk, null, 2) + '\n');
 
@@ -451,6 +466,7 @@ test('bench 写事务：create/update/remove 的记录级 CAS 与失败零副作
   const missingExpected = await store.put({
     projectKey: PROJECT_A,
     bench: withBindingRevision(bench, 1),
+    hostEvidence: hostEvidenceFor(withBindingRevision(bench, 1)),
   });
   assertFailure(missingExpected, BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision-required');
 
@@ -459,12 +475,15 @@ test('bench 写事务：create/update/remove 的记录级 CAS 与失败零副作
     projectKey: PROJECT_A,
     bench: withBindingRevision(bench, 2),
     expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(withBindingRevision(bench, 2)),
   });
   assertFailure(badNext, BENCH_ERROR_CODES.REVISION_CONFLICT, 'binding-revision-mismatch');
 
   // 正确的更新：expected 0 → 新记录 bindingRevision 1。
   const updatedBench = { ...withBindingRevision(bench, 1), alias: 'alpha-v2' };
-  const updated = await store.put({ projectKey: PROJECT_A, bench: updatedBench, expectedRevision: 0 });
+  const updated = await store.put({ projectKey: PROJECT_A, bench: updatedBench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(updatedBench),
+  });
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.equal(updated.created, false);
   assert.equal(updated.revision, 2);
@@ -477,6 +496,7 @@ test('bench 写事务：create/update/remove 的记录级 CAS 与失败零副作
     projectKey: PROJECT_A,
     bench: { ...withBindingRevision(bench, 2), alias: 'stale' },
     expectedRevision: 0,
+    hostEvidence: hostEvidenceFor({ ...withBindingRevision(bench, 2), alias: 'stale' }),
   });
   assertFailure(staleUpdate, BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision-mismatch');
   assert.equal(fs.readText(PATH), beforeStale);
@@ -506,8 +526,12 @@ test('读取只返回本项目可见记录；跨项目写入/删除被拒绝且�
   const store = makeStore(fs);
   const benchA = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const benchB = benchFor(PROJECT_B, MAC_B, 'XYZ789', 'beta');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0 })).ok, true);
-  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchA),
+  })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchB),
+  })).ok, true);
 
   const listA = await store.list(PROJECT_A);
   const listB = await store.list(PROJECT_B);
@@ -521,7 +545,9 @@ test('读取只返回本项目可见记录；跨项目写入/删除被拒绝且�
   assert.deepEqual((await store.get(PROJECT_A, benchA.benchId)).bench, benchA);
 
   // 用 A 的 scope 写/删 B 的记录都不生效。
-  const crossWrite = await store.put({ projectKey: PROJECT_A, bench: benchB, expectedRevision: 0 });
+  const crossWrite = await store.put({ projectKey: PROJECT_A, bench: benchB, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchB),
+  });
   assertFailure(crossWrite, BENCH_ERROR_CODES.SCOPE_REQUIRED, 'project-scope-mismatch');
   const crossRemove = await store.removeBench({ projectKey: PROJECT_A, benchId: benchB.benchId, expectedRevision: 0 });
   assertFailure(crossRemove, BENCH_REGISTRY_ERROR_CODES.BENCH_NOT_FOUND, 'bench-not-found');
@@ -538,19 +564,29 @@ test('读/写参数与可选读 revision 守卫：结构化失败、无副作用
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(created.ok, true);
   const revision = created.revision;
 
   assertFailure(await store.put(null), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'invalid-argument');
   assertFailure(await store.put({ projectKey: PROJECT_A }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'missing-argument');
-  assertFailure(await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0, extra: 1 }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'unknown-argument');
-  assertFailure(await store.put({ projectKey: '  ', bench, expectedRevision: 0 }), BENCH_ERROR_CODES.SCOPE_REQUIRED);
-  assertFailure(await store.put({ projectKey: PROJECT_A, bench: { ...bench, bindingRevision: -0 }, expectedRevision: 0 }), BENCH_ERROR_CODES.INVALID_BENCH);
+  assertFailure(await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0, extra: 1,
+    hostEvidence: hostEvidenceFor(bench),
+  }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'unknown-argument');
+  assertFailure(await store.put({ projectKey: '  ', bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  }), BENCH_ERROR_CODES.SCOPE_REQUIRED);
+  assertFailure(await store.put({ projectKey: PROJECT_A, bench: { ...bench, bindingRevision: -0 }, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor({ ...bench, bindingRevision: -0 }),
+  }), BENCH_ERROR_CODES.INVALID_BENCH);
   assertFailure(await store.get(PROJECT_A, 'not-a-bench-id'), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'invalid-bench-id');
   assertFailure(await store.list('   '), BENCH_ERROR_CODES.SCOPE_REQUIRED);
   assertFailure(await store.updateBench({ projectKey: PROJECT_A, benchId: bench.benchId, expectedRevision: 0 }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'missing-argument');
-  assertFailure(await store.updateBench({ projectKey: PROJECT_A, benchId: bench.benchId, expectedRevision: 0, apply: 1 }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'invalid-argument');
+  assertFailure(await store.updateBench({ projectKey: PROJECT_A, benchId: bench.benchId, expectedRevision: 0, apply: 1,
+    hostEvidence: hostEvidenceFor(bench),
+  }), BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT, 'invalid-argument');
 
   const okRead = await store.list(PROJECT_A, { expectedRevision: revision });
   assert.equal(okRead.ok, true);
@@ -580,7 +616,9 @@ test('并发 CAS：同一 bench 两次并发 compare-and-set 恰好一方成功�
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
 
   const hold = fs.holdNext('writeFile', { write: 'full' });
   const first = store.updateBench({
@@ -588,6 +626,7 @@ test('并发 CAS：同一 bench 两次并发 compare-and-set 恰好一方成功�
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'winner-first' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
   await hold.entered;
   const second = store.updateBench({
@@ -595,6 +634,7 @@ test('并发 CAS：同一 bench 两次并发 compare-and-set 恰好一方成功�
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'winner-second' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
   hold.release();
   const results = await Promise.all([first, second]);
@@ -624,9 +664,13 @@ test('并发 read-modify-write 不丢更新：不同 bench 的排队事务全部
 
   // 两笔并发 create：第一笔写盘挂起时第二笔仍在队列里；第二笔必须在第一笔提交后重新读取磁盘。
   const hold = fs.holdNext('writeFile', { write: 'full' });
-  const first = store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0 });
+  const first = store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchA),
+  });
   await hold.entered;
-  const second = store.put({ projectKey: PROJECT_A, bench: benchB, expectedRevision: 0 });
+  const second = store.put({ projectKey: PROJECT_A, bench: benchB, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchB),
+  });
   hold.release();
   const results = await Promise.all([first, second]);
   assert.equal(results[0].ok, true, JSON.stringify(results[0]));
@@ -651,6 +695,7 @@ test('并发 read-modify-write 不丢更新：不同 bench 的排队事务全部
     benchId: benchA.benchId,
     expectedRevision: 0,
     apply: async (current) => ({ ...current, alias: 'alpha-updated' }),
+    hostEvidence: hostEvidenceFor(benchA),
   });
   await updateHold.entered;
   const updateB = store.updateBench({
@@ -658,6 +703,7 @@ test('并发 read-modify-write 不丢更新：不同 bench 的排队事务全部
     benchId: benchB.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'beta-updated' }),
+    hostEvidence: hostEvidenceFor(benchB),
   });
   updateHold.release();
   const [resultA, resultB] = await Promise.all([updateA, updateB]);
@@ -679,7 +725,9 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const before = fs.readText(PATH);
 
   assertFailure(
@@ -688,7 +736,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: async () => { throw new Error('boom'); },
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.MUTATION_FAILED,
     'mutation-failed',
   );
@@ -698,7 +747,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: () => 42,
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.MUTATION_FAILED,
     'mutation-failed',
   );
@@ -708,7 +758,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, benchId: `bench-${'a'.repeat(32)}` }),
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT,
     'bench-id-immutable',
   );
@@ -718,7 +769,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, projectKey: PROJECT_B }),
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_ERROR_CODES.SCOPE_REQUIRED,
     'project-scope-mismatch',
   );
@@ -728,7 +780,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, online: true }),
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_ERROR_CODES.INVALID_BENCH,
     'unknown-bench-field',
   );
@@ -738,7 +791,8 @@ test('updateBench 回调失败/越权/改 benchId 都返回结构化失败且不
       benchId: `bench-${'b'.repeat(32)}`,
       expectedRevision: 0,
       apply: (current) => current,
-    }),
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.BENCH_NOT_FOUND,
     'bench-not-found',
   );
@@ -752,7 +806,9 @@ test('写失败回滚矩阵：序列化失败不落盘、磁盘/同实例/冷启
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const seedFs = createFakeFileSystem();
   const seedStore = makeStore(seedFs);
-  assert.equal((await seedStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await seedStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const persistedText = seedFs.readText(PATH);
 
   const runUpdate = async (store, fs) => store.updateBench({
@@ -760,6 +816,7 @@ test('写失败回滚矩阵：序列化失败不落盘、磁盘/同实例/冷启
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'should-not-commit' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
 
   const serializerCases = [
@@ -790,7 +847,9 @@ test('写失败回滚矩阵：mkdir/temp/写/权限/文件 fsync/rename/目录 f
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const seedFs = createFakeFileSystem();
   const seedStore = makeStore(seedFs);
-  assert.equal((await seedStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await seedStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const oldText = seedFs.readText(PATH);
 
   const stageCases = [
@@ -816,7 +875,8 @@ test('写失败回滚矩阵：mkdir/temp/写/权限/文件 fsync/rename/目录 f
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: `${label}-should-fail` }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assertFailure(result, code, 'write-failed');
     assert.equal(result.details.stage, stage, `${label}: ${JSON.stringify(result)}`);
     for (const [key, value] of Object.entries(extra)) {
@@ -839,7 +899,8 @@ test('写失败回滚矩阵：mkdir/temp/写/权限/文件 fsync/rename/目录 f
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'retried-ok' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assert.equal(retried.ok, true, `${label}: retry ${JSON.stringify(retried)}`);
     assert.equal(retried.bench.bindingRevision, 1);
     assert.equal(retried.revision, 2);
@@ -856,7 +917,9 @@ test('临时标识失败与首次创建回滚：fsync 目录失败后不存在�
   ]) {
     const fs = createFakeFileSystem();
     const store = makeStore(fs, { tmpIdFactory });
-    const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+    const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assertFailure(result, BENCH_REGISTRY_ERROR_CODES.WRITE_FAILED, 'write-failed');
     assert.equal(result.details.stage, 'temp-path');
     assert.equal(fs.hasFile(PATH), false);
@@ -870,7 +933,9 @@ test('临时标识失败与首次创建回滚：fsync 目录失败后不存在�
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   fs.failNext('fsyncDirectory', { code: 'EIO' });
-  const firstWrite = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const firstWrite = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assertWriteFailure(firstWrite, 'fsync-directory', { committed: false, rolledBack: true, visibility: 'old' });
   assert.equal(fs.hasFile(PATH), false, 'rollback removed the newly created target');
   assert.deepEqual(fs.tempFiles(), []);
@@ -878,13 +943,17 @@ test('临时标识失败与首次创建回滚：fsync 目录失败后不存在�
   assert.equal(after.ok, true);
   assert.equal(after.revision, 0);
   assert.deepEqual(after.benches, []);
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
 });
 
 test('目录 fsync 持续失败与双重失败：可见旧版或完整新版二选一，绝不半文件', async () => {
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const seedFs = createFakeFileSystem();
-  assert.equal((await makeStore(seedFs).put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await makeStore(seedFs).put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const oldText = seedFs.readText(PATH);
   const oldDoc = JSON.parse(oldText);
 
@@ -898,7 +967,8 @@ test('目录 fsync 持续失败与双重失败：可见旧版或完整新版二�
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'dir-sync-persistent-fail' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assertWriteFailure(result, 'fsync-directory', { committed: false, rolledBack: true, visibility: 'old' });
     assert.equal(fs.readText(PATH), oldText);
     assert.deepEqual(fs.tempFiles(), []);
@@ -918,7 +988,8 @@ test('目录 fsync 持续失败与双重失败：可见旧版或完整新版二�
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'double-failure-visible-new' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assertWriteFailure(result, 'fsync-directory', { committed: true, rolledBack: false, visibility: 'new' });
     const diskText = fs.readText(PATH);
     assert.notEqual(diskText, oldText);
@@ -940,7 +1011,9 @@ test('原子可见：临时文件半写期间目标仍是完整旧版，rename �
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   const oldText = fs.readText(PATH);
   const coldReader = makeStore(fs);
 
@@ -950,15 +1023,14 @@ test('原子可见：临时文件半写期间目标仍是完整旧版，rename �
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'atomic-new' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
   await hold.entered;
-  // 临时文件只写了一半，目标还没有被 rename 替换；另一个实例读取只能得到完整旧版。
+  // 临时文件只写了一半，目标还没有被 rename 替换；磁盘仍是完整旧版。同进程另一实例共享
+  // 同一路径串行队列，会在提交完成后才读取，因此这里直接检查磁盘字节而不排队读。
   assert.equal(fs.readText(PATH), oldText);
-  const midRead = await coldReader.list(PROJECT_A);
-  assert.equal(midRead.ok, true);
-  assert.equal(midRead.benches[0].alias, 'alpha');
-  assert.equal(midRead.revision, 1);
   assert.equal(parseBenchRegistryDocument(oldText).ok, true);
+  assert.equal(fs.tempFiles().length, 1, 'only the temp file is in flight');
 
   hold.release();
   const finished = await pending;
@@ -978,12 +1050,15 @@ test('Host 重启重载：新实例读取已提交 revision/记录；截断/读�
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   assert.equal((await store.updateBench({
     projectKey: PROJECT_A,
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'before-restart' }),
+    hostEvidence: hostEvidenceFor(bench),
   })).ok, true);
   const persistedText = fs.readText(PATH);
 
@@ -998,6 +1073,7 @@ test('Host 重启重载：新实例读取已提交 revision/记录；截断/读�
     benchId: bench.benchId,
     expectedRevision: 1,
     apply: (current) => ({ ...current, alias: 'after-restart' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
   assert.equal(updateAfterRestart.ok, true, JSON.stringify(updateAfterRestart));
   assert.equal(updateAfterRestart.revision, 3);
@@ -1013,7 +1089,9 @@ test('Host 重启重载：新实例读取已提交 revision/记录；截断/读�
   const brokenStore = makeStore(fs);
   assertFailure(await brokenStore.list(PROJECT_A), BENCH_REGISTRY_ERROR_CODES.INVALID_JSON);
   assertFailure(
-    await brokenStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 }),
+    await brokenStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.INVALID_JSON,
   );
   assert.equal(fs.readText(PATH), truncated);
@@ -1028,7 +1106,9 @@ test('Host 重启重载：新实例读取已提交 revision/记录；截断/读�
   assertFailure(await errored.list(PROJECT_A), BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'read-failed');
   fs.failNext('readFile', { code: 'EIO' });
   assertFailure(
-    await errored.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 }),
+    await errored.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  }),
     BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE,
     'read-failed',
   );
@@ -1043,8 +1123,12 @@ test('文件系统大小写差异：项目键大小写敏感；路径按注入�
   const store = makeStore(fs);
   const upper = makeBench({ projectKey: 'Project-A', mac: MAC_A, serial: 'ABC123', alias: 'upper' });
   const lower = makeBench({ projectKey: 'project-a', mac: MAC_B, serial: 'XYZ789', alias: 'lower' });
-  assert.equal((await store.put({ projectKey: 'Project-A', bench: upper, expectedRevision: 0 })).ok, true);
-  assert.equal((await store.put({ projectKey: 'project-a', bench: lower, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: 'Project-A', bench: upper, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(upper),
+  })).ok, true);
+  assert.equal((await store.put({ projectKey: 'project-a', bench: lower, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(lower),
+  })).ok, true);
   const disk = JSON.parse(fs.readText(PATH));
   assert.deepEqual(Object.keys(disk.projects).sort(), ['Project-A', 'project-a']);
   assert.equal((await store.list('Project-A')).benches[0].alias, 'upper');
@@ -1062,7 +1146,9 @@ test('文件系统大小写差异：项目键大小写敏感；路径按注入�
     const lowerPath = 'c:\\skylight\\benches.json';
     const a = createBenchRegistry({ path: upperPath, fs: caseFs, platform: 'linux', tmpIdFactory: () => 'a' });
     const bench = makeBench({ projectKey: 'Case-Proj', mac: MAC_A, serial: 'ABC123', alias: 'case' });
-    assert.equal((await a.put({ projectKey: 'Case-Proj', bench, expectedRevision: 0 })).ok, true);
+    assert.equal((await a.put({ projectKey: 'Case-Proj', bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
     const b = createBenchRegistry({ path: lowerPath, fs: caseFs, platform: 'linux', tmpIdFactory: () => 'b' });
     assert.deepEqual((await b.list('Case-Proj')).benches, [], 'module passes path verbatim; no case folding');
     assert.ok(caseFs.hasFile(upperPath));
@@ -1076,7 +1162,9 @@ test('文件系统大小写差异：项目键大小写敏感；路径按注入�
     const a = createBenchRegistry({ path: upperPath, fs: caseFs, platform: 'win32', tmpIdFactory: () => 'a' });
     const b = createBenchRegistry({ path: lowerPath, fs: caseFs, platform: 'win32', tmpIdFactory: () => 'b' });
     const bench = makeBench({ projectKey: 'Case-Proj', mac: MAC_A, serial: 'ABC123', alias: 'case' });
-    assert.equal((await a.put({ projectKey: 'Case-Proj', bench, expectedRevision: 0 })).ok, true);
+    assert.equal((await a.put({ projectKey: 'Case-Proj', bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
 
     const readOtherSpelling = await b.list('Case-Proj');
     assert.equal(readOtherSpelling.ok, true);
@@ -1087,7 +1175,8 @@ test('文件系统大小写差异：项目键大小写敏感；路径按注入�
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'case-updated' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assert.equal(updated.ok, true, JSON.stringify(updated));
     assert.equal((await a.list('Case-Proj')).benches[0].alias, 'case-updated');
     const disk = JSON.parse(caseFs.readText(upperPath));
@@ -1101,13 +1190,18 @@ test('POSIX 权限：临时文件 0600 + chmod 先于 fsync/rename，目标最�
   const fs = createFakeFileSystem();
   const store = makeStore(fs);
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(result.ok, true);
 
   const opOrder = fs.operations
     .filter((entry) => entry.op !== 'readFile')
     .map((entry) => entry.op);
-  assert.deepEqual(opOrder, ['mkdir', 'writeFile', 'chmod', 'fsyncFile', 'rename', 'fsyncDirectory']);
+  assert.deepEqual(opOrder, [
+    'mkdir', 'writeFile', 'chmod', 'fsyncFile', 'rename',
+    'fsyncDirectory', 'fsyncDirectory', 'fsyncDirectory',
+  ]);
   assert.equal(fs.writes[0].mode, BENCH_REGISTRY_FILE_MODE);
   assert.equal(fs.chmods.length, 1);
   assert.match(fs.chmods[0].path, /\.tmp-1\.tmp$/u);
@@ -1115,7 +1209,7 @@ test('POSIX 权限：临时文件 0600 + chmod 先于 fsync/rename，目标最�
   assert.equal(fs.fsyncFiles[0], fs.chmods[0].path);
   assert.equal(fs.renames[0][0], fs.chmods[0].path);
   assert.equal(fs.renames[0][1], PATH);
-  assert.deepEqual(fs.fsyncDirs, [dirname(PATH)]);
+  assert.deepEqual(fs.fsyncDirs, [dirname(PATH), '/virtual', '/'], 'recursively created ancestors are fsynced leaf-to-root');
   assert.equal(fs.modeOf(PATH), 0o600);
 
   // 目标此前若权限更宽，原子替换后仍为 0600。
@@ -1126,6 +1220,7 @@ test('POSIX 权限：临时文件 0600 + chmod 先于 fsync/rename，目标最�
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'mode-check' }),
+    hostEvidence: hostEvidenceFor(bench),
   });
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.equal(fs.modeOf(PATH), 0o600);
@@ -1134,7 +1229,9 @@ test('POSIX 权限：临时文件 0600 + chmod 先于 fsync/rename，目标最�
   const clock = createFakeClock(1_700_000_000_000);
   const clockFs = createFakeFileSystem();
   const clockStore = createBenchRegistry({ path: PATH, fs: clockFs, platform: 'linux', now: clock.now });
-  assert.equal((await clockStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 })).ok, true);
+  assert.equal((await clockStore.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  })).ok, true);
   assert.match(clockFs.writes[0].path, new RegExp(`-${Math.trunc(1_700_000_000_000).toString(36)}-`, 'u'));
   const firstTempName = clockFs.writes[0].path;
   clock.advance(60_000);
@@ -1143,6 +1240,7 @@ test('POSIX 权限：临时文件 0600 + chmod 先于 fsync/rename，目标最�
     benchId: bench.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'clock-2' }),
+    hostEvidence: hostEvidenceFor(bench),
   })).ok, true);
   assert.notEqual(clockFs.writes[1].path, firstTempName, 'clock participates in default temp naming');
 });
@@ -1151,7 +1249,9 @@ test('Windows 权限口径：不调用 chmod/不设置 per-file ACL，只 fsync 
   const fs = createFakeFileSystem();
   const store = makeStore(fs, { platform: 'win32' });
   const bench = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
-  const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const result = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(fs.chmods, [], 'Windows branch never pretends chmod/mode sets ACL');
   assert.equal(fs.writes[0].mode, undefined, 'no POSIX mode passed on Windows');
@@ -1183,7 +1283,9 @@ test('真实文件系统权限回归（POSIX 0600 / Windows 平台口径）：�
     await realWriteFile(documentPath, `${JSON.stringify(makeDocument(), null, 2)}\n`, { encoding: 'utf8', mode: 0o644 });
     await realChmod(documentPath, 0o644);
   }
-  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0 });
+  const created = await store.put({ projectKey: PROJECT_A, bench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
   assert.equal(created.ok, true, JSON.stringify(created));
 
   if (process.platform !== 'win32') {
@@ -1193,7 +1295,8 @@ test('真实文件系统权限回归（POSIX 0600 / Windows 平台口径）：�
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'real-fs-updated' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assert.equal(updated.ok, true, JSON.stringify(updated));
     const fileStat = await stat(documentPath);
     assert.equal(fileStat.mode & 0o777, 0o600, 'POSIX target file is exactly 0600');
@@ -1203,7 +1306,8 @@ test('真实文件系统权限回归（POSIX 0600 / Windows 平台口径）：�
       benchId: bench.benchId,
       expectedRevision: 0,
       apply: (current) => ({ ...current, alias: 'real-fs-updated' }),
-    });
+    hostEvidence: hostEvidenceFor(bench),
+  });
     assert.equal(updated.ok, true, JSON.stringify(updated));
     assert.equal(BENCH_REGISTRY_SECURITY_CONTRACT.windowsPerFileAcl, false, 'Windows ACL is inherited, not set per file');
   }
@@ -1223,9 +1327,15 @@ test('项目生命周期：删除拒绝非空项目、同事务释放全部绑�
   const benchA1 = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha-1');
   const benchA2 = benchFor(PROJECT_A, MAC_B, 'XYZ789', 'alpha-2');
   const benchB = benchFor(PROJECT_B, MAC_C, 'SERIAL-C', 'beta');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA1, expectedRevision: 0 })).ok, true);
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA2, expectedRevision: 0 })).ok, true);
-  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA1, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchA1),
+  })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA2, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchA2),
+  })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchB),
+  })).ok, true);
   const seededText = fs.readText(PATH);
   const revision = (await store.list(PROJECT_A)).revision;
   assert.equal(revision, 3);
@@ -1276,6 +1386,7 @@ test('项目生命周期：删除拒绝非空项目、同事务释放全部绑�
     benchId: benchA1.benchId,
     expectedRevision: 0,
     apply: (current) => ({ ...current, alias: 'restored-updated' }),
+    hostEvidence: hostEvidenceFor(benchA1),
   });
   assert.equal(updateRestored.ok, true, JSON.stringify(updateRestored));
 
@@ -1305,6 +1416,7 @@ test('项目生命周期：删除拒绝非空项目、同事务释放全部绑�
     projectKey: 'project-gamma',
     bench: rehomeBench,
     expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(rehomeBench),
   });
   assert.equal(rehomed.ok, true, JSON.stringify(rehomed));
   const beforeConflictRestore = fs.readText(PATH);
@@ -1354,8 +1466,12 @@ test('项目删除幂等与孤立项目键：空项目桶保留直到显式清�
   const store = makeStore(fs);
   const benchA = benchFor(PROJECT_A, MAC_A, 'ABC123', 'alpha');
   const benchB = benchFor(PROJECT_B, MAC_B, 'XYZ789', 'beta');
-  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0 })).ok, true);
-  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_A, bench: benchA, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchA),
+  })).ok, true);
+  assert.equal((await store.put({ projectKey: PROJECT_B, bench: benchB, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(benchB),
+  })).ok, true);
   let revision = (await store.list(PROJECT_A)).revision;
   assert.equal(revision, 2);
 
@@ -1421,7 +1537,9 @@ test('项目删除幂等与孤立项目键：空项目桶保留直到显式清�
 
   // 项目键大小写敏感：已知键的小写变体不会保护大写项目键。
   const caseProjectBench = makeBench({ projectKey: 'Project-Case', mac: MAC_C, serial: 'SERIAL-C', alias: 'case-c' });
-  assert.equal((await store.put({ projectKey: 'Project-Case', bench: caseProjectBench, expectedRevision: 0 })).ok, true);
+  assert.equal((await store.put({ projectKey: 'Project-Case', bench: caseProjectBench, expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(caseProjectBench),
+  })).ok, true);
   revision += 1;
   const casePruned = await store.pruneOrphanProjects({
     knownProjectKeys: [PROJECT_A, PROJECT_B, 'project-case'],
@@ -1432,4 +1550,647 @@ test('项目删除幂等与孤立项目键：空项目桶保留直到显式清�
   assert.equal((await store.list('Project-Case')).benches.length, 0);
   assert.equal((await store.list(PROJECT_A)).benches.length, 1);
   assert.equal((await store.list(PROJECT_B)).benches.length, 1);
+});
+
+/* ─────────────────────────── 8. 首审阻断回归（H1–H5 / M1–M4） ─────────────────────────── */
+
+const withRenameBarrier = (base, waitMs = 25) => {
+  let waiting = [];
+  return {
+    ...base,
+    rename(from, to) {
+      return new Promise((resolve, reject) => {
+        const run = () => base.rename(from, to).then(resolve, reject);
+        waiting.push(run);
+        if (waiting.length === 2) {
+          const batch = waiting;
+          waiting = [];
+          for (const item of batch) item();
+          return;
+        }
+        setTimeout(() => {
+          if (waiting.includes(run)) {
+            waiting = waiting.filter((item) => item !== run);
+            run();
+          }
+        }, waitMs);
+      });
+    },
+  };
+};
+
+test('H1 写准入：put/updateBench 缺失、undefined、null 或空 hostEvidence 均 fail-closed，离线校验只用于重载与恢复', async () => {
+  const bench = makeBench({ roles: ['serial', 'probe'] });
+  const evidence = hostEvidenceFor(bench);
+
+  // 伪造/无证据记录 live 校验本身拒绝。
+  assertFailure(
+    validateBenchRecord(bench),
+    BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
+    'identity-source-not-host-evidence',
+  );
+
+  for (const [label, extra] of [
+    ['missing', {}],
+    ['undefined', { hostEvidence: undefined }],
+    ['null', { hostEvidence: null }],
+    ['empty-array', { hostEvidence: [] }],
+  ]) {
+    const fs = createFakeFileSystem();
+    const store = makeStore(fs);
+    const result = await store.put({ projectKey: bench.projectKey, bench, expectedRevision: 0, ...extra });
+    assertFailure(result, BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'identity-source-not-host-evidence');
+    assert.equal(fs.hasFile(PATH), false, `${label}: rejected create writes nothing`);
+    assert.equal(fs.writes.length, 0, label);
+  }
+
+  // 已有记录：put 更新与 updateBench 省略/undefined/null 证据都拒绝，磁盘与 revision 不变。
+  const fs = createFakeFileSystem();
+  const store = makeStore(fs);
+  const created = await store.put({ projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: evidence });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const before = fs.readText(PATH);
+  const nextBench = { ...withBindingRevision(bench, 1), alias: 'should-not-commit' };
+  for (const extra of [{}, { hostEvidence: undefined }, { hostEvidence: null }]) {
+    assertFailure(
+      await store.put({ projectKey: bench.projectKey, bench: nextBench, expectedRevision: 0, ...extra }),
+      BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
+      'identity-source-not-host-evidence',
+    );
+    assertFailure(
+      await store.updateBench({
+        projectKey: bench.projectKey,
+        benchId: bench.benchId,
+        expectedRevision: 0,
+        apply: (current) => ({ ...current, alias: 'should-not-commit' }),
+        ...extra,
+      }),
+      BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
+      'identity-source-not-host-evidence',
+    );
+  }
+  assert.equal(fs.readText(PATH), before);
+  assert.equal((await store.get(bench.projectKey, bench.benchId)).bench.alias, bench.alias);
+
+  // 带真实 Host 证据的更新成功；证据不匹配仍被 live 校验拒绝。
+  const updated = await store.updateBench({
+    projectKey: bench.projectKey,
+    benchId: bench.benchId,
+    expectedRevision: 0,
+    apply: (current) => ({ ...current, alias: 'live-ok' }),
+    hostEvidence: evidence,
+  });
+  assert.equal(updated.ok, true, JSON.stringify(updated));
+  assert.equal(updated.bench.alias, 'live-ok');
+
+  // 离线重载（新实例读取）与 restoreProject 不需要重新提供已不存在的 Host 证据。
+  const cold = makeStore(fs);
+  assert.equal((await cold.list(bench.projectKey)).benches[0].alias, 'live-ok');
+  const released = await cold.deleteProject({
+    projectKey: bench.projectKey,
+    expectedRevision: updated.revision,
+    releaseBenches: true,
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const restored = await cold.restoreProject({
+    projectKey: bench.projectKey,
+    benches: released.releasedBenches,
+    expectedRevision: released.revision,
+  });
+  assert.equal(restored.ok, true, JSON.stringify(restored));
+  assert.equal((await cold.list(bench.projectKey)).benches[0].alias, 'live-ok');
+});
+
+test('H2 共享串行资源：大小写/相对路径/符号链接别名共享同一条队列，并发 RMW 不丢更新且同记录 CAS 恰好一方成功', async () => {
+  const upper = 'C:\\Skylight\\BENCHES.JSON';
+  const lower = 'c:\\skylight\\benches.json';
+
+  // 不同记录并发 create（rename barrier 强制双方都先读到旧版）：串行后都保留，文档 revision=2。
+  {
+    const base = createFakeFileSystem({}, { caseInsensitive: true });
+    const fs = withRenameBarrier(base);
+    const a = createBenchRegistry({ path: upper, fs, platform: 'win32', tmpIdFactory: () => 'create-a' });
+    const b = createBenchRegistry({ path: lower, fs, platform: 'win32', tmpIdFactory: () => 'create-b' });
+    const benchA = makeBench({ mac: 'AA:BB:CC:DD:EE:11', serial: 'CREATE-A', alias: 'create-a' });
+    const benchB = makeBench({ mac: 'AA:BB:CC:DD:EE:22', serial: 'CREATE-B', alias: 'create-b' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+    assert.equal(results[1].ok, true, JSON.stringify(results[1]));
+    assert.deepEqual(results.map((result) => result.revision).sort(), [1, 2]);
+    const disk = JSON.parse(base.readText(lower));
+    assert.equal(disk.revision, 2);
+    assert.deepEqual(
+      Object.keys(disk.projects[benchA.projectKey] ?? {}).sort(),
+      [benchA.benchId, benchB.benchId].sort(),
+    );
+  }
+
+  // 同记录并发 CAS（大小写别名两实例）：恰好一方成功，另一方 bench/revision-conflict。
+  {
+    const base = createFakeFileSystem({}, { caseInsensitive: true });
+    const seed = createBenchRegistry({ path: upper, fs: base, platform: 'win32', tmpIdFactory: () => 'seed' });
+    const bench = makeBench({ mac: 'AA:BB:CC:DD:EE:33', serial: 'CAS-1', alias: 'base' });
+    assert.equal(
+      (await seed.put({ projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench) })).ok,
+      true,
+    );
+    const fs = withRenameBarrier(base);
+    const a = createBenchRegistry({ path: upper, fs, platform: 'win32', tmpIdFactory: () => 'cas-a' });
+    const b = createBenchRegistry({ path: lower, fs, platform: 'win32', tmpIdFactory: () => 'cas-b' });
+    const evidence = hostEvidenceFor(bench);
+    const results = await Promise.all([
+      a.updateBench({
+        projectKey: bench.projectKey,
+        benchId: bench.benchId,
+        expectedRevision: 0,
+        apply: (current) => ({ ...current, alias: 'cas-a' }),
+        hostEvidence: evidence,
+      }),
+      b.updateBench({
+        projectKey: bench.projectKey,
+        benchId: bench.benchId,
+        expectedRevision: 0,
+        apply: (current) => ({ ...current, alias: 'cas-b' }),
+        hostEvidence: evidence,
+      }),
+    ]);
+    const successes = results.filter((result) => result.ok);
+    const conflicts = results.filter((result) => !result.ok);
+    assert.equal(successes.length, 1, JSON.stringify(results));
+    assert.equal(conflicts.length, 1, JSON.stringify(results));
+    assertFailure(conflicts[0], BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision-mismatch');
+    const disk = JSON.parse(base.readText(lower));
+    assert.equal(disk.revision, 2);
+    assert.equal(disk.projects[bench.projectKey][bench.benchId].alias, successes[0].bench.alias);
+    assert.equal(disk.projects[bench.projectKey][bench.benchId].bindingRevision, 1);
+  }
+
+  // 符号链接别名：真实路径与符号链接路径共享队列，且 I/O 落到同一目标文件。
+  {
+    const base = createFakeFileSystem();
+    const real = '/virtual/real/benches.json';
+    const link = '/virtual/link/benches.json';
+    const symlinkMap = new Map([
+      [link, real],
+      ['/virtual/link', '/virtual/real'],
+    ]);
+    const fs = {
+      ...base,
+      async realpath(p) {
+        if (symlinkMap.has(p)) return symlinkMap.get(p);
+        if (p.startsWith(link + '.')) return `${real}${p.slice(link.length)}`;
+        if (base.hasFile(p) || base.hasDirectory(p) || p === '/virtual' || p === '/' || p === '/virtual/real') return p;
+        const error = new Error(`ENOENT: ${p}`);
+        error.code = 'ENOENT';
+        throw error;
+      },
+    };
+    const barrierBase = withRenameBarrier(base);
+    const wrapped = {
+      ...fs,
+      rename: barrierBase.rename,
+    };
+    const a = createBenchRegistry({ path: real, fs: wrapped, platform: 'linux', tmpIdFactory: () => 'link-a' });
+    const b = createBenchRegistry({ path: link, fs: wrapped, platform: 'linux', tmpIdFactory: () => 'link-b' });
+    const benchA = makeBench({ mac: 'AA:BB:CC:DD:EE:51', serial: 'ALIAS-A', alias: 'alias-a' });
+    const benchB = makeBench({ mac: 'AA:BB:CC:DD:EE:52', serial: 'ALIAS-B', alias: 'alias-b' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+    assert.equal(results[1].ok, true, JSON.stringify(results[1]));
+    const disk = JSON.parse(base.readText(real));
+    assert.equal(disk.revision, 2);
+    assert.equal(Object.keys(disk.projects[benchA.projectKey] ?? {}).length, 2);
+    assert.equal(base.hasFile(link), false, 'canonical realpath is used for storage I/O');
+  }
+
+  // 相对/点段别名：`/virtual/a/../doc/benches.json` 与 `/virtual/doc/./benches.json` 共享队列。
+  {
+    const fs = withRenameBarrier(createFakeFileSystem());
+    const a = createBenchRegistry({ path: '/virtual/a/../doc/benches.json', fs, platform: 'linux', tmpIdFactory: () => 'dot-a' });
+    const b = createBenchRegistry({ path: '/virtual/doc/./benches.json', fs, platform: 'linux', tmpIdFactory: () => 'dot-b' });
+    const benchA = makeBench({ mac: 'AA:BB:CC:DD:EE:53', serial: 'DOT-A', alias: 'dot-a' });
+    const benchB = makeBench({ mac: 'AA:BB:CC:DD:EE:54', serial: 'DOT-B', alias: 'dot-b' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+    assert.equal(results[1].ok, true, JSON.stringify(results[1]));
+    const disk = JSON.parse(fs.readText('/virtual/doc/benches.json'));
+    assert.equal(disk.revision, 2);
+    assert.equal(Object.keys(disk.projects[benchA.projectKey] ?? {}).length, 2);
+  }
+
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.concurrencyScope, /single-process/u);
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.concurrencyScope, /cross-process-lock-not-provided/u);
+});
+
+test('H3 原型继承项目名：toString/valueOf/hasOwnProperty 落盘、重启、删除、恢复与孤儿清理全程一致且不污染内建原型', async () => {
+  const fs = createFakeFileSystem();
+  const store = makeStore(fs);
+  const names = ['toString', 'valueOf', 'hasOwnProperty'];
+  const benches = new Map();
+  let macByte = 0x60;
+  for (const projectKey of names) {
+    macByte += 1;
+    const mac = `AA:BB:CC:DD:EE:${macByte.toString(16).toUpperCase().padStart(2, '0')}`;
+    const bench = makeBench({ projectKey, mac, serial: `PROTO-${projectKey}`, alias: `alias-${projectKey}` });
+    benches.set(projectKey, bench);
+    const result = await store.put({
+      projectKey,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assert.equal(result.ok, true, `${projectKey}: ${JSON.stringify(result)}`);
+    const listed = await store.list(projectKey);
+    assert.equal(listed.ok, true, projectKey);
+    assert.equal(listed.benches.length, 1, projectKey);
+    assert.equal(listed.benches[0].alias, `alias-${projectKey}`);
+    assert.equal((await store.get(projectKey, bench.benchId)).bench.alias, `alias-${projectKey}`);
+  }
+  const disk = JSON.parse(fs.readText(PATH));
+  assert.deepEqual(Object.keys(disk.projects).sort(), [...names].sort());
+  for (const builtin of [Object.prototype.toString, Object.prototype.valueOf, Object.prototype.hasOwnProperty]) {
+    assert.equal(
+      Object.getOwnPropertyNames(builtin).some((key) => key.startsWith('bench-')),
+      false,
+      'project records must never be defined on builtin prototype functions',
+    );
+  }
+  const parsed = parseBenchRegistryDocument(fs.readText(PATH));
+  assert.equal(parsed.ok, true, JSON.stringify(parsed));
+  assert.equal(Object.getPrototypeOf(parsed.document.projects), null, 'public projects map is null-prototype');
+
+  // 冷启动（新实例）重载仍可见。
+  const restarted = makeStore(fs);
+  for (const projectKey of names) {
+    const listed = await restarted.list(projectKey);
+    assert.equal(listed.ok, true, projectKey);
+    assert.equal(listed.benches.length, 1, projectKey);
+    assert.equal(listed.benches[0].benchId, benches.get(projectKey).benchId);
+  }
+  assert.equal((await restarted.list('other-project')).benches.length, 0);
+
+  // 删除（含 releaseBenches）、恢复、孤儿清理都能正常定位项目桶。
+  const revisionAfterWrites = (await restarted.list(names[0])).revision;
+  const deleted = await restarted.deleteProject({
+    projectKey: 'toString',
+    expectedRevision: revisionAfterWrites,
+    releaseBenches: true,
+  });
+  assert.equal(deleted.ok, true, JSON.stringify(deleted));
+  assert.equal(deleted.releasedBenches.length, 1);
+  assert.equal(deleted.releasedBenches[0].alias, 'alias-toString');
+  assert.deepEqual((await restarted.list('toString')).benches, []);
+
+  const restored = await restarted.restoreProject({
+    projectKey: 'toString',
+    benches: deleted.releasedBenches,
+    expectedRevision: deleted.revision,
+  });
+  assert.equal(restored.ok, true, JSON.stringify(restored));
+  assert.equal((await restarted.list('toString')).benches.length, 1);
+
+  const pruned = await restarted.pruneOrphanProjects({
+    knownProjectKeys: ['toString'],
+    expectedRevision: restored.revision,
+  });
+  assert.equal(pruned.ok, true, JSON.stringify(pruned));
+  assert.deepEqual(pruned.removedProjectKeys, ['hasOwnProperty', 'valueOf']);
+  assert.equal(pruned.releasedBenches.length, 2);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readText(PATH)).projects), ['toString']);
+  assert.equal((await restarted.list('toString')).benches.length, 1);
+});
+
+test('H4 非法 UTF-8 字节：截断多字节/孤立续字节/超长编码/损坏尾字节都稳定返回 bench-registry/invalid-json', async () => {
+  const bench = makeBench({ projectKey: 'project-alpha', mac: 'AA:BB:CC:DD:EE:42', serial: 'UTF8-1', alias: 'café' });
+  const text = `${JSON.stringify({
+    version: 1,
+    revision: 1,
+    projects: { [bench.projectKey]: { [bench.benchId]: bench } },
+  }, null, 2)}\n`;
+  const bytes = Buffer.from(text, 'utf8');
+  const needle = Buffer.from('café', 'utf8');
+  const at = bytes.indexOf(needle);
+  assert.ok(at > 0, 'fixture contains multibyte alias');
+  const tail = at + needle.length - 1;
+
+  const badTail = Buffer.from(bytes);
+  badTail[tail] = 0xff;
+  const cases = [
+    ['bad-tail', badTail],
+    ['truncated-multibyte', Buffer.from(bytes.subarray(0, tail))],
+    ['lone-continuation', Buffer.concat([bytes.subarray(0, at), Buffer.from([0x80]), bytes.subarray(at)])],
+    ['overlong-encoding', Buffer.concat([bytes.subarray(0, at), Buffer.from([0xc0, 0xaf]), bytes.subarray(at)])],
+  ];
+  for (const [label, corrupted] of cases) {
+    const base = createFakeFileSystem();
+    const fs = { ...base, async readFile() { return Buffer.from(corrupted); } };
+    const store = makeStore(fs);
+    const listed = await store.list(bench.projectKey);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.INVALID_JSON, 'invalid-utf8');
+    assert.equal(listed.details.cause, 'invalid-utf8', label);
+    assert.equal(listed.benches, undefined, label);
+    const putFailure = await store.put({
+      projectKey: bench.projectKey,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assertFailure(putFailure, BENCH_REGISTRY_ERROR_CODES.INVALID_JSON, 'invalid-utf8');
+    assert.equal(base.writes.length, 0, `${label}: corrupt bytes never overwritten`);
+  }
+
+  // 合法 UTF-8 字节（含多字节 alias）正常加载；UTF-8 BOM 仍按非法 JSON 拒绝且不被解码器吞掉。
+  const validBase = createFakeFileSystem();
+  const validFs = { ...validBase, async readFile() { return Buffer.from(bytes); } };
+  const validListed = await makeStore(validFs).list(bench.projectKey);
+  assert.equal(validListed.ok, true, JSON.stringify(validListed));
+  assert.equal(validListed.benches[0].alias, 'café');
+  const bomBase = createFakeFileSystem();
+  const bomFs = { ...bomBase, async readFile() { return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]); } };
+  assertFailure(await makeStore(bomFs).list(bench.projectKey), BENCH_REGISTRY_ERROR_CODES.INVALID_JSON, 'unexpected-token');
+});
+
+test('H5 全局目标占用：跨项目相同 targetId 的角色/probe-serial 组合在装载、put、restore 全部被拒绝且不回显他项目标识', async () => {
+  const fs = createFakeFileSystem();
+  const store = makeStore(fs);
+  const mac = 'AA:BB:CC:DD:EE:77';
+  const probeBench = makeBench({ projectKey: 'project-alpha', mac, serial: 'CROSS-PROJECT-1', roles: ['probe'], alias: 'same-board-a' });
+  const serialBench = makeBench({ projectKey: 'project-beta', mac, serial: 'CROSS-PROJECT-1', roles: ['serial'], alias: 'same-board-b' });
+  assert.equal(probeBench.targetId, serialBench.targetId);
+  assert.notEqual(probeBench.bindings[0].stableDeviceId, serialBench.bindings[0].stableDeviceId);
+
+  const first = await store.put({
+    projectKey: probeBench.projectKey,
+    bench: probeBench,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(probeBench),
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const before = fs.readText(PATH);
+  const second = await store.put({
+    projectKey: serialBench.projectKey,
+    bench: serialBench,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(serialBench),
+  });
+  assertFailure(second, BENCH_ERROR_CODES.DUPLICATE_TARGET, 'duplicate-target');
+  assert.deepEqual(Object.keys(second.details).sort(), ['benchId', 'projectKey', 'reason', 'targetId']);
+  assert.equal(fs.readText(PATH), before);
+  assert.deepEqual(Object.keys(JSON.parse(before).projects), ['project-alpha']);
+
+  // 反方向（先 serial 后 probe）同样拒绝。
+  const reverseFs = createFakeFileSystem();
+  const reverseStore = makeStore(reverseFs);
+  assert.equal(
+    (await reverseStore.put({
+      projectKey: serialBench.projectKey,
+      bench: serialBench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(serialBench),
+    })).ok,
+    true,
+  );
+  assertFailure(
+    await reverseStore.put({
+      projectKey: probeBench.projectKey,
+      bench: probeBench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(probeBench),
+    }),
+    BENCH_ERROR_CODES.DUPLICATE_TARGET,
+    'duplicate-target',
+  );
+
+  // 磁盘装载同样拒绝跨项目同 targetId 的文档。
+  const tampered = {
+    version: 1,
+    revision: 2,
+    projects: {
+      'project-alpha': { [probeBench.benchId]: probeBench },
+      'project-beta': { [serialBench.benchId]: serialBench },
+    },
+  };
+  const loaded = validateBenchRegistryDocument(tampered);
+  assertFailure(loaded, BENCH_ERROR_CODES.DUPLICATE_TARGET, 'duplicate-target');
+  assert.equal(loaded.details.existingProjectKey, undefined);
+  assert.equal(loaded.details.existingBenchId, undefined);
+
+  // restoreProject 也检查全局目标占用：其它项目已占用该 targetId 时整笔拒绝且不写盘。
+  const restoreFs = createFakeFileSystem();
+  const restoreStore = makeStore(restoreFs);
+  const seeded = await restoreStore.put({
+    projectKey: serialBench.projectKey,
+    bench: serialBench,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(serialBench),
+  });
+  assert.equal(seeded.ok, true, JSON.stringify(seeded));
+  const beforeRestore = restoreFs.readText(PATH);
+  const restore = await restoreStore.restoreProject({
+    projectKey: probeBench.projectKey,
+    benches: [probeBench],
+    expectedRevision: seeded.revision,
+  });
+  assertFailure(restore, BENCH_ERROR_CODES.DUPLICATE_TARGET, 'duplicate-target');
+  assert.equal(restoreFs.readText(PATH), beforeRestore);
+  assert.deepEqual((await restoreStore.list(probeBench.projectKey)).benches, []);
+  // 释放后可以恢复（不会被永久占用）。
+  const released = await restoreStore.deleteProject({
+    projectKey: serialBench.projectKey,
+    expectedRevision: seeded.revision,
+    releaseBenches: true,
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const restored = await restoreStore.restoreProject({
+    projectKey: probeBench.projectKey,
+    benches: [probeBench],
+    expectedRevision: released.revision,
+  });
+  assert.equal(restored.ok, true, JSON.stringify(restored));
+});
+
+test('M1 serializer 不能改写 expected 文档：冻结传参、失败不落盘，成功响应与磁盘严格同版', async () => {
+  const bench = makeBench({ projectKey: 'project-alpha', mac: 'AA:BB:CC:DD:EE:43', serial: 'SERIALIZER-1', alias: 'requested' });
+
+  // 严格模式下向冻结副本赋值抛错 → 序列化失败，磁盘保持旧版/不存在。
+  {
+    const fs = createFakeFileSystem();
+    const serialize = (document) => {
+      document.projects[bench.projectKey][bench.benchId].alias = 'serializer-mutated';
+      return `${JSON.stringify(document, null, 2)}\n`;
+    };
+    const store = makeStore(fs, { serialize });
+    const result = await store.put({
+      projectKey: bench.projectKey,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assertWriteFailure(result, 'serialize', { committed: false, visibility: 'old' }, 'serialize-failed');
+    assert.equal(fs.hasFile(PATH), false);
+    assert.equal(fs.writes.length, 0);
+  }
+
+  // 捕获写错的 serializer（非严格环境/吞异常）也不能改变磁盘、响应或 expected 回环比较。
+  {
+    const fs = createFakeFileSystem();
+    const serialize = (document) => {
+      try {
+        document.projects[bench.projectKey][bench.benchId].alias = 'serializer-mutated';
+        document.revision = 999;
+      } catch {
+        // 冻结副本拒绝修改，继续正常序列化。
+      }
+      return `${JSON.stringify(document, null, 2)}\n`;
+    };
+    const store = makeStore(fs, { serialize });
+    const result = await store.put({
+      projectKey: bench.projectKey,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.bench.alias, 'requested');
+    assert.equal(result.revision, 1);
+    const disk = JSON.parse(fs.readText(PATH));
+    assert.equal(disk.projects[bench.projectKey][bench.benchId].alias, 'requested');
+    assert.equal(disk.revision, result.revision);
+    assert.equal(disk.projects[bench.projectKey][bench.benchId].bindingRevision, result.bench.bindingRevision);
+  }
+});
+
+test('M2 schema 关键字项目键：path/status 作为项目键合法且可落盘重载，记录字段仍拒绝运行时字段名', async () => {
+  const fs = createFakeFileSystem();
+  const store = makeStore(fs);
+  const expectedKeys = ['path', 'status'];
+  let macByte = 0x70;
+  for (const projectKey of expectedKeys) {
+    macByte += 1;
+    const mac = `AA:BB:CC:DD:EE:${macByte.toString(16).toUpperCase().padStart(2, '0')}`;
+    const bench = makeBench({ projectKey, mac, serial: `SCHEMA-KEY-${projectKey}`, alias: `${projectKey}-project` });
+    const result = await store.put({
+      projectKey,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assert.equal(result.ok, true, `${projectKey}: ${JSON.stringify(result)}`);
+  }
+  const disk = JSON.parse(fs.readText(PATH));
+  assert.deepEqual(Object.keys(disk.projects).sort(), expectedKeys);
+  const restarted = makeStore(fs);
+  for (const projectKey of expectedKeys) {
+    const listed = await restarted.list(projectKey);
+    assert.equal(listed.ok, true, projectKey);
+    assert.equal(listed.benches.length, 1, projectKey);
+  }
+  // 文档装载（parse/validate）同样接受这些项目键。
+  assert.equal(parseBenchRegistryDocument(fs.readText(PATH)).ok, true);
+  assert.equal(validateBenchRegistryDocument(disk).ok, true);
+
+  // 记录/绑定 schema 字段层的运行时字段仍被拒绝，不因跳过 map key 而放宽。
+  const badRecord = structuredClone(disk);
+  const firstProject = Object.keys(badRecord.projects).sort()[0];
+  const firstBenchId = Object.keys(badRecord.projects[firstProject])[0];
+  badRecord.projects[firstProject][firstBenchId].path = 'C:\\data';
+  assertFailure(validateBenchRegistryDocument(badRecord), BENCH_REGISTRY_ERROR_CODES.RUNTIME_FIELD, 'runtime-field');
+  const badBinding = structuredClone(disk);
+  badBinding.projects[firstProject][firstBenchId].bindings[0].status = 'online';
+  assertFailure(validateBenchRegistryDocument(badBinding), BENCH_REGISTRY_ERROR_CODES.RUNTIME_FIELD, 'runtime-field');
+});
+
+test('M3 递归新建目录逐级 fsync：按叶到根同步新建目录链及其父目录，既有目录只同步目标目录', async () => {
+  const path = '/virtual/new-parent/level-two/benches.json';
+  const fs = createFakeFileSystem();
+  const store = createBenchRegistry({ path, fs, platform: 'linux', tmpIdFactory: () => 'nested-dir' });
+  const bench = makeBench({ projectKey: 'project-alpha', mac: 'AA:BB:CC:DD:EE:47', serial: 'NESTED-1', alias: 'nested' });
+  const created = await store.put({
+    projectKey: bench.projectKey,
+    bench,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  assert.equal(fs.mkdirs.length, 1);
+  assert.equal(fs.mkdirs[0].path, '/virtual/new-parent/level-two');
+  assert.equal(fs.mkdirs[0].options.recursive, true);
+  assert.deepEqual(fs.fsyncDirs, ['/virtual/new-parent/level-two', '/virtual/new-parent', '/virtual', '/']);
+  assert.equal(fs.hasDirectory('/virtual/new-parent/level-two'), true);
+
+  // 已存在目录树（seeded file 隐含父目录存在）：mkdir 返回 undefined，只 fsync 目标目录。
+  const seededFs = createFakeFileSystem({ [path]: fs.readText(path) });
+  const seededStore = createBenchRegistry({ path, fs: seededFs, platform: 'linux', tmpIdFactory: () => 'nested-update' });
+  const updated = await seededStore.updateBench({
+    projectKey: bench.projectKey,
+    benchId: bench.benchId,
+    expectedRevision: 0,
+    apply: (current) => ({ ...current, alias: 'nested-updated' }),
+    hostEvidence: hostEvidenceFor(bench),
+  });
+  assert.equal(updated.ok, true, JSON.stringify(updated));
+  assert.deepEqual(seededFs.fsyncDirs, ['/virtual/new-parent/level-two']);
+
+  // 新建目录链中途 fsync 失败也走回滚，磁盘不留半提交。
+  const failFs = createFakeFileSystem();
+  const failStore = createBenchRegistry({ path, fs: failFs, platform: 'linux', tmpIdFactory: () => 'nested-fail' });
+  failFs.failNext('fsyncDirectory', { code: 'EIO', skipCount: 1 }); // 叶目录成功，父目录失败
+  const failed = await failStore.put({
+    projectKey: bench.projectKey,
+    bench,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(bench),
+  });
+  assertWriteFailure(failed, 'fsync-directory', { committed: false, rolledBack: true, visibility: 'old' });
+  assert.equal(failFs.hasFile(path), false);
+  assert.deepEqual(failFs.tempFiles(), []);
+});
+
+test('M4 跨项目冲突错误不回显另一项目的 projectKey/benchId，只保留调用方输入与稳定原因', async () => {
+  const fs = createFakeFileSystem();
+  const store = makeStore(fs);
+  const first = makeBench({ projectKey: 'project-alpha', mac: 'AA:BB:CC:DD:EE:45', serial: 'LEAK-1', alias: 'first' });
+  const second = makeBench({ projectKey: 'project-gamma', mac: 'AA:BB:CC:DD:EE:46', serial: 'LEAK-1', alias: 'second' });
+  assert.equal(
+    (await store.put({ projectKey: first.projectKey, bench: first, expectedRevision: 0, hostEvidence: hostEvidenceFor(first) })).ok,
+    true,
+  );
+  const conflict = await store.put({
+    projectKey: second.projectKey,
+    bench: second,
+    expectedRevision: 0,
+    hostEvidence: hostEvidenceFor(second),
+  });
+  assertFailure(conflict, BENCH_ERROR_CODES.DEVICE_ALREADY_BOUND, 'device-already-bound');
+  assert.deepEqual(Object.keys(conflict.details).sort(), ['benchId', 'projectKey', 'reason', 'stableDeviceId']);
+  assert.equal(conflict.details.projectKey, second.projectKey);
+  assert.equal(conflict.details.benchId, second.benchId);
+  assert.equal(conflict.details.existingProjectKey, undefined);
+  assert.equal(conflict.details.existingBenchId, undefined);
+  const serialized = JSON.stringify(conflict);
+  assert.equal(serialized.includes(first.projectKey), false, 'error must not enumerate other project key');
+  assert.equal(serialized.includes(first.benchId), false, 'error must not enumerate other bench id');
+
+  // 持久文档装载的跨项目 stableDeviceId 冲突同样不带 existing* 字段。
+  const tampered = {
+    version: 1,
+    revision: 1,
+    projects: {
+      'project-alpha': { [first.benchId]: first },
+      'project-gamma': { [second.benchId]: second },
+    },
+  };
+  const loaded = validateBenchRegistryDocument(tampered);
+  assertFailure(loaded, BENCH_ERROR_CODES.DEVICE_ALREADY_BOUND, 'device-already-bound');
+  assert.equal(loaded.details.existingProjectKey, undefined);
+  assert.equal(loaded.details.existingBenchId, undefined);
 });

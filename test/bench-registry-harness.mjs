@@ -3,6 +3,7 @@
  * 假时钟与 P1 合法 bench 记录夹具。测试不触碰真实设备/串口；真实文件系统只用于权限回归。
  */
 import { deriveBenchId } from '../host/bench-contract.js';
+import { createHostEvidence } from '../host/bench-host-issuer.js';
 
 export const PROJECT_A = 'project-alpha';
 export const PROJECT_B = 'project-beta';
@@ -29,9 +30,25 @@ const makeFault = (input) => {
  * - `failNext(op, { code, skipCount, after })` / `failAlways(op, { code })` 注入稳定失败；
  * - `write` 的 after='partial' 会先写一半临时文件再抛错，用于覆盖半写回滚。
  */
+const isRootPath = (value) => value === '/' || /^[A-Za-z]:[\\/]?$/u.test(value);
+
+const parentPath = (value) => {
+  const text = String(value);
+  if (isRootPath(text)) return null;
+  const trimmed = text.replace(/[\\/]+$/u, '');
+  if (trimmed.length === 0) return null;
+  const separator = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (separator < 0) return null;
+  if (separator === 0) return '/';
+  const parent = trimmed.slice(0, separator);
+  if (/^[A-Za-z]:$/u.test(parent)) return `${parent}\\`;
+  return parent;
+};
+
 export function createFakeFileSystem(initial = {}, { caseInsensitive = false } = {}) {
   const files = new Map();
   const modes = new Map();
+  const directories = new Set();
   const writes = [];
   const renames = [];
   const chmods = [];
@@ -49,11 +66,21 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
     return caseInsensitive ? text.toLowerCase() : text;
   };
 
+  const ensureAncestors = (filePath) => {
+    let parent = parentPath(filePath);
+    while (parent !== null) {
+      directories.add(keyOf(parent));
+      if (isRootPath(parent)) break;
+      parent = parentPath(parent);
+    }
+  };
+
   const install = (path, text, mode = undefined) => {
     const key = keyOf(path);
     files.set(key, String(text));
     if (mode !== undefined) modes.set(key, mode);
     else if (!modes.has(key)) modes.set(key, 0o600);
+    ensureAncestors(path);
   };
 
   for (const [path, text] of Object.entries(initial)) install(path, text);
@@ -84,6 +111,7 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
   const api = {
     files,
     modes,
+    directories,
     writes,
     renames,
     chmods,
@@ -108,6 +136,9 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
     },
     modeOf(path) {
       return modes.get(keyOf(path));
+    },
+    hasDirectory(path) {
+      return directories.has(keyOf(path));
     },
     tempFiles() {
       return [...files.keys()].filter((key) => key.endsWith('.tmp'));
@@ -214,6 +245,21 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       const fault = takeFault('mkdir');
       if (fault !== null) throw fault.error;
       mkdirs.push({ path, options });
+      const raw = String(path);
+      if (options.recursive !== true) {
+        if (!directories.has(keyOf(raw)) && !isRootPath(raw)) directories.add(keyOf(raw));
+        return undefined;
+      }
+      const missing = [];
+      let current = raw;
+      while (current !== null && current.length > 0) {
+        if (directories.has(keyOf(current)) || isRootPath(current)) break;
+        missing.unshift(current);
+        current = parentPath(current);
+      }
+      if (missing.length === 0) return undefined;
+      for (const item of missing) directories.add(keyOf(item));
+      return missing[0];
     },
 
     async chmod(path, mode) {
@@ -328,6 +374,51 @@ export function makeBench({
     bindings: resolvedBindings,
     bindingRevision,
   };
+}
+
+/**
+ * 为测试夹具记录签发真实 Host 证据（只用于测试；生产写路径必须由 Host 枚举层提供）。
+ * 支持夹具使用的 usb-mac / usb-serial 绑定，其他已知 kind 按 canonical 字段映射。
+ */
+export function hostEvidenceFor(target) {
+  const bindings = Array.isArray(target) ? target : target?.bindings;
+  if (!Array.isArray(bindings)) throw new Error('hostEvidenceFor requires a bench or bindings array');
+  const evidence = [];
+  for (const binding of bindings) {
+    if (binding === null || typeof binding !== 'object') {
+      throw new Error('hostEvidenceFor received a non-object binding');
+    }
+    const match = /^bench-v1:[^:]+:([^:]+):(.+)$/u.exec(binding.stableDeviceId ?? '');
+    if (match === null) {
+      throw new Error(`hostEvidenceFor cannot parse stableDeviceId ${String(binding.stableDeviceId)}`);
+    }
+    const [, kind, canonical] = match;
+    let input;
+    if (kind === 'usb-mac') {
+      input = { role: binding.role, kind, identitySource: binding.identitySource, mac: canonical };
+    } else if (kind === 'usb-serial') {
+      input = { role: binding.role, kind, identitySource: binding.identitySource, serial: canonical };
+    } else if (kind === 'chip-uid24') {
+      input = { role: binding.role, kind, identitySource: binding.identitySource, uid: canonical };
+    } else if (kind === 'ssh-host') {
+      const colon = canonical.indexOf(':');
+      input = {
+        role: binding.role,
+        kind,
+        identitySource: binding.identitySource,
+        hostRef: canonical.slice(0, colon),
+        hostKeyFingerprint: canonical.slice(colon + 1),
+      };
+    } else {
+      throw new Error(`hostEvidenceFor does not support stable identity kind ${kind}`);
+    }
+    const created = createHostEvidence(input);
+    if (created === null || typeof created !== 'object' || created.ok !== true) {
+      throw new Error(`hostEvidenceFor failed to issue evidence: ${JSON.stringify(created)}`);
+    }
+    evidence.push(created);
+  }
+  return evidence;
 }
 
 export function withBindingRevision(bench, bindingRevision) {

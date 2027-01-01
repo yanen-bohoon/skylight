@@ -19,13 +19,36 @@ const source = readFileSync(path.join(ROOT, MODULE), 'utf8');
 const code = stripJsComments(source);
 
 const ALLOWED_BUILTINS = Object.freeze([
-  'node:buffer',
   'node:fs/promises',
   'node:path',
 ]);
 const ALLOWED_RELATIVE_TARGETS = Object.freeze(['host/bench-contract.js']);
+// 静态 import 闭包只允许这四个 L0/存储模块；bench-contract 只依赖 project-scope 与只读证据登记表。
+const ALLOWED_IMPORT_GRAPH = Object.freeze([
+  'host/bench-registry.js',
+  'host/bench-contract.js',
+  'host/bench-host-evidence.js',
+  'host/project-scope.js',
+]);
+const ALLOWED_BUILTINS_BY_MODULE = Object.freeze({
+  'host/bench-registry.js': ALLOWED_BUILTINS,
+  'host/bench-contract.js': [],
+  'host/bench-host-evidence.js': [],
+  'host/project-scope.js': [],
+});
+const FORBIDDEN_MODULE_LOADING_PATTERNS = Object.freeze([
+  [/\bimport\s*\(/u, 'dynamic import()'],
+  [/\brequire\s*\(/u, 'require()'],
+  [/\bcreateRequire\b/u, 'createRequire'],
+  [/\bgetBuiltinModule\b/u, 'getBuiltinModule'],
+  [/\bprocess\s*\.\s*binding\b/u, 'process.binding'],
+  [/\beval\s*\(/u, 'eval()'],
+  [/\bnew\s+Function\b/u, 'new Function'],
+  [/\bFunction\s*\(/u, 'Function()'],
+  [/\bmodule\s*\.\s*constructor\b/u, 'module.constructor'],
+]);
 
-test('architecture: bench registry imports only node fs/path/buffer and P1 bench-contract', () => {
+test('architecture: bench registry imports only node fs/path and P1 bench-contract', () => {
   const specs = importSpecifiers(source);
   assert.ok(specs.length > 0, 'bench registry should import its explicit dependencies');
   const offenders = [];
@@ -103,4 +126,56 @@ test('architecture: bench registry exposes no MCP tool surface or dotted action 
   for (const exportedName of ['bench_registry', 'bench_list', 'bench_create', 'bench_delete']) {
     assert.equal(code.includes(exportedName), false, `${exportedName} is not part of this storage module`);
   }
+});
+
+
+/**
+ * L1 静态边界说明：上面的 importSpecifiers 只能看静态可提取说明符；本测试额外禁止所有
+ * 动态/间接模块加载写法（import()/require()/createRequire/getBuiltinModule/process.binding/
+ * eval/Function/module.constructor），并用传递静态导入闭包钉住运行时依赖集合。
+ * 仍未覆盖的边界：原生扩展加载、外部进程/宿主注入模块或在字符串里拼装后交给未列入
+ * 检查的反射入口（当前模块没有这类入口）——出现新反射面时必须先在此登记。
+ */
+test('architecture: bench registry forbids computed or dynamic module loading', () => {
+  const offenders = [];
+  for (const [pattern, label] of FORBIDDEN_MODULE_LOADING_PATTERNS) {
+    if (pattern.test(code)) offenders.push(`${MODULE}: ${label}`);
+  }
+  assert.deepEqual(offenders, [], 'bench registry must not load modules dynamically or indirectly');
+  // 变异红证：数组拼接出的动态 import 也必须被守卫识别。
+  const mutation = "const name = ['node', 'child_process'].join(':');\nconst mod = await import(name);";
+  assert.equal(/\bimport\s*\(/u.test(stripJsComments(mutation)), true);
+});
+
+test('architecture: transitive static import graph stays inside the bench storage closure', () => {
+  const allowedSet = new Set(ALLOWED_IMPORT_GRAPH);
+  const seen = new Set();
+  const queue = [MODULE];
+  const offenders = [];
+  while (queue.length > 0) {
+    const modulePath = queue.shift();
+    if (seen.has(modulePath)) continue;
+    seen.add(modulePath);
+    if (!allowedSet.has(modulePath)) {
+      offenders.push(`unexpected module ${modulePath}`);
+      continue;
+    }
+    const fileSource = readFileSync(path.join(ROOT, modulePath), 'utf8');
+    const fileCode = stripJsComments(fileSource);
+    for (const [pattern, label] of FORBIDDEN_MODULE_LOADING_PATTERNS) {
+      if (pattern.test(fileCode)) offenders.push(`${modulePath}: ${label}`);
+    }
+    const allowedBuiltins = ALLOWED_BUILTINS_BY_MODULE[modulePath] ?? [];
+    for (const spec of importSpecifiers(fileSource)) {
+      if (spec.startsWith('.')) {
+        const target = resolveImportTarget(spec, modulePath);
+        if (target === null || !allowedSet.has(target)) offenders.push(`${modulePath} -> ${target ?? spec}`);
+        else queue.push(target);
+        continue;
+      }
+      if (!allowedBuiltins.includes(spec)) offenders.push(`${modulePath} -> ${spec}`);
+    }
+  }
+  assert.deepEqual(offenders, []);
+  assert.deepEqual([...seen].sort(), [...ALLOWED_IMPORT_GRAPH].sort());
 });
