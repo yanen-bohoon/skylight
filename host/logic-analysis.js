@@ -488,7 +488,7 @@ export function extractEdges({
   const base = sampleBaseOffset;
   const currentCaptureId = typeof captureId === 'string' && captureId !== '' ? captureId : null;
   const currentGeneration = Number.isInteger(generation) && generation >= 0 ? generation : null;
-  const unpacked = unpackSamples(bytes, width);
+  let unpacked = unpackSamples(bytes, width);
   const totalRelative = unpacked.sampleCount;
   const totalSamples = base + totalRelative;
   let startRelative = 0;
@@ -570,14 +570,32 @@ export function extractEdges({
   });
   // Full-buffer segmentation distinguishes a true break boundary from a plain
   // offsetSamples/cursor start inside a continuous segment.
-  const fullLayout = buildWindowSegmentation({ start: 0, end: totalRelative, base, breaks: normalizedBreaks });
-  const windowLayout = buildWindowSegmentation({ start: startRelative, end: endRelative, base, breaks: normalizedBreaks });
+  let fullLayout;
+  let windowLayout;
+  const is16Bit = width === LA_WIDTH_16;
+  if (is16Bit) {
+    const model = build16BitModel({ bytes, base, normalizedBreaks });
+    unpacked = { samples: model.samples, sampleCount: model.totalRelative, truncatedBytes: model.truncatedBytes };
+    fullLayout = null;
+    windowLayout = build16BitWindowLayout({
+      start: startRelative,
+      end: endRelative,
+      base,
+      byteLength: model.sampleCount * 2 + model.truncatedBytes,
+      model,
+    });
+  } else {
+    fullLayout = buildWindowSegmentation({ start: 0, end: totalRelative, base, breaks: normalizedBreaks });
+    windowLayout = buildWindowSegmentation({ start: startRelative, end: endRelative, base, breaks: normalizedBreaks });
+  }
   const breakReasons = [];
   for (const entry of windowLayout.breaksInWindow) {
     for (const reason of entry.reasons) {
       if (!breakReasons.includes(reason)) breakReasons.push(reason);
     }
   }
+  const phaseUnknown = is16Bit && windowLayout.phaseUnknown === true;
+  if (phaseUnknown && !breakReasons.includes(PHASE_UNKNOWN_REASON)) breakReasons.push(PHASE_UNKNOWN_REASON);
   const integrityReasons = Array.isArray(integrity?.reasons)
     ? integrity.reasons.filter((reason) => typeof reason === 'string' && reason !== '')
     : [];
@@ -587,15 +605,28 @@ export function extractEdges({
   }
   if (unpacked.truncatedBytes > 0 && !completenessReasons.includes('truncated')) completenessReasons.push('truncated');
   if (complete === false && completenessReasons.length === 0) completenessReasons.push('capture-incomplete');
-  const windowHasLoss = windowLayout.breaksInWindow.length > 0 || unpacked.truncatedBytes > 0 || complete === false;
+  const windowHasLoss = windowLayout.breaksInWindow.length > 0
+    || phaseUnknown
+    || unpacked.truncatedBytes > 0
+    || complete === false;
   const resultComplete = windowHasLoss ? false : complete;
 
   const scanSegments = [];
-  for (const segment of fullLayout.segments) {
-    const clippedStart = Math.max(startRelative, segment.start);
-    const clippedEnd = Math.min(endRelative, segment.end);
-    if (clippedEnd > clippedStart) {
-      scanSegments.push({ start: clippedStart, end: clippedEnd, segmentStart: segment.start });
+  if (is16Bit) {
+    for (const segment of windowLayout.segments) {
+      const clippedStart = Math.max(startRelative, segment.start);
+      const clippedEnd = Math.min(endRelative, segment.end);
+      if (clippedEnd > clippedStart) {
+        scanSegments.push({ start: clippedStart, end: clippedEnd, segmentStart: segment.segmentStart });
+      }
+    }
+  } else {
+    for (const segment of fullLayout.segments) {
+      const clippedStart = Math.max(startRelative, segment.start);
+      const clippedEnd = Math.min(endRelative, segment.end);
+      if (clippedEnd > clippedStart) {
+        scanSegments.push({ start: clippedStart, end: clippedEnd, segmentStart: segment.start });
+      }
     }
   }
   const selectionCount = selection.channels.length;
@@ -667,19 +698,10 @@ export function extractEdges({
       if (!hasMore) scannedSamples += 1;
     }
   }
-  const breaksValue = normalizedBreaks.map((entry) => ({
-    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
-    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
-    startSample: entry.gapStart,
-    endSample: entry.gapEnd,
-    atSample: entry.atSample,
-    aligned: entry.aligned !== false,
-    ...(entry.overflow === true ? { overflow: true } : {}),
-    ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
-    ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
-    reason: entry.reasons[0],
-    reasons: [...entry.reasons],
-  }));
+  const breaksValue = normalizedBreaks.map((entry) => describeBreakValue(entry, width));
+  const resultPrecision = is16Bit && phaseUnknown
+    ? (scanSegments.length > 0 ? 'partial' : 'unavailable')
+    : 'sample';
   return {
     ok: true,
     value: {
@@ -704,6 +726,11 @@ export function extractEdges({
       gapRanges: windowLayout.gapRanges,
       gaps: windowLayout.gapRanges,
       breaks: breaksValue,
+      ...(is16Bit ? {
+        phase: phaseUnknown ? 'unknown' : 'known',
+        phaseUnknown,
+        phaseUnknownRanges: windowLayout.phaseUnknownRanges,
+      } : {}),
       complete: resultComplete,
       completeness: {
         complete: resultComplete,
@@ -717,7 +744,7 @@ export function extractEdges({
       completenessReasons,
       reasons: completenessReasons,
       rate,
-      precision: 'sample',
+      precision: resultPrecision,
       uncertaintySamples: 1,
       integrity,
     },
@@ -755,7 +782,7 @@ function statOfValues(values) {
   };
 }
 
-function durationStat(values, rate, { complete = true, reasons = [] } = {}) {
+function durationStat(values, rate, { complete = true, reasons = [], precision = 'sample' } = {}) {
   const stat = statOfValues(values);
   const reasonList = Array.isArray(reasons) ? [...reasons] : [];
   const meta = {
@@ -777,7 +804,7 @@ function durationStat(values, rate, { complete = true, reasons = [] } = {}) {
       first: null,
       last: null,
       unit: 'sample',
-      precision: 'sample',
+      precision,
       uncertaintySamples: 1,
       source: rate?.source ?? 'unknown',
       seconds: null,
@@ -806,7 +833,7 @@ function durationStat(values, rate, { complete = true, reasons = [] } = {}) {
     lastSeconds: convert(stat.last),
     unit: 'sample',
     secondsUnit: known ? 'second' : null,
-    precision: 'sample',
+    precision,
     uncertaintySamples: 1,
     source: rate?.source ?? 'unknown',
     hz: rate?.known === true ? rate.hz : null,
@@ -822,6 +849,247 @@ function durationStat(values, rate, { complete = true, reasons = [] } = {}) {
 }
 
 /* ─────────────────────── capture break normalization ─────────────────────── */
+
+const PHASE_UNKNOWN_REASON = 'phase-unknown';
+const BREAK_TABLE_OVERFLOW_REASON = 'break-table-overflow';
+// A phase proof may only be attached to a break whose reason identifies a
+// sample-loss discontinuity that the caller can actually account for. Parser
+// resync / framing reasons (bad magic/length/header CRC/short frame/resync)
+// skip an unknown number of raw bytes and cannot carry a structural proof.
+const PHASE_PROOF_REASONS = new Set(['seq-gap', 'bad-frame']);
+
+function mod2(value) {
+  return ((value % 2) + 2) % 2;
+}
+
+function addBreakReason(entry, reason) {
+  if (!Array.isArray(entry.reasons)) entry.reasons = [];
+  if (!entry.reasons.includes(reason)) entry.reasons.push(reason);
+}
+
+function normalizedProofReasons(reasons) {
+  const list = Array.isArray(reasons) ? reasons : (reasons === undefined || reasons === null ? [] : [reasons]);
+  const normalized = [];
+  for (const reason of list) {
+    if (typeof reason !== 'string' || reason.trim() === '') continue;
+    normalized.push(reason.trim());
+  }
+  return normalized;
+}
+
+/**
+ * Single strict validator for 16-bit phase proofs, shared by analysis and the
+ * bounded break store. Proofs are declarative and must be internally
+ * consistent; malformed, contradictory or reason-mismatched input is rejected
+ * as a whole (never partially accepted and never falls back to an alias).
+ *
+ * Returns { state: 'none' | 'valid' | 'invalid', anchor, lostByteCount }.
+ */
+export function parsePhaseProof(source, { reasons = undefined } = {}) {
+  const result = { state: 'none', anchor: null, lostByteCount: null };
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) return result;
+  if (source.proofInvalid === true) {
+    // Sticky conflict marker exported by the bounded break stores: once a
+    // break offset's proof has been contradicted, copying the entry must not
+    // let the target store reopen the phase with a later proof.
+    result.state = 'invalid';
+    return result;
+  }
+  const hasAnchor = source.anchor !== undefined;
+  const hasLostByteCount = source.lostByteCount !== undefined;
+  const hasLostBytes = source.lostBytes !== undefined;
+  if (!hasAnchor && !hasLostByteCount && !hasLostBytes) return result;
+  result.state = 'invalid';
+  const reasonList = normalizedProofReasons(reasons);
+  if (reasonList.length === 0 || !reasonList.every((reason) => PHASE_PROOF_REASONS.has(reason))) {
+    return result;
+  }
+  let anchor = null;
+  if (hasAnchor) {
+    const candidate = source.anchor;
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return result;
+    if (candidate.kind !== 'frame-start-verified') return result;
+    // Exact anchor contract: payloadOffsetBytes must be present and zero.
+    if (candidate.payloadOffsetBytes !== 0) return result;
+    anchor = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  }
+  let lost = null;
+  if (hasLostByteCount) {
+    if (!Number.isSafeInteger(source.lostByteCount) || source.lostByteCount < 0) return result;
+    lost = source.lostByteCount;
+  }
+  if (hasLostBytes) {
+    if (!Number.isSafeInteger(source.lostBytes) || source.lostBytes < 0) return result;
+    if (lost !== null && lost !== source.lostBytes) return result;
+    lost = source.lostBytes;
+  }
+  // Two different proof mechanisms (frame-start anchor vs lost-byte count)
+  // must not be mixed; the combination is ambiguous and rejected.
+  if (anchor !== null && lost !== null) return result;
+  if (anchor === null && lost === null) return result;
+  result.state = 'valid';
+  result.anchor = anchor;
+  result.lostByteCount = lost;
+  return result;
+}
+
+function entryProofReasons(entry) {
+  if (entry === null || typeof entry !== 'object') return [];
+  if (Array.isArray(entry.reasons)) return entry.reasons;
+  if (entry.reason !== undefined) return [entry.reason];
+  return [];
+}
+
+function resolveEntryProof(entry) {
+  if (entry === null || typeof entry !== 'object') {
+    return { state: 'none', anchor: null, lostByteCount: null };
+  }
+  return parsePhaseProof(entry, { reasons: entryProofReasons(entry) });
+}
+
+/**
+ * Overflow sentinels are unconditionally terminal: `overflow:true`, an
+ * explicit `taintToEnd` flag or the overflow reason always taints the whole
+ * suffix regardless of any caller-supplied `taintToEnd:false` downgrade.
+ */
+function breakIsOverflowTaint(entry) {
+  if (entry === null || typeof entry !== 'object') return false;
+  if (entry.overflow === true || entry.taintToEnd === true) return true;
+  if (entry.reason === BREAK_TABLE_OVERFLOW_REASON) return true;
+  return Array.isArray(entry.reasons) && entry.reasons.includes(BREAK_TABLE_OVERFLOW_REASON);
+}
+
+/**
+ * Assign byte-pairing phase to normalized 16-bit break entries. Without an
+ * explicit structural proof (non-negative safe integer lostByteCount/lostBytes
+ * or an exact {kind:'frame-start-verified', payloadOffsetBytes:0} anchor,
+ * attached to a proof-eligible break reason) every 16-bit break taints its
+ * suffix with phase "unknown"; `aligned:true`, a bare `phaseSource` token or
+ * an even offsetBytes is never accepted as proof. Overflow sentinels are
+ * terminal and cannot be reopened by any proof.
+ */
+function apply16BitBreakPhases(entries) {
+  let known = true;
+  let shift = 0;
+  let terminal = false;
+  for (const entry of entries) {
+    const offsetBytes = Number.isSafeInteger(entry.offsetBytes) && entry.offsetBytes >= 0 ? entry.offsetBytes : 0;
+    if (breakIsOverflowTaint(entry)) {
+      known = false;
+      terminal = true;
+      entry.phase = 'unknown';
+      entry.phaseUnknown = true;
+      entry.phaseSource = 'break-table-overflow';
+      delete entry.postPhase;
+      delete entry.anchor;
+      delete entry.lostByteCount;
+      addBreakReason(entry, PHASE_UNKNOWN_REASON);
+      continue;
+    }
+    const proof = resolveEntryProof(entry);
+    if (proof.state === 'valid' && proof.anchor !== null && !terminal) {
+      known = true;
+      shift = mod2(offsetBytes);
+      entry.phase = 'known';
+      entry.phaseUnknown = false;
+      entry.phaseSource = 'frame-start-verified';
+      entry.postPhase = 0;
+      continue;
+    }
+    if (proof.state === 'valid' && proof.lostByteCount !== null && known && !terminal) {
+      const lost = proof.lostByteCount;
+      shift = mod2(shift + lost);
+      entry.lostByteCount = lost;
+      entry.phase = 'known';
+      entry.phaseUnknown = false;
+      entry.phaseSource = 'lost-byte-count';
+      entry.postPhase = mod2(offsetBytes + shift);
+      continue;
+    }
+    known = false;
+    entry.phase = 'unknown';
+    entry.phaseUnknown = true;
+    entry.phaseSource = proof.state === 'valid' && proof.lostByteCount !== null
+      ? 'lost-byte-count-unanchored'
+      : 'unproven';
+    delete entry.postPhase;
+    delete entry.anchor;
+    delete entry.lostByteCount;
+    addBreakReason(entry, PHASE_UNKNOWN_REASON);
+  }
+  return entries;
+}
+
+/**
+ * Per-entry phase annotation for capture-summary break lists. Uses the same
+ * strict proof rules and cumulative parity as normalizeBreakOffsets; kept
+ * parallel to the input order so callers can zip it with stored breaks.
+ */
+export function describeBreakPhases(rawBreaks, {
+  width = 8,
+  sampleBaseOffset = 0,
+  unit = 'byte',
+} = {}) {
+  if (!Array.isArray(rawBreaks)) return [];
+  if (width !== LA_WIDTH_16) {
+    return rawBreaks.map(() => ({
+      phase: 'known',
+      phaseUnknown: false,
+    }));
+  }
+  // Same normalization as normalizeBreakOffsets and build16BitPhaseRuns so
+  // every entry point annotates a shared offset identically.
+  const { merged, rawKeys } = normalizeBreakTable(rawBreaks, {
+    width: LA_WIDTH_16,
+    sampleBaseOffset,
+    unit,
+  });
+  const output = new Array(rawBreaks.length);
+  for (let index = 0; index < rawBreaks.length; index += 1) {
+    const key = rawKeys[index];
+    if (key === null) {
+      output[index] = { phase: 'unknown', phaseUnknown: true, phaseSource: 'unproven', reasons: [PHASE_UNKNOWN_REASON] };
+      continue;
+    }
+    const entry = merged.get(key);
+    output[index] = {
+      phase: entry.phase,
+      phaseUnknown: entry.phaseUnknown === true,
+      ...(entry.phaseSource === undefined ? {} : { phaseSource: entry.phaseSource }),
+      ...(entry.postPhase === undefined ? {} : { postPhase: entry.postPhase }),
+      ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+      ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+      ...(entry.phaseUnknown === true ? { reasons: [PHASE_UNKNOWN_REASON] } : {}),
+    };
+  }
+  return output;
+}
+
+function describeBreakValue(entry, width) {
+  const base = {
+    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+    startSample: entry.gapStart,
+    endSample: entry.gapEnd,
+    atSample: entry.atSample,
+    aligned: entry.aligned !== false,
+    ...(entry.overflow === true ? { overflow: true } : {}),
+    ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
+    ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+    reason: entry.reasons[0],
+    reasons: [...entry.reasons],
+  };
+  if (width !== LA_WIDTH_16) return base;
+  return {
+    ...base,
+    phase: entry.phaseUnknown === true ? 'unknown' : 'known',
+    phaseUnknown: entry.phaseUnknown === true,
+    ...(entry.phaseSource === undefined ? {} : { phaseSource: entry.phaseSource }),
+    ...(entry.postPhase === undefined ? {} : { postPhase: entry.postPhase }),
+    ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+    ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+  };
+}
 
 function normalizeBreakReasonList(input) {
   const list = Array.isArray(input) ? input : [input];
@@ -875,8 +1143,8 @@ function sampleBreakFromByteOffset(offsetBytes, width, reasons, extra = {}) {
   };
 }
 
-function sampleBreakFromSampleOffset(offsetSamples, reasons, extra = {}) {
-  return {
+function sampleBreakFromSampleOffset(offsetSamples, reasons, extra = {}, width = LA_WIDTH_8) {
+  const entry = {
     gapStart: offsetSamples,
     gapEnd: offsetSamples,
     atSample: offsetSamples,
@@ -885,15 +1153,39 @@ function sampleBreakFromSampleOffset(offsetSamples, reasons, extra = {}) {
     reasons,
     ...extra,
   };
+  if (width === LA_WIDTH_16 && !Number.isInteger(entry.offsetBytes)) {
+    if (Number.isInteger(entry.rawOffsetBytes) && entry.rawOffsetBytes >= 0) entry.offsetBytes = entry.rawOffsetBytes;
+    else entry.offsetBytes = offsetSamples * 2;
+  }
+  return entry;
+}
+
+function ensure16BitBreakOffsetBytes(entry, item, width) {
+  if (width !== LA_WIDTH_16) return entry;
+  if (Number.isInteger(entry.offsetBytes) && entry.offsetBytes >= 0) return entry;
+  if (item !== null && typeof item === 'object' && !Array.isArray(item)
+    && Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) {
+    entry.offsetBytes = item.offsetBytes;
+  } else if (Number.isInteger(item?.byteOffset) && item.byteOffset >= 0) {
+    entry.offsetBytes = item.byteOffset;
+  } else if (Number.isInteger(entry.rawOffsetBytes) && entry.rawOffsetBytes >= 0) {
+    entry.offsetBytes = entry.rawOffsetBytes;
+  } else if (Number.isInteger(entry.offsetSamples) && entry.offsetSamples >= 0) {
+    entry.offsetBytes = entry.offsetSamples * 2;
+  } else if (Number.isInteger(entry.gapStart) && entry.gapStart >= 0) {
+    entry.offsetBytes = entry.gapStart * 2;
+  }
+  return entry;
 }
 
 function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
+  const is16 = width === LA_WIDTH_16;
   if (typeof item === 'number') {
     if (!Number.isFinite(item) || item < 0) return null;
     const value = Math.trunc(item);
     const reasons = ['discontinuity'];
     return defaultUnit === 'sample'
-      ? sampleBreakFromSampleOffset(value, reasons)
+      ? ensure16BitBreakOffsetBytes(sampleBreakFromSampleOffset(value, reasons, {}, width), item, width)
       : sampleBreakFromByteOffset(value, width, reasons);
   }
   if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
@@ -901,10 +1193,25 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   const finalReasons = reasons.length > 0 ? reasons : ['discontinuity'];
   const unit = item.unit ?? item.units ?? null;
   const extra = {};
+  const overflowInput = is16
+    ? (item.overflow === true || item.taintToEnd === true || finalReasons.includes(BREAK_TABLE_OVERFLOW_REASON))
+    : false;
+  if (is16 && !overflowInput) {
+    const proof = parsePhaseProof(item, { reasons: finalReasons });
+    if (proof.state === 'valid') {
+      if (proof.anchor !== null) extra.proofAnchor = { ...proof.anchor };
+      if (proof.lostByteCount !== null) extra.lostByteCount = proof.lostByteCount;
+    } else if (proof.state === 'invalid') {
+      // A proof field was supplied but malformed/contradictory: reject the
+      // whole proof so the break fails closed as phase-unknown.
+      extra.proofRejected = true;
+    }
+  }
   if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) extra.rawOffsetBytes = item.offsetBytes;
-  if (item.overflow === true || item.taintToEnd === true || finalReasons.includes('break-table-overflow')) {
+  if (item.overflow === true || item.taintToEnd === true || finalReasons.includes(BREAK_TABLE_OVERFLOW_REASON)) {
     extra.overflow = true;
-    extra.taintToEnd = item.taintToEnd !== false;
+    // Overflow is unconditionally terminal; taintToEnd:false is ignored.
+    extra.taintToEnd = true;
     if (Number.isInteger(item.droppedBreaks) && item.droppedBreaks > 0) extra.droppedBreaks = item.droppedBreaks;
   }
   if (item.aligned === false && Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) {
@@ -912,16 +1219,20 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   }
   if (unit === 'sample') {
     if (Number.isInteger(item.offset) && item.offset >= 0) {
-      return sampleBreakFromSampleOffset(item.offset, finalReasons, extra);
+      return ensure16BitBreakOffsetBytes(sampleBreakFromSampleOffset(item.offset, finalReasons, extra, width), item, width);
     }
   }
   for (const field of ['offsetSamples', 'sampleOffset', 'sampleIndex', 'atSample', 'boundarySample']) {
     if (Number.isInteger(item[field]) && item[field] >= 0) {
-      return sampleBreakFromSampleOffset(item[field], finalReasons, extra);
+      return ensure16BitBreakOffsetBytes(sampleBreakFromSampleOffset(item[field], finalReasons, extra, width), item, width);
     }
   }
   if (Number.isInteger(item.relativeSampleOffset) && item.relativeSampleOffset >= 0) {
-    return sampleBreakFromSampleOffset(item.relativeSampleOffset + sampleBaseOffset, finalReasons, extra);
+    return ensure16BitBreakOffsetBytes(
+      sampleBreakFromSampleOffset(item.relativeSampleOffset + sampleBaseOffset, finalReasons, extra, width),
+      item,
+      width,
+    );
   }
   if (Number.isInteger(item.gapStart) && item.gapStart >= 0) {
     const gapEnd = Number.isInteger(item.gapEnd) && item.gapEnd >= item.gapStart
@@ -938,6 +1249,7 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
     };
     if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) entry.offsetBytes = item.offsetBytes;
     if (Number.isInteger(item.offsetSamples) && item.offsetSamples >= 0) entry.offsetSamples = item.offsetSamples;
+    if (is16) ensure16BitBreakOffsetBytes(entry, item, width);
     return entry;
   }
   for (const field of ['offsetBytes', 'byteOffset']) {
@@ -953,26 +1265,61 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   }
   if (Number.isInteger(item.offset) && item.offset >= 0) {
     return unit === 'sample'
-      ? sampleBreakFromSampleOffset(item.offset, finalReasons, extra)
+      ? ensure16BitBreakOffsetBytes(sampleBreakFromSampleOffset(item.offset, finalReasons, extra, width), item, width)
       : sampleBreakFromByteOffset(item.offset, width, finalReasons, extra);
   }
   return null;
 }
 
+function mergeNormalizedBreakProof(existing, entry) {
+  if (existing.proofInvalid === true || entry.proofInvalid === true) {
+    existing.proofInvalid = true;
+    delete existing.anchor;
+    delete existing.lostByteCount;
+    return;
+  }
+  const existingKind = existing.anchor !== undefined ? 'anchor' : (existing.lostByteCount !== undefined ? 'lost' : 'none');
+  const entryKind = entry.anchor !== undefined ? 'anchor' : (entry.lostByteCount !== undefined ? 'lost' : 'none');
+  if (existingKind === 'none' && entryKind === 'none') return;
+  if (existingKind === 'none') {
+    if (entry.anchor !== undefined) existing.anchor = { ...entry.anchor };
+    if (entry.lostByteCount !== undefined) existing.lostByteCount = entry.lostByteCount;
+    return;
+  }
+  if (entryKind === 'none') return;
+  if (existingKind !== entryKind
+    || (existingKind === 'lost' && existing.lostByteCount !== entry.lostByteCount)) {
+    // Conflicting proofs folded onto the same break offset fail closed.
+    existing.proofInvalid = true;
+    delete existing.anchor;
+    delete existing.lostByteCount;
+  }
+}
+
 /**
- * Normalize capture-store break entries (byte offsets or sample offsets) into
- * absolute sample boundary entries. Input broken by a seq gap, bad frame or
- * resync is converted without guessing a missing-sample count.
+ * Shared break-table normalization: parse each entry, group same-offset
+ * entries regardless of input order, merge reasons, poison conflicting
+ * proofs, let overflow sentinels win, sort by offset and (for 16-bit) apply
+ * the phase rules once. normalizeBreakOffsets, describeBreakPhases,
+ * build16BitPhaseRuns and the bounded break store all consume this result so
+ * every entry point fails closed identically on same-offset conflicts.
+ *
+ * Returns { ordered, merged, rawKeys }: the ordered merged entries (already
+ * phase-annotated for 16-bit), the key → merged entry map, and the key parsed
+ * for each raw input index (or null when the input could not be parsed).
  */
-export function normalizeBreakOffsets(rawBreaks, {
+function normalizeBreakTable(rawBreaks, {
   width = 8,
   sampleBaseOffset = 0,
   unit = 'byte',
 } = {}) {
-  if (!Array.isArray(rawBreaks)) return [];
+  const is16 = width === LA_WIDTH_16;
+  const list = Array.isArray(rawBreaks) ? rawBreaks : [];
   const defaultUnit = unit === 'sample' ? 'sample' : 'byte';
   const merged = new Map();
-  for (const item of rawBreaks) {
+  const rawKeys = new Array(list.length).fill(null);
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index];
     const parsed = parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit });
     if (parsed === null) continue;
     const entry = {
@@ -988,12 +1335,33 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0 && entry.offsetBytes === undefined) {
       entry.offsetBytes = parsed.rawOffsetBytes;
     }
-    if (parsed.overflow === true || parsed.taintToEnd === true) {
+    const isOverflow = parsed.overflow === true || parsed.taintToEnd === true;
+    if (isOverflow) {
       entry.overflow = true;
-      entry.taintToEnd = parsed.taintToEnd !== false;
+      entry.taintToEnd = true;
       if (Number.isInteger(parsed.droppedBreaks) && parsed.droppedBreaks > 0) entry.droppedBreaks = parsed.droppedBreaks;
     }
-    const key = `${entry.gapStart}:${entry.gapEnd}`;
+    if (is16) {
+      if (!isOverflow) {
+        if (parsed.proofRejected === true) entry.proofInvalid = true;
+        if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) {
+          entry.anchor = { ...parsed.proofAnchor };
+        }
+        if (Number.isSafeInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) {
+          entry.lostByteCount = parsed.lostByteCount;
+        }
+      }
+      if (!Number.isInteger(entry.offsetBytes) || entry.offsetBytes < 0) {
+        if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0) entry.offsetBytes = parsed.rawOffsetBytes;
+        else if (Number.isInteger(entry.offsetSamples) && entry.offsetSamples >= 0) entry.offsetBytes = entry.offsetSamples * 2;
+        else if (Number.isInteger(entry.gapStart) && entry.gapStart >= 0) entry.offsetBytes = entry.gapStart * 2;
+        else entry.offsetBytes = 0;
+      }
+    }
+    // 16-bit phases are defined per absolute byte offset, so same-offset
+    // entries share one group even when their sample-boundary framing differs.
+    const key = is16 ? `offset:${entry.offsetBytes}` : `${entry.gapStart}:${entry.gapEnd}`;
+    rawKeys[index] = key;
     const existing = merged.get(key);
     if (existing === undefined) {
       merged.set(key, entry);
@@ -1005,16 +1373,63 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (existing.offsetBytes === undefined && entry.offsetBytes !== undefined) existing.offsetBytes = entry.offsetBytes;
     if (existing.offsetSamples === undefined && entry.offsetSamples !== undefined) existing.offsetSamples = entry.offsetSamples;
     if (entry.aligned === false) existing.aligned = false;
-    if (entry.overflow === true) existing.overflow = true;
-    if (entry.taintToEnd === true) existing.taintToEnd = true;
+    if (entry.overflow === true) {
+      existing.overflow = true;
+      existing.taintToEnd = true;
+      delete existing.anchor;
+      delete existing.lostByteCount;
+      delete existing.proofInvalid;
+    } else if (existing.overflow === true) {
+      // An existing overflow sentinel is terminal; later proof claims at the
+      // same offset cannot reopen it.
+    } else if (is16) {
+      mergeNormalizedBreakProof(existing, entry);
+    }
+    if (entry.taintToEnd === true) {
+      existing.overflow = true;
+      existing.taintToEnd = true;
+      delete existing.anchor;
+      delete existing.lostByteCount;
+      delete existing.proofInvalid;
+    }
     if (existing.droppedBreaks === undefined && entry.droppedBreaks !== undefined) existing.droppedBreaks = entry.droppedBreaks;
+    if (is16) {
+      if (Number.isInteger(entry.offsetBytes) && entry.offsetBytes >= 0
+        && (!Number.isInteger(existing.offsetBytes) || entry.offsetBytes < existing.offsetBytes)) {
+        existing.offsetBytes = entry.offsetBytes;
+      }
+    }
   }
-  const normalized = [...merged.values()];
-  for (const entry of normalized) {
+  let ordered;
+  if (is16) {
+    ordered = [...merged.values()].sort((a, b) => (
+      ((Number.isInteger(a.offsetBytes) ? a.offsetBytes : 0) - (Number.isInteger(b.offsetBytes) ? b.offsetBytes : 0))
+      || (a.gapStart - b.gapStart)
+      || (a.gapEnd - b.gapEnd)
+    ));
+    apply16BitBreakPhases(ordered);
+  } else {
+    ordered = [...merged.values()].sort((a, b) => (a.gapStart - b.gapStart) || (a.gapEnd - b.gapEnd));
+  }
+  for (const entry of ordered) {
     entry.reason = entry.reasons[0];
+    delete entry.proofInvalid;
   }
-  normalized.sort((a, b) => (a.gapStart - b.gapStart) || (a.gapEnd - b.gapEnd));
-  return normalized;
+  return { ordered, merged, rawKeys };
+}
+
+/**
+ * Normalize capture-store break entries (byte offsets or sample offsets) into
+ * absolute sample boundary entries. Input broken by a seq gap, bad frame or
+ * resync is converted without guessing a missing-sample count.
+ */
+export function normalizeBreakOffsets(rawBreaks, {
+  width = 8,
+  sampleBaseOffset = 0,
+  unit = 'byte',
+} = {}) {
+  if (!Array.isArray(rawBreaks)) return [];
+  return normalizeBreakTable(rawBreaks, { width, sampleBaseOffset, unit }).ordered;
 }
 
 function buildWindowSegmentation({ start, end, base, breaks }) {
@@ -1109,6 +1524,320 @@ function buildWindowSegmentation({ start, end, base, breaks }) {
   return { segments, gapRanges, breaksInWindow };
 }
 
+/**
+ * Build byte-phase runs for a 16-bit buffered capture. Buffer byte 0 is the
+ * absolute byte at `byteBase`; stream start (absolute byte 0) is assumed to be
+ * a sample low byte. Each break transitions the suffix into known phase (only
+ * with an explicit anchor or lost-byte-count proof, while the prefix is not
+ * already tainted) or into phase-unknown taint that lasts until an anchor.
+ */
+export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] } = {}) {
+  const length = Number.isInteger(byteLength) && byteLength > 0 ? byteLength : 0;
+  const initialPhase = mod2(byteBase);
+  const baseSample = Math.floor(byteBase / 2);
+  const totalSamplesAbs = baseSample + Math.floor(length / 2);
+  // Normalize through the shared table so sorting, same-offset grouping,
+  // conflicting-proof poisoning and overflow priority match normalize,
+  // describe, the break store and readSamples for raw entries passed directly.
+  const { ordered } = normalizeBreakTable(Array.isArray(breaks) ? breaks : [], {
+    width: LA_WIDTH_16,
+    sampleBaseOffset: 0,
+    unit: 'byte',
+  });
+  const entries = ordered.filter((entry) => Number.isSafeInteger(entry.offsetBytes) && entry.offsetBytes >= 0);
+  const state = { known: true, terminal: false, shift: 0 };
+  const runs = [];
+  const pendingInfos = [];
+  const pushRun = (startByte, endByte) => {
+    if (endByte <= startByte) return;
+    const phaseAtStart = state.known ? mod2(initialPhase + startByte + state.shift) : null;
+    const alignStartByte = state.known ? startByte + (phaseAtStart === 1 ? 1 : 0) : null;
+    const sampleCount = state.known && alignStartByte !== null
+      ? Math.max(0, Math.floor((endByte - alignStartByte) / 2))
+      : 0;
+    const firstAbsoluteSample = state.known && alignStartByte !== null
+      ? Math.floor((byteBase + alignStartByte) / 2)
+      : null;
+    runs.push({
+      startByte,
+      endByte,
+      phaseKnown: state.known,
+      phaseAtStart,
+      alignStartByte,
+      sampleCount,
+      firstAbsoluteSample,
+    });
+  };
+  const applyEntry = (entry, bufferByte) => {
+    if (breakIsOverflowTaint(entry)) {
+      state.known = false;
+      state.terminal = true;
+      return;
+    }
+    const proof = resolveEntryProof(entry);
+    if (proof.state === 'valid' && proof.anchor !== null && !state.terminal) {
+      state.known = true;
+      state.shift = mod2(initialPhase + bufferByte);
+      return;
+    }
+    if (proof.state === 'valid' && proof.lostByteCount !== null && state.known && !state.terminal) {
+      state.shift = mod2(state.shift + proof.lostByteCount);
+      return;
+    }
+    state.known = false;
+  };
+  let runStart = 0;
+  for (const entry of entries) {
+    const bufferByte = entry.offsetBytes - byteBase;
+    if (bufferByte <= 0) {
+      applyEntry(entry, bufferByte);
+      pendingInfos.push({ entry, bufferByte });
+      continue;
+    }
+    if (bufferByte >= length) {
+      pendingInfos.push({ entry, bufferByte });
+      continue;
+    }
+    pushRun(runStart, bufferByte);
+    runStart = bufferByte;
+    applyEntry(entry, bufferByte);
+    pendingInfos.push({ entry, bufferByte });
+  }
+  pushRun(runStart, length);
+
+  const findPrefixRun = (bufferByte) => {
+    if (bufferByte <= 0 || runs.length === 0) return null;
+    const limit = Math.min(bufferByte, length);
+    let low = 0;
+    let high = runs.length - 1;
+    let found = null;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (runs[mid].endByte <= limit) {
+        found = runs[mid];
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return found;
+  };
+  const findPostRun = (bufferByte) => {
+    const startAt = Math.max(0, bufferByte);
+    if (startAt >= length || runs.length === 0) return null;
+    let low = 0;
+    let high = runs.length - 1;
+    let found = null;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (runs[mid].endByte > startAt) {
+        found = runs[mid];
+        high = mid - 1;
+      } else {
+        low = mid + 1;
+      }
+    }
+    return found;
+  };
+  const breakInfos = pendingInfos.map(({ entry, bufferByte }) => {
+    const prefixRun = findPrefixRun(bufferByte);
+    const postRun = findPostRun(bufferByte);
+    let prefixNextSampleAbs = null;
+    if (prefixRun !== null && prefixRun.phaseKnown) {
+      prefixNextSampleAbs = prefixRun.firstAbsoluteSample + prefixRun.sampleCount;
+    }
+    let postFirstSampleAbs = null;
+    if (postRun !== null && postRun.phaseKnown && postRun.firstAbsoluteSample !== null) {
+      postFirstSampleAbs = postRun.firstAbsoluteSample;
+    }
+    const absoluteByte = byteBase + bufferByte;
+    const fallbackBoundary = Math.max(baseSample, Math.floor(absoluteByte / 2));
+    const phaseUnknown = postRun === null
+      ? (breakIsOverflowTaint(entry) || entry.phaseUnknown === true)
+      : !postRun.phaseKnown;
+    let taintEndSampleAbs = null;
+    if (postRun !== null && !postRun.phaseKnown) {
+      const runEndAbs = Math.ceil((byteBase + postRun.endByte) / 2);
+      taintEndSampleAbs = Math.min(totalSamplesAbs, Math.max(fallbackBoundary, runEndAbs));
+    }
+    return {
+      entry,
+      bufferByte,
+      prefixRun,
+      postRun,
+      prefixNextSampleAbs: prefixNextSampleAbs === null ? fallbackBoundary : prefixNextSampleAbs,
+      postFirstSampleAbs: postFirstSampleAbs === null ? fallbackBoundary : postFirstSampleAbs,
+      phaseUnknown,
+      taintEndSampleAbs,
+    };
+  });
+  return {
+    runs,
+    breakInfos,
+    byteLength: length,
+    byteBase,
+    initialPhase,
+    totalSamplesAbs,
+  };
+}
+
+function build16BitModel({ bytes, base, normalizedBreaks }) {
+  const data = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes ?? []);
+  const totalRelative = Math.floor(data.length / 2);
+  const phase = build16BitPhaseRuns({
+    byteLength: data.length,
+    byteBase: base * 2,
+    breaks: normalizedBreaks,
+  });
+  const samples = new Array(totalRelative);
+  for (const run of phase.runs) {
+    if (!run.phaseKnown) continue;
+    const firstRelative = run.firstAbsoluteSample - base;
+    for (let index = 0; index < run.sampleCount; index += 1) {
+      const low = run.alignStartByte + index * 2;
+      const relative = firstRelative + index;
+      if (relative >= 0 && relative < totalRelative && low + 1 < data.length) {
+        samples[relative] = data[low] | (data[low + 1] << 8);
+      }
+    }
+  }
+  return {
+    samples,
+    sampleCount: totalRelative,
+    truncatedBytes: data.length % 2,
+    phase,
+  };
+}
+
+function build16BitWindowLayout({ start, end, base, byteLength, model }) {
+  const phase = model.phase;
+  const byteBase = phase.byteBase;
+  const windowStartAbs = base + start;
+  const windowEndAbs = base + end;
+  const totalSamplesAbs = base + Math.floor(byteLength / 2);
+  const segments = [];
+  const phaseUnknownRanges = [];
+  let phaseUnknown = false;
+  for (const run of phase.runs) {
+    let runStartAbs;
+    let runEndAbs;
+    if (run.phaseKnown) {
+      runStartAbs = run.firstAbsoluteSample;
+      runEndAbs = run.firstAbsoluteSample + run.sampleCount;
+    } else {
+      runStartAbs = Math.max(base, Math.floor((byteBase + run.startByte) / 2));
+      runEndAbs = Math.min(totalSamplesAbs, Math.ceil((byteBase + run.endByte) / 2));
+    }
+    const clippedStart = Math.max(windowStartAbs, runStartAbs);
+    const clippedEnd = Math.min(windowEndAbs, runEndAbs);
+    if (clippedEnd <= clippedStart) continue;
+    if (run.phaseKnown) {
+      segments.push({
+        start: clippedStart - base,
+        end: clippedEnd - base,
+        segmentStart: run.firstAbsoluteSample - base,
+        phase: 'known',
+        phaseUnknown: false,
+        run,
+      });
+    } else {
+      phaseUnknown = true;
+      phaseUnknownRanges.push({
+        startSample: clippedStart,
+        endSample: clippedEnd,
+        phase: 'unknown',
+        phaseUnknown: true,
+        reason: PHASE_UNKNOWN_REASON,
+        reasons: [PHASE_UNKNOWN_REASON],
+      });
+    }
+  }
+
+  const breaksInWindow = [];
+  const gapRanges = [];
+  for (const info of phase.breakInfos) {
+    const { entry } = info;
+    const baseSampleAbs = Math.max(base, Math.floor((byteBase + info.bufferByte) / 2));
+    if (breakIsOverflowTaint(entry)) {
+      const inside = entry.gapStart < windowEndAbs
+        || (windowStartAbs === windowEndAbs && entry.gapStart <= windowStartAbs);
+      if (!inside) continue;
+      breaksInWindow.push(entry);
+      gapRanges.push({
+        startSample: entry.gapStart,
+        endSample: Math.max(entry.gapEnd, windowEndAbs),
+        atSample: entry.atSample,
+        ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+        ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+        ...(entry.aligned === false ? { aligned: false } : {}),
+        overflow: true,
+        taintToEnd: true,
+        ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+        phase: 'unknown',
+        phaseUnknown: true,
+        reason: entry.reasons[0],
+        reasons: [...entry.reasons],
+      });
+      phaseUnknown = true;
+      continue;
+    }
+    if (entry.phaseUnknown === true || info.phaseUnknown === true) {
+      const taintStart = info.postRun !== null && !info.postRun.phaseKnown
+        ? Math.max(base, Math.floor((byteBase + info.postRun.startByte) / 2))
+        : Math.max(base, Math.floor((byteBase + Math.max(0, info.bufferByte)) / 2));
+      const taintEnd = info.taintEndSampleAbs === null ? windowEndAbs : info.taintEndSampleAbs;
+      const intersectsWindow = taintStart < windowEndAbs && taintEnd > windowStartAbs;
+      const zeroWidthBreak = entry.aligned !== false;
+      const boundaryInWindow = zeroWidthBreak
+        && baseSampleAbs >= windowStartAbs
+        && baseSampleAbs <= windowEndAbs;
+      if (!intersectsWindow && !boundaryInWindow) continue;
+      breaksInWindow.push(entry);
+      const startSample = Math.max(base, info.prefixNextSampleAbs);
+      const endSample = Math.max(startSample, Math.min(windowEndAbs, taintEnd));
+      gapRanges.push({
+        startSample: Math.max(base, Math.min(startSample, windowEndAbs)),
+        endSample,
+        atSample: Math.max(base, Math.min(startSample, windowEndAbs)),
+        ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+        ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+        ...(entry.aligned === false ? { aligned: false } : {}),
+        ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
+        ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+        phase: 'unknown',
+        phaseUnknown: true,
+        ...(entry.phaseSource === undefined ? {} : { phaseSource: entry.phaseSource }),
+        reason: entry.reasons[0],
+        reasons: [...entry.reasons],
+      });
+      if (intersectsWindow) phaseUnknown = true;
+      continue;
+    }
+    const gapStartSample = Math.max(base, info.prefixNextSampleAbs);
+    const gapEndSample = Math.max(gapStartSample, info.postFirstSampleAbs);
+    const intersects = gapEndSample >= windowStartAbs && gapStartSample <= windowEndAbs;
+    if (!intersects) continue;
+    breaksInWindow.push(entry);
+    gapRanges.push({
+      startSample: gapStartSample,
+      endSample: gapEndSample,
+      atSample: gapEndSample,
+      ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+      ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+      ...(entry.aligned === false ? { aligned: false } : {}),
+      ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+      phase: 'known',
+      phaseUnknown: false,
+      ...(entry.phaseSource === undefined ? {} : { phaseSource: entry.phaseSource }),
+      ...(entry.postPhase === undefined ? {} : { postPhase: entry.postPhase }),
+      ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+      reason: entry.reasons[0],
+      reasons: [...entry.reasons],
+    });
+  }
+  return { segments, gapRanges, breaksInWindow, phaseUnknown, phaseUnknownRanges };
+}
+
 function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0, options = {}) {
   const layoutSegments = Array.isArray(options.segments) ? options.segments : [{ start, end }];
   const effectiveSegments = layoutSegments.filter((segment) => (
@@ -1117,6 +1846,8 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
   const reasonList = Array.isArray(options.reasons) ? [...options.reasons] : [];
   const breakCount = Number.isInteger(options.breakCount) ? options.breakCount : 0;
   const hasBreaks = breakCount > 0;
+  const phaseUnknown = options.phaseUnknown === true;
+  const phaseAware = options.phaseAware === true;
   let firstLevel = 0;
   let lastLevel = 0;
   let firstSampleCaptured = false;
@@ -1200,7 +1931,14 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
   const truncatedAny = truncatedStart || truncatedEnd || hasBreaks;
   const dutyStat = statOfValues(duties);
   const statsComplete = !hasBreaks && reasonList.length === 0;
-  const statMeta = { complete: statsComplete, reasons: reasonList };
+  const statPrecision = phaseUnknown
+    ? (samplesScanned > 0 ? 'partial' : 'unavailable')
+    : 'sample';
+  const statMeta = {
+    complete: statsComplete,
+    reasons: reasonList,
+    ...(phaseAware ? { precision: statPrecision } : {}),
+  };
   return {
     channel,
     samplesScanned,
@@ -1211,6 +1949,7 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
     flat: edges === 0,
     complete: statsComplete,
     incompleteReasons: reasonList,
+    ...(phaseAware ? { precision: statPrecision, phaseUnknown, phase: phaseUnknown ? 'unknown' : 'known' } : {}),
     truncated: { start: truncatedStart, end: truncatedEnd, any: truncatedAny, breaks: hasBreaks },
     pulseWidth: {
       high: durationStat(highPulses, rate, statMeta),
@@ -1225,7 +1964,7 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
       first: dutyStat.first,
       last: dutyStat.last,
       unit: 'ratio',
-      precision: 'sample',
+      precision: phaseAware ? statPrecision : 'sample',
       complete: statsComplete,
       incomplete: !statsComplete,
       reasons: reasonList,
@@ -1278,7 +2017,7 @@ export function measureChannels({
     return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
   }
   const base = sampleBaseOffset;
-  const unpacked = unpackSamples(bytes, width);
+  let unpacked = unpackSamples(bytes, width);
   const totalRelative = unpacked.sampleCount;
   const totalSamples = base + totalRelative;
   const requestedStart = offsetSamples === undefined ? base : offsetSamples;
@@ -1311,13 +2050,29 @@ export function measureChannels({
     sampleBaseOffset: base,
     unit: defaultUnit,
   });
-  const layout = buildWindowSegmentation({ start, end: limitWindow, base, breaks: normalizedBreaks });
+  const is16Bit = width === LA_WIDTH_16;
+  let layout;
+  if (is16Bit) {
+    const model = build16BitModel({ bytes, base, normalizedBreaks });
+    unpacked = { samples: model.samples, sampleCount: model.totalRelative, truncatedBytes: model.truncatedBytes };
+    layout = build16BitWindowLayout({
+      start,
+      end: limitWindow,
+      base,
+      byteLength: model.sampleCount * 2 + model.truncatedBytes,
+      model,
+    });
+  } else {
+    layout = buildWindowSegmentation({ start, end: limitWindow, base, breaks: normalizedBreaks });
+  }
   const breakReasons = [];
   for (const entry of layout.breaksInWindow) {
     for (const reason of entry.reasons) {
       if (!breakReasons.includes(reason)) breakReasons.push(reason);
     }
   }
+  const phaseUnknown = is16Bit && layout.phaseUnknown === true;
+  if (phaseUnknown && !breakReasons.includes(PHASE_UNKNOWN_REASON)) breakReasons.push(PHASE_UNKNOWN_REASON);
   const integrityReasons = Array.isArray(integrity?.reasons)
     ? integrity.reasons.filter((reason) => typeof reason === 'string' && reason !== '')
     : [];
@@ -1327,7 +2082,10 @@ export function measureChannels({
   }
   if (unpacked.truncatedBytes > 0 && !completenessReasons.includes('truncated')) completenessReasons.push('truncated');
   if (complete === false && completenessReasons.length === 0) completenessReasons.push('capture-incomplete');
-  const windowHasLoss = layout.breaksInWindow.length > 0 || unpacked.truncatedBytes > 0 || complete === false;
+  const windowHasLoss = layout.breaksInWindow.length > 0
+    || phaseUnknown
+    || unpacked.truncatedBytes > 0
+    || complete === false;
   const resultComplete = windowHasLoss ? false : complete;
   const perChannel = selection.channels.map((channel) => measureChannel(
     unpacked.samples,
@@ -1340,27 +2098,21 @@ export function measureChannels({
       segments: layout.segments,
       reasons: completenessReasons,
       breakCount: layout.breaksInWindow.length,
+      phaseUnknown,
+      phaseAware: is16Bit,
     },
   ));
   const segments = layout.segments.map((segment) => ({
     startSample: base + segment.start,
     endSample: base + segment.end,
     sampleCount: segment.end - segment.start,
+    ...(is16Bit ? { phase: 'known', phaseUnknown: false } : {}),
   }));
   const samplesScanned = layout.segments.reduce((sum, segment) => sum + (segment.end - segment.start), 0);
-  const breaksValue = normalizedBreaks.map((entry) => ({
-    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
-    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
-    startSample: entry.gapStart,
-    endSample: entry.gapEnd,
-    atSample: entry.atSample,
-    aligned: entry.aligned !== false,
-    ...(entry.overflow === true ? { overflow: true } : {}),
-    ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
-    ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
-    reason: entry.reasons[0],
-    reasons: [...entry.reasons],
-  }));
+  const breaksValue = normalizedBreaks.map((entry) => describeBreakValue(entry, width));
+  const resultPrecision = is16Bit && phaseUnknown
+    ? (segments.length > 0 ? 'partial' : 'unavailable')
+    : 'sample';
   return {
     ok: true,
     value: {
@@ -1376,7 +2128,12 @@ export function measureChannels({
       samplesScanned,
       totalSamples,
       rate,
-      precision: 'sample',
+      ...(is16Bit ? {
+        phase: phaseUnknown ? 'unknown' : 'known',
+        phaseUnknown,
+        phaseUnknownRanges: layout.phaseUnknownRanges,
+      } : {}),
+      precision: resultPrecision,
       uncertaintySamples: 1,
       truncated: unpacked.truncatedBytes > 0,
       truncatedBytes: unpacked.truncatedBytes,
