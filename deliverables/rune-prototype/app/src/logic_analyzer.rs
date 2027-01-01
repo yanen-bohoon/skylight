@@ -1873,14 +1873,15 @@ fn push_unique_reason(list: &mut Vec<String>, reason: &str) {
     }
 }
 
-/// Replace control characters (including CR/LF/tabs) with spaces so a reason
+/// Replace control characters (including CR/LF/tabs/VT/FF/NEL) and the Unicode
+/// line/paragraph separators (U+2028, U+2029) with spaces so a reason or status
 /// always renders on exactly one physical line in UI text, summaries and
 /// bookmarks. This is a DISPLAY-only transform: it must never be applied to
-/// structured summaries or CSV metadata, which encode raw bytes losslessly.
+/// structured summaries, CSV metadata or `last_status`, which keep raw bytes.
 fn sanitize_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             out.push(' ');
         } else {
             out.push(ch);
@@ -4892,6 +4893,13 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         .as_deref()
         .filter(|status| status_reports_lossy_summary(status));
     let lossy = lossy_status.is_some();
+    // `last_status` can be an arbitrary source-provided `String` (reconnect/capture
+    // errors) containing explicit CR/LF or other single-line-unsafe controls, which
+    // Rune lays out as additional physical lines even under `max_lines(1)`. Fold the
+    // status to one line once here so the fit measurement, the drawn text and the
+    // truncation/marker help all consume the same normalized single-line text.
+    let status_text = la.last_status.as_deref().map(sanitize_single_line);
+    let lossy_status_text = lossy_status.map(sanitize_single_line);
     let compact_marker = |status: &str, font: rune::TextStyle| {
         text(LOSSY_STATUS_COMPACT)
             .key("la-bottom-status")
@@ -4911,7 +4919,7 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
     // of overlapping the edge stats or clipping the actions.
     let status_stacked = !narrow
         && !lossy
-        && la.last_status.as_deref().is_some_and(|status| {
+        && status_text.as_deref().is_some_and(|status| {
             avail_w < BOTTOM_BAR_STATUS_STACK_W
                 || avail_w < bottom_status_single_line_need(status, &edge_text, la.measure_channel)
         });
@@ -4957,7 +4965,7 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                         .nowrap(),
                 );
             }
-            if let Some(status) = la.last_status.as_deref() {
+            if let Some(status) = status_text.as_deref() {
                 line1 = line1.child(
                     text(status)
                         .key("la-bottom-status")
@@ -4972,7 +4980,7 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                 );
             }
             if wide_marker {
-                if let Some(status) = lossy_status {
+                if let Some(status) = lossy_status_text.as_deref() {
                     line1 = line1.child(
                         text(LOSSY_STATUS_COMPACT)
                             .key("la-bottom-status-marker")
@@ -4993,7 +5001,7 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
             if slim { 3.0 } else { 5.0 },
         );
         let line2 = if narrow_stacked {
-            if let Some(status) = lossy_status {
+            if let Some(status) = lossy_status_text.as_deref() {
                 row()
                     .w_full()
                     .gap(6.0)
@@ -5036,14 +5044,14 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
     if narrow {
         // Narrow chrome drops the long status text, but CSV export remains reachable,
         // so a lossy export keeps a compact, non-truncating marker in the bar.
-        if let Some(status) = lossy_status {
+        if let Some(status) = lossy_status_text.as_deref() {
             right = right.child(compact_marker(status, tokens::UI_10_5));
         }
     } else {
         // Wide single-line bars only reach here when the measured status fits beside the
         // range, edge stats and actions; the tooltip gate still exposes the full text if a
         // wider runtime font ever cuts it.
-        if let Some(status) = la.last_status.as_deref() {
+        if let Some(status) = status_text.as_deref() {
             right = right.child(
                 text(status)
                     .key("la-bottom-status")
@@ -7063,6 +7071,305 @@ mod tests {
             true,
             "trigger_capture long error width=800",
         );
+    }
+
+    #[test]
+    fn multiline_source_error_status_folds_to_one_line_and_keeps_bar_geometry() {
+        // `LogicDataSource::reconnect()` / `trigger_capture()` return arbitrary `String`
+        // errors, and `last_status` keeps them verbatim. Explicit CR/LF and Unicode line
+        // separators must be folded before both width measurement and drawing: otherwise
+        // Rune lays the status out as 2+ physical lines inside the fixed 36px bar and the
+        // taller first line pushes the status and the four actions out of the bar's clip.
+        let counterexample = "capture 失败:\n无法打开 COM23，端口被占用";
+        let three_lines = "串口打开失败:\r\n无法配置 COM23\n端口被占用\u{2028}请关闭其他程序\u{2029}然后重试";
+        let long_multiline = format!(
+            "抓取失败:\n{}\n{}\r\n{}",
+            "详细诊断信息".repeat(6),
+            "请检查端口占用".repeat(4),
+            "然后重试"
+        );
+        for raw in [counterexample, three_lines, long_multiline.as_str()] {
+            assert!(
+                raw.chars().any(|c| c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}'),
+                "fixture must contain explicit line breaks: {raw:?}"
+            );
+            let folded = sanitize_single_line(raw);
+            assert!(
+                !folded.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "folded status must be single-line safe: {folded:?}"
+            );
+            assert!(folded.contains(' '), "line breaks must fold to spaces: {folded:?}");
+        }
+        let reconnect_state = |error: &str| -> State {
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: Some(error.to_string()),
+                capture_error: None,
+                fail_capture: std::rc::Rc::new(std::cell::Cell::new(false)),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            assert!(la.reconnect().is_err(), "reconnect error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let trigger_capture_state = |error: &str| -> State {
+            let fail_capture = std::rc::Rc::new(std::cell::Cell::new(false));
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: None,
+                capture_error: Some(error.to_string()),
+                fail_capture: fail_capture.clone(),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            fail_capture.set(true);
+            assert!(la.trigger_capture().is_err(), "capture error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let assert_bar = |state: State, width: f32, raw_status: &str, ctx: &str| {
+            let expected = sanitize_single_line(raw_status);
+            let rt = render_la_rt(state, width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit {width}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                (bar.rect[3] - BOTTOM_BAR_H).abs() < 0.5,
+                "{ctx}: bar height={} expected {BOTTOM_BAR_H}",
+                bar.rect[3]
+            );
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+            assert_fully_visible(edge, &format!("{ctx}: edge"));
+            assert!(
+                rect_inside(edge, bar, 0.5),
+                "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                edge.rect,
+                bar.rect
+            );
+            assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+            assert!(
+                !displayed(&rt, "la-bottom-edge", ctx).is_empty(),
+                "{ctx}: edge drawn text is empty"
+            );
+            items.push(("edge", edge.clone()));
+
+            let status = find_el(&els, "la-bottom-status").expect("wide status");
+            assert_eq!(
+                status.text.as_deref(),
+                Some(expected.as_str()),
+                "{ctx}: status source must be the folded single-line text"
+            );
+            // Single-line contract: one line of 10.5-11px text is at most ~16px high;
+            // explicit line breaks previously produced 26-28px tall two-line rects.
+            assert!(
+                status.rect[3] <= 16.0 && status.visible[3] <= 16.0,
+                "{ctx}: status exceeds single-line height: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            assert_fully_visible(&status, &format!("{ctx}: status"));
+            assert!(
+                rect_inside(&status, bar, 0.5),
+                "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                status.rect,
+                bar.rect
+            );
+            assert!(
+                status.rect[2] > 0.0 && status.visible[2] > 0.0,
+                "{ctx}: status not visible: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            let drawn_status = displayed(&rt, "la-bottom-status", ctx);
+            assert!(
+                !drawn_status
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "{ctx}: drawn status must be flattened to one line: {drawn_status:?}"
+            );
+            if status.text_cut {
+                let prefix = drawn_status.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut status must draw an elided prefix ending in …: {drawn_status:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut status drew only an ellipsis");
+                assert!(
+                    expected.starts_with(prefix),
+                    "{ctx}: drawn status {drawn_status:?} is not a prefix of {expected:?}"
+                );
+                assert_ne!(drawn_status, expected, "{ctx}: cut status must not draw its whole source");
+                assert_eq!(
+                    status.help.as_deref(),
+                    Some(expected.as_str()),
+                    "{ctx}: truncated status must expose the folded full text in help"
+                );
+            } else {
+                assert_eq!(
+                    drawn_status, expected,
+                    "{ctx}: uncut status must draw the whole folded source"
+                );
+                assert!(
+                    status.help.is_none(),
+                    "{ctx}: untruncated status must not carry help: {:?}",
+                    status.help
+                );
+            }
+            items.push(("status", status.clone()));
+
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                items.push((key, button.clone()));
+            }
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        };
+
+        for width in [560.0f32, 699.5, 700.0, 800.0] {
+            assert_bar(
+                reconnect_state(counterexample),
+                width,
+                counterexample,
+                &format!("reconnect newline counterexample width={width}"),
+            );
+            assert_bar(
+                trigger_capture_state(three_lines),
+                width,
+                three_lines,
+                &format!("trigger_capture three-line error width={width}"),
+            );
+            assert_bar(
+                reconnect_state(&long_multiline),
+                width,
+                &long_multiline,
+                &format!("reconnect long multi-line error width={width}"),
+            );
+            assert_bar(
+                trigger_capture_state(&long_multiline),
+                width,
+                &long_multiline,
+                &format!("trigger_capture long multi-line error width={width}"),
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_lossy_status_folds_before_compact_marker_help() {
+        // The lossy compact marker is constant text; its help carries the full status and
+        // must also be folded to one line if a source-style status contains line breaks.
+        let raw = format!("{LOSSY_STATUS_ZH} ({LOSSY_STATUS_EN})：第一行\n第二行\u{2028}第三行\u{2029}第四行");
+        let expected = sanitize_single_line(&raw);
+        assert!(raw.contains('\n') && raw.contains('\u{2028}') && raw.contains('\u{2029}'));
+        assert!(
+            !expected.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "folded status must be single-line safe: {expected:?}"
+        );
+        let state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            state.logic_analyzer.as_mut().unwrap().last_status = Some(raw.clone());
+            state
+        };
+        for (width, key) in [(500.0f32, "la-bottom-status"), (560.0, "la-bottom-status-marker")] {
+            let rt = render_la_rt(state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("lossy newline status width={width}");
+            let marker = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            assert_eq!(
+                marker.help.as_deref(),
+                Some(expected.as_str()),
+                "{ctx}: compact marker help must be the folded full status"
+            );
+            let help = marker.help.as_deref().unwrap();
+            assert!(
+                !help.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "{ctx}: compact marker help must not contain line breaks: {help:?}"
+            );
+        }
     }
 
     #[test]
