@@ -50,6 +50,16 @@ const MAX_TRACE_POINTS: usize = 4096;
 /// Maximum data rows emitted by CSV export (strict ceiling including rows
 /// selected for a lossy display summary when the view span exceeds this cap).
 pub const MAX_CSV_ROWS: usize = 5000;
+/// Marker terms used by the lossy CSV status disclosure.
+const LOSSY_STATUS_ZH: &str = "有损显示摘要";
+const LOSSY_STATUS_EN: &str = "lossy display summary";
+/// Compact lossy marker kept visible in narrow bottom bars and truncated wide bars.
+const LOSSY_STATUS_COMPACT: &str = "有损摘要·短脉冲不保证(lossy)";
+/// Below this pane width the bottom measurement bar switches to compact chrome.
+const BOTTOM_BAR_NARROW_W: f32 = 560.0;
+/// In wide bars below this width the full status competes with the action buttons,
+/// so the compact non-truncating lossy marker is shown alongside it.
+const BOTTOM_BAR_WIDE_MARKER_W: f32 = 800.0;
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2457,16 +2467,27 @@ fn csv_export_is_lossy_summary(
     ve.saturating_sub(vs) > MAX_CSV_ROWS
 }
 
+/// True when a status line carries the lossy CSV display-summary disclosure.
+fn status_reports_lossy_summary(status: &str) -> bool {
+    status.contains(LOSSY_STATUS_ZH) && status.contains(LOSSY_STATUS_EN)
+}
+
 /// Export current sample window and visible capture channels as CSV.
 /// Always includes `sample_index`; emits `time_us` ONLY when `capture.rate.is_exact()`.
 ///
 /// Row cap: at most `MAX_CSV_ROWS` data rows. When `span_rows > MAX_CSV_ROWS`
 /// the export becomes a **lossy display summary**: it selects genuine samples
-/// per bucket (the bucket's first sample, at most one differing sample, and the
-/// genuine final sample) while staying `<= MAX_CSV_ROWS`. Every emitted row has
-/// a real `sample_index` and its unmodified sample value, but this is NOT a
-/// min/max or bitwise envelope and it does NOT guarantee preserving every short
-/// pulse on every channel; some pulses are omitted.
+/// per bucket while staying `<= MAX_CSV_ROWS`. Every non-final bucket emits its
+/// first sample plus at most one differing sample (the highest-valued differing
+/// word in that bucket). The final bucket always emits the genuine final sample
+/// `ve - 1`: if a differing sample earlier than `ve - 1` exists, it emits the
+/// highest-valued such differing sample before the final sample (so the final
+/// bucket's first sample can be omitted); if the final sample is the highest
+/// differing sample, it emits the bucket's first sample before the final sample;
+/// if every sample in the bucket matches, it emits only the final sample. Every
+/// emitted row has a real `sample_index` and its unmodified sample value, but
+/// this is NOT a min/max or bitwise envelope and it does NOT guarantee
+/// preserving every short pulse on every channel; some pulses are omitted.
 ///
 /// If a future requirement needs provable per-bit pulse retention, it requires
 /// paged raw-sample export or another safe lossless representation (not
@@ -2681,11 +2702,16 @@ pub fn export_csv(
 
     // Lossy display summary (real-sample bucketed selection): EVERY emitted row carries a
     // genuine `sample_index` AND its exact unmodified sample value `capture.samples[idx] & mask`
-    // (never synthetic OR/AND). Each bucket keeps its first sample plus at most ONE differing
-    // sample, so short pulses on other bits/positions inside the same bucket may be omitted;
-    // it is not a min/max or per-bit envelope. The genuine final sample `ve - 1` is always
-    // emitted within `<= MAX_CSV_ROWS`. Provable per-bit pulse retention would require paged
-    // raw-sample export or a safe lossless representation (not implemented here).
+    // (never synthetic OR/AND). Each non-final bucket keeps its first sample plus at most ONE
+    // differing sample (the highest-valued differing word in that bucket), so short pulses on
+    // other bits/positions inside the same bucket may be omitted; it is not a min/max or per-bit
+    // envelope. The final bucket always emits the genuine final sample `ve - 1` and at most one
+    // earlier row: when a differing sample earlier than `ve - 1` exists it emits the highest-valued
+    // such sample (omitting the final bucket's first sample); when the final sample itself is the
+    // highest differing sample it emits the bucket's first sample; when every sample in the bucket
+    // matches it emits only the final sample. All within `<= MAX_CSV_ROWS`. Provable per-bit pulse
+    // retention would require paged raw-sample export or a safe lossless representation (not
+    // implemented here).
     let max_buckets = (MAX_CSV_ROWS / 2).max(1);
     let bucket_size = (span_rows + max_buckets - 1) / max_buckets; // ceil_div
     let mut emitted = 0usize;
@@ -3490,7 +3516,7 @@ impl LogicAnalyzerState {
         self.last_csv = Some(csv.clone());
         self.last_status = Some(if lossy {
             format!(
-                "CSV 就绪：有损显示摘要 (lossy display summary)，{row_count} 行，内存；不能保证保留每个通道的全部短脉冲"
+                "{LOSSY_STATUS_ZH} ({LOSSY_STATUS_EN})：不能保证保留每个通道的全部短脉冲；CSV 就绪，{row_count} 行，内存"
             )
         } else {
             format!("CSV 就绪 ({row_count} 行，内存)")
@@ -4563,7 +4589,7 @@ fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, stream_h: f32) -
 }
 
 fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: f32) -> El {
-    let narrow = avail_w < 560.0;
+    let narrow = avail_w < BOTTOM_BAR_NARROW_W;
     let m = la.measurement();
     let rev = if m.reversed_selection { "⇄" } else { "" };
     let global_tag = match la.capture.integrity_status() {
@@ -4670,8 +4696,37 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         },
     };
 
-    let mut right = row().gap(5.0).items_center();
-    if !narrow {
+    let lossy_status = la
+        .last_status
+        .as_deref()
+        .filter(|status| status_reports_lossy_summary(status));
+    let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
+    if narrow {
+        // Narrow chrome drops the long status text, but CSV export remains reachable,
+        // so a lossy export keeps a compact, non-truncating marker in the bar.
+        if let Some(status) = lossy_status {
+            right = right.child(
+                text(LOSSY_STATUS_COMPACT)
+                    .key("la-bottom-status")
+                    .font(tokens::UI_10_5)
+                    .color(t.warn_ink)
+                    .nowrap()
+                    .help(status.to_string()),
+            );
+        }
+    } else {
+        if let Some(status) = lossy_status {
+            if avail_w < BOTTOM_BAR_WIDE_MARKER_W {
+                right = right.child(
+                    text(LOSSY_STATUS_COMPACT)
+                        .key("la-bottom-status-marker")
+                        .font(tokens::UI_10_5)
+                        .color(t.warn_ink)
+                        .nowrap()
+                        .help(status.to_string()),
+                );
+            }
+        }
         if let Some(status) = la.last_status.as_deref() {
             right = right.child(
                 text(status)
@@ -5429,6 +5484,184 @@ mod tests {
         assert_eq!(la_narrow.view_end_idx, la_narrow.capture.samples.len());
         la_narrow.pan_by_ratio(-1.0e300);
         assert_eq!(la_narrow.view_start_idx, 0);
+    }
+
+    #[test]
+    fn csv_lossy_summary_final_bucket_matches_documented_selection() {
+        // Span 5001 with MAX_CSV_ROWS=5000 => bucket_size=3, final bucket [4998, 5001).
+        let export_rows = |samples: Vec<u16>| {
+            let cap = make_continuity_cap(samples.clone(), Vec::new());
+            let meas = measure_sample_window(&cap, 0, 0, 5001);
+            let csv = export_csv(&cap, 0, 5001, &meas);
+            let rows: Vec<String> = csv
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .skip(1)
+                .map(str::to_string)
+                .collect();
+            assert!(rows.len() <= MAX_CSV_ROWS, "got {} rows", rows.len());
+            for row in &rows {
+                let cols: Vec<&str> = row.split(',').collect();
+                let idx: usize = cols[0].parse().unwrap();
+                let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+                assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+            }
+            rows
+        };
+
+        // A differing sample earlier than the final sample exists: emit the highest-valued
+        // differing sample (4999=0x22) and the genuine final sample (5000=0x00); the final
+        // bucket's first sample (4998=0x11) is omitted, matching the documented contract.
+        let mut samples = vec![0u16; 5001];
+        samples[4998] = 0x11;
+        samples[4999] = 0x22;
+        samples[5000] = 0x00;
+        let rows = export_rows(samples);
+        assert!(rows.iter().any(|r| r.starts_with("4999,") && r.contains(",0x22,")));
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x00,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4998,")), "final bucket first sample is omitted");
+        assert!(rows.last().unwrap().starts_with("5000,"));
+
+        // The final sample is the highest differing sample: emit the bucket's first sample
+        // (4998=0x00) and the genuine final sample (5000=0x22); the earlier differing sample
+        // (4999=0x11) is not selected.
+        let mut final_highest = vec![0u16; 5001];
+        final_highest[4998] = 0x00;
+        final_highest[4999] = 0x11;
+        final_highest[5000] = 0x22;
+        let rows = export_rows(final_highest);
+        assert!(rows.iter().any(|r| r.starts_with("4998,") && r.contains(",0x00,")));
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x22,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4999,")));
+        assert!(rows.last().unwrap().starts_with("5000,"));
+
+        // Every sample in the final bucket matches: emit only the genuine final sample.
+        let rows = export_rows(vec![0u16; 5001]);
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x00,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4998,") || r.starts_with("4999,")));
+        assert!(rows.last().unwrap().starts_with("5000,"));
+    }
+
+    #[test]
+    fn csv_lossy_status_remains_visible_in_narrow_split_and_560_threshold_layouts() {
+        let lossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(csv.contains("# decimated=lossy_display_summary"));
+            let status = state
+                .logic_analyzer
+                .as_ref()
+                .unwrap()
+                .last_status
+                .clone()
+                .expect("lossy export status");
+            assert!(status.starts_with(LOSSY_STATUS_ZH), "{status}");
+            assert!(status.contains(LOSSY_STATUS_EN), "{status}");
+            assert!(status.contains("不能保证保留每个通道的全部短脉冲"), "{status}");
+            state
+        };
+        let assert_bar_actions_inside = |els: &[rune::ElementInfo], bar: &rune::ElementInfo, ctx: &str| {
+            for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+                let button = find_el(els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert!(
+                    rect_inside(button, bar, 1.0),
+                    "{ctx}: {key} overflows bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+            }
+        };
+        let assert_compact_marker = |marker: &rune::ElementInfo, bar: &rune::ElementInfo, ctx: &str| {
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            let text = marker.text.as_deref().unwrap();
+            assert!(text.contains("有损"), "{ctx}: {text}");
+            assert!(text.contains("lossy"), "{ctx}: {text}");
+            assert!(text.contains("短脉冲不保证"), "{ctx}: {text}");
+            assert!(!marker.text_cut, "{ctx}: compact lossy marker must not be truncated");
+            assert!(marker.rect[2] > 0.0 && marker.visible[2] > 0.0, "{ctx}: marker not visible");
+            let text_w = marker
+                .text_size
+                .map(|s| s[0])
+                .expect("compact marker text_size");
+            assert!(
+                marker.rect[2] + 0.5 >= text_w,
+                "{ctx}: marker clipped: rect={:?} text_w={text_w}",
+                marker.rect
+            );
+            assert!(
+                rect_inside(marker, bar, 1.0),
+                "{ctx}: marker outside bottom bar: {:?} vs {:?}",
+                marker.rect,
+                bar.rect
+            );
+            assert!(
+                marker
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains("不能保证保留每个通道的全部短脉冲")),
+                "{ctx}: marker help must carry full short-pulse warning"
+            );
+        };
+
+        for (width, narrow) in [(559.0f32, true), (560.0f32, false)] {
+            let els = render_la(lossy_state(), width, 640.0);
+            let ctx = format!("width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_bar_actions_inside(&els, bar, &ctx);
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            if narrow {
+                let marker = find_el(&els, "la-bottom-status").expect("compact narrow status");
+                assert_compact_marker(marker, bar, &ctx);
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+            } else {
+                let marker = find_el(&els, "la-bottom-status-marker").expect("compact wide marker");
+                assert_compact_marker(marker, bar, &ctx);
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                let full = find_el(&els, "la-bottom-status").expect("full wide status");
+                assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+                assert!(rect_inside(full, bar, 1.0), "{ctx}: full status outside bottom bar");
+                let full_text = full.text.as_deref().unwrap_or("");
+                assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
+                assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
+                assert!(full_text.contains("不能保证保留每个通道的全部短脉冲"), "{ctx}: {full_text}");
+                // At the 560px threshold the full single-line status is cut by design; the
+                // compact non-truncating marker above must keep the warning visible anyway.
+                assert!(full.text_cut, "{ctx}: expected truncated status text at threshold");
+            }
+        }
+
+        // 1024x640 horizontal split: primary pane is narrower than the 560px threshold,
+        // CSV export is reachable, and the lossy marker must remain in the element tree.
+        let mut split = lossy_state();
+        split.host_split = Some("s2".into());
+        split.host_split_vertical = false;
+        let els = render_la(split, 1024.0, 640.0);
+        let pane = find_el(&els, "la-primary-pane").expect("split pane");
+        assert!(pane.rect[2] < BOTTOM_BAR_NARROW_W, "split pane width={}", pane.rect[2]);
+        let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+        assert_bar_actions_inside(&els, bar, "1024x640 split");
+        let export = find_el(&els, "la-export-csv").expect("split CSV button");
+        let marker = find_el(&els, "la-bottom-status").expect("split compact status");
+        assert_compact_marker(marker, bar, "1024x640 split");
+        assert!(rect_inside(marker, pane, 1.5), "split marker outside primary pane");
+        assert!(!rects_overlap(marker, export), "split marker overlaps CSV button");
+
+        // 1280x820 wide layout above the marker threshold still shows the full status without
+        // cutting the warning; no compact duplicate is needed there.
+        let els = render_la(lossy_state(), 1280.0, 820.0);
+        let full = find_el(&els, "la-bottom-status").expect("wide full status");
+        assert!(!full.text_cut, "1280x820 full status should fit");
+        assert!(find_el(&els, "la-bottom-status-marker").is_none());
+        assert!(full.text.as_deref().unwrap().starts_with(LOSSY_STATUS_ZH));
+        assert!(full.text.as_deref().unwrap().contains(LOSSY_STATUS_EN));
+        assert!(full.text.as_deref().unwrap().contains("不能保证保留每个通道的全部短脉冲"));
     }
 
     #[test]
