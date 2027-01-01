@@ -25,6 +25,10 @@ const VISIBLE_OP_ROWS: usize = 24;
 pub const MAX_CAPTURE_SAMPLES: usize = 250_000;
 /// Minimum visible window span in samples.
 pub const MIN_SPAN_SAMPLES: usize = 4;
+/// Minimum continuous-segment length for reliable period/frequency/edge
+/// assessment. Segments shorter than this are still measured sample-exactly
+/// inside themselves, but are marked `short` / limited and never spliced.
+pub const MIN_RELIABLE_SEGMENT_SAMPLES: usize = 4;
 /// Maximum finite timestamp magnitude accepted into axis formatting.
 pub const MAX_TIME_US: f64 = 1.0e12;
 /// Fixed heights for Scheme 2 chrome bars (never wrap).
@@ -417,6 +421,120 @@ pub struct ProtocolBubble {
     pub label: String,
 }
 
+/// One continuous run of samples in the concatenated capture vector.
+/// Indices are concatenated sample indices `[start, end)` (not original
+/// timeline positions across a gap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleSegment {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl SampleSegment {
+    pub fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.end <= self.start
+    }
+
+    pub fn contains(self, idx: usize) -> bool {
+        self.start <= idx && idx < self.end
+    }
+}
+
+/// A discontinuity in the concatenated sample stream, aligned with item 338
+/// backend `breaks` / `gapRanges` semantics.
+///
+/// `start_sample` / `end_sample` are concatenated sample indices. Missing
+/// duration is unknown, so ordinary breaks are zero-width boundaries
+/// (`start_sample == end_sample`): samples before and after are adjacent in the
+/// vector but NOT continuous in the original capture timeline. An excluded
+/// range (`end_sample > start_sample`) removes corrupted samples (for example a
+/// 16-bit break falling inside a sample). `taint_to_end` is the fail-closed
+/// break-table overflow sentinel: the suffix from `start_sample` onward is
+/// untrusted and excluded from measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureGap {
+    pub start_sample: usize,
+    pub end_sample: usize,
+    pub at_sample: usize,
+    pub reasons: Vec<String>,
+    pub taint_to_end: bool,
+    pub overflow: bool,
+    pub aligned: bool,
+}
+
+impl CaptureGap {
+    pub fn boundary(at_sample: usize, reason: &str) -> Self {
+        Self {
+            start_sample: at_sample,
+            end_sample: at_sample,
+            at_sample,
+            reasons: vec![reason.to_string()],
+            taint_to_end: false,
+            overflow: false,
+            aligned: true,
+        }
+    }
+
+    pub fn excluded_range(
+        start_sample: usize,
+        end_sample: usize,
+        at_sample: usize,
+        reason: &str,
+    ) -> Self {
+        let end_sample = end_sample.max(start_sample);
+        Self {
+            start_sample,
+            end_sample,
+            at_sample,
+            reasons: vec![reason.to_string()],
+            taint_to_end: false,
+            overflow: false,
+            aligned: true,
+        }
+    }
+
+    pub fn taint_to_end(at_sample: usize, reason: &str) -> Self {
+        Self {
+            start_sample: at_sample,
+            end_sample: at_sample,
+            at_sample,
+            reasons: vec![reason.to_string()],
+            taint_to_end: true,
+            overflow: true,
+            aligned: true,
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        self.reasons.first().map(String::as_str).unwrap_or("discontinuity")
+    }
+
+    pub fn is_zero_width(&self) -> bool {
+        self.end_sample <= self.start_sample
+    }
+}
+
+/// Continuity layout in concatenated sample-index space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureContinuity {
+    /// Gap positions are known. `segments` are the continuous runs inside the
+    /// requested range; `gap_ranges` are the gaps that split or exclude samples
+    /// in that range; `crosses_gap` is true when the range is not one continuous
+    /// run or contains excluded/tentatively-tainted samples.
+    Known {
+        segments: Vec<SampleSegment>,
+        gap_ranges: Vec<CaptureGap>,
+        crosses_gap: bool,
+    },
+    /// At least one gap position is unknown (fail-closed). Continuity MUST NOT
+    /// be asserted and measurement must not return unqualified reliable values.
+    UnknownGapPositions { reason: String },
+}
+
 /// Snapshot produced by a `LogicDataSource`.
 #[derive(Clone, Debug)]
 pub struct LogicCapture {
@@ -436,6 +554,14 @@ pub struct LogicCapture {
     pub connection: ConnectionState,
     pub channel_names: Vec<String>,
     pub decode_bubbles: Vec<ProtocolBubble>,
+    /// Known discontinuity/gap ranges in concatenated sample-index space
+    /// (item 338 `breaks` / `gapRanges` semantics).
+    pub gaps: Vec<CaptureGap>,
+    /// Explicit fail-closed marker for gaps known to exist whose positions are
+    /// unknown (for example `seq_gaps > 0` without break offsets). When set (or
+    /// derived from loss counters with no located gaps), no window may claim
+    /// continuity.
+    pub unknown_gap_reason: Option<String>,
 }
 
 impl LogicCapture {
@@ -482,6 +608,229 @@ impl LogicCapture {
             Some(self.samples.len())
         } else {
             Some(q.floor() as usize)
+        }
+    }
+
+    /// Return the unknown-gap reason when loss counters prove gaps exist but no
+    /// break positions were supplied. An explicit `unknown_gap_reason` always
+    /// wins (fail-closed), even if some known gaps are also present.
+    pub fn unknown_gap_position_reason(&self) -> Option<String> {
+        if let Some(reason) = self.unknown_gap_reason.as_deref() {
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.derived_unknown_gap_reason()
+    }
+
+    fn derived_unknown_gap_reason(&self) -> Option<String> {
+        if !self.gaps.is_empty() {
+            return None;
+        }
+        let mut causes = Vec::new();
+        if self.counters.seq_gaps > 0 {
+            causes.push(format!("seq_gaps={}", self.counters.seq_gaps));
+        }
+        if self.counters.dropped_bytes > 0 {
+            causes.push(format!("dropped={} B", self.counters.dropped_bytes));
+        }
+        if self.counters.ovr > 0 {
+            causes.push(format!("ovr={}", self.counters.ovr));
+        }
+        (!causes.is_empty()).then(|| {
+            format!(
+                "检测到数据缺口但位置未知（{}）",
+                causes.join("，")
+            )
+        })
+    }
+
+    /// Clamp/sort/coalesce known gaps and materialize derived unknown-gap state.
+    pub fn normalize_gaps(&mut self) {
+        let len = self.samples.len();
+        for gap in &mut self.gaps {
+            gap.start_sample = gap.start_sample.min(len);
+            gap.end_sample = gap.end_sample.max(gap.start_sample).min(len);
+            gap.at_sample = gap.at_sample.min(len);
+            gap.reasons.retain(|reason| !reason.trim().is_empty());
+            if gap.reasons.is_empty() {
+                gap.reasons.push("discontinuity".to_string());
+            }
+        }
+        self.gaps.sort_by_key(|gap| (gap.start_sample, gap.end_sample));
+        let mut merged: Vec<CaptureGap> = Vec::new();
+        for gap in self.gaps.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.start_sample == gap.start_sample
+                    && last.end_sample == gap.end_sample
+                    && last.taint_to_end == gap.taint_to_end
+                {
+                    for reason in gap.reasons {
+                        if !last.reasons.contains(&reason) {
+                            last.reasons.push(reason);
+                        }
+                    }
+                    last.overflow |= gap.overflow;
+                    last.aligned &= gap.aligned;
+                    continue;
+                }
+            }
+            merged.push(gap);
+        }
+        self.gaps = merged;
+        if self
+            .unknown_gap_reason
+            .as_deref()
+            .is_some_and(|reason| reason.trim().is_empty())
+        {
+            self.unknown_gap_reason = None;
+        }
+        if self.gaps.is_empty() && self.unknown_gap_reason.is_none() {
+            if let Some(reason) = self.derived_unknown_gap_reason() {
+                self.unknown_gap_reason = Some(reason);
+            }
+        }
+    }
+
+    /// Continuity over the whole capture.
+    pub fn continuity(&self) -> CaptureContinuity {
+        self.continuity_in(0, self.samples.len())
+    }
+
+    /// Known continuous segments over the whole capture, or the explicit
+    /// unknown-gap-position reason (fail-closed).
+    pub fn continuous_segments(&self) -> Result<Vec<SampleSegment>, String> {
+        match self.continuity() {
+            CaptureContinuity::Known { segments, .. } => Ok(segments),
+            CaptureContinuity::UnknownGapPositions { reason } => Err(reason),
+        }
+    }
+
+    /// Continuity layout for half-open concatenated sample range `[raw_start, raw_end)`.
+    /// Mirrors item 338 `buildWindowSegmentation`:
+    /// - zero-width breaks cut only strictly inside the window;
+    /// - excluded ranges remove samples and split segments;
+    /// - `taint_to_end` excludes the whole suffix from the earliest dropped break;
+    /// - unknown gap positions fail closed instead of pretending continuity.
+    pub fn continuity_in(&self, raw_start: usize, raw_end: usize) -> CaptureContinuity {
+        let len = self.samples.len();
+        let (lo, hi) = if raw_start <= raw_end {
+            (raw_start, raw_end)
+        } else {
+            (raw_end, raw_start)
+        };
+        let start = lo.min(len);
+        let end = hi.min(len);
+        if let Some(reason) = self.unknown_gap_position_reason() {
+            return CaptureContinuity::UnknownGapPositions { reason };
+        }
+        if end <= start {
+            return CaptureContinuity::Known {
+                segments: Vec::new(),
+                gap_ranges: Vec::new(),
+                crosses_gap: false,
+            };
+        }
+        let mut gaps: Vec<&CaptureGap> = self.gaps.iter().collect();
+        gaps.sort_by_key(|gap| (gap.start_sample, gap.end_sample));
+        let mut cuts: Vec<usize> = vec![start, end];
+        let mut excluded: Vec<(usize, usize)> = Vec::new();
+        let mut gap_ranges: Vec<CaptureGap> = Vec::new();
+        let mut crosses_gap = false;
+        for gap in gaps {
+            if gap.taint_to_end {
+                if gap.start_sample >= end {
+                    continue;
+                }
+                let rel_start = gap.start_sample.max(start);
+                if rel_start >= end {
+                    continue;
+                }
+                if rel_start > start {
+                    cuts.push(rel_start);
+                }
+                excluded.push((rel_start, end));
+                crosses_gap = true;
+                let mut entry = gap.clone();
+                entry.end_sample = entry.end_sample.max(end);
+                gap_ranges.push(entry);
+                continue;
+            }
+            if gap.is_zero_width() {
+                let at = gap.start_sample;
+                // A break exactly at a window boundary does not split the window.
+                if at > start && at < end {
+                    cuts.push(at);
+                    crosses_gap = true;
+                    gap_ranges.push(gap.clone());
+                }
+                continue;
+            }
+            if gap.start_sample < end && gap.end_sample > start {
+                let rel_start = gap.start_sample.max(start);
+                let rel_end = gap.end_sample.min(end);
+                if rel_end > rel_start {
+                    excluded.push((rel_start, rel_end));
+                    cuts.push(rel_start);
+                    cuts.push(rel_end);
+                    crosses_gap = true;
+                    // Keep absolute capture-space start/end, matching item 338 gapRanges.
+                    gap_ranges.push(gap.clone());
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        excluded.sort_by_key(|range| (range.0, range.1));
+        let mut merged_excluded: Vec<(usize, usize)> = Vec::new();
+        for (ex_start, ex_end) in excluded {
+            if let Some(last) = merged_excluded.last_mut() {
+                if ex_start <= last.1 {
+                    last.1 = last.1.max(ex_end);
+                    continue;
+                }
+            }
+            merged_excluded.push((ex_start, ex_end));
+        }
+        let mut segments: Vec<SampleSegment> = Vec::new();
+        for pair in cuts.windows(2) {
+            let seg_start = pair[0];
+            let seg_end = pair[1];
+            if seg_end <= seg_start {
+                continue;
+            }
+            let mut cursor = seg_start;
+            for &(ex_start, ex_end) in &merged_excluded {
+                if ex_end <= cursor || ex_start >= seg_end {
+                    continue;
+                }
+                if ex_start > cursor {
+                    let chunk_end = ex_start.min(seg_end);
+                    if chunk_end > cursor {
+                        segments.push(SampleSegment {
+                            start: cursor,
+                            end: chunk_end,
+                        });
+                    }
+                }
+                cursor = cursor.max(ex_end.min(seg_end));
+                if cursor >= seg_end {
+                    break;
+                }
+            }
+            if cursor < seg_end {
+                segments.push(SampleSegment {
+                    start: cursor,
+                    end: seg_end,
+                });
+            }
+        }
+        gap_ranges.sort_by_key(|gap| (gap.start_sample, gap.end_sample));
+        CaptureContinuity::Known {
+            segments,
+            gap_ranges,
+            crosses_gap,
         }
     }
 
@@ -853,8 +1202,71 @@ impl LogicDataSource for MockLogicDataSource {
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles,
+            gaps: Vec::new(),
+            unknown_gap_reason: None,
         })
     }
+}
+
+/// Continuity classification of a measured cursor window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeasurementContinuity {
+    /// Window lies inside one known continuous segment (no gap splits/excludes it).
+    Continuous,
+    /// Window crosses or excludes known gaps; statistics are computed strictly
+    /// per continuous segment and never across a gap boundary.
+    Segmented { gap_count: usize, segment_count: usize },
+    /// Gap positions are unknown; the window is fail-closed unmeasurable.
+    UnknownGaps { reason: String },
+}
+
+/// Reliability of window-level measurement values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasurementReliability {
+    /// Window-level values are reliable (single continuous, long-enough segment).
+    Reliable,
+    /// Window-level values are limited/annotated unreliable (cross-gap or short segment).
+    Limited,
+    /// No reliable measurement can be produced (unknown gap positions or no segment).
+    Unmeasurable,
+}
+
+/// Measurement over one continuous segment clipped to the cursor window.
+/// All deltas, periods and pulses are computed strictly inside `[start, end)`;
+/// each segment resets its previous level, so no cross-gap edge or period is
+/// ever synthesized from the concatenated vector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentMeasurement {
+    pub index: usize,
+    pub start: usize,
+    pub end: usize,
+    pub sample_count: usize,
+    /// Exact duration of this contiguous segment when the clock rate is exact.
+    pub duration_us: Option<f64>,
+    pub rising_edges: u64,
+    pub falling_edges: u64,
+    pub high_count: usize,
+    pub duty_pct: Option<f64>,
+    pub period_duty_pct: Option<f64>,
+    pub pulse_high_avg_samples: Option<f64>,
+    pub pulse_low_avg_samples: Option<f64>,
+    pub period_avg_samples: Option<f64>,
+    pub period_min_samples: Option<usize>,
+    pub period_max_samples: Option<usize>,
+    pub period_first_samples: Option<usize>,
+    pub signal_freq_label: Option<String>,
+    pub truncated_start: bool,
+    pub truncated_end: bool,
+    pub low_pulse_open_at_start: bool,
+    pub low_pulse_open_at_end: bool,
+    pub first_level: bool,
+    pub last_level: bool,
+    /// True when shorter than `MIN_RELIABLE_SEGMENT_SAMPLES`.
+    pub short: bool,
+    /// Convenience mirror of `!short`.
+    pub reliable: bool,
+    /// Limitation codes for this segment (for example `short-segment`).
+    pub reasons: Vec<String>,
 }
 
 /// Strictly bounded measurement summary over half-open integer sample range `[i0, i1)`.
@@ -863,16 +1275,22 @@ pub struct MeasurementSummary {
     pub channel: usize,
     pub i0: usize,
     pub i1: usize,
+    /// Cursor window length `i1 - i0` in concatenated sample-index space.
     pub sample_count: usize,
     pub reversed_selection: bool,
+    /// Window duration in microseconds. `None` when the rate is unknown OR when
+    /// the window crosses/is affected by a gap: the concatenated index span is
+    /// NOT the original time span because missing duration is unknown.
     pub dt_us: Option<f64>,
     pub inv_dt_label: String,
     pub rising_edges: u64,
     pub falling_edges: u64,
     pub high_count: usize,
-    /// Window high ratio (`high_count / sample_count * 100.0`).
+    /// Window high ratio over scanned continuous samples
+    /// (`high_count / samples_scanned * 100.0`).
     pub duty_pct: Option<f64>,
     /// Average duty cycle across complete rising-to-rising periods (matches item 326 `dutyCycle.avg`).
+    /// Only populated for a single continuous window; per-segment values live in `segments`.
     pub period_duty_pct: Option<f64>,
     pub pulse_high_avg_samples: Option<f64>,
     pub pulse_low_avg_samples: Option<f64>,
@@ -882,6 +1300,36 @@ pub struct MeasurementSummary {
     pub truncated_end: bool,
     pub low_pulse_open_at_start: bool,
     pub low_pulse_open_at_end: bool,
+    /// Continuity classification for this window.
+    pub continuity: MeasurementContinuity,
+    /// Reliability of window-level values.
+    pub reliability: MeasurementReliability,
+    /// Convenience mirror of `reliability == MeasurementReliability::Reliable`.
+    pub reliable: bool,
+    /// Machine-readable limitation codes (`known-gap`, `unknown-gap`,
+    /// `short-segment`, `no-continuous-segment`).
+    pub unreliable_reasons: Vec<String>,
+    /// Window gap reasons plus preserved global anomaly/incomplete reasons
+    /// (aligned with item 338 `completenessReasons`).
+    pub incomplete_reasons: Vec<String>,
+    /// Global capture anomaly/incomplete reasons, preserved unfiltered even for
+    /// a locally continuous window.
+    pub global_reasons: Vec<String>,
+    /// Number of continuous samples actually scanned (excludes excluded gaps).
+    pub samples_scanned: usize,
+    /// Original contiguous span in samples. `Some(sample_count)` only for a
+    /// single continuous window; `None` across/with unknown gaps.
+    pub original_span_samples: Option<usize>,
+    /// Number of gap entries affecting this window.
+    pub gap_count: usize,
+    /// Number of continuous segments measured within this window.
+    pub segment_count: usize,
+    /// Per-segment measurements (never spliced across gaps).
+    pub segments: Vec<SegmentMeasurement>,
+    /// A high/low pulse was open at a continuous-segment boundary (item 338
+    /// `highPulseOpenAtSegmentBoundary` / `lowPulseOpenAtSegmentBoundary`).
+    pub high_pulse_open_at_segment_boundary: bool,
+    pub low_pulse_open_at_segment_boundary: bool,
 }
 
 /// Safely format a microsecond timestamp with bounded unit scaling.
@@ -952,52 +1400,44 @@ pub fn sanitize_sample_window(start: usize, end: usize, len: usize) -> (usize, u
     (s, e)
 }
 
-/// Compute exact cursor measurements on `channel` over half-open sample range `[i0, i1)`.
-/// Aligned with item 326: integer sample indices are exact; seconds/frequency are computed
-/// ONLY when `capture.rate.is_exact()`.
-pub fn measure_sample_window(
-    capture: &LogicCapture,
-    channel: usize,
-    raw_i0: usize,
-    raw_i1: usize,
-) -> MeasurementSummary {
-    let ch = channel.min(capture.width.channel_count().saturating_sub(1));
-    let len = capture.samples.len();
-    let reversed_selection = raw_i0 > raw_i1;
-    let (a, b) = if reversed_selection { (raw_i1, raw_i0) } else { (raw_i0, raw_i1) };
-    let i0 = a.min(len);
-    let i1 = b.min(len);
-    let sample_count = i1.saturating_sub(i0);
-    if sample_count == 0 {
-        return MeasurementSummary {
-            channel: ch,
-            i0,
-            i1,
-            sample_count: 0,
-            reversed_selection,
-            dt_us: None,
-            inv_dt_label: "—".to_string(),
-            rising_edges: 0,
-            falling_edges: 0,
-            high_count: 0,
-            duty_pct: None,
-            period_duty_pct: None,
-            pulse_high_avg_samples: None,
-            pulse_low_avg_samples: None,
-            period_avg_samples: None,
-            signal_freq_label: None,
-            truncated_start: false,
-            truncated_end: false,
-            low_pulse_open_at_start: false,
-            low_pulse_open_at_end: false,
-        };
+fn push_unique_reason(list: &mut Vec<String>, reason: &str) {
+    if reason.trim().is_empty() {
+        return;
     }
+    if !list.iter().any(|existing| existing == reason) {
+        list.push(reason.to_string());
+    }
+}
 
+/// Global anomaly/incomplete reasons for a capture, preserved unfiltered.
+fn capture_global_reasons(capture: &LogicCapture) -> Vec<String> {
+    let status = capture.integrity_status();
+    let mut reasons = status.reasons().to_vec();
+    if matches!(status, IntegrityStatus::Disconnected) && reasons.is_empty() {
+        reasons.push("数据源已断开".to_string());
+    }
+    for reason in &capture.integrity_reasons {
+        push_unique_reason(&mut reasons, reason);
+    }
+    reasons
+}
+
+/// Measure one continuous segment `[start, end)` strictly inside itself.
+/// Matches item 326 `measureChannel` per-segment scan semantics, resetting the
+/// previous level at the segment boundary.
+fn measure_segment(
+    capture: &LogicCapture,
+    ch: usize,
+    start: usize,
+    end: usize,
+    index: usize,
+    dt_per_sample: Option<f64>,
+) -> SegmentMeasurement {
+    let len = end.saturating_sub(start);
     let bit_at = |idx: usize| -> bool { ((capture.samples[idx] >> ch) & 1) != 0 };
-    let first_bit = bit_at(i0);
-    let last_bit = bit_at(i1 - 1);
+    let first_bit = bit_at(start);
+    let last_bit = bit_at(end - 1);
 
-    // Matches item 326 `host/logic-analysis.js::measureChannel` exactly.
     let mut previous = first_bit;
     let mut high_count = if first_bit { 1usize } else { 0usize };
     let mut rising_edges = 0u64;
@@ -1012,7 +1452,7 @@ pub fn measure_sample_window(
     let mut periods: Vec<usize> = Vec::new();
     let mut duties: Vec<f64> = Vec::new();
 
-    for idx in (i0 + 1)..i1 {
+    for idx in (start + 1)..end {
         let cur = bit_at(idx);
         if cur {
             high_count += 1;
@@ -1071,23 +1511,32 @@ pub fn measure_sample_window(
     } else {
         Some((duties.iter().sum::<f64>() / duties.len() as f64) * 100.0)
     };
+    let period_min_samples = periods.iter().copied().min();
+    let period_max_samples = periods.iter().copied().max();
+    let period_first_samples = periods.first().copied();
 
-    let duty_pct = Some(((high_count as f64 / sample_count as f64) * 100.0).clamp(0.0, 100.0));
-    let dt_us = capture.rate.dt_us().map(|dt| sample_count as f64 * dt);
-    let inv_dt_label = dt_us.map_or_else(|| "—".to_string(), format_freq_from_dt);
-    let signal_freq_label = match (capture.rate.dt_us(), period_avg_samples) {
+    let duty_pct = if len == 0 {
+        None
+    } else {
+        Some(((high_count as f64 / len as f64) * 100.0).clamp(0.0, 100.0))
+    };
+    let duration_us = dt_per_sample.map(|dt| len as f64 * dt);
+    let signal_freq_label = match (dt_per_sample, period_avg_samples) {
         (Some(dt), Some(p)) if p > 0.0 => Some(format_freq_from_dt(p * dt)),
         _ => None,
     };
+    let short = len < MIN_RELIABLE_SEGMENT_SAMPLES;
+    let mut reasons = Vec::new();
+    if short {
+        reasons.push("short-segment".to_string());
+    }
 
-    MeasurementSummary {
-        channel: ch,
-        i0,
-        i1,
-        sample_count,
-        reversed_selection,
-        dt_us,
-        inv_dt_label,
+    SegmentMeasurement {
+        index,
+        start,
+        end,
+        sample_count: len,
+        duration_us,
         rising_edges,
         falling_edges,
         high_count,
@@ -1096,11 +1545,332 @@ pub fn measure_sample_window(
         pulse_high_avg_samples,
         pulse_low_avg_samples,
         period_avg_samples,
+        period_min_samples,
+        period_max_samples,
+        period_first_samples,
         signal_freq_label,
         truncated_start,
         truncated_end,
         low_pulse_open_at_start,
         low_pulse_open_at_end,
+        first_level: first_bit,
+        last_level: last_bit,
+        short,
+        reliable: !short,
+        reasons,
+    }
+}
+
+fn segment_boundary_open_flags(segments: &[SegmentMeasurement]) -> (bool, bool) {
+    let mut high_open = false;
+    let mut low_open = false;
+    for (idx, segment) in segments.iter().enumerate() {
+        if idx > 0 {
+            if segment.first_level {
+                high_open = true;
+            } else {
+                low_open = true;
+            }
+        }
+        if idx + 1 < segments.len() {
+            if segment.last_level {
+                high_open = true;
+            } else {
+                low_open = true;
+            }
+        }
+    }
+    (high_open, low_open)
+}
+
+/// Compute exact cursor measurements on `channel` over half-open sample range `[i0, i1)`.
+/// Aligned with item 326: integer sample indices are exact; seconds/frequency are computed
+/// ONLY when `capture.rate.is_exact()`.
+///
+/// Gap/segment semantics align with item 338: measurement is performed strictly
+/// inside continuous segments, never across a break. Crossing a known gap or
+/// having unknown gap positions never treats the concatenated vector as
+/// continuous, and Δt / original span is withheld whenever missing duration is
+/// unknown.
+pub fn measure_sample_window(
+    capture: &LogicCapture,
+    channel: usize,
+    raw_i0: usize,
+    raw_i1: usize,
+) -> MeasurementSummary {
+    let ch = channel.min(capture.width.channel_count().saturating_sub(1));
+    let len = capture.samples.len();
+    let reversed_selection = raw_i0 > raw_i1;
+    let (a, b) = if reversed_selection { (raw_i1, raw_i0) } else { (raw_i0, raw_i1) };
+    let i0 = a.min(len);
+    let i1 = b.min(len);
+    let sample_count = i1.saturating_sub(i0);
+    let global_reasons = capture_global_reasons(capture);
+
+    if sample_count == 0 {
+        let continuity = match capture.unknown_gap_position_reason() {
+            Some(reason) => MeasurementContinuity::UnknownGaps { reason },
+            None => MeasurementContinuity::Continuous,
+        };
+        let unknown = matches!(continuity, MeasurementContinuity::UnknownGaps { .. });
+        let mut incomplete_reasons = Vec::new();
+        if let MeasurementContinuity::UnknownGaps { reason } = &continuity {
+            push_unique_reason(&mut incomplete_reasons, reason);
+        }
+        for reason in &global_reasons {
+            push_unique_reason(&mut incomplete_reasons, reason);
+        }
+        return MeasurementSummary {
+            channel: ch,
+            i0,
+            i1,
+            sample_count: 0,
+            reversed_selection,
+            dt_us: None,
+            inv_dt_label: "—".to_string(),
+            rising_edges: 0,
+            falling_edges: 0,
+            high_count: 0,
+            duty_pct: None,
+            period_duty_pct: None,
+            pulse_high_avg_samples: None,
+            pulse_low_avg_samples: None,
+            period_avg_samples: None,
+            signal_freq_label: None,
+            truncated_start: false,
+            truncated_end: false,
+            low_pulse_open_at_start: false,
+            low_pulse_open_at_end: false,
+            continuity,
+            reliability: if unknown {
+                MeasurementReliability::Unmeasurable
+            } else {
+                MeasurementReliability::Reliable
+            },
+            reliable: !unknown,
+            unreliable_reasons: if unknown {
+                vec!["unknown-gap".to_string()]
+            } else {
+                Vec::new()
+            },
+            incomplete_reasons,
+            global_reasons,
+            samples_scanned: 0,
+            original_span_samples: None,
+            gap_count: 0,
+            segment_count: 0,
+            segments: Vec::new(),
+            high_pulse_open_at_segment_boundary: false,
+            low_pulse_open_at_segment_boundary: false,
+        };
+    }
+
+    let dt = capture.rate.dt_us();
+    match capture.continuity_in(i0, i1) {
+        CaptureContinuity::UnknownGapPositions { reason } => {
+            let mut incomplete_reasons = vec![reason.clone()];
+            for item in &global_reasons {
+                push_unique_reason(&mut incomplete_reasons, item);
+            }
+            MeasurementSummary {
+                channel: ch,
+                i0,
+                i1,
+                sample_count,
+                reversed_selection,
+                dt_us: None,
+                inv_dt_label: "—".to_string(),
+                rising_edges: 0,
+                falling_edges: 0,
+                high_count: 0,
+                duty_pct: None,
+                period_duty_pct: None,
+                pulse_high_avg_samples: None,
+                pulse_low_avg_samples: None,
+                period_avg_samples: None,
+                signal_freq_label: None,
+                truncated_start: false,
+                truncated_end: false,
+                low_pulse_open_at_start: false,
+                low_pulse_open_at_end: false,
+                continuity: MeasurementContinuity::UnknownGaps { reason },
+                reliability: MeasurementReliability::Unmeasurable,
+                reliable: false,
+                unreliable_reasons: vec!["unknown-gap".to_string()],
+                incomplete_reasons,
+                global_reasons,
+                samples_scanned: 0,
+                original_span_samples: None,
+                gap_count: 0,
+                segment_count: 0,
+                segments: Vec::new(),
+                high_pulse_open_at_segment_boundary: false,
+                low_pulse_open_at_segment_boundary: false,
+            }
+        }
+        CaptureContinuity::Known {
+            segments: raw_segments,
+            gap_ranges,
+            crosses_gap,
+        } => {
+            let seg_measures: Vec<SegmentMeasurement> = raw_segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| measure_segment(capture, ch, seg.start, seg.end, idx, dt))
+                .collect();
+            let gap_count = gap_ranges.len();
+            let mut incomplete_reasons: Vec<String> = Vec::new();
+            for gap in &gap_ranges {
+                for reason in &gap.reasons {
+                    push_unique_reason(&mut incomplete_reasons, reason);
+                }
+            }
+            for reason in &global_reasons {
+                push_unique_reason(&mut incomplete_reasons, reason);
+            }
+
+            if crosses_gap {
+                let segment_count = seg_measures.len();
+                let samples_scanned: usize = seg_measures.iter().map(|seg| seg.sample_count).sum();
+                let rising_edges: u64 = seg_measures.iter().map(|seg| seg.rising_edges).sum();
+                let falling_edges: u64 = seg_measures.iter().map(|seg| seg.falling_edges).sum();
+                let high_count: usize = seg_measures.iter().map(|seg| seg.high_count).sum();
+                let duty_pct = if samples_scanned > 0 {
+                    Some(
+                        ((high_count as f64 / samples_scanned as f64) * 100.0)
+                            .clamp(0.0, 100.0),
+                    )
+                } else {
+                    None
+                };
+                let has_short = seg_measures.iter().any(|seg| seg.short);
+                let mut unreliable_reasons = vec!["known-gap".to_string()];
+                if has_short {
+                    unreliable_reasons.push("short-segment".to_string());
+                }
+                let reliability = if seg_measures.is_empty() {
+                    unreliable_reasons.push("no-continuous-segment".to_string());
+                    MeasurementReliability::Unmeasurable
+                } else {
+                    MeasurementReliability::Limited
+                };
+                let (high_boundary, low_boundary) =
+                    segment_boundary_open_flags(&seg_measures);
+                let truncated_start = seg_measures
+                    .first()
+                    .is_some_and(|seg| seg.truncated_start);
+                let truncated_end = seg_measures.last().is_some_and(|seg| seg.truncated_end);
+                let low_open_start = seg_measures
+                    .first()
+                    .is_some_and(|seg| seg.low_pulse_open_at_start);
+                let low_open_end = seg_measures
+                    .last()
+                    .is_some_and(|seg| seg.low_pulse_open_at_end);
+                return MeasurementSummary {
+                    channel: ch,
+                    i0,
+                    i1,
+                    sample_count,
+                    reversed_selection,
+                    // Original span across a discontinuity is unknown: never use
+                    // concatenated indices as a fake Δt.
+                    dt_us: None,
+                    inv_dt_label: "—".to_string(),
+                    rising_edges,
+                    falling_edges,
+                    high_count,
+                    duty_pct,
+                    // Per-segment stats live in `segments`; do not mix them into a
+                    // single window-level period/frequency.
+                    period_duty_pct: None,
+                    pulse_high_avg_samples: None,
+                    pulse_low_avg_samples: None,
+                    period_avg_samples: None,
+                    signal_freq_label: None,
+                    truncated_start,
+                    truncated_end,
+                    low_pulse_open_at_start: low_open_start,
+                    low_pulse_open_at_end: low_open_end,
+                    continuity: MeasurementContinuity::Segmented {
+                        gap_count,
+                        segment_count,
+                    },
+                    reliability,
+                    reliable: false,
+                    unreliable_reasons,
+                    incomplete_reasons,
+                    global_reasons,
+                    samples_scanned,
+                    original_span_samples: None,
+                    gap_count,
+                    segment_count,
+                    segments: seg_measures,
+                    high_pulse_open_at_segment_boundary: high_boundary,
+                    low_pulse_open_at_segment_boundary: low_boundary,
+                };
+            }
+
+            // No gap affects this window: one continuous segment `[i0, i1)`.
+            let seg = if seg_measures.len() == 1
+                && seg_measures[0].start == i0
+                && seg_measures[0].end == i1
+            {
+                seg_measures[0].clone()
+            } else {
+                measure_segment(capture, ch, i0, i1, 0, dt)
+            };
+            let short = sample_count < MIN_RELIABLE_SEGMENT_SAMPLES;
+            let mut unreliable_reasons = Vec::new();
+            if short {
+                unreliable_reasons.push("short-segment".to_string());
+            }
+            let reliability = if unreliable_reasons.is_empty() {
+                MeasurementReliability::Reliable
+            } else {
+                MeasurementReliability::Limited
+            };
+            let dt_us = dt.map(|dt| sample_count as f64 * dt);
+            let inv_dt_label = dt_us.map_or_else(|| "—".to_string(), format_freq_from_dt);
+            let signal_freq_label = match (dt, seg.period_avg_samples) {
+                (Some(dt), Some(p)) if p > 0.0 => Some(format_freq_from_dt(p * dt)),
+                _ => None,
+            };
+            MeasurementSummary {
+                channel: ch,
+                i0,
+                i1,
+                sample_count,
+                reversed_selection,
+                dt_us,
+                inv_dt_label,
+                rising_edges: seg.rising_edges,
+                falling_edges: seg.falling_edges,
+                high_count: seg.high_count,
+                duty_pct: seg.duty_pct,
+                period_duty_pct: seg.period_duty_pct,
+                pulse_high_avg_samples: seg.pulse_high_avg_samples,
+                pulse_low_avg_samples: seg.pulse_low_avg_samples,
+                period_avg_samples: seg.period_avg_samples,
+                signal_freq_label,
+                truncated_start: seg.truncated_start,
+                truncated_end: seg.truncated_end,
+                low_pulse_open_at_start: seg.low_pulse_open_at_start,
+                low_pulse_open_at_end: seg.low_pulse_open_at_end,
+                continuity: MeasurementContinuity::Continuous,
+                reliability,
+                reliable: reliability == MeasurementReliability::Reliable,
+                unreliable_reasons,
+                incomplete_reasons,
+                global_reasons,
+                samples_scanned: sample_count,
+                original_span_samples: Some(sample_count),
+                gap_count: 0,
+                segment_count: 1,
+                segments: vec![seg],
+                high_pulse_open_at_segment_boundary: false,
+                low_pulse_open_at_segment_boundary: false,
+            }
+        }
     }
 }
 
@@ -1194,6 +1964,28 @@ pub fn export_csv(
         capture.counters.dropped_bytes,
         capture.complete,
         capture.timeout
+    );
+    let continuity_label = match &meas.continuity {
+        MeasurementContinuity::Continuous => "continuous",
+        MeasurementContinuity::Segmented { .. } => "segmented",
+        MeasurementContinuity::UnknownGaps { .. } => "unknown-gap-position",
+    };
+    let reliability_label = match meas.reliability {
+        MeasurementReliability::Reliable => "reliable",
+        MeasurementReliability::Limited => "limited",
+        MeasurementReliability::Unmeasurable => "unmeasurable",
+    };
+    let original_span = meas
+        .original_span_samples
+        .map_or_else(|| "unavailable".to_string(), |span| span.to_string());
+    let _ = writeln!(
+        out,
+        "# continuity={continuity_label},reliability={reliability_label},reliable={},segments={},gaps={},samples_scanned={},original_span_samples={original_span},reasons={}",
+        meas.reliable,
+        meas.segment_count,
+        meas.gap_count,
+        meas.samples_scanned,
+        meas.incomplete_reasons.join(";")
     );
 
     let len = capture.samples.len();
@@ -1380,6 +2172,7 @@ fn sanitize_capture(cap: &mut LogicCapture, max_samples: usize) {
             b.label = b.label.chars().take(MAX_BUBBLE_LABEL_CHARS).collect();
         }
     }
+    cap.normalize_gaps();
 }
 
 impl LogicAnalyzerState {
@@ -1419,6 +2212,8 @@ impl LogicAnalyzerState {
                 connection: ConnectionState::Disconnected,
                 channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
                 decode_bubbles: Vec::new(),
+                gaps: Vec::new(),
+                unknown_gap_reason: None,
             },
         };
         let len = capture.samples.len();
@@ -1971,14 +2766,51 @@ impl LogicAnalyzerState {
 
     pub fn pin_measurement(&mut self) {
         let m = self.measurement_cached();
-        let time_part = match m.dt_us {
-            Some(dt) => format!("Δt={} (1/Δt={})", format_time_us(dt), m.inv_dt_label),
-            None => format!("ΔN={} 样本（速率未知）", m.sample_count),
+        let fact = match &m.continuity {
+            MeasurementContinuity::UnknownGaps { reason } => format!(
+                "书签 D{} [{}, {}) 缺口位置未知·不可测量（{reason}）",
+                m.channel, m.i0, m.i1
+            ),
+            MeasurementContinuity::Segmented { segment_count, .. } => {
+                if m.segments.is_empty() {
+                    format!(
+                        "书签 D{} [{}, {}) 跨缺口·无连续段·不可测量",
+                        m.channel, m.i0, m.i1
+                    )
+                } else {
+                    let seg_edges: Vec<String> = m
+                        .segments
+                        .iter()
+                        .map(|seg| format!("↑{}↓{}", seg.rising_edges, seg.falling_edges))
+                        .collect();
+                    format!(
+                        "书签 D{} [{}, {}) 跨缺口·{}段·Δt未知·不可靠 ↑{} ↓{} 分段[{}]",
+                        m.channel,
+                        m.i0,
+                        m.i1,
+                        segment_count,
+                        m.rising_edges,
+                        m.falling_edges,
+                        seg_edges.join(" ")
+                    )
+                }
+            }
+            MeasurementContinuity::Continuous => {
+                let time_part = match m.dt_us {
+                    Some(dt) => format!("Δt={} (1/Δt={})", format_time_us(dt), m.inv_dt_label),
+                    None => format!("ΔN={} 样本（速率未知）", m.sample_count),
+                };
+                let limit_part = if m.reliable {
+                    String::new()
+                } else {
+                    format!(" [{}·不可靠]", m.unreliable_reasons.join(","))
+                };
+                format!(
+                    "书签 D{} [{}, {}) {time_part}{limit_part} ↑{} ↓{}",
+                    m.channel, m.i0, m.i1, m.rising_edges, m.falling_edges
+                )
+            }
         };
-        let fact = format!(
-            "书签 D{} [{}, {}) {time_part} ↑{} ↓{}",
-            m.channel, m.i0, m.i1, m.rising_edges, m.falling_edges
-        );
         self.push_fact(OpActor::Human, fact, OpTone::Normal);
         self.last_status = Some("已记入本地操作流".to_string());
     }
@@ -1994,13 +2826,30 @@ impl LogicAnalyzerState {
 
     pub fn summary_text(&self) -> String {
         let m = self.measurement();
-        let time_part = match m.dt_us {
-            Some(dt) => format!("dt={} (1/dt={})", format_time_us(dt), m.inv_dt_label),
-            None => "dt=unavailable(sample_index_only)".to_string(),
+        let time_part = match &m.continuity {
+            MeasurementContinuity::UnknownGaps { reason } => {
+                format!("dt=unavailable(unknown_gap_positions; {reason})")
+            }
+            MeasurementContinuity::Segmented {
+                gap_count,
+                segment_count,
+            } => format!(
+                "dt=unavailable(known_gap; gaps={gap_count},segments={segment_count})"
+            ),
+            MeasurementContinuity::Continuous => match m.dt_us {
+                Some(dt) => format!("dt={} (1/dt={})", format_time_us(dt), m.inv_dt_label),
+                None => "dt=unavailable(sample_index_only)".to_string(),
+            },
         };
         let duty_part = m.duty_pct.map_or_else(|| "—".to_string(), |d| format!("{d:.1}%"));
+        let reliability_part = if m.reliable { "reliable" } else { "unreliable" };
+        let reasons_part = if m.incomplete_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" reasons={}", m.incomplete_reasons.join(";"))
+        };
         format!(
-            "LA {} D{} [{}, {}) {time_part} ↑{} ↓{} duty={duty_part} ovr={} dma_err={} seq_gaps={} dropped={}B status={}",
+            "LA {} D{} [{}, {}) {time_part} ↑{} ↓{} duty={duty_part} reliability={reliability_part}{reasons_part} ovr={} dma_err={} seq_gaps={} dropped={}B status={}",
             self.capture.width.short_label(),
             m.channel,
             m.i0,
@@ -3023,30 +3872,100 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
     let narrow = avail_w < 560.0;
     let m = la.measurement();
     let rev = if m.reversed_selection { "⇄" } else { "" };
-    let trunc = if m.truncated_start || m.truncated_end { " [截断]" } else { "" };
-    let range_text = match m.dt_us {
-        Some(dt) => {
-            let sig = m
-                .signal_freq_label
-                .as_deref()
-                .map_or(String::new(), |f| format!(" · f≈{f}"));
-            format!(
-                "{rev}D{} [{},{}) Δt={} 1/Δt={}{sig}{trunc}",
-                m.channel,
-                m.i0,
-                m.i1,
-                format_time_us(dt),
-                m.inv_dt_label
-            )
-        }
-        None => format!(
-            "{rev}D{} [{},{}) ΔN={} 样本 (速率未知){trunc}",
-            m.channel, m.i0, m.i1, m.sample_count
-        ),
+    let global_tag = match la.capture.integrity_status() {
+        IntegrityStatus::Incomplete(_) => "·全局不完整",
+        IntegrityStatus::HardwareAnomaly(_) | IntegrityStatus::Overflow(_) => "·全局异常",
+        IntegrityStatus::Disconnected => "·已断开",
+        IntegrityStatus::Complete | IntegrityStatus::UnknownRate(_) => "",
     };
-    let edge_text = match m.duty_pct {
-        Some(duty) => format!("↑{} ↓{} · {:.1}%", m.rising_edges, m.falling_edges, duty),
-        None => "↑0 ↓0".to_string(),
+    let trunc = if m.truncated_start || m.truncated_end { " [截断]" } else { "" };
+    let range_text = match &m.continuity {
+        MeasurementContinuity::UnknownGaps { .. } => format!(
+            "{rev}D{} [{},{}) 缺口位置未知·不可测量{global_tag}",
+            m.channel, m.i0, m.i1
+        ),
+        MeasurementContinuity::Segmented { segment_count, .. } => {
+            if m.segments.is_empty() {
+                format!(
+                    "{rev}D{} [{},{}) 跨缺口·无连续段·不可测量{global_tag}",
+                    m.channel, m.i0, m.i1
+                )
+            } else {
+                let short_tag = if m
+                    .unreliable_reasons
+                    .iter()
+                    .any(|reason| reason == "short-segment")
+                {
+                    "·短段"
+                } else {
+                    ""
+                };
+                format!(
+                    "{rev}D{} [{},{}) 跨缺口·{}段·Δt未知·不可靠{short_tag}{trunc}{global_tag}",
+                    m.channel, m.i0, m.i1, segment_count
+                )
+            }
+        }
+        MeasurementContinuity::Continuous => {
+            let unreliable_suffix = if m.reliable {
+                String::new()
+            } else {
+                let mut labels: Vec<&str> = Vec::new();
+                if m.unreliable_reasons
+                    .iter()
+                    .any(|reason| reason == "short-segment")
+                {
+                    labels.push("短段");
+                }
+                if labels.is_empty() {
+                    " [不可靠]".to_string()
+                } else {
+                    format!(" [{}·不可靠]", labels.join("·"))
+                }
+            };
+            match m.dt_us {
+                Some(dt) => {
+                    let sig = m
+                        .signal_freq_label
+                        .as_deref()
+                        .map_or(String::new(), |f| format!(" · f≈{f}"));
+                    format!(
+                        "{rev}D{} [{},{}) Δt={} 1/Δt={}{sig}{trunc}{unreliable_suffix}{global_tag}",
+                        m.channel,
+                        m.i0,
+                        m.i1,
+                        format_time_us(dt),
+                        m.inv_dt_label
+                    )
+                }
+                None => format!(
+                    "{rev}D{} [{},{}) ΔN={} 样本 (速率未知){trunc}{unreliable_suffix}{global_tag}",
+                    m.channel, m.i0, m.i1, m.sample_count
+                ),
+            }
+        }
+    };
+    let edge_text = match &m.continuity {
+        MeasurementContinuity::UnknownGaps { .. } => "边沿/周期不可测".to_string(),
+        MeasurementContinuity::Segmented { .. } => {
+            if m.segments.is_empty() {
+                "无连续段".to_string()
+            } else {
+                let parts: Vec<String> = m
+                    .segments
+                    .iter()
+                    .map(|seg| format!("↑{}↓{}", seg.rising_edges, seg.falling_edges))
+                    .collect();
+                let duty = m
+                    .duty_pct
+                    .map_or_else(|| "—".to_string(), |duty| format!("{duty:.1}%"));
+                format!("分段 {} · {duty}", parts.join(" "))
+            }
+        }
+        MeasurementContinuity::Continuous => match m.duty_pct {
+            Some(duty) => format!("↑{} ↓{} · {:.1}%", m.rising_edges, m.falling_edges, duty),
+            None => "↑0 ↓0".to_string(),
+        },
     };
 
     let mut right = row().gap(5.0).items_center();
@@ -3429,6 +4348,8 @@ mod tests {
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles: Vec::new(),
+            gaps: Vec::new(),
+            unknown_gap_reason: None,
         };
 
         // 1) Full 5000-sample window reports 5000 (not 4999)
@@ -3555,6 +4476,8 @@ mod tests {
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles: Vec::new(),
+            gaps: Vec::new(),
+            unknown_gap_reason: None,
         };
         let meas = measure_sample_window(&cap, 0, 0, 12_000);
         let csv = export_csv(&cap, 0, 12_000, &meas);
@@ -3811,6 +4734,8 @@ mod tests {
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles: Vec::new(),
+            gaps: Vec::new(),
+            unknown_gap_reason: None,
         };
         let meas = measure_sample_window(&cap, 0, 0, 6000);
         let csv = export_csv(&cap, 0, 6000, &meas);
@@ -3847,6 +4772,8 @@ mod tests {
             connection: ConnectionState::Ready,
             channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
             decode_bubbles: Vec::new(),
+            gaps: Vec::new(),
+            unknown_gap_reason: None,
         };
 
         // Two complete high pulses of width 4 and 2 => avg 3.0 (kills P2-1!)
@@ -3989,5 +4916,709 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(ticks.len() <= MAX_RULER_TICKS);
         assert!(elapsed_ms < 250, "200k 16ch single-pass shape build too slow: {elapsed_ms}ms");
+    }
+
+    fn make_continuity_cap(samples: Vec<u16>, gaps: Vec<CaptureGap>) -> LogicCapture {
+        make_continuity_cap_full(samples, gaps, HardwareCounters::default())
+    }
+
+    fn make_continuity_cap_full(
+        samples: Vec<u16>,
+        gaps: Vec<CaptureGap>,
+        counters: HardwareCounters,
+    ) -> LogicCapture {
+        LogicCapture {
+            capture_id: 1,
+            device_label: "Continuity Oracle".to_string(),
+            width: LogicWidth::Bits8,
+            mode: CaptureMode::Burst1MiB,
+            clk_src: ClockSource::Tim4,
+            rate: RateInfo::tim4(1_000_000.0),
+            origin_us: 0.0,
+            reported_sample_count: samples.len() as u64,
+            samples,
+            complete: true,
+            timeout: false,
+            integrity_reasons: Vec::new(),
+            counters,
+            connection: ConnectionState::Ready,
+            channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            decode_bubbles: Vec::new(),
+            gaps,
+            unknown_gap_reason: None,
+        }
+    }
+
+    fn period_segments_capture() -> LogicCapture {
+        let mut samples = Vec::new();
+        for i in 0..10usize {
+            samples.push(if i % 2 == 0 { 1 } else { 0 });
+        }
+        for i in 0..20usize {
+            samples.push(if i % 9 < 4 { 1 } else { 0 });
+        }
+        for i in 0..10usize {
+            samples.push(if i % 2 == 0 { 1 } else { 0 });
+        }
+        make_continuity_cap(
+            samples,
+            vec![
+                CaptureGap::boundary(10, "seq-gap"),
+                CaptureGap::boundary(30, "bad-frame"),
+            ],
+        )
+    }
+
+    fn la_with_capture(cap: LogicCapture, a: usize, b: usize) -> State {
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la.capture = cap;
+        let len = la.capture.samples.len();
+        la.view_start_idx = 0;
+        la.view_end_idx = len;
+        la.cursor_a_idx = a.min(len);
+        la.cursor_b_idx = b.min(len);
+        la.measure_channel = 0;
+        *la.meas_cache.borrow_mut() = None;
+        let mut s = la_state(LogicWidth::Bits8);
+        s.logic_analyzer = Some(la);
+        s
+    }
+
+    #[test]
+    fn capture_continuity_locates_segments_and_marks_unknown_gap_positions() {
+        let mut cap = make_continuity_cap(
+            vec![0u16; 20],
+            vec![
+                CaptureGap::boundary(5, "seq-gap"),
+                CaptureGap::excluded_range(12, 14, 14, "bad-frame"),
+            ],
+        );
+        cap.normalize_gaps();
+        assert_eq!(cap.unknown_gap_position_reason(), None);
+        match cap.continuity() {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 0, end: 5 },
+                        SampleSegment { start: 5, end: 12 },
+                        SampleSegment { start: 14, end: 20 },
+                    ]
+                );
+                assert_eq!(gap_ranges.len(), 2);
+                assert!(crosses_gap);
+                assert_eq!(gap_ranges[0].reason(), "seq-gap");
+                assert_eq!(
+                    (gap_ranges[1].start_sample, gap_ranges[1].end_sample),
+                    (12, 14)
+                );
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+        assert_eq!(cap.continuous_segments().unwrap().len(), 3);
+
+        // A break exactly at a window boundary does not split/taint the window.
+        match cap.continuity_in(0, 5) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert_eq!(segments, vec![SampleSegment { start: 0, end: 5 }]);
+                assert!(gap_ranges.is_empty());
+                assert!(!crosses_gap);
+            }
+            other => panic!("expected continuous window, got {other:?}"),
+        }
+        match cap.continuity_in(5, 12) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert_eq!(segments, vec![SampleSegment { start: 5, end: 12 }]);
+                assert!(!crosses_gap);
+            }
+            other => panic!("expected continuous window, got {other:?}"),
+        }
+        // Interior breakpoint plus excluded range split the window.
+        match cap.continuity_in(2, 10) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 2, end: 5 },
+                        SampleSegment { start: 5, end: 10 },
+                    ]
+                );
+                assert!(crosses_gap);
+            }
+            other => panic!("expected segmented window, got {other:?}"),
+        }
+        match cap.continuity_in(10, 16) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 10, end: 12 },
+                        SampleSegment { start: 14, end: 16 },
+                    ]
+                );
+                assert_eq!(gap_ranges.len(), 1);
+                assert!(crosses_gap);
+            }
+            other => panic!("expected excluded-range segmentation, got {other:?}"),
+        }
+
+        // taint_to_end (break-table overflow sentinel) excludes the whole suffix.
+        let taint = make_continuity_cap(
+            vec![0u16; 20],
+            vec![CaptureGap::taint_to_end(8, "break-table-overflow")],
+        );
+        match taint.continuity() {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert_eq!(segments, vec![SampleSegment { start: 0, end: 8 }]);
+                assert_eq!(gap_ranges.len(), 1);
+                assert!(gap_ranges[0].taint_to_end);
+                assert!(crosses_gap);
+            }
+            other => panic!("expected tainted continuity, got {other:?}"),
+        }
+        match taint.continuity_in(10, 15) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert!(segments.is_empty());
+                assert_eq!(gap_ranges.len(), 1);
+                assert_eq!(gap_ranges[0].end_sample, 15);
+                assert!(crosses_gap);
+            }
+            other => panic!("expected tainted window, got {other:?}"),
+        }
+        let tm = measure_sample_window(&taint, 0, 10, 15);
+        assert_eq!(
+            tm.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 1,
+                segment_count: 0,
+            }
+        );
+        assert_eq!(tm.reliability, MeasurementReliability::Unmeasurable);
+        assert!(tm.segments.is_empty());
+        assert!(tm
+            .unreliable_reasons
+            .contains(&"no-continuous-segment".to_string()));
+        assert!(tm.incomplete_reasons.contains(&"break-table-overflow".to_string()));
+
+        // Derived unknown gap positions from seq_gaps without offsets.
+        let mut counters = HardwareCounters::default();
+        counters.seq_gaps = 2;
+        let mut unknown = make_continuity_cap_full(vec![0u16; 12], Vec::new(), counters);
+        assert!(unknown
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("seq_gaps=2"));
+        assert!(matches!(
+            unknown.continuity(),
+            CaptureContinuity::UnknownGapPositions { .. }
+        ));
+        assert!(unknown.continuous_segments().is_err());
+        unknown.normalize_gaps();
+        assert!(unknown
+            .unknown_gap_reason
+            .as_deref()
+            .unwrap()
+            .contains("seq_gaps=2"));
+
+        // Explicit unknown marker wins (fail-closed) even when known gaps exist.
+        let mut explicit =
+            make_continuity_cap(vec![0u16; 12], vec![CaptureGap::boundary(4, "seq-gap")]);
+        explicit.unknown_gap_reason = Some("缺口位置丢失".to_string());
+        match explicit.continuity() {
+            CaptureContinuity::UnknownGapPositions { reason } => {
+                assert!(reason.contains("缺口位置丢失"));
+            }
+            other => panic!("explicit unknown gap must win, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_gaps_measure_per_continuous_segment_without_splicing_periods_or_edges() {
+        let cap = period_segments_capture();
+        let m = measure_sample_window(&cap, 0, 0, 40);
+        assert_eq!(m.sample_count, 40);
+        assert_eq!(m.samples_scanned, 40);
+        assert_eq!(m.gap_count, 2);
+        assert_eq!(m.segment_count, 3);
+        assert_eq!(
+            m.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 2,
+                segment_count: 3,
+            }
+        );
+        assert_eq!(m.reliability, MeasurementReliability::Limited);
+        assert!(!m.reliable);
+        assert!(m.unreliable_reasons.contains(&"known-gap".to_string()));
+        assert!(!m.unreliable_reasons.contains(&"short-segment".to_string()));
+        assert!(m.dt_us.is_none());
+        assert_eq!(m.inv_dt_label, "—");
+        assert!(m.original_span_samples.is_none());
+        assert!(m.period_avg_samples.is_none());
+        assert!(m.signal_freq_label.is_none());
+        assert!(m.period_duty_pct.is_none());
+        assert!(m.pulse_high_avg_samples.is_none());
+        assert!(m.pulse_low_avg_samples.is_none());
+        assert_eq!(m.segments.len(), 3);
+        let means: Vec<Option<f64>> = m.segments.iter().map(|s| s.period_avg_samples).collect();
+        assert_eq!(
+            means,
+            vec![Some(2.0), Some(9.0), Some(2.0)],
+            "true periods [2,9,2] must never be spliced into [2,3,2]"
+        );
+        let mins: Vec<usize> = m
+            .segments
+            .iter()
+            .map(|s| s.period_min_samples.unwrap())
+            .collect();
+        let maxs: Vec<usize> = m
+            .segments
+            .iter()
+            .map(|s| s.period_max_samples.unwrap())
+            .collect();
+        let firsts: Vec<usize> = m
+            .segments
+            .iter()
+            .map(|s| s.period_first_samples.unwrap())
+            .collect();
+        assert_eq!(mins, vec![2, 9, 2]);
+        assert_eq!(maxs, vec![2, 9, 2]);
+        assert_eq!(firsts, vec![2, 9, 2]);
+        assert!(m.segments.iter().all(|s| !s.short && s.reliable));
+        assert_eq!(
+            m.segments.iter().map(|s| s.duration_us).collect::<Vec<_>>(),
+            vec![Some(10.0), Some(20.0), Some(10.0)]
+        );
+        assert_eq!(m.segments[0].signal_freq_label.as_deref(), Some("500.00 kHz"));
+        assert_eq!(
+            m.segments[1].signal_freq_label.as_deref(),
+            Some("111.11 kHz")
+        );
+        assert_eq!(m.segments[2].signal_freq_label.as_deref(), Some("500.00 kHz"));
+        assert_eq!(m.rising_edges, 10);
+        assert_eq!(m.falling_edges, 12);
+        assert!(m.incomplete_reasons.contains(&"seq-gap".to_string()));
+        assert!(m.incomplete_reasons.contains(&"bad-frame".to_string()));
+        assert!(m.global_reasons.is_empty());
+
+        // Negative control: concatenating the same samples without gap metadata
+        // fabricates a boundary rising edge (low -> high across segment A -> B).
+        let mut naive = cap.clone();
+        naive.gaps.clear();
+        naive.unknown_gap_reason = None;
+        let nm = measure_sample_window(&naive, 0, 0, 40);
+        assert_eq!(nm.rising_edges, 11);
+        assert_eq!(nm.segments[0].period_min_samples, Some(2));
+        assert_eq!(nm.segments[0].period_max_samples, Some(9));
+        assert!(
+            (nm.segments[0].period_avg_samples.unwrap() - 3.6).abs() < 1e-9,
+            "naive splice mixes periods across boundaries: {:?}",
+            nm.segments[0].period_avg_samples
+        );
+
+        // Boundary level change high -> low must not synthesize a falling edge.
+        let cap2 = make_continuity_cap(
+            vec![0, 0, 0, 1, 0, 0, 0, 0],
+            vec![CaptureGap::boundary(4, "seq-gap")],
+        );
+        let m2 = measure_sample_window(&cap2, 0, 0, 8);
+        assert_eq!(m2.rising_edges, 1);
+        assert_eq!(m2.falling_edges, 0);
+        assert_eq!(m2.segments.len(), 2);
+        assert_eq!(m2.segments[0].rising_edges, 1);
+        assert_eq!(m2.segments[0].falling_edges, 0);
+        assert!(m2.segments[0].truncated_end);
+        assert_eq!(m2.segments[1].rising_edges, 0);
+        assert_eq!(m2.segments[1].falling_edges, 0);
+        assert!(m2.high_pulse_open_at_segment_boundary);
+        assert!(m2.low_pulse_open_at_segment_boundary);
+        let mut naive2 = cap2.clone();
+        naive2.gaps.clear();
+        naive2.unknown_gap_reason = None;
+        let nm2 = measure_sample_window(&naive2, 0, 0, 8);
+        assert_eq!(
+            nm2.falling_edges, 1,
+            "naive concatenation fabricates a boundary falling edge"
+        );
+    }
+
+    #[test]
+    fn unknown_gap_positions_fail_closed_and_preserve_global_anomaly_reasons() {
+        let mut counters = HardwareCounters::default();
+        counters.seq_gaps = 2;
+        let cap = make_continuity_cap_full(
+            vec![1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+            Vec::new(),
+            counters,
+        );
+        let m = measure_sample_window(&cap, 0, 0, 10);
+        assert!(matches!(
+            m.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(m.reliability, MeasurementReliability::Unmeasurable);
+        assert!(!m.reliable);
+        assert_eq!(m.unreliable_reasons, vec!["unknown-gap".to_string()]);
+        assert_eq!(m.samples_scanned, 0);
+        assert_eq!(m.segment_count, 0);
+        assert!(m.segments.is_empty());
+        assert_eq!(m.rising_edges, 0);
+        assert_eq!(m.falling_edges, 0);
+        assert_eq!(m.high_count, 0);
+        assert!(m.duty_pct.is_none());
+        assert!(m.period_avg_samples.is_none());
+        assert!(m.signal_freq_label.is_none());
+        assert!(m.dt_us.is_none());
+        assert!(m.original_span_samples.is_none());
+        assert!(m.global_reasons.iter().any(|r| r.contains("seq_gaps=2")));
+        assert!(m.incomplete_reasons.iter().any(|r| r.contains("seq_gaps=2")));
+        assert!(m
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("位置未知")));
+
+        // Explicit unknown marker without counters also fails closed.
+        let mut explicit = make_continuity_cap(vec![1, 0, 1, 0, 1, 0, 1, 0], Vec::new());
+        explicit.unknown_gap_reason = Some("序号缺口位置丢失".to_string());
+        let me = measure_sample_window(&explicit, 0, 0, 8);
+        assert!(matches!(
+            me.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(me.reliability, MeasurementReliability::Unmeasurable);
+        assert!(me
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("序号缺口位置丢失")));
+
+        // Hardware overflow / stream drop counters without break offsets also
+        // fail closed instead of claiming continuous measurement.
+        let mut ovr_counters = HardwareCounters::default();
+        ovr_counters.ovr = 1;
+        let ovr_cap = make_continuity_cap_full(
+            vec![1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+            Vec::new(),
+            ovr_counters,
+        );
+        let mo = measure_sample_window(&ovr_cap, 0, 0, 10);
+        assert!(matches!(
+            mo.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(mo.reliability, MeasurementReliability::Unmeasurable);
+        assert!(mo.global_reasons.iter().any(|r| r.contains("ovr=1")));
+        assert!(mo.incomplete_reasons.iter().any(|r| r.contains("ovr=1")));
+        assert!(mo.incomplete_reasons.iter().any(|r| r.contains("位置未知")));
+        assert!(ovr_cap
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("ovr=1"));
+
+        let mut drop_counters = HardwareCounters::default();
+        drop_counters.dropped_bytes = 4;
+        let drop_cap = make_continuity_cap_full(
+            vec![1, 0, 1, 0, 1, 0, 1, 0],
+            Vec::new(),
+            drop_counters,
+        );
+        let mdrop = measure_sample_window(&drop_cap, 0, 0, 8);
+        assert!(matches!(
+            mdrop.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(mdrop.reliability, MeasurementReliability::Unmeasurable);
+        assert!(mdrop
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("dropped=4 B")));
+
+        // Offscreen bottom bar: explicit unknown/unmeasurable, no Δt/f numbers.
+        let state = la_with_capture(cap.clone(), 0, 10);
+        let els = render_la(state, 1280.0, 820.0);
+        assert!(has_text(&els, "缺口位置未知"));
+        assert!(has_text(&els, "不可测量"));
+        assert!(has_text(&els, "全局异常"));
+        assert!(!has_text(&els, "Δt="));
+        assert!(!has_text(&els, "f≈"));
+
+        // Bookmark/summary/CSV do not fabricate a concatenated Δt.
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la.capture = cap;
+        la.cursor_a_idx = 0;
+        la.cursor_b_idx = 10;
+        *la.meas_cache.borrow_mut() = None;
+        la.pin_measurement();
+        let fact = &la.op_logs.last().unwrap().fact;
+        assert!(fact.contains("缺口位置未知"));
+        assert!(fact.contains("不可测量"));
+        assert!(!fact.contains("Δt="));
+        let summary = la.summary_text();
+        assert!(summary.contains("unknown_gap_positions"));
+        assert!(summary.contains("seq_gaps=2"));
+        let csv = la.export_current_csv();
+        assert!(csv.contains("# continuity=unknown-gap-position,reliability=unmeasurable"));
+        assert!(csv.contains("dt_us=unavailable"));
+        assert!(csv.contains("original_span_samples=unavailable"));
+    }
+
+    #[test]
+    fn short_segments_cross_gap_windows_and_original_time_span_are_limited() {
+        // Short-only segments (each 2 samples) separated by known gaps.
+        let samples: Vec<u16> = (0..12).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+        let gaps = vec![
+            CaptureGap::boundary(2, "seq-gap"),
+            CaptureGap::boundary(4, "seq-gap"),
+            CaptureGap::boundary(6, "seq-gap"),
+            CaptureGap::boundary(8, "seq-gap"),
+            CaptureGap::boundary(10, "seq-gap"),
+        ];
+        let cap = make_continuity_cap(samples, gaps);
+        let m = measure_sample_window(&cap, 0, 0, 12);
+        assert_eq!(
+            m.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 5,
+                segment_count: 6,
+            }
+        );
+        assert_eq!(m.reliability, MeasurementReliability::Limited);
+        assert!(!m.reliable);
+        assert!(m.unreliable_reasons.contains(&"known-gap".to_string()));
+        assert!(m.unreliable_reasons.contains(&"short-segment".to_string()));
+        assert_eq!(m.samples_scanned, 12);
+        assert_eq!(m.segments.len(), 6);
+        assert!(m.segments.iter().all(|seg| seg.short && !seg.reliable));
+        assert!(m.segments.iter().all(|seg| seg.sample_count == 2));
+        assert!(m.incomplete_reasons.contains(&"seq-gap".to_string()));
+
+        let state = la_with_capture(cap, 0, 12);
+        let els = render_la(state, 1280.0, 820.0);
+        assert!(has_text(&els, "跨缺口"));
+        assert!(has_text(&els, "6段"));
+        assert!(has_text(&els, "短段"));
+        assert!(has_text(&els, "不可靠"));
+        assert!(has_text(&els, "Δt未知"));
+        assert!(!has_text(&els, "Δt="));
+        assert!(!has_text(&els, "f≈"));
+
+        // Cross-gap window vs windows strictly inside a segment: original time span.
+        let cap2 = make_continuity_cap(
+            (0..20)
+                .map(|i| if i % 4 >= 2 { 1 } else { 0 })
+                .collect(),
+            vec![CaptureGap::boundary(8, "seq-gap")],
+        );
+        let inside_first = measure_sample_window(&cap2, 0, 2, 6);
+        assert_eq!(inside_first.continuity, MeasurementContinuity::Continuous);
+        assert_eq!(inside_first.reliability, MeasurementReliability::Reliable);
+        assert!(inside_first.reliable);
+        assert_eq!(inside_first.dt_us, Some(4.0)); // 4 samples @ 1 MHz, not concatenated gap span
+        assert_eq!(inside_first.original_span_samples, Some(4));
+        assert_eq!(inside_first.segments.len(), 1);
+        assert_eq!(inside_first.segments[0].duration_us, Some(4.0));
+        assert_eq!(inside_first.inv_dt_label, "250.00 kHz");
+
+        let inside_second = measure_sample_window(&cap2, 0, 10, 14);
+        assert_eq!(inside_second.continuity, MeasurementContinuity::Continuous);
+        assert!(inside_second.reliable);
+        assert_eq!(inside_second.dt_us, Some(4.0));
+        assert_eq!(inside_second.original_span_samples, Some(4));
+
+        // A window starting exactly at the break boundary is continuous (post-gap).
+        let after_boundary = measure_sample_window(&cap2, 0, 8, 12);
+        assert_eq!(after_boundary.continuity, MeasurementContinuity::Continuous);
+        assert!(after_boundary.reliable);
+        assert_eq!(after_boundary.dt_us, Some(4.0));
+        assert_eq!(after_boundary.original_span_samples, Some(4));
+
+        let cross = measure_sample_window(&cap2, 0, 6, 10);
+        assert_eq!(
+            cross.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 1,
+                segment_count: 2,
+            }
+        );
+        assert_eq!(cross.reliability, MeasurementReliability::Limited);
+        assert!(!cross.reliable);
+        assert!(
+            cross.dt_us.is_none(),
+            "cross-gap Δt must not use concatenated indices as original span"
+        );
+        assert_eq!(cross.inv_dt_label, "—");
+        assert!(cross.original_span_samples.is_none());
+        assert_eq!(cross.samples_scanned, 4);
+        assert_eq!(cross.sample_count, 4);
+        assert_eq!(cross.segments.len(), 2);
+        assert_eq!(
+            (cross.segments[0].start, cross.segments[0].end),
+            (6, 8)
+        );
+        assert_eq!(
+            (cross.segments[1].start, cross.segments[1].end),
+            (8, 10)
+        );
+        assert_eq!(cross.segments[0].duration_us, Some(2.0));
+        assert_eq!(cross.segments[1].duration_us, Some(2.0));
+        assert_eq!(cross.rising_edges, 0);
+        assert_eq!(cross.falling_edges, 0);
+        assert!(cross.high_pulse_open_at_segment_boundary);
+        assert!(cross.low_pulse_open_at_segment_boundary);
+        assert!(cross.unreliable_reasons.contains(&"short-segment".to_string()));
+
+        // Long segments on both sides of a gap: not short, still limited/segmented.
+        let cross_long = measure_sample_window(&cap2, 0, 4, 12);
+        assert_eq!(
+            cross_long.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 1,
+                segment_count: 2,
+            }
+        );
+        assert!(!cross_long
+            .unreliable_reasons
+            .contains(&"short-segment".to_string()));
+        assert_eq!(cross_long.segments.len(), 2);
+        assert!(cross_long.segments.iter().all(|seg| !seg.short && seg.reliable));
+        assert!(cross_long.dt_us.is_none());
+        assert_eq!(cross_long.samples_scanned, 8);
+
+        // Mixed long/short segments: each segment carries its own reliability and
+        // any short segment marks the window-level limitation too.
+        let mixed_cap = make_continuity_cap(
+            (0..12).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect(),
+            vec![
+                CaptureGap::boundary(6, "seq-gap"),
+                CaptureGap::boundary(8, "seq-gap"),
+            ],
+        );
+        let mixed = measure_sample_window(&mixed_cap, 0, 0, 12);
+        assert_eq!(
+            mixed.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 2,
+                segment_count: 3,
+            }
+        );
+        assert!(mixed.unreliable_reasons.contains(&"known-gap".to_string()));
+        assert!(mixed.unreliable_reasons.contains(&"short-segment".to_string()));
+        assert_eq!(mixed.samples_scanned, 12);
+        assert_eq!(
+            mixed.segments.iter().map(|seg| seg.sample_count).collect::<Vec<_>>(),
+            vec![6, 2, 4]
+        );
+        assert_eq!(
+            mixed.segments.iter().map(|seg| seg.short).collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
+        assert_eq!(
+            mixed.segments.iter().map(|seg| seg.reliable).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        assert_eq!(mixed.rising_edges, 3);
+        assert_eq!(mixed.falling_edges, 6);
+        assert!(mixed.dt_us.is_none());
+        assert!(mixed.period_avg_samples.is_none());
+        assert!(mixed.signal_freq_label.is_none());
+        let mixed_state = la_with_capture(mixed_cap, 0, 12);
+        let mixed_els = render_la(mixed_state, 1280.0, 820.0);
+        assert!(has_text(&mixed_els, "跨缺口"));
+        assert!(has_text(&mixed_els, "3段"));
+        assert!(has_text(&mixed_els, "短段"));
+        assert!(!has_text(&mixed_els, "Δt="));
+        assert!(!has_text(&mixed_els, "f≈"));
+
+        // Single continuous window shorter than MIN_RELIABLE_SEGMENT_SAMPLES.
+        let short_window = measure_sample_window(&cap2, 0, 0, 2);
+        assert_eq!(short_window.continuity, MeasurementContinuity::Continuous);
+        assert_eq!(short_window.reliability, MeasurementReliability::Limited);
+        assert_eq!(
+            short_window.unreliable_reasons,
+            vec!["short-segment".to_string()]
+        );
+        assert_eq!(short_window.dt_us, Some(2.0));
+        let short_state = la_with_capture(cap2, 0, 2);
+        let short_els = render_la(short_state, 1280.0, 820.0);
+        assert!(has_text(&short_els, "短段·不可靠"));
+        assert!(has_text(&short_els, "Δt="));
+    }
+
+    #[test]
+    fn bottom_bar_reports_continuous_reliable_and_segmented_unreliable_semantics() {
+        // Positive: default mock capture is continuous and reliable.
+        let default_state = la_state(LogicWidth::Bits8);
+        let els = render_la(default_state, 1280.0, 820.0);
+        assert!(has_text(&els, "Δt="));
+        assert!(has_text(&els, "f≈"));
+        assert!(!has_text(&els, "不可靠"));
+        assert!(!has_text(&els, "跨缺口"));
+        assert!(!has_text(&els, "缺口位置未知"));
+
+        // Segmented state: bottom shows cross-gap semantics, never Δt/f.
+        let cap = period_segments_capture();
+        let state = la_with_capture(cap.clone(), 0, 40);
+        let els = render_la(state, 1280.0, 820.0);
+        let bottom = find_el(&els, "la-bottom-bar").expect("bottom bar");
+        assert!((bottom.rect[3] - BOTTOM_BAR_H).abs() < 0.5);
+        assert!(has_text(&els, "跨缺口"));
+        assert!(has_text(&els, "3段"));
+        assert!(has_text(&els, "Δt未知"));
+        assert!(has_text(&els, "不可靠"));
+        assert!(has_text(&els, "分段"));
+        assert!(!has_text(&els, "Δt="));
+        assert!(!has_text(&els, "f≈"));
+        assert!(!has_text(&els, "缺口位置未知"));
+        // Per-segment edge counts appear in the bottom bar in segment order.
+        assert!(has_text(&els, "↑4↓5 ↑2↓2 ↑4↓5"));
+
+        // Summary/CSV/bookmark preserve segmentation and lack fake Δt.
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la.capture = cap;
+        la.cursor_a_idx = 0;
+        la.cursor_b_idx = 40;
+        *la.meas_cache.borrow_mut() = None;
+        let summary = la.summary_text();
+        assert!(summary.contains("known_gap; gaps=2,segments=3"));
+        assert!(summary.contains("reliability=unreliable"));
+        assert!(summary.contains("reasons=seq-gap;bad-frame"));
+        la.pin_measurement();
+        let fact = &la.op_logs.last().unwrap().fact;
+        assert!(fact.contains("跨缺口·3段·Δt未知·不可靠"));
+        assert!(!fact.contains("Δt="));
+        let csv = la.export_current_csv();
+        assert!(csv.contains(
+            "# continuity=segmented,reliability=limited,reliable=false,segments=3,gaps=2"
+        ));
+        assert!(csv.contains("dt_us=unavailable"));
+        assert!(csv.contains("original_span_samples=unavailable"));
+        assert!(!csv.contains("signal_freq=500.00 kHz"));
     }
 }
