@@ -29,9 +29,15 @@ export const TARGET_PROFILE_STM32U5A5 = 'stm32u5a5';
 
 export const ESP32S3_FAULT_REGISTER_NAMES = Object.freeze(['epc1', 'exccause', 'excvaddr']);
 export const ESP32S3_TASK_SYMBOL_NAMES = Object.freeze(['pxCurrentTCBs', 'pxCurrentTCB']);
-export const ARM_CORTEX_M_FAULT_REGISTER_NAMES = Object.freeze([
+// Cortex-M4（如 stm32f4x）没有 TrustZone 的 SFSR/SFAR；按目标架构拆分，
+// 避免把仅 ARMv8-M Security Extension 才有的寄存器列进 M4 fault 快照。
+export const ARM_CORTEX_M4_FAULT_REGISTER_NAMES = Object.freeze([
+  'cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr',
+]);
+export const ARM_CORTEX_M33_FAULT_REGISTER_NAMES = Object.freeze([
   'cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr', 'sfsr', 'sfar',
 ]);
+export const ARM_CORTEX_M_FAULT_REGISTER_NAMES = ARM_CORTEX_M33_FAULT_REGISTER_NAMES;
 export const ARM_CORTEX_M_REGISTER_NAMES = Object.freeze([
   'pc', 'lr', 'sp', 'psr', 'xpsr', 'msp', 'psp', 'msplim', 'psplim',
   'primask', 'basepri', 'faultmask', 'control',
