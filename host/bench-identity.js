@@ -753,7 +753,12 @@ export function identityEvidenceVerdict(...args) {
   try {
     return identityEvidenceVerdictCore(...args);
   } catch {
-    return benchFailure(BENCH_ERROR_CODES.IDENTITY_MISMATCH, 'identity evidence cannot be read', {}, 'identity-evidence-unreadable');
+    return contextUnverifiedFailure(benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'identity evidence cannot be read',
+      {},
+      'identity-evidence-unreadable',
+    ));
   }
 }
 

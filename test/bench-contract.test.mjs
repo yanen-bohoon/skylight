@@ -3159,6 +3159,63 @@ test('回归 item348：identityEvidenceVerdict 仅信任 Host 证据/派生快�
   assert.equal(wrappedMismatch.contextVerified, false);
 });
 
+test('回归 review 6581353111：identityEvidenceVerdict 异常路径失败结果顶层与 details 均带 contextVerified:false', () => {
+  const evidence = createHostEvidence({
+    role: 'serial', kind: 'usb-serial', identitySource: IDENTITY_SOURCE.USB_DESCRIPTOR_SERIAL,
+    serial: 'REVIEW-VERDICT-SERIAL', vendorId: '303A', productId: '1001', instanceToken: 'review-verdict-i-1',
+  });
+  const derived = createStableDeviceId({ role: 'serial', hostEvidence: evidence });
+  assert.equal(derived.ok, true);
+  const stableId = derived.stableDeviceId;
+  const throwingGetter = (obj, key, message) => {
+    Object.defineProperty(obj, key, { enumerable: true, configurable: true, get() { throw new Error(message); } });
+    return obj;
+  };
+  const assertUnverifiedFailure = (label, run) => {
+    let value;
+    assert.doesNotThrow(() => { value = run(); }, `${label} leaked a native exception`);
+    assert.equal(value !== null && typeof value === 'object', true, `${label} must return a structured failure`);
+    assert.equal(value.ok, false, `${label} must fail closed`);
+    assert.equal(Object.hasOwn(value, 'contextVerified'), true, `${label} top-level contextVerified is missing`);
+    assert.equal(value.contextVerified, false, `${label} top-level contextVerified must be false`);
+    assert.equal(value.details !== null && typeof value.details === 'object', true, `${label} details must be an object`);
+    assert.equal(Object.hasOwn(value.details, 'contextVerified'), true, `${label} details.contextVerified is missing`);
+    assert.equal(value.details.contextVerified, false, `${label} details.contextVerified must be false`);
+    return value;
+  };
+
+  // 1) 已撤销 Proxy（expected / observed 两侧）。
+  const revoked = Proxy.revocable({ stableDeviceId: stableId }, {});
+  revoked.revoke();
+  const revokedExpected = assertUnverifiedFailure('revoked Proxy (expected)', () => (
+    identityEvidenceVerdict(revoked.proxy, evidence)
+  ));
+  assert.equal(revokedExpected.code, BENCH_ERROR_CODES.IDENTITY_MISMATCH);
+  assert.equal(revokedExpected.reason, 'identity-evidence-unreadable');
+  const revokedObserved = assertUnverifiedFailure('revoked Proxy (observed)', () => (
+    identityEvidenceVerdict(evidence, revoked.proxy)
+  ));
+  assert.equal(revokedObserved.code, BENCH_ERROR_CODES.IDENTITY_MISMATCH);
+  assert.equal(revokedObserved.reason, 'identity-evidence-unreadable');
+
+  // 2) 顶层抛错 getter。
+  const topGetter = throwingGetter({ stableDeviceId: stableId }, 'hostEvidence', 'review-top-getter');
+  const topGetterVerdict = assertUnverifiedFailure('top-level throwing getter', () => (
+    identityEvidenceVerdict(topGetter, evidence)
+  ));
+  assert.equal(topGetterVerdict.code, BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID);
+  assert.equal(topGetterVerdict.reason, 'invalid-evidence');
+
+  // 3) 合法派生 ID + 嵌套 auxiliary.vidPid 抛错 getter。
+  const nestedAux = { stableDeviceId: stableId, auxiliary: {} };
+  throwingGetter(nestedAux.auxiliary, 'vidPid', 'review-nested-vidPid-getter');
+  const nestedVerdict = assertUnverifiedFailure('derived ID + nested auxiliary.vidPid throwing getter', () => (
+    identityEvidenceVerdict(nestedAux, evidence)
+  ));
+  assert.equal(nestedVerdict.code, BENCH_ERROR_CODES.IDENTITY_MISMATCH);
+  assert.equal(nestedVerdict.reason, 'identity-evidence-unreadable');
+});
+
 /* ─────────────────────────── E01–E14 原生异常泄漏收口与全导出敌意 fuzz ─────────────────────────── */
 
 import * as benchContractExports from '../host/bench-contract.js';
@@ -4359,6 +4416,20 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
       }, `${bindingKey} threw a native exception`);
       let preview = '';
       try { preview = JSON.stringify(value && typeof value === 'object' ? { ok: value.ok, code: value.code, reason: value.reason } : value) ?? ''; } catch { preview = '[unprintable]'; }
+      if (bindingKey === 'bench-identity.js:identityEvidenceVerdict') {
+        // 该函数任何失败/异常路径（含撤销 Proxy、抛错 getter 等敌对输入）的顶层与 details 必须显式带 contextVerified:false。
+        assert.equal(value !== null && typeof value === 'object', true, `${bindingKey} must return an object: ${preview}`);
+        if (value.ok === true) {
+          assert.equal(value.contextVerified, true, `${bindingKey} verified result must carry contextVerified:true: ${preview}`);
+        } else {
+          assert.equal(value.ok, false, `${bindingKey} must fail closed: ${preview}`);
+          assert.equal(Object.hasOwn(value, 'contextVerified'), true, `${bindingKey} top-level contextVerified is missing: ${preview}`);
+          assert.equal(value.contextVerified, false, `${bindingKey} top-level contextVerified must be false: ${preview}`);
+          assert.equal(value.details !== null && typeof value.details === 'object', true, `${bindingKey} failure details must be an object: ${preview}`);
+          assert.equal(Object.hasOwn(value.details, 'contextVerified'), true, `${bindingKey} details.contextVerified is missing: ${preview}`);
+          assert.equal(value.details.contextVerified, false, `${bindingKey} details.contextVerified must be false: ${preview}`);
+        }
+      }
       if (strictRejectAccessor) {
         const readCount = accessorCounters.reduce((sum, counter) => sum + counter.reads, 0);
         assert.equal(readCount, 0, `${bindingKey} executed a non-throwing accessor getter`);
@@ -4395,7 +4466,10 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
   assert.equal(i.equivalenceKeys([clue], getter({}, 'executionHostRef')).ok, false);
   assert.equal(i.canonicalOwnershipKey(lengthThrowArray([])).ok, false);
   assert.equal(i.canonicalOwnershipKey([clue], getter({}, 'executionHostRef')).ok, false);
-  assert.equal(i.identityEvidenceVerdict(getter(sideA, 'hostEvidence'), sideA).ok, false);
+  const hostileVerdict = i.identityEvidenceVerdict(getter(sideA, 'hostEvidence'), sideA);
+  assert.equal(hostileVerdict.ok, false);
+  assert.equal(hostileVerdict.contextVerified, false);
+  assert.equal(hostileVerdict.details.contextVerified, false);
   assert.equal(i.ownershipConflictVerdict(getter({ existing: [clue], candidate: [clue], existingProjectKey: 'project-alpha', candidateProjectKey: 'project-beta' }, 'existing')).ok, false);
   assert.equal(i.resolveBenchIdCollision(getter(deriveInput, 'projectKey'), [], 4).ok, false);
   assert.equal(i.resolveBenchIdCollision(deriveInput, lengthThrowArray([]), 4).ok, false);
