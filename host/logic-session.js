@@ -1991,6 +1991,7 @@ export class LogicSession {
     const limitMax = LOGIC_LIMITS.maxPageBytes;
     let offsetBytes = params.offsetBytes;
     let cursorData = null;
+    let fromCursor = false;
     if (params.cursor !== undefined && params.cursor !== null) {
       cursorData = decodeCursor(params.cursor);
       if (cursorData === null) {
@@ -2006,6 +2007,7 @@ export class LogicSession {
       const cursorProblem = this.#captureProblem(cursorData.captureId, cursorData.generation);
       if (cursorProblem !== null) return cursorProblem;
       offsetBytes = cursorData.offsetBytes;
+      fromCursor = true;
     } else {
       const captureProblem = this.#captureProblem(params.captureId, params.generation);
       if (captureProblem !== null) return captureProblem;
@@ -2029,12 +2031,20 @@ export class LogicSession {
         reason: 'invalid-offset',
       });
     }
-    if (capture.config.width === LA_WIDTH_16 && offsetBytes % 2 !== 0) {
+    const width = capture.config.width;
+    // Bare caller offsets must stay even for 16-bit reads, but a cursor issued
+    // by this reader can legitimately point at an odd low-byte boundary after
+    // an odd byte loss / odd anchor reanchored the rebuilt sample stream.
+    if (width === LA_WIDTH_16 && !fromCursor && offsetBytes % 2 !== 0) {
       return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, '16-bit sample offset must be even', {
         reason: 'unaligned-16bit',
       });
     }
-    const read = capture.store.read(offsetBytes, limit);
+    // A 16-bit page may read one byte beyond `limit` only to finish the sample
+    // pair whose low byte starts inside the limit; the reported page bytes and
+    // cursor consume that partner together.
+    const readWindowBytes = width === LA_WIDTH_16 ? limit + 1 : limit;
+    const read = capture.store.read(offsetBytes, readWindowBytes);
     if (read.ok !== true) {
       return logicError(LOGIC_ERROR_CODES.CURSOR_EXPIRED, 'requested samples were overwritten in the host ring', {
         reason: read.reason ?? 'overwritten',
@@ -2046,32 +2056,42 @@ export class LogicSession {
         generation: capture.generation,
       });
     }
-    let bytes = read.bytes;
-    if (capture.config.width === LA_WIDTH_16 && bytes.length % 2 !== 0 && read.eof !== true) {
-      bytes = bytes.subarray(0, bytes.length - 1);
-    }
-    const nextOffset = offsetBytes + bytes.length;
-    const nextCursor = read.eof === true ? null : encodeCursor(capture.captureId, capture.generation, nextOffset);
     const status = capture.finalStatus ?? capture.status;
     const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
-    const width = capture.config.width;
+    let bytes = read.bytes;
+    let consumedBytes = 0;
     let unpacked = null;
     let phaseUnknown = false;
     let samplesSuppressed = false;
     let incompleteReasons = null;
+    let eof = read.eof === true;
     if (width === LA_WIDTH_16) {
       const breaks = typeof capture.store.breaks === 'function' ? capture.store.breaks() : [];
       const byteBase = stats.oldestOffset;
       const byteLength = stats.bufferedBytes;
       const phaseRuns = build16BitPhaseRuns({ byteLength, byteBase, breaks });
       const pageStartRel = offsetBytes - byteBase;
-      const pageEndRel = pageStartRel + bytes.length;
+      const available = read.bytes.length;
+      const budget = Math.min(limit, available);
+      const budgetEndRel = pageStartRel + budget;
       const overlappingRuns = phaseRuns.runs.filter((run) => (
-        run.startByte < pageEndRel && run.endByte > pageStartRel
+        run.startByte < budgetEndRel && run.endByte > pageStartRel
       ));
       phaseUnknown = overlappingRuns.some((run) => !run.phaseKnown);
       if (phaseUnknown) {
-        unpacked = { samples: [], sampleCount: 0, truncatedBytes: bytes.length % 2 };
+        // Suppress the whole page, but never swallow buffered bytes of a later
+        // known run (e.g. an anchored suffix after the tainted range): stop the
+        // page at the first tainted run's end so the cursor lands exactly on
+        // the reopened known boundary instead of skipping its first samples.
+        consumedBytes = budget;
+        const firstUnknown = overlappingRuns
+          .filter((run) => !run.phaseKnown)
+          .sort((a, b) => a.startByte - b.startByte)[0];
+        if (firstUnknown !== undefined && firstUnknown.endByte > pageStartRel && firstUnknown.endByte < budgetEndRel) {
+          consumedBytes = firstUnknown.endByte - pageStartRel;
+        }
+        bytes = read.bytes.subarray(0, consumedBytes);
+        unpacked = { samples: [], sampleCount: 0, truncatedBytes: consumedBytes % 2 };
         samplesSuppressed = true;
       } else {
         const sampleValues = [];
@@ -2084,7 +2104,7 @@ export class LogicSession {
           return run !== undefined && run.startByte <= position ? run : null;
         };
         let index = pageStartRel;
-        while (index < pageEndRel) {
+        while (index < budgetEndRel) {
           const run = locateRun(index);
           if (run === null || !run.phaseKnown) {
             skipped += 1;
@@ -2092,17 +2112,26 @@ export class LogicSession {
             continue;
           }
           const phaseAtByte = mod2((run.phaseAtStart ?? 0) + (index - run.startByte));
-          if (phaseAtByte === 0 && index + 1 < pageEndRel && index + 1 < run.endByte) {
-            const lo = index - pageStartRel;
-            sampleValues.push(bytes[lo] | (bytes[lo + 1] << 8));
-            index += 2;
-            continue;
+          if (phaseAtByte === 0) {
+            const partner = index + 1;
+            const partnerAvailable = partner - pageStartRel < available;
+            // Pairs never cross a break boundary; a low byte at the end of the
+            // byte budget may consume its partner byte just past the budget.
+            if (partner < run.endByte && partnerAvailable) {
+              const lo = index - pageStartRel;
+              sampleValues.push(read.bytes[lo] | (read.bytes[lo + 1] << 8));
+              index = partner + 1;
+              continue;
+            }
           }
           skipped += 1;
           index += 1;
         }
+        consumedBytes = index - pageStartRel;
+        bytes = read.bytes.subarray(0, consumedBytes);
         unpacked = { samples: sampleValues, sampleCount: sampleValues.length, truncatedBytes: skipped };
       }
+      eof = offsetBytes + consumedBytes >= stats.newestOffset;
       const reasonList = [];
       for (const reason of Array.isArray(capture.integrity?.reasons) ? capture.integrity.reasons : []) {
         if (typeof reason === 'string' && reason !== '' && !reasonList.includes(reason)) reasonList.push(reason);
@@ -2110,8 +2139,11 @@ export class LogicSession {
       if (phaseUnknown && !reasonList.includes(PHASE_UNKNOWN_REASON)) reasonList.push(PHASE_UNKNOWN_REASON);
       incompleteReasons = reasonList;
     } else {
+      consumedBytes = bytes.length;
       unpacked = unpackSamples(bytes, width);
     }
+    const nextOffset = offsetBytes + consumedBytes;
+    const nextCursor = eof ? null : encodeCursor(capture.captureId, capture.generation, nextOffset);
     return logicOk({
       sessionId: this.#sessionId,
       captureId: capture.captureId,
@@ -2132,8 +2164,8 @@ export class LogicSession {
       sampleStart: width === LA_WIDTH_16 ? Math.floor(offsetBytes / 2) : offsetBytes,
       sampleCount: unpacked.sampleCount,
       leftoverBytes: unpacked.truncatedBytes,
-      eof: read.eof === true,
-      nextOffset: read.eof === true ? null : nextOffset,
+      eof,
+      nextOffset: eof ? null : nextOffset,
       nextCursor,
       ...(width === LA_WIDTH_16 ? {
         phase: phaseUnknown ? 'unknown' : 'known',

@@ -851,6 +851,12 @@ function durationStat(values, rate, { complete = true, reasons = [], precision =
 /* ─────────────────────── capture break normalization ─────────────────────── */
 
 const PHASE_UNKNOWN_REASON = 'phase-unknown';
+const BREAK_TABLE_OVERFLOW_REASON = 'break-table-overflow';
+// A phase proof may only be attached to a break whose reason identifies a
+// sample-loss discontinuity that the caller can actually account for. Parser
+// resync / framing reasons (bad magic/length/header CRC/short frame/resync)
+// skip an unknown number of raw bytes and cannot carry a structural proof.
+const PHASE_PROOF_REASONS = new Set(['seq-gap', 'bad-frame']);
 
 function mod2(value) {
   return ((value % 2) + 2) % 2;
@@ -861,67 +867,106 @@ function addBreakReason(entry, reason) {
   if (!entry.reasons.includes(reason)) entry.reasons.push(reason);
 }
 
-function parseBreakProof(item) {
-  if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+function normalizedProofReasons(reasons) {
+  const list = Array.isArray(reasons) ? reasons : (reasons === undefined || reasons === null ? [] : [reasons]);
+  const normalized = [];
+  for (const reason of list) {
+    if (typeof reason !== 'string' || reason.trim() === '') continue;
+    normalized.push(reason.trim());
+  }
+  return normalized;
+}
+
+/**
+ * Single strict validator for 16-bit phase proofs, shared by analysis and the
+ * bounded break store. Proofs are declarative and must be internally
+ * consistent; malformed, contradictory or reason-mismatched input is rejected
+ * as a whole (never partially accepted and never falls back to an alias).
+ *
+ * Returns { state: 'none' | 'valid' | 'invalid', anchor, lostByteCount }.
+ */
+export function parsePhaseProof(source, { reasons = undefined } = {}) {
+  const result = { state: 'none', anchor: null, lostByteCount: null };
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) return result;
+  const hasAnchor = source.anchor !== undefined;
+  const hasLostByteCount = source.lostByteCount !== undefined;
+  const hasLostBytes = source.lostBytes !== undefined;
+  if (!hasAnchor && !hasLostByteCount && !hasLostBytes) return result;
+  result.state = 'invalid';
+  const reasonList = normalizedProofReasons(reasons);
+  if (reasonList.length === 0 || !reasonList.every((reason) => PHASE_PROOF_REASONS.has(reason))) {
+    return result;
+  }
   let anchor = null;
-  if (item.anchor !== undefined && item.anchor !== null) {
-    const candidate = item.anchor;
-    if (typeof candidate === 'object'
-      && !Array.isArray(candidate)
-      && candidate.kind === 'frame-start-verified'
-      && (candidate.payloadOffsetBytes === undefined || candidate.payloadOffsetBytes === 0)) {
-      anchor = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
-    }
+  if (hasAnchor) {
+    const candidate = source.anchor;
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return result;
+    if (candidate.kind !== 'frame-start-verified') return result;
+    // Exact anchor contract: payloadOffsetBytes must be present and zero.
+    if (candidate.payloadOffsetBytes !== 0) return result;
+    anchor = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
   }
-  let lostByteCount = null;
-  if (Number.isInteger(item.lostByteCount) && item.lostByteCount >= 0) {
-    lostByteCount = item.lostByteCount;
-  } else if (Number.isInteger(item.lostBytes) && item.lostBytes >= 0) {
-    lostByteCount = item.lostBytes;
+  let lost = null;
+  if (hasLostByteCount) {
+    if (!Number.isSafeInteger(source.lostByteCount) || source.lostByteCount < 0) return result;
+    lost = source.lostByteCount;
   }
-  if (anchor === null && lostByteCount === null) return null;
-  return { anchor, lostByteCount };
+  if (hasLostBytes) {
+    if (!Number.isSafeInteger(source.lostBytes) || source.lostBytes < 0) return result;
+    if (lost !== null && lost !== source.lostBytes) return result;
+    lost = source.lostBytes;
+  }
+  // Two different proof mechanisms (frame-start anchor vs lost-byte count)
+  // must not be mixed; the combination is ambiguous and rejected.
+  if (anchor !== null && lost !== null) return result;
+  if (anchor === null && lost === null) return result;
+  result.state = 'valid';
+  result.anchor = anchor;
+  result.lostByteCount = lost;
+  return result;
 }
 
+function entryProofReasons(entry) {
+  if (entry === null || typeof entry !== 'object') return [];
+  if (Array.isArray(entry.reasons)) return entry.reasons;
+  if (entry.reason !== undefined) return [entry.reason];
+  return [];
+}
+
+function resolveEntryProof(entry) {
+  if (entry === null || typeof entry !== 'object') {
+    return { state: 'none', anchor: null, lostByteCount: null };
+  }
+  return parsePhaseProof(entry, { reasons: entryProofReasons(entry) });
+}
+
+/**
+ * Overflow sentinels are unconditionally terminal: `overflow:true`, an
+ * explicit `taintToEnd` flag or the overflow reason always taints the whole
+ * suffix regardless of any caller-supplied `taintToEnd:false` downgrade.
+ */
 function breakIsOverflowTaint(entry) {
-  return entry !== null && typeof entry === 'object'
-    && entry.overflow === true
-    && entry.taintToEnd === true;
-}
-
-function breakHasAnchorProof(entry) {
   if (entry === null || typeof entry !== 'object') return false;
-  const phaseSource = entry.phaseSource;
-  if (phaseSource === 'frame-start-verified') return true;
-  const anchor = entry.anchor;
-  return anchor !== null
-    && typeof anchor === 'object'
-    && !Array.isArray(anchor)
-    && anchor.kind === 'frame-start-verified'
-    && (anchor.payloadOffsetBytes === undefined || anchor.payloadOffsetBytes === 0);
-}
-
-function breakLostByteCount(entry) {
-  if (entry === null || typeof entry !== 'object') return null;
-  if (Number.isInteger(entry.lostByteCount) && entry.lostByteCount >= 0) return entry.lostByteCount;
-  if (Number.isInteger(entry.lostBytes) && entry.lostBytes >= 0) return entry.lostBytes;
-  return null;
+  if (entry.overflow === true || entry.taintToEnd === true) return true;
+  if (entry.reason === BREAK_TABLE_OVERFLOW_REASON) return true;
+  return Array.isArray(entry.reasons) && entry.reasons.includes(BREAK_TABLE_OVERFLOW_REASON);
 }
 
 /**
  * Assign byte-pairing phase to normalized 16-bit break entries. Without an
- * explicit structural proof (non-negative integer lostByteCount/lostBytes or
- * an exact {kind:'frame-start-verified', payloadOffsetBytes:0} anchor) every
- * 16-bit break taints its suffix with phase "unknown"; `aligned:true` or an
- * even offsetBytes is only a concatenated-buffer parity hint, not proof that
- * the lost byte count was even.
+ * explicit structural proof (non-negative safe integer lostByteCount/lostBytes
+ * or an exact {kind:'frame-start-verified', payloadOffsetBytes:0} anchor,
+ * attached to a proof-eligible break reason) every 16-bit break taints its
+ * suffix with phase "unknown"; `aligned:true`, a bare `phaseSource` token or
+ * an even offsetBytes is never accepted as proof. Overflow sentinels are
+ * terminal and cannot be reopened by any proof.
  */
 function apply16BitBreakPhases(entries) {
   let known = true;
   let shift = 0;
   let terminal = false;
   for (const entry of entries) {
-    const offsetBytes = Number.isInteger(entry.offsetBytes) && entry.offsetBytes >= 0 ? entry.offsetBytes : 0;
+    const offsetBytes = Number.isSafeInteger(entry.offsetBytes) && entry.offsetBytes >= 0 ? entry.offsetBytes : 0;
     if (breakIsOverflowTaint(entry)) {
       known = false;
       terminal = true;
@@ -929,10 +974,13 @@ function apply16BitBreakPhases(entries) {
       entry.phaseUnknown = true;
       entry.phaseSource = 'break-table-overflow';
       delete entry.postPhase;
+      delete entry.anchor;
+      delete entry.lostByteCount;
       addBreakReason(entry, PHASE_UNKNOWN_REASON);
       continue;
     }
-    if (breakHasAnchorProof(entry) && !terminal) {
+    const proof = resolveEntryProof(entry);
+    if (proof.state === 'valid' && proof.anchor !== null && !terminal) {
       known = true;
       shift = mod2(offsetBytes);
       entry.phase = 'known';
@@ -941,8 +989,8 @@ function apply16BitBreakPhases(entries) {
       entry.postPhase = 0;
       continue;
     }
-    const lost = breakLostByteCount(entry);
-    if (lost !== null && known && !terminal) {
+    if (proof.state === 'valid' && proof.lostByteCount !== null && known && !terminal) {
+      const lost = proof.lostByteCount;
       shift = mod2(shift + lost);
       entry.lostByteCount = lost;
       entry.phase = 'known';
@@ -954,8 +1002,12 @@ function apply16BitBreakPhases(entries) {
     known = false;
     entry.phase = 'unknown';
     entry.phaseUnknown = true;
-    entry.phaseSource = lost !== null ? 'lost-byte-count-unanchored' : 'unproven';
+    entry.phaseSource = proof.state === 'valid' && proof.lostByteCount !== null
+      ? 'lost-byte-count-unanchored'
+      : 'unproven';
     delete entry.postPhase;
+    delete entry.anchor;
+    delete entry.lostByteCount;
     addBreakReason(entry, PHASE_UNKNOWN_REASON);
   }
   return entries;
@@ -980,6 +1032,7 @@ export function describeBreakPhases(rawBreaks, {
   }
   const defaultUnit = unit === 'sample' ? 'sample' : 'byte';
   const records = [];
+  const mergedByOffset = new Map();
   for (let index = 0; index < rawBreaks.length; index += 1) {
     const parsed = parseBreakEntry(rawBreaks[index], { width, sampleBaseOffset, defaultUnit });
     if (parsed === null) {
@@ -990,23 +1043,56 @@ export function describeBreakPhases(rawBreaks, {
       offsetBytes: Number.isInteger(parsed.offsetBytes) && parsed.offsetBytes >= 0 ? parsed.offsetBytes : 0,
       reasons: normalizeBreakReasonList(parsed.reasons ?? ['discontinuity']),
       overflow: parsed.overflow === true,
-      taintToEnd: parsed.taintToEnd === true,
+      taintToEnd: parsed.taintToEnd === true || parsed.overflow === true,
     };
+    if (parsed.proofRejected === true) entry.proofInvalid = true;
     if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) entry.anchor = { ...parsed.proofAnchor };
-    if (Number.isInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) entry.lostByteCount = parsed.lostByteCount;
+    if (Number.isSafeInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) entry.lostByteCount = parsed.lostByteCount;
     records.push({ index, entry });
+    const offset = entry.offsetBytes;
+    let merged = mergedByOffset.get(offset);
+    if (merged === undefined) {
+      merged = {
+        offsetBytes: offset,
+        reasons: [...entry.reasons],
+        overflow: entry.overflow === true,
+        taintToEnd: entry.taintToEnd === true,
+        ...(entry.proofInvalid === true ? { proofInvalid: true } : {}),
+        ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+        ...(entry.lostByteCount === undefined ? {} : { lostByteCount: entry.lostByteCount }),
+      };
+      if (merged.overflow) {
+        merged.taintToEnd = true;
+        delete merged.anchor;
+        delete merged.lostByteCount;
+        delete merged.proofInvalid;
+      }
+      mergedByOffset.set(offset, merged);
+      continue;
+    }
+    for (const reason of entry.reasons) {
+      if (!merged.reasons.includes(reason)) merged.reasons.push(reason);
+    }
+    if (entry.overflow === true) {
+      merged.overflow = true;
+      merged.taintToEnd = true;
+      delete merged.anchor;
+      delete merged.lostByteCount;
+      delete merged.proofInvalid;
+      continue;
+    }
+    if (merged.overflow === true) continue;
+    mergeNormalizedBreakProof(merged, entry);
   }
-  const ordered = records
-    .filter((record) => record.entry !== null)
-    .sort((a, b) => (a.entry.offsetBytes - b.entry.offsetBytes) || (a.index - b.index));
-  apply16BitBreakPhases(ordered.map((record) => record.entry));
+  const ordered = [...mergedByOffset.values()].sort((a, b) => a.offsetBytes - b.offsetBytes);
+  apply16BitBreakPhases(ordered);
   const output = new Array(rawBreaks.length);
   for (const record of records) {
     if (record.entry === null) {
       output[record.index] = { phase: 'unknown', phaseUnknown: true, phaseSource: 'unproven', reasons: [PHASE_UNKNOWN_REASON] };
       continue;
     }
-    const entry = record.entry;
+    const entry = mergedByOffset.get(record.entry.offsetBytes);
     output[record.index] = {
       phase: entry.phase,
       phaseUnknown: entry.phaseUnknown === true,
@@ -1148,17 +1234,25 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   const finalReasons = reasons.length > 0 ? reasons : ['discontinuity'];
   const unit = item.unit ?? item.units ?? null;
   const extra = {};
-  if (is16) {
-    const proof = parseBreakProof(item);
-    if (proof !== null) {
+  const overflowInput = is16
+    ? (item.overflow === true || item.taintToEnd === true || finalReasons.includes(BREAK_TABLE_OVERFLOW_REASON))
+    : false;
+  if (is16 && !overflowInput) {
+    const proof = parsePhaseProof(item, { reasons: finalReasons });
+    if (proof.state === 'valid') {
       if (proof.anchor !== null) extra.proofAnchor = { ...proof.anchor };
       if (proof.lostByteCount !== null) extra.lostByteCount = proof.lostByteCount;
+    } else if (proof.state === 'invalid') {
+      // A proof field was supplied but malformed/contradictory: reject the
+      // whole proof so the break fails closed as phase-unknown.
+      extra.proofRejected = true;
     }
   }
   if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) extra.rawOffsetBytes = item.offsetBytes;
-  if (item.overflow === true || item.taintToEnd === true || finalReasons.includes('break-table-overflow')) {
+  if (item.overflow === true || item.taintToEnd === true || finalReasons.includes(BREAK_TABLE_OVERFLOW_REASON)) {
     extra.overflow = true;
-    extra.taintToEnd = item.taintToEnd !== false;
+    // Overflow is unconditionally terminal; taintToEnd:false is ignored.
+    extra.taintToEnd = true;
     if (Number.isInteger(item.droppedBreaks) && item.droppedBreaks > 0) extra.droppedBreaks = item.droppedBreaks;
   }
   if (item.aligned === false && Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) {
@@ -1218,6 +1312,31 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   return null;
 }
 
+function mergeNormalizedBreakProof(existing, entry) {
+  if (existing.proofInvalid === true || entry.proofInvalid === true) {
+    existing.proofInvalid = true;
+    delete existing.anchor;
+    delete existing.lostByteCount;
+    return;
+  }
+  const existingKind = existing.anchor !== undefined ? 'anchor' : (existing.lostByteCount !== undefined ? 'lost' : 'none');
+  const entryKind = entry.anchor !== undefined ? 'anchor' : (entry.lostByteCount !== undefined ? 'lost' : 'none');
+  if (existingKind === 'none' && entryKind === 'none') return;
+  if (existingKind === 'none') {
+    if (entry.anchor !== undefined) existing.anchor = { ...entry.anchor };
+    if (entry.lostByteCount !== undefined) existing.lostByteCount = entry.lostByteCount;
+    return;
+  }
+  if (entryKind === 'none') return;
+  if (existingKind !== entryKind
+    || (existingKind === 'lost' && existing.lostByteCount !== entry.lostByteCount)) {
+    // Conflicting proofs folded onto the same break offset fail closed.
+    existing.proofInvalid = true;
+    delete existing.anchor;
+    delete existing.lostByteCount;
+  }
+}
+
 /**
  * Normalize capture-store break entries (byte offsets or sample offsets) into
  * absolute sample boundary entries. Input broken by a seq gap, bad frame or
@@ -1247,17 +1366,21 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0 && entry.offsetBytes === undefined) {
       entry.offsetBytes = parsed.rawOffsetBytes;
     }
-    if (parsed.overflow === true || parsed.taintToEnd === true) {
+    const isOverflow = parsed.overflow === true || parsed.taintToEnd === true;
+    if (isOverflow) {
       entry.overflow = true;
-      entry.taintToEnd = parsed.taintToEnd !== false;
+      entry.taintToEnd = true;
       if (Number.isInteger(parsed.droppedBreaks) && parsed.droppedBreaks > 0) entry.droppedBreaks = parsed.droppedBreaks;
     }
     if (width === LA_WIDTH_16) {
-      if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) {
-        entry.anchor = { ...parsed.proofAnchor };
-      }
-      if (Number.isInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) {
-        entry.lostByteCount = parsed.lostByteCount;
+      if (!isOverflow) {
+        if (parsed.proofRejected === true) entry.proofInvalid = true;
+        if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) {
+          entry.anchor = { ...parsed.proofAnchor };
+        }
+        if (Number.isSafeInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) {
+          entry.lostByteCount = parsed.lostByteCount;
+        }
       }
       if (!Number.isInteger(entry.offsetBytes) || entry.offsetBytes < 0) {
         if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0) entry.offsetBytes = parsed.rawOffsetBytes;
@@ -1277,15 +1400,27 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (existing.offsetBytes === undefined && entry.offsetBytes !== undefined) existing.offsetBytes = entry.offsetBytes;
     if (existing.offsetSamples === undefined && entry.offsetSamples !== undefined) existing.offsetSamples = entry.offsetSamples;
     if (entry.aligned === false) existing.aligned = false;
-    if (entry.overflow === true) existing.overflow = true;
-    if (entry.taintToEnd === true) existing.taintToEnd = true;
+    if (entry.overflow === true) {
+      existing.overflow = true;
+      existing.taintToEnd = true;
+      delete existing.anchor;
+      delete existing.lostByteCount;
+      delete existing.proofInvalid;
+    } else if (existing.overflow === true) {
+      // An existing overflow sentinel is terminal; later proof claims at the
+      // same offset cannot reopen it.
+    } else if (width === LA_WIDTH_16) {
+      mergeNormalizedBreakProof(existing, entry);
+    }
+    if (entry.taintToEnd === true) {
+      existing.overflow = true;
+      existing.taintToEnd = true;
+      delete existing.anchor;
+      delete existing.lostByteCount;
+      delete existing.proofInvalid;
+    }
     if (existing.droppedBreaks === undefined && entry.droppedBreaks !== undefined) existing.droppedBreaks = entry.droppedBreaks;
     if (width === LA_WIDTH_16) {
-      if (existing.anchor === undefined && entry.anchor !== undefined) existing.anchor = { ...entry.anchor };
-      if (entry.lostByteCount !== undefined) {
-        if (existing.lostByteCount === undefined) existing.lostByteCount = entry.lostByteCount;
-        else if (existing.lostByteCount !== entry.lostByteCount) existing.lostByteCount = null;
-      }
       if (Number.isInteger(entry.offsetBytes) && entry.offsetBytes >= 0
         && (!Number.isInteger(existing.offsetBytes) || entry.offsetBytes < existing.offsetBytes)) {
         existing.offsetBytes = entry.offsetBytes;
@@ -1305,6 +1440,7 @@ export function normalizeBreakOffsets(rawBreaks, {
   }
   for (const entry of normalized) {
     entry.reason = entry.reasons[0];
+    delete entry.proofInvalid;
   }
   return normalized;
 }
@@ -1416,7 +1552,7 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
   const ordered = [];
   for (const entry of Array.isArray(breaks) ? breaks : []) {
     if (entry === null || typeof entry !== 'object') continue;
-    if (!Number.isInteger(entry.offsetBytes) || entry.offsetBytes < 0) continue;
+    if (!Number.isSafeInteger(entry.offsetBytes) || entry.offsetBytes < 0) continue;
     ordered.push(entry);
   }
   ordered.sort((a, b) => a.offsetBytes - b.offsetBytes);
@@ -1449,14 +1585,14 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
       state.terminal = true;
       return;
     }
-    if (breakHasAnchorProof(entry) && !state.terminal) {
+    const proof = resolveEntryProof(entry);
+    if (proof.state === 'valid' && proof.anchor !== null && !state.terminal) {
       state.known = true;
       state.shift = mod2(initialPhase + bufferByte);
       return;
     }
-    const lost = breakLostByteCount(entry);
-    if (lost !== null && state.known && !state.terminal) {
-      state.shift = mod2(state.shift + lost);
+    if (proof.state === 'valid' && proof.lostByteCount !== null && state.known && !state.terminal) {
+      state.shift = mod2(state.shift + proof.lostByteCount);
       return;
     }
     state.known = false;

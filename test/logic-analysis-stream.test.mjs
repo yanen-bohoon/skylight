@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import {
   analyzeCaptureCycles,
   buildIntegrity,
+  build16BitPhaseRuns,
   buildTimeAxis,
+  describeBreakPhases,
   extractEdges,
   getRateInfo,
   measureChannels,
+  normalizeBreakOffsets,
   sampleTime,
   unpackSamples,
 } from '../host/logic-analysis.js';
@@ -1116,8 +1119,8 @@ test('item349 explicit lostByteCount / frame-start anchor reanchor 16-bit pairin
   for (const proof of [
     { lostByteCount: 1 },
     { lostBytes: 1 },
+    { lostByteCount: 1, lostBytes: 1 },
     { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
-    { anchor: { kind: 'frame-start-verified' } },
   ]) {
     const measured = measureChannels({
       bytes: received23,
@@ -1227,18 +1230,34 @@ test('item349 explicit lostByteCount / frame-start anchor reanchor 16-bit pairin
   assert.deepEqual(evenUnprovenSummary.channels.map((channel) => channel.highCount), [0, 0]);
   assert.deepEqual(evenUnprovenSummary.channels.map((channel) => channel.edges), [0, 0]);
 
-  // Non-structural or malformed "proofs" never count.
+  // Non-structural, malformed, contradictory or unsafe "proofs" never count:
+  // every one fails closed with only the trusted prefix measured.
   const invalidProofs = [
     { aligned: true },
     { lostByteCount: '1' },
     { lostBytes: 1.5 },
     { lostByteCount: -1 },
+    { lostByteCount: -1, lostBytes: 1 },
+    { lostBytes: -1, lostByteCount: 1 },
+    { lostByteCount: null },
+    { lostByteCount: 2, lostBytes: 1 },
+    { lostByteCount: 1, lostBytes: 2 },
+    { lostByteCount: 1e308 },
+    { lostBytes: 1e308 },
+    { lostByteCount: 9007199254740993 },
     { lostByteParity: 'even' },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostByteCount: 2 },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostByteCount: 1 },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostBytes: 0 },
+    // Anchor requires the exact payloadOffsetBytes:0 field.
+    { anchor: { kind: 'frame-start-verified' } },
     { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 1 } },
     { anchor: 'true' },
+    { anchor: null },
     { anchor: { kind: 'unknown-frame' } },
   ];
   for (const invalid of invalidProofs) {
+    const label = JSON.stringify(invalid);
     const measured = measureChannels({
       bytes: received23,
       width: LA_WIDTH_16,
@@ -1246,10 +1265,373 @@ test('item349 explicit lostByteCount / frame-start anchor reanchor 16-bit pairin
       complete: true,
       breaks: [{ offsetBytes: 3, reason: 'seq-gap', ...invalid }],
     });
-    assert.equal(measured.value.phaseUnknown, true, JSON.stringify(invalid));
-    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), JSON.stringify(invalid));
-    assert.deepEqual(measured.value.channels.map((channel) => channel.pulseWidth.high.count), [0, 0], JSON.stringify(invalid));
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.equal(measured.value.complete, false, label);
+    assert.notEqual(measured.value.precision, 'sample', label);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 1]],
+      label,
+    );
+    assert.deepEqual(measured.value.channels.map((channel) => channel.pulseWidth.high.count), [0, 0], label);
+    assert.deepEqual(measured.value.channels.map((channel) => channel.edgeCount), [0, 0], label);
   }
+
+  // A proof is only valid on a break reason that can account for lost
+  // samples; parser resync/framing reasons and arbitrary labels reject it.
+  for (const reason of ['bad-header-crc', 'resync', 'bad-magic', 'bad-length', 'short-frame', 'custom-loss', 'discontinuity']) {
+    for (const proof of [
+      { lostByteCount: 1 },
+      { lostBytes: 1 },
+      { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    ]) {
+      const label = `${reason}:${JSON.stringify(proof)}`;
+      const measured = measureChannels({
+        bytes: received23,
+        width: LA_WIDTH_16,
+        channels: [0, 8],
+        complete: true,
+        breaks: [{ offsetBytes: 3, reason, ...proof }],
+      });
+      assert.equal(measured.value.phaseUnknown, true, label);
+      assert.equal(measured.value.complete, false, label);
+      assert.notEqual(measured.value.precision, 'sample', label);
+      assert.ok(measured.value.completenessReasons.includes(reason), label);
+      assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+      assert.deepEqual(
+        measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+        [[0, 1]],
+        label,
+      );
+      assert.deepEqual(measured.value.channels.map((channel) => channel.pulseWidth.high.count), [0, 0], label);
+      assert.deepEqual(measured.value.channels.map((channel) => channel.edgeCount), [0, 0], label);
+    }
+  }
+
+  // Proof-eligible reasons keep accepting valid structural proofs.
+  for (const reason of ['seq-gap', 'bad-frame']) {
+    for (const proof of [
+      { lostByteCount: 1 },
+      { lostByteCount: 1, lostBytes: 1 },
+      { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    ]) {
+      const label = `${reason}:${JSON.stringify(proof)}`;
+      const measured = measureChannels({
+        bytes: received23,
+        width: LA_WIDTH_16,
+        channels: [0, 8],
+        complete: true,
+        breaks: [{ offsetBytes: 3, reason, ...proof }],
+      });
+      assert.equal(measured.value.phaseUnknown, false, label);
+      assert.equal(measured.value.precision, 'sample', label);
+      assert.equal(measured.value.channels.find((channel) => channel.channel === 0).pulseWidth.high.count, 2, label);
+      assert.equal(measured.value.channels.find((channel) => channel.channel === 8).pulseWidth.high.count, 4, label);
+    }
+  }
+});
+
+test('item349 strict proof validation at every entry point: normalize, describe, build runs and break stores', () => {
+  // Same-offset conflicting proofs collapse to phase-unknown without leaking
+  // either proof value.
+  for (const rawBreaks of [
+    [{ offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2 }, { offsetBytes: 3, reason: 'bad-frame', lostBytes: 1 }],
+    [{ offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2 }, { offsetBytes: 3, reason: 'bad-frame', anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } }],
+    [{ offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2, lostBytes: 1 }],
+    [{ offsetBytes: 3, reason: 'seq-gap', lostByteCount: 1, lostBytes: 2 }],
+  ]) {
+    const label = JSON.stringify(rawBreaks);
+    const normalized = normalizeBreakOffsets(rawBreaks, { width: LA_WIDTH_16 });
+    assert.equal(normalized.length, 1, label);
+    assert.equal(normalized[0].phase, 'unknown', label);
+    assert.equal(normalized[0].phaseUnknown, true, label);
+    assert.equal(normalized[0].anchor, undefined, label);
+    assert.equal(normalized[0].lostByteCount, undefined, label);
+    assert.equal(normalized[0].proofInvalid, undefined, label);
+    assert.ok(normalized[0].reasons.includes('phase-unknown'), label);
+    const described = describeBreakPhases(rawBreaks, { width: LA_WIDTH_16 });
+    assert.equal(described[0].phase, 'unknown', label);
+    assert.equal(described[0].phaseUnknown, true, label);
+    assert.equal(described[0].anchor, undefined, label);
+    assert.equal(described[0].lostByteCount, undefined, label);
+    assert.ok(described[0].reasons.includes('phase-unknown'), label);
+  }
+
+  // A consistent same-offset pair keeps the shared proof.
+  const consistent = normalizeBreakOffsets([
+    { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 1 },
+    { offsetBytes: 3, reason: 'bad-frame', lostBytes: 1 },
+  ], { width: LA_WIDTH_16 });
+  assert.equal(consistent.length, 1);
+  assert.equal(consistent[0].phase, 'known');
+  assert.equal(consistent[0].phaseUnknown, false);
+  assert.equal(consistent[0].lostByteCount, 1);
+
+  // Bare phaseSource tokens are never trusted.
+  const describedToken = describeBreakPhases(
+    [{ offsetBytes: 3, reason: 'seq-gap', phaseSource: 'frame-start-verified' }],
+    { width: LA_WIDTH_16 },
+  );
+  assert.equal(describedToken[0].phase, 'unknown');
+  assert.equal(describedToken[0].phaseUnknown, true);
+  assert.equal(describedToken[0].phaseSource, 'unproven');
+  const runsToken = build16BitPhaseRuns({
+    byteLength: 24,
+    byteBase: 0,
+    breaks: [{ offsetBytes: 3, phaseSource: 'frame-start-verified' }],
+  });
+  assert.deepEqual(runsToken.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+    [0, 3, true],
+    [3, 24, false],
+  ]);
+  assert.equal(runsToken.runs[0].sampleCount, 1);
+  assert.equal(runsToken.runs[1].sampleCount, 0);
+  assert.equal(runsToken.breakInfos[0].phaseUnknown, true);
+
+  // Direct build16BitPhaseRuns calls validate raw structured proofs with the
+  // same strict rules (exact anchor, safe counts, proof-eligible reasons).
+  for (const entry of [
+    { offsetBytes: 3, anchor: { kind: 'frame-start-verified' } },
+    { offsetBytes: 3, anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 1 } },
+    { offsetBytes: 3, lostByteCount: 2, lostBytes: 1 },
+    { offsetBytes: 3, lostByteCount: 1e308 },
+    { offsetBytes: 3, anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostByteCount: 2 },
+  ]) {
+    const label = JSON.stringify(entry);
+    const raw = { ...entry, reason: 'seq-gap' };
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: [raw] });
+    assert.equal(runs.runs[1].phaseKnown, false, label);
+    assert.equal(runs.runs[1].sampleCount, 0, label);
+    assert.equal(runs.breakInfos[0].phaseUnknown, true, label);
+    const direct = measureChannels({
+      bytes: new Uint8Array(24),
+      width: LA_WIDTH_16,
+      channels: [0],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason: 'seq-gap', ...entry }],
+    });
+    assert.equal(direct.value.phaseUnknown, true, label);
+    assert.notEqual(direct.value.precision, 'sample', label);
+  }
+  const runsValid = build16BitPhaseRuns({
+    byteLength: 24,
+    byteBase: 0,
+    breaks: [
+      { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 1 },
+      { offsetBytes: 9, reason: 'bad-frame', anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    ],
+  });
+  assert.deepEqual(runsValid.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+    [0, 3, true],
+    [3, 9, true],
+    [9, 24, true],
+  ]);
+  assert.equal(runsValid.runs[2].phaseAtStart, 0);
+  assert.equal(runsValid.runs[2].alignStartByte, 9);
+
+  // Break store meta validation: invalid or contradictory meta never leaks a
+  // proof; same-offset merges poison conflicts and overflow terminalizes.
+  for (const meta of [
+    { lostByteCount: 2, lostBytes: 1 },
+    { lostByteCount: -1, lostBytes: 1 },
+    { lostByteCount: 1e308 },
+    { lostByteCount: 9007199254740993 },
+    { anchor: { kind: 'frame-start-verified' } },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 1 } },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostByteCount: 2 },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 }, lostByteCount: 1 },
+  ]) {
+    const label = JSON.stringify(meta);
+    const store = createBurstStore({ maxBytes: 64 });
+    store.addBreak(3, 'seq-gap', meta);
+    const listed = store.breaks();
+    assert.equal(listed.length, 1, label);
+    assert.equal(listed[0].anchor, undefined, label);
+    assert.equal(listed[0].lostByteCount, undefined, label);
+    assert.equal(describeBreakPhases(listed, { width: LA_WIDTH_16 })[0].phaseUnknown, true, label);
+  }
+  for (const reason of ['bad-header-crc', 'resync', 'bad-magic', 'bad-length', 'short-frame', 'custom-loss']) {
+    const store = createBurstStore({ maxBytes: 64 });
+    store.addBreak(3, reason, { lostByteCount: 1 });
+    const listed = store.breaks();
+    assert.equal(listed[0].lostByteCount, undefined, reason);
+    assert.equal(listed[0].anchor, undefined, reason);
+    assert.equal(describeBreakPhases(listed, { width: LA_WIDTH_16 })[0].phaseUnknown, true, reason);
+  }
+  const mergeConflict = createBreakTracker();
+  mergeConflict.add(3, 'seq-gap', { lostByteCount: 2 });
+  mergeConflict.add(3, 'seq-gap', { lostByteCount: 1 });
+  assert.equal(mergeConflict.list()[0].lostByteCount, undefined);
+  assert.equal(describeBreakPhases(mergeConflict.list(), { width: LA_WIDTH_16 })[0].phaseUnknown, true);
+  const anchorLostConflict = createBurstStore({ maxBytes: 64 });
+  anchorLostConflict.addBreak(3, 'seq-gap', { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } });
+  anchorLostConflict.addBreak(3, 'seq-gap', { lostByteCount: 1 });
+  assert.equal(anchorLostConflict.breaks()[0].anchor, undefined);
+  assert.equal(anchorLostConflict.breaks()[0].lostByteCount, undefined);
+  assert.equal(describeBreakPhases(anchorLostConflict.breaks(), { width: LA_WIDTH_16 })[0].phaseUnknown, true);
+  // Reasons merged onto a proof invalidate it (resync cannot share a proof).
+  const reasonPoison = createBurstStore({ maxBytes: 64 });
+  reasonPoison.addBreak(3, 'seq-gap', { lostByteCount: 1 });
+  reasonPoison.addBreak(3, 'resync');
+  assert.equal(reasonPoison.breaks()[0].lostByteCount, undefined);
+  assert.equal(describeBreakPhases(reasonPoison.breaks(), { width: LA_WIDTH_16 })[0].phaseUnknown, true);
+  // A later malformed proof at the same offset poisons an earlier valid one.
+  const latePoison = createBurstStore({ maxBytes: 64 });
+  latePoison.addBreak(3, 'seq-gap', { lostByteCount: 1 });
+  latePoison.addBreak(3, 'seq-gap', { lostByteCount: 2, lostBytes: 1 });
+  assert.equal(latePoison.breaks()[0].lostByteCount, undefined);
+  assert.equal(describeBreakPhases(latePoison.breaks(), { width: LA_WIDTH_16 })[0].phaseUnknown, true);
+});
+
+test('item349 overflow sentinel is unconditionally terminal and cannot be downgraded or reanchored', () => {
+  const bytes = new Uint8Array(24);
+  const overflowProofs = [
+    { taintToEnd: false },
+    { taintToEnd: false, anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    { taintToEnd: false, lostByteCount: 2 },
+    { taintToEnd: false, lostByteCount: 1 },
+    { taintToEnd: false, lostByteCount: 2, anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+  ];
+  for (const extra of overflowProofs) {
+    const label = JSON.stringify(extra);
+    const measured = measureChannels({
+      bytes,
+      width: LA_WIDTH_16,
+      channels: [0],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, ...extra }],
+    });
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.equal(measured.value.complete, false, label);
+    assert.equal(measured.value.precision, 'partial', label);
+    assert.ok(measured.value.completenessReasons.includes(BREAK_TABLE_OVERFLOW_REASON), label);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 1]],
+      label,
+    );
+    assert.equal(measured.value.channels[0].edgeCount, 0, label);
+    assert.equal(measured.value.channels[0].pulseWidth.high.count, 0, label);
+    assert.equal(measured.value.channels[0].precision, 'partial', label);
+    assert.equal(measured.value.breaks[0].overflow, true, label);
+    assert.equal(measured.value.breaks[0].taintToEnd, true, label);
+    assert.equal(measured.value.breaks[0].phase, 'unknown', label);
+    assert.equal(measured.value.breaks[0].anchor, undefined, label);
+    assert.equal(measured.value.breaks[0].lostByteCount, undefined, label);
+
+    const edges = extractEdges({
+      bytes,
+      width: LA_WIDTH_16,
+      channels: [0],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, ...extra }],
+      limit: 100,
+    });
+    assert.equal(edges.value.phaseUnknown, true, label);
+    assert.equal(edges.value.complete, false, label);
+    assert.ok(edges.value.completenessReasons.includes('phase-unknown'), label);
+    assert.deepEqual(edges.value.edges, [], label);
+    assert.notEqual(edges.value.precision, 'sample', label);
+
+    const normalized = normalizeBreakOffsets(
+      [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, ...extra }],
+      { width: LA_WIDTH_16 },
+    );
+    assert.equal(normalized[0].overflow, true, label);
+    assert.equal(normalized[0].taintToEnd, true, label);
+    assert.equal(normalized[0].phaseUnknown, true, label);
+    assert.equal(normalized[0].anchor, undefined, label);
+    assert.equal(normalized[0].lostByteCount, undefined, label);
+
+    const described = describeBreakPhases(
+      [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, ...extra }],
+      { width: LA_WIDTH_16 },
+    );
+    assert.equal(described[0].phase, 'unknown', label);
+    assert.equal(described[0].phaseUnknown, true, label);
+    assert.equal(described[0].phaseSource, 'break-table-overflow', label);
+    assert.ok(described[0].reasons.includes('phase-unknown'), label);
+
+    const runs = build16BitPhaseRuns({
+      byteLength: 24,
+      byteBase: 0,
+      breaks: [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, ...extra }],
+    });
+    assert.equal(runs.runs[1].phaseKnown, false, label);
+    assert.equal(runs.runs[1].sampleCount, 0, label);
+    assert.equal(runs.breakInfos[0].phaseUnknown, true, label);
+  }
+
+  // overflow:true wins even when only the overflow flag (with an eligible
+  // reason) is present; later anchor/lost breaks stay terminal.
+  const flagOnly = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: [
+      { offsetBytes: 3, reason: 'seq-gap', overflow: true, taintToEnd: false, anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+      { offsetBytes: 12, reason: 'seq-gap', lostByteCount: 1 },
+      { offsetBytes: 16, reason: 'seq-gap', anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    ],
+  });
+  assert.equal(flagOnly.value.phaseUnknown, true);
+  assert.ok(flagOnly.value.completenessReasons.includes('phase-unknown'));
+  assert.deepEqual(
+    flagOnly.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+    [[0, 1]],
+  );
+  assert.equal(flagOnly.value.channels[0].edgeCount, 0);
+  assert.equal(flagOnly.value.channels[0].pulseWidth.high.count, 0);
+  assert.equal(flagOnly.value.breaks[0].overflow, true);
+  assert.equal(flagOnly.value.breaks[1].phase, 'unknown');
+  assert.equal(flagOnly.value.breaks[2].phase, 'unknown');
+
+  // Store overflow creation ignores taintToEnd:false and strips proof fields.
+  const store = createBurstStore({ maxBytes: 64 });
+  store.addBreak(3, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'], {
+    overflow: true,
+    taintToEnd: false,
+    anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 },
+    lostByteCount: 2,
+  });
+  const listed = store.breaks();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].overflow, true);
+  assert.equal(listed[0].taintToEnd, true);
+  assert.equal(listed[0].anchor, undefined);
+  assert.equal(listed[0].lostByteCount, undefined);
+  assert.deepEqual(listed[0].reasons, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap']);
+  const storeMeasured = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: listed,
+  });
+  assert.equal(storeMeasured.value.phaseUnknown, true);
+  assert.ok(storeMeasured.value.completenessReasons.includes('phase-unknown'));
+  assert.deepEqual(
+    storeMeasured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+    [[0, 1]],
+  );
+
+  // Normal taintToEnd:true overflow behavior is unchanged.
+  const normal = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, taintToEnd: true }],
+  });
+  assert.equal(normal.value.phaseUnknown, true);
+  assert.deepEqual(
+    normal.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+    [[0, 1]],
+  );
+  assert.ok(normal.value.completenessReasons.includes('phase-unknown'));
 });
 
 test('item349 after-break even-length buffer windows and cursors inherit phase-unknown contamination', () => {

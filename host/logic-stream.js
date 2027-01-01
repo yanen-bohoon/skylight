@@ -8,6 +8,7 @@
  */
 
 import { LOGIC_ERROR_CODES, LOGIC_LIMITS } from './logic-contract.js';
+import { parsePhaseProof } from './logic-analysis.js';
 
 function copyBytes(bytes) {
   if (bytes instanceof Uint8Array) return bytes;
@@ -31,35 +32,44 @@ function normalizeBreakReasons(input) {
 
 /**
  * Carry only structurally valid 16-bit phase proofs through the bounded break
- * table (exact {kind:'frame-start-verified', payloadOffsetBytes:0} anchor or
- * non-negative integer lostByteCount/lostBytes). Arbitrary meta flags such as
- * aligned:true are intentionally not treated as proof.
+ * table using the shared strict validator: exact
+ * {kind:'frame-start-verified', payloadOffsetBytes:0} anchor or a non-negative
+ * safe integer lostByteCount/lostBytes on a proof-eligible break reason.
+ * Malformed, contradictory or alias-mismatched meta is rejected as a whole.
  */
-function extractBreakProofMeta(meta) {
-  if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) return null;
+function extractBreakProofMeta(meta, reasons) {
+  const parsed = parsePhaseProof(meta, { reasons });
+  if (parsed.state !== 'valid') return { state: parsed.state, proof: null };
   const proof = {};
-  const candidate = meta.anchor;
-  if (candidate !== null
-    && typeof candidate === 'object'
-    && !Array.isArray(candidate)
-    && candidate.kind === 'frame-start-verified'
-    && (candidate.payloadOffsetBytes === undefined || candidate.payloadOffsetBytes === 0)) {
-    proof.anchor = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
-  }
-  if (Number.isInteger(meta.lostByteCount) && meta.lostByteCount >= 0) {
-    proof.lostByteCount = meta.lostByteCount;
-  } else if (Number.isInteger(meta.lostBytes) && meta.lostBytes >= 0) {
-    proof.lostByteCount = meta.lostBytes;
-  }
-  return Object.keys(proof).length === 0 ? null : proof;
+  if (parsed.anchor !== null) proof.anchor = { ...parsed.anchor };
+  if (parsed.lostByteCount !== null) proof.lostByteCount = parsed.lostByteCount;
+  return { state: 'valid', proof };
 }
 
-function mergeBreakProof(target, proof) {
+function rejectBreakProof(target) {
+  target.proofInvalid = true;
+  delete target.anchor;
+  delete target.lostByteCount;
+}
+
+function mergeBreakProof(target, resolution) {
+  if (resolution.state === 'none') return;
+  if (resolution.state === 'invalid' || target.proofInvalid === true) {
+    rejectBreakProof(target);
+    return;
+  }
+  const proof = resolution.proof;
   if (proof === null) return;
-  if (proof.anchor !== undefined && target.anchor === undefined) target.anchor = { ...proof.anchor };
-  if (proof.lostByteCount !== undefined) {
-    if (target.lostByteCount === undefined) target.lostByteCount = proof.lostByteCount;
-    else if (target.lostByteCount !== proof.lostByteCount) target.lostByteCount = null;
+  const proofKind = proof.anchor !== undefined ? 'anchor' : 'lost';
+  const targetKind = target.anchor !== undefined ? 'anchor' : (target.lostByteCount !== undefined ? 'lost' : 'none');
+  if (targetKind === 'none') {
+    if (proof.anchor !== undefined) target.anchor = { ...proof.anchor };
+    if (proof.lostByteCount !== undefined) target.lostByteCount = proof.lostByteCount;
+    return;
+  }
+  if (targetKind !== proofKind || (proofKind === 'lost' && target.lostByteCount !== proof.lostByteCount)) {
+    // Conflicting proofs folded onto the same offset fail closed.
+    rejectBreakProof(target);
   }
 }
 
@@ -81,7 +91,9 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
   const droppedReasons = [];
 
   function isOverflowInput(normalized, meta) {
-    return meta?.overflow === true || normalized.includes(BREAK_TABLE_OVERFLOW_REASON);
+    return meta?.overflow === true
+      || meta?.taintToEnd === true
+      || normalized.includes(BREAK_TABLE_OVERFLOW_REASON);
   }
 
   function canonicalOverflowReasons(normalized) {
@@ -113,7 +125,9 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
       if (normalized.length === 0) return null;
       const overflowInput = isOverflowInput(normalized, meta);
       const sourceDropped = sourceDroppedBreaks(meta);
-      const proof = overflowInput ? null : extractBreakProofMeta(meta);
+      const proofResolution = overflowInput
+        ? { state: 'none', proof: null }
+        : extractBreakProofMeta(meta, normalized);
       const last = entries[entries.length - 1];
       if (last !== undefined && last.offsetBytes === offset) {
         if (overflowInput) {
@@ -124,6 +138,7 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
           last.taintToEnd = true;
           delete last.anchor;
           delete last.lostByteCount;
+          delete last.proofInvalid;
           if (sourceDropped > 0) {
             const prior = Number.isInteger(last.droppedBreaks) ? last.droppedBreaks : 0;
             last.droppedBreaks = prior + sourceDropped;
@@ -132,8 +147,36 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
           for (const reason of normalized) {
             if (!last.reasons.includes(reason)) last.reasons.push(reason);
           }
-          if (meta?.taintToEnd === true) last.taintToEnd = true;
-          mergeBreakProof(last, proof);
+          if (last.overflow === true) {
+            last.taintToEnd = true;
+            delete last.anchor;
+            delete last.lostByteCount;
+            delete last.proofInvalid;
+            return last;
+          }
+          // Reasons merged onto an existing proof can invalidate it (e.g. a
+          // resync reason), so re-validate the combined break before keeping
+          // or attaching a proof.
+          if (last.proofInvalid === true) {
+            rejectBreakProof(last);
+          } else if (last.anchor !== undefined || last.lostByteCount !== undefined) {
+            const combined = parsePhaseProof(
+              {
+                ...(last.anchor === undefined ? {} : { anchor: last.anchor }),
+                ...(last.lostByteCount === undefined ? {} : { lostByteCount: last.lostByteCount }),
+              },
+              { reasons: last.reasons },
+            );
+            if (combined.state !== 'valid') rejectBreakProof(last);
+          }
+          if (proofResolution.state === 'valid') {
+            const combined = parsePhaseProof(proofResolution.proof, { reasons: last.reasons });
+            mergeBreakProof(last, combined.state === 'valid'
+              ? { state: 'valid', proof: proofResolution.proof }
+              : { state: 'invalid', proof: null });
+          } else {
+            mergeBreakProof(last, proofResolution);
+          }
         }
         return last;
       }
@@ -157,9 +200,11 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
         if (sourceDropped > 0) entry.droppedBreaks = sourceDropped;
       } else {
         entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
-        if (proof !== null) {
-          if (proof.anchor !== undefined) entry.anchor = { ...proof.anchor };
-          if (proof.lostByteCount !== undefined) entry.lostByteCount = proof.lostByteCount;
+        if (proofResolution.state === 'valid' && proofResolution.proof !== null) {
+          if (proofResolution.proof.anchor !== undefined) entry.anchor = { ...proofResolution.proof.anchor };
+          if (proofResolution.proof.lostByteCount !== undefined) entry.lostByteCount = proofResolution.proof.lostByteCount;
+        } else if (proofResolution.state === 'invalid') {
+          entry.proofInvalid = true;
         }
       }
       entries.push(entry);
@@ -173,12 +218,14 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
         ...(entry.overflow === true
           ? {
             overflow: true,
-            taintToEnd: entry.taintToEnd === true,
+            taintToEnd: true,
             ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
           }
           : {
-            ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
-            ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+            ...(entry.proofInvalid === true || entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+            ...(entry.proofInvalid === true || !Number.isInteger(entry.lostByteCount)
+              ? {}
+              : { lostByteCount: entry.lostByteCount }),
           }),
       }));
       if (dropped > 0) {
