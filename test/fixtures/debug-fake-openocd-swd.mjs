@@ -16,6 +16,9 @@
  * chip-id-mismatch / chip-id-read-fail / chip-id-missing / chip-id-malformed / chip-id-zero /
  * flash-error / flash-verify-fail / flash-verify-missing / flash-verify-wrong-count /
  * flash-hang / flash-noisy / flash-stale-verify / erase-error / reset-fail /
+ * fault-missing-reg / fault-partial / fault-partial-multi / fault-partial-overlap-last / fault-malformed / fault-all-missing /
+ * fault-nonfault-reg-fail / fault-partial-mixed / fault-target-not-examined /
+ * fault-partial-noisy / fault-permission / fault-timeout / fault-syntax /
  * no-shutdown / bind-fail
  */
 import { existsSync, statSync } from 'node:fs';
@@ -351,6 +354,46 @@ async function executeCommand(inner) {
       dfsr: '0x00000000', sfsr: '0x00000000', sfar: '0x00000000',
     };
     for (let index = 0; index <= 12; index += 1) values[`r${index}`] = `0x${(0x20000000 + index * 4).toString(16)}`;
+    const faultNames = new Set(['cfsr', 'hfsr', 'mmfar', 'bfar', 'dfsr', 'sfsr', 'sfar']);
+    if (mode === 'fault-all-missing' && faultNames.has(name)) {
+      return { ok: false, error: `invalid register ${name}` };
+    }
+    if (mode === 'fault-nonfault-reg-fail' && name === 'pc') {
+      return { ok: false, error: `invalid register ${name}` };
+    }
+    if (mode === 'fault-partial-mixed' && (name === 'hfsr' || name === 'pc')) {
+      return { ok: false, error: `invalid register ${name}` };
+    }
+    if (mode === 'fault-missing-reg' && name === 'cfsr') {
+      return { ok: false, error: `invalid register ${name}` };
+    }
+    if (mode === 'fault-partial' && name === 'hfsr') {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-partial-multi' && (name === 'hfsr' || name === 'bfar')) {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-partial-overlap-last' && (name === 'cfsr' || name === 'hfsr')) {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-partial-noisy' && name === 'hfsr') {
+      return { ok: false, error: `Failed to read register ${name}\n\tat C:\\Users\\secret\\probe.cfg and /home/secret/fw.elf \u001b[31mboom\u001b[0m\u0000   end` };
+    }
+    if (mode === 'fault-target-not-examined' && name === 'hfsr') {
+      return { ok: false, error: `invalid register ${name}; target not examined` };
+    }
+    if (mode === 'fault-permission' && name === 'hfsr') {
+      return { ok: false, error: `permission denied reading register ${name}; device not found` };
+    }
+    if (mode === 'fault-timeout' && name === 'hfsr') {
+      return { ok: false, error: `timeout while reading register ${name}; target not found` };
+    }
+    if (mode === 'fault-syntax' && name === 'hfsr') {
+      return { ok: false, error: `syntax error in register command; target not found` };
+    }
+    if (mode === 'fault-malformed' && name === 'bfar') {
+      return { ok: true, value: 'not-a-register-value' };
+    }
     if (!Object.hasOwn(values, name)) return { ok: false, error: `invalid register ${name}` };
     return { ok: true, value: values[name] };
   }

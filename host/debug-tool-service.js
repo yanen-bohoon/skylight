@@ -30,8 +30,10 @@ import { dirname, join, resolve } from 'node:path';
 import { createDebugSession } from './debug-session.js';
 import { debugOpenOcdGateProblem } from './debug-gate.js';
 import {
+  DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE,
   DEBUG_OPENOCD_SOURCE,
   openOcdScriptsDirFor,
+  resolveOpenOcdFaultSnapshotCapability,
 } from './debug-openocd-adapter.js';
 import { createOpenOcdDebugBackendAdapter } from './debug-backend-adapter.js';
 import {
@@ -181,6 +183,99 @@ function targetProfileFailureOfRecord(record) {
     executed: false,
     details: { reason: 'profile-unsupported', targetProfileRef: record?.targetProfileRef ?? null },
   });
+}
+
+/**
+ * fault 快照能力（固定版本矩阵，纯查询，不触碰硬件）：
+ * 通用 `reg <name>` 只证明软件接口，不把假进程测试表述为真实 OpenOCD 完整故障诊断。
+ */
+function faultSnapshotCapabilityForProfile(profile, toolVersion = null) {
+  const version = typeof toolVersion === 'string' && toolVersion.trim() !== '' ? toolVersion.trim() : null;
+  if (profile === null || profile === undefined) {
+    return {
+      status: 'unsupported',
+      profile: null,
+      targetChip: null,
+      targetProfileRef: null,
+      transport: 'generic-reg',
+      registers: [],
+      versions: {},
+      version,
+      verification: 'none',
+      reason: 'profile-unsupported',
+      note: DEBUG_OPENOCD_FAULT_SNAPSHOT_NOTE,
+    };
+  }
+  const backend = isPlainObject(profile.debugBackend) ? profile.debugBackend : {};
+  const resolved = resolveOpenOcdFaultSnapshotCapability({
+    profile: backend.profile ?? null,
+    targetChip: backend.targetChip ?? profile.profileRef,
+    targetProfileRef: profile.profileRef,
+    toolVersion: version,
+  });
+  return {
+    ...resolved,
+    registers: [...resolved.registers],
+    versions: { ...resolved.versions },
+  };
+}
+
+/**
+ * 把 fault 寄存器读取结果整理成结构化诊断：
+ * - 全部读到：status=ok，但 capability 仍如实标注未在真实 OpenOCD/硬件验证；
+ * - 部分读到/缺寄存器：status=partial/not_captured，附 missing 与逐项 diagnostics，
+ *   不冒充完整故障快照。
+ */
+function faultSnapshotDiagnostic({
+  names = [],
+  registers = {},
+  missingEntries = [],
+  capability = null,
+} = {}) {
+  const values = {};
+  const missing = [];
+  for (const name of names) {
+    if (isPlainObject(registers) && Object.hasOwn(registers, name)) values[name] = registers[name];
+    else missing.push(name);
+  }
+  const byName = new Map();
+  if (Array.isArray(missingEntries)) {
+    for (const entry of missingEntries) {
+      if (entry?.kind !== 'register' || typeof entry.name !== 'string' || byName.has(entry.name)) continue;
+      byName.set(entry.name, entry);
+    }
+  }
+  const diagnostics = missing.map((name) => {
+    const entry = byName.get(name);
+    const reason = typeof entry?.reason === 'string' && entry.reason !== '' ? entry.reason : 'not_read';
+    return {
+      register: name,
+      reason,
+      ...(typeof entry?.detail === 'string' && entry.detail !== '' ? { detail: entry.detail } : {}),
+    };
+  });
+  const captured = Object.keys(values).length;
+  const status = missing.length === 0 ? 'ok' : (captured > 0 ? 'partial' : 'not_captured');
+  return {
+    kind: 'fault',
+    status,
+    values,
+    expected: [...names],
+    missing,
+    diagnostics,
+    allRequestedRegistersRead: missing.length === 0,
+    ...(capability === null ? {} : { capability }),
+  };
+}
+
+function inspectItemsSummary(items) {
+  return {
+    requested: items.length,
+    ok: items.filter((item) => item.status === 'ok').length,
+    partial: items.filter((item) => item.status === 'partial').length,
+    notCaptured: items.filter((item) => item.status === 'not_captured').length,
+    failed: items.filter((item) => !['ok', 'partial', 'not_captured'].includes(item.status)).length,
+  };
 }
 
 /**
@@ -2680,6 +2775,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               : 'observed 2 hardware watchpoints accepted on S3; a third failed',
           },
           faultRegisters: [...profile.registerSchema.faultRegisters],
+          faultSnapshot: faultSnapshotCapabilityForProfile(profile, record?.evidence?.toolVersion ?? null),
           resetTypes: ['halt', 'run', 'init'],
           sampling: 'push events only; no polling/halt-resume sampling',
         },
@@ -7163,6 +7259,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       core: capture.core ?? 0,
       source: 'real',
       targetProfileRef: recordProfile.profileRef,
+      toolVersion: record.evidence?.toolVersion ?? null,
+      faultCapability: faultSnapshotCapabilityForProfile(recordProfile, record.evidence?.toolVersion ?? null),
       hardware: {
         deviceId: record.deviceId,
         endpointId: record.endpointId,
@@ -7456,11 +7554,26 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { items: normalized };
   }
 
-  function readSnapshotItem(snapshot, item) {
+  function readSnapshotItem(snapshot, item, snapshotCapability = null) {
     if (item.core !== 0) {
       return { kind: item.kind, core: item.core, status: 'unsupported', reason: 'core-not-examined' };
     }
-    if (item.kind === 'registers' || item.kind === 'fault') {
+    if (item.kind === 'fault') {
+      const diagnostic = faultSnapshotDiagnostic({
+        names: item.names,
+        registers: snapshot.capture.registers,
+        missingEntries: snapshot.capture.missing,
+        capability: snapshotCapability,
+      });
+      return {
+        core: 0,
+        ...diagnostic,
+        ...(diagnostic.missing.length === 0
+          ? {}
+          : { suggestion: `capture include registers names:${diagnostic.missing.join(',')}` }),
+      };
+    }
+    if (item.kind === 'registers') {
       const values = {};
       const missing = [];
       for (const name of item.names) {
@@ -7562,8 +7675,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       const normalized = normalizeItems(params.items, snapshotProfile);
       if (normalized.failure !== undefined) return normalized.failure;
-      const items = normalized.items.map((item) => readSnapshotItem(snapshot, item));
-      const okCount = items.filter((item) => item.status === 'ok').length;
+      const snapshotCapability = snapshot.faultCapability ?? faultSnapshotCapabilityForProfile(snapshotProfile, snapshot.toolVersion ?? null);
+      const items = normalized.items.map((item) => readSnapshotItem(snapshot, item, snapshotCapability));
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
         sessionId: snapshot.sessionId,
         runId: snapshot.runId,
@@ -7590,7 +7703,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         completeness: snapshot.completeness,
         captureStatus: snapshot.captureStatus ?? snapshot.completeness,
         items,
-        summary: { requested: items.length, ok: okCount, notCaptured: items.filter((item) => item.status === 'not_captured').length, failed: items.filter((item) => item.status !== 'ok' && item.status !== 'not_captured').length },
+        summary: inspectItemsSummary(items),
       });
     }
     const found = recordOf(params, scope);
@@ -7644,11 +7757,46 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       signal: ctx?.signal ?? null,
       timeoutMs: requestTimeoutMs,
     }, ctx);
-    if (reply?.ok !== true) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
-    const data = reply.value?.capture ?? {};
+    const liveCapability = faultSnapshotCapabilityForProfile(liveProfile, record.evidence?.toolVersion ?? null);
+    let data = reply?.value?.capture ?? {};
+    if (reply?.ok !== true) {
+      const partialCapture = isPlainObject(reply?.error?.details?.capture) ? reply.error.details.capture : null;
+      const failureReason = reply?.error?.details?.reason ?? null;
+      const faultRequestedNames = new Set(normalized.items
+        .filter((item) => item.kind === 'fault' && item.core === 0)
+        .flatMap((item) => item.names));
+      const ordinaryRegisterRequestedNames = new Set(normalized.items
+        .filter((item) => item.kind === 'registers' && item.core === 0)
+        .flatMap((item) => item.names));
+      const partialMissing = Array.isArray(partialCapture?.missing) ? partialCapture.missing : [];
+      // 只有失败项全部属于 fault 独有请求寄存器集合时才作为 fault partial 诊断；
+      // 普通寄存器/内存等非 fault 失败（含与 fault 寄存器同名的完全/部分重叠项）
+      // 必须保留原始失败信封，不得吞成 ok:true partial。
+      const faultOnlyPartial = partialCapture !== null
+        && faultRequestedNames.size > 0
+        && partialMissing.length > 0
+        && partialMissing.every((entry) => entry?.kind === 'register'
+          && typeof entry.name === 'string'
+          && faultRequestedNames.has(entry.name)
+          && !ordinaryRegisterRequestedNames.has(entry.name))
+        && ['tcl-command-failed', 'register-missing', 'register-malformed', 'register-unsupported'].includes(failureReason);
+      if (!faultOnlyPartial) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
+      data = partialCapture;
+    }
     const items = normalized.items.map((item, index) => {
       if (item.core !== 0) return { kind: item.kind, core: item.core, status: 'unsupported', reason: 'core-not-examined' };
-      if (item.kind === 'registers' || item.kind === 'fault') {
+      if (item.kind === 'fault') {
+        return {
+          core: 0,
+          ...faultSnapshotDiagnostic({
+            names: item.names,
+            registers: data.registers ?? {},
+            missingEntries: data.missing ?? [],
+            capability: liveCapability,
+          }),
+        };
+      }
+      if (item.kind === 'registers') {
         const values = {};
         const missing = [];
         for (const name of item.names) {
@@ -7688,6 +7836,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return { kind: item.kind, core: 0, status: 'not_captured', reason: 'symbols-not-captured' };
     });
+    const faultItems = items.filter((item) => item.kind === 'fault');
+    const hasPartialFault = faultItems.some((item) => item.status === 'partial');
+    const hasNotCapturedFault = faultItems.some((item) => item.status === 'not_captured');
+    const faultStatusFields = hasPartialFault
+      ? { partial: true, captureStatus: 'partial', warning: 'fault-snapshot-partial' }
+      : (hasNotCapturedFault
+        ? { partial: false, captureStatus: 'not_captured', warning: 'fault-snapshot-not-captured' }
+        : {});
     updateCore(record, 0, 'halted');
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
       sessionId: record.session.sessionId,
@@ -7705,8 +7861,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stopId: record.stop?.stopId ?? null,
       observedAt: now(),
       consistency: reply.value?.consistency ?? { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+      ...faultStatusFields,
       items,
-      summary: { requested: items.length, ok: items.filter((item) => item.status === 'ok').length, notCaptured: items.filter((item) => item.status === 'not_captured').length, failed: 0 },
+      summary: inspectItemsSummary(items),
     });
   }
 
@@ -7730,6 +7887,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return { failure: debugEnvelopeError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
     }
     const registers = new Set();
+    const faultRegisters = [];
     const memory = [];
     const optional = [];
     const variables = [];
@@ -7747,6 +7905,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (entry.kind === 'registers' || entry.kind === 'fault') {
         const names = entry.kind === 'fault' ? [...registerSchema.faultRegisters] : (Array.isArray(entry.names) ? entry.names : defaultRegisterNames);
         for (const name of names) {
+          if (entry.kind === 'fault' && typeof name === 'string') faultRegisters.push(name);
           if (typeof name !== 'string' || !registerSchema.names.includes(name)) {
             if (required) return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
             optional.push({ kind: 'register', name, reason: 'register-unsupported' });
@@ -7821,7 +7980,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const memoryBytes = memory.reduce((sum, block) => sum + block.length, 0);
     const requiredItems = registers.size + memory.length + (stackDepth === null ? 0 : 1);
     const requiredBytes = registers.size * 4 + memoryBytes + (stackDepth === null ? 0 : stackDepth * 4);
-    return { plan: { registers: [...registers], memory, stackDepth, optional, variables, tasks, requiredItems, requiredBytes, totalBytes: requiredBytes } };
+    return {
+      plan: {
+        registers: [...registers],
+        faultRegisters: [...new Set(faultRegisters)],
+        memory,
+        stackDepth,
+        optional,
+        variables,
+        tasks,
+        requiredItems,
+        requiredBytes,
+        totalBytes: requiredBytes,
+      },
+    };
   }
 
   async function actionCapture(ctx, params, scope) {
@@ -8097,6 +8269,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const captureStatus = captureStatusFrom(value, details)
       ?? (reply?.ok === true ? 'complete' : (Array.isArray(captured?.missing) && captured.missing.length > 0 ? 'partial' : 'failed'));
     const missing = [...(Array.isArray(captured?.missing) ? captured.missing : []), ...plan.optional];
+    const faultSnapshot = Array.isArray(plan.faultRegisters) && plan.faultRegisters.length > 0
+      ? {
+        core: 0,
+        ...faultSnapshotDiagnostic({
+          names: plan.faultRegisters,
+          registers: captured?.registers ?? {},
+          missingEntries: missing,
+          capability: faultSnapshotCapabilityForProfile(targetProfileOfRecord(record), record.evidence?.toolVersion ?? null),
+        }),
+      }
+      : null;
     const observedFirmware = firmwareFingerprintOf(details) ?? firmwareFingerprintOf(value);
     if (observedFirmware !== null) {
       if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
@@ -8173,6 +8356,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         haltDurationMs,
         missing,
         budgetExhausted,
+        ...(faultSnapshot === null ? {} : { faultSnapshot }),
         ...warning === null ? {} : { warning, warnings },
       };
     }
@@ -8236,6 +8420,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       haltDurationMs,
       missing,
       budgetExhausted,
+      ...(faultSnapshot === null ? {} : { faultSnapshot }),
       consistency: value.consistency,
       completeness: snapshot.completeness,
       ...warning === null ? {} : { warning, warnings },
