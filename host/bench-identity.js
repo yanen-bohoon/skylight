@@ -152,7 +152,19 @@ function createStableDeviceIdFromHostEvidenceCore(roleOrEvidence, evidenceOrRole
       options = maybeOptions;
     } else {
       options = evidenceOrRole === undefined || evidenceOrRole === null ? {} : evidenceOrRole;
-      if (isCleanPlainObject(options) && options.role !== undefined) role = options.role;
+      if (isCleanPlainObject(options)) {
+        // 只从自有数据描述符读取 role，绝不执行 options 上的访问器 getter；访问器由后续
+        // snapshotRecordData(options, { accessors: 'reject' }) 统一拒绝。
+        let roleDescriptor;
+        try {
+          roleDescriptor = Object.getOwnPropertyDescriptor(options, 'role');
+        } catch {
+          roleDescriptor = undefined;
+        }
+        if (roleDescriptor !== undefined && 'value' in roleDescriptor && roleDescriptor.value !== undefined) {
+          role = roleDescriptor.value;
+        }
+      }
     }
   } else {
     role = roleOrEvidence;

@@ -406,12 +406,42 @@ export function safeArrayLength(value, maxLength = BENCH_SNAPSHOT_MAX_LENGTH) {
   }
 }
 
+/**
+ * 安全读取 `options` 上的快照配置项：只认自有数据描述符，绝不执行 getter / Proxy get trap。
+ * 任何访问器或不可读 options 一律标记为 poisoned，由调用方回落到严格 `'reject'` 语义。
+ */
+function readSnapshotOptions(options) {
+  const result = { maxLength: undefined, accessors: undefined, maxDepth: undefined, poisoned: false };
+  if (options === null || options === undefined) return result;
+  if (typeof options !== 'object' && typeof options !== 'function') {
+    result.poisoned = true;
+    return result;
+  }
+  for (const key of ['maxLength', 'accessors', 'maxDepth']) {
+    let descriptor;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(options, key);
+    } catch {
+      result.poisoned = true;
+      return result;
+    }
+    if (descriptor === undefined) continue;
+    if (!('value' in descriptor)) {
+      result.poisoned = true;
+      return result;
+    }
+    result[key] = descriptor.value;
+  }
+  return result;
+}
+
 export function snapshotArrayData(value, options = {}) {
   try {
-    const maxLength = Number.isSafeInteger(options?.maxLength) && options.maxLength >= 0
-      ? options.maxLength
+    const optionSnapshot = readSnapshotOptions(options);
+    const maxLength = !optionSnapshot.poisoned && Number.isSafeInteger(optionSnapshot.maxLength) && optionSnapshot.maxLength >= 0
+      ? optionSnapshot.maxLength
       : BENCH_SNAPSHOT_MAX_LENGTH;
-    const accessors = options?.accessors ?? 'reject';
+    const accessors = optionSnapshot.poisoned ? 'reject' : (optionSnapshot.accessors ?? 'reject');
     const length = safeArrayLength(value, maxLength);
     if (length === null) return { ok: false, field: 'length' };
     const out = [];
@@ -451,11 +481,14 @@ export function snapshotArrayData(value, options = {}) {
 
 export function snapshotRecordData(input, options = {}) {
   try {
-    const maxLength = Number.isSafeInteger(options?.maxLength) && options.maxLength >= 0
-      ? options.maxLength
+    const optionSnapshot = readSnapshotOptions(options);
+    const maxLength = !optionSnapshot.poisoned && Number.isSafeInteger(optionSnapshot.maxLength) && optionSnapshot.maxLength >= 0
+      ? optionSnapshot.maxLength
       : BENCH_SNAPSHOT_MAX_LENGTH;
-    const accessors = options?.accessors ?? 'reject';
-    const maxDepth = Number.isSafeInteger(options?.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : 8;
+    const accessors = optionSnapshot.poisoned ? 'reject' : (optionSnapshot.accessors ?? 'reject');
+    const maxDepth = !optionSnapshot.poisoned && Number.isSafeInteger(optionSnapshot.maxDepth) && optionSnapshot.maxDepth >= 0
+      ? optionSnapshot.maxDepth
+      : 8;
     const active = new Set();
     const fail = (field = null) => ({ ok: false, field });
     const walk = (item, depth, keyHint) => {
@@ -534,6 +567,7 @@ export function snapshotRecordData(input, options = {}) {
             raw = descriptor.value;
           } else {
             if (accessors === 'skip') continue;
+            if (accessors === 'reject') return fail(key);
             try {
               raw = Reflect.get(item, key, item);
             } catch {
@@ -590,7 +624,8 @@ export function snapshotTopFields(input, accessors = 'reject') {
 
 export function snapshotRecordList(records, options = {}) {
   try {
-    const accessors = options?.accessors ?? 'skip';
+    const optionSnapshot = readSnapshotOptions(options);
+    const accessors = optionSnapshot.poisoned ? 'reject' : (optionSnapshot.accessors ?? 'reject');
     if (records === undefined || records === null) return { ok: true, list: [] };
     let isArr = false;
     try {
@@ -598,14 +633,22 @@ export function snapshotRecordList(records, options = {}) {
     } catch {
       return { ok: false };
     }
-    if (!isArr) return { ok: true, list: [records] };
+    if (!isArr) {
+      if (isCleanPlainObject(records)) {
+        const recordSnap = snapshotRecordData(records, { accessors, maxDepth: 6 });
+        if (!recordSnap.ok) return { ok: false };
+        return { ok: true, list: [recordSnap.value] };
+      }
+      return { ok: true, list: [records] };
+    }
     const snap = snapshotArrayData(records, { accessors });
     if (!snap.ok) return { ok: false };
     const out = [];
     for (const item of snap.value) {
       if (isCleanPlainObject(item)) {
         const recordSnap = snapshotRecordData(item, { accessors, maxDepth: 6 });
-        out.push(recordSnap.ok ? recordSnap.value : null);
+        if (!recordSnap.ok) return { ok: false };
+        out.push(recordSnap.value);
       } else {
         out.push(item);
       }
@@ -2432,7 +2475,22 @@ function collectHostEvidenceList(hostEvidence) {
     for (let index = 0; index < length; index += 1) {
       let entry;
       try {
-        entry = hostEvidence[index];
+        const descriptor = Object.getOwnPropertyDescriptor(hostEvidence, String(index));
+        if (descriptor === undefined) {
+          entry = undefined;
+        } else if (!('value' in descriptor)) {
+          // 访问器索引一律拒绝且不执行 getter。
+          return {
+            ok: false,
+            failure: unstableIdentity(
+              'hostEvidence entries must be issued by the Host issuer and frozen',
+              { reason: 'host-evidence-invalid' },
+              'identity-source-not-host-evidence',
+            ),
+          };
+        } else {
+          entry = descriptor.value;
+        }
       } catch {
         entry = undefined;
       }
@@ -3330,7 +3388,12 @@ function checkDuplicateTargetCore(existingRecords, candidate) {
       for (const key of ['projectKey', 'targetId', 'benchId']) {
         if (!Object.hasOwn(candidate, key)) continue;
         const descriptor = Object.getOwnPropertyDescriptor(candidate, key);
-        if (descriptor && Reflect.get(candidate, key) !== descriptor.value) {
+        if (descriptor === undefined) continue;
+        if (!('value' in descriptor)) {
+          // 访问器字段一律拒绝且不执行 getter（与 snapshotTopFields('reject') 语义一致）。
+          return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'candidate target fields cannot be read reliably', { field: key }, 'duplicate-target-unverified');
+        }
+        if (Reflect.get(candidate, key) !== descriptor.value) {
           return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'candidate target fields cannot be read reliably', { field: key }, 'duplicate-target-unverified');
         }
       }

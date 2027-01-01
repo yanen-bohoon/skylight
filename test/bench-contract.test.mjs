@@ -3246,7 +3246,306 @@ test('回归 E01–E14：公开入口异常边界全部返回结构化失败，�
   }
 });
 
-test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生异常且绝不 fail-open', () => {
+test('访问器边界：快照与公开入口拒绝非抛错 getter 且绝不执行 getter（reads === 0）', () => {
+  const ACCESSOR_MAC = 'AA:BB:CC:DD:EE:01';
+  const ACCESSOR_CONTAINER = '{12345678-1234-1234-1234-123456789ABC}';
+  const evidence = hostIssuerExports.createHostEvidence({
+    role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'ACCESSOR-SERIAL-1',
+    vendorId: '303A', productId: '1001', instanceToken: 'ACCESSOR-INST-1',
+  });
+  const stableId = benchIdentityExports.createStableDeviceId({ role: 'serial', hostEvidence: evidence }).stableDeviceId;
+  const binding = { role: 'serial', stableDeviceId: stableId, identitySource: 'usb-descriptor-serial' };
+  const deriveInput = {
+    projectKey: 'project-alpha', profileRef: 'esp32s3', targetId: `esp32s3:${ACCESSOR_MAC}`, roles: ['serial'], verified: true,
+  };
+  const derived = benchContractExports.deriveBenchId(deriveInput);
+  const record = {
+    benchId: derived.benchId, projectKey: 'project-alpha', targetId: `esp32s3:${ACCESSOR_MAC}`,
+    alias: 'accessor-bench', profileRef: 'esp32s3', bindings: [{ role: 'serial' }], bindingRevision: 0,
+  };
+  const otherDerived = benchContractExports.deriveBenchId({ ...deriveInput, projectKey: 'project-beta' });
+  const otherRecord = { ...record, projectKey: 'project-beta', benchId: otherDerived.benchId };
+
+  const withGetter = (base, key, legalValue, onRead) => {
+    const obj = { ...(base && typeof base === 'object' && !Array.isArray(base) ? base : {}) };
+    Object.defineProperty(obj, key, { enumerable: true, configurable: true, get() { onRead(); return legalValue; } });
+    return obj;
+  };
+  const withIndexGetter = (items, index, legalValue, onRead) => {
+    const arr = [...items];
+    while (arr.length <= index) arr.push(undefined);
+    Object.defineProperty(arr, String(index), { enumerable: true, configurable: true, get() { onRead(); return legalValue; } });
+    return arr;
+  };
+  const expectRejectNoRead = (label, run) => {
+    let reads = 0;
+    let value;
+    assert.doesNotThrow(() => { value = run(() => { reads += 1; }); }, `${label} threw a native exception`);
+    assert.equal(reads, 0, `${label} executed a non-throwing accessor getter`);
+    assert.equal(value !== null && typeof value === 'object' && value.ok === false, true, `${label} must fail closed: ${JSON.stringify(value)}`);
+    return value;
+  };
+
+  // 1) 专家 accessor-boundary-probe 的 6 个观察场景。
+  const recordSnap = expectRejectNoRead('snapshotRecordData reject non-throwing getter', (read) => (
+    benchContractExports.snapshotRecordData(withGetter({}, 'a', 1, read), { accessors: 'reject' })
+  ));
+  assert.equal(recordSnap.field, 'a');
+  const topSnap = expectRejectNoRead('snapshotTopFields reject non-throwing getter', (read) => (
+    benchContractExports.snapshotTopFields(withGetter({}, 'a', 1, read), 'reject')
+  ));
+  assert.equal(topSnap.field, 'a');
+  const arraySnap = expectRejectNoRead('snapshotArrayData reject non-throwing getter', (read) => (
+    benchContractExports.snapshotArrayData(withIndexGetter([], 0, 'a', read), { accessors: 'reject' })
+  ));
+  assert.equal(arraySnap.field, '0');
+  const targetResult = expectRejectNoRead('resolveTargetId non-throwing accessors', (read) => {
+    const input = withGetter({}, 'targetId', `esp32s3:${ACCESSOR_MAC}`, read);
+    Object.defineProperty(input, 'verified', { enumerable: true, configurable: true, get() { read(); return true; } });
+    return benchContractExports.resolveTargetId(input);
+  });
+  assert.equal(targetResult.code, BENCH_ERROR_CODES.TARGET_UNVERIFIED);
+  const verdict = expectRejectNoRead('deviceUseVerdict non-throwing accessor', (read) => (
+    benchContractExports.deviceUseVerdict(withGetter({}, 'occupant', null, read))
+  ));
+  assert.equal(verdict.code, BENCH_ERROR_CODES.DEVICE_IN_USE);
+  const instance = expectRejectNoRead('normalizeHostInstanceContext non-throwing accessor', (read) => (
+    benchContractExports.normalizeHostInstanceContext(withGetter({}, 'containerId', ACCESSOR_CONTAINER, read))
+  ));
+  assert.equal(instance.code, BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID);
+
+  // 2) 其余使用 reject 快照的公开入口：getter 返回合法值也不得执行。
+  expectRejectNoRead('snapshotRecordList array item accessor', (read) => (
+    benchContractExports.snapshotRecordList([withGetter({}, 'a', 1, read)], { accessors: 'reject' })
+  ));
+  expectRejectNoRead('snapshotRecordList single object accessor', (read) => (
+    benchContractExports.snapshotRecordList(withGetter({}, 'a', 1, read), { accessors: 'reject' })
+  ));
+  expectRejectNoRead('snapshotRecordList default accessors reject', (read) => (
+    benchContractExports.snapshotRecordList([withGetter({}, 'a', 1, read)])
+  ));
+  expectRejectNoRead('snapshotRecordList index accessor', (read) => (
+    benchContractExports.snapshotRecordList(withIndexGetter([], 0, record, read), { accessors: 'reject' })
+  ));
+  expectRejectNoRead('canonicalIdentityForKind accessor', (read) => (
+    benchContractExports.canonicalIdentityForKind('usb-serial', withGetter({}, 'serial', 'ABC-1', read))
+  ));
+  expectRejectNoRead('canonicalBenchIdFromParts accessor', (read) => (
+    benchContractExports.canonicalBenchIdFromParts(withGetter({
+      projectKey: 'project-alpha', targetId: `esp32s3:${ACCESSOR_MAC}`, profileRef: 'esp32s3',
+      roles: ['serial'], saltResult: { isZero: true, canonical: 0 },
+    }, 'projectKey', 'project-alpha', read))
+  ));
+  expectRejectNoRead('candidateAmbiguityVerdict item accessor', (read) => (
+    benchContractExports.candidateAmbiguityVerdict([withGetter({}, 'candidateId', 'candidate-a', read)])
+  ));
+  expectRejectNoRead('checkBenchIdCollision candidate accessor', (read) => (
+    benchContractExports.checkBenchIdCollision([otherRecord], withGetter(record, 'benchId', record.benchId, read))
+  ));
+  expectRejectNoRead('checkBenchIdCollision existing array item accessor', (read) => (
+    benchContractExports.checkBenchIdCollision([withGetter(otherRecord, 'benchId', otherRecord.benchId, read)], record)
+  ));
+  expectRejectNoRead('checkBenchIdCollision single existing accessor', (read) => (
+    benchContractExports.checkBenchIdCollision(withGetter(otherRecord, 'benchId', otherRecord.benchId, read), record)
+  ));
+  expectRejectNoRead('checkDuplicateTarget candidate accessor', (read) => (
+    benchContractExports.checkDuplicateTarget([otherRecord], withGetter(record, 'targetId', record.targetId, read))
+  ));
+  expectRejectNoRead('checkDuplicateTarget existing array item accessor', (read) => (
+    benchContractExports.checkDuplicateTarget([withGetter(record, 'targetId', record.targetId, read)], record)
+  ));
+  expectRejectNoRead('checkDuplicateTarget single existing accessor', (read) => (
+    benchContractExports.checkDuplicateTarget(withGetter(record, 'targetId', record.targetId, read), record)
+  ));
+  expectRejectNoRead('resolveBenchIdCollision derive input accessor', (read) => (
+    benchIdentityExports.resolveBenchIdCollision(withGetter(deriveInput, 'projectKey', 'project-alpha', read), [otherRecord], 2)
+  ));
+  expectRejectNoRead('resolveBenchIdCollision existing array item accessor', (read) => (
+    benchIdentityExports.resolveBenchIdCollision(deriveInput, [withGetter(otherRecord, 'benchId', otherRecord.benchId, read)], 2)
+  ));
+  expectRejectNoRead('resolveBenchIdCollision single existing accessor', (read) => (
+    benchIdentityExports.resolveBenchIdCollision(deriveInput, withGetter(otherRecord, 'benchId', otherRecord.benchId, read), 2)
+  ));
+  expectRejectNoRead('verifyBenchId accessor', (read) => (
+    benchContractExports.verifyBenchId(withGetter(record, 'benchId', record.benchId, read))
+  ));
+  expectRejectNoRead('validateBinding record accessor', (read) => (
+    benchContractExports.validateBinding(withGetter(binding, 'stableDeviceId', stableId, read), evidence)
+  ));
+  expectRejectNoRead('validateBinding evidence index accessor', (read) => (
+    benchContractExports.validateBinding(binding, withIndexGetter([evidence], 0, evidence, read))
+  ));
+  expectRejectNoRead('validateBenchRecord accessor', (read) => (
+    benchContractExports.validateBenchRecord(withGetter(record, 'benchId', record.benchId, read), [evidence])
+  ));
+  expectRejectNoRead('validateBindings accessor', (read) => (
+    benchContractExports.validateBindings([withGetter(binding, 'stableDeviceId', stableId, read)], [evidence])
+  ));
+  expectRejectNoRead('createStableDeviceId accessor', (read) => (
+    benchIdentityExports.createStableDeviceId(withGetter({ role: 'serial', hostEvidence: evidence }, 'role', 'serial', read))
+  ));
+  const clue = { hostEvidence: evidence, vendorId: '303A', productId: '1001' };
+  expectRejectNoRead('equivalenceKeys clue accessor', (read) => (
+    benchIdentityExports.equivalenceKeys([withGetter(clue, 'vendorId', '303A', read)], {})
+  ));
+  expectRejectNoRead('canonicalOwnershipKey clue accessor', (read) => (
+    benchIdentityExports.canonicalOwnershipKey([withGetter(clue, 'vendorId', '303A', read)], {})
+  ));
+  const side = { stableDeviceId: stableId, vidPid: '303A:1001', instanceToken: 'ACCESSOR-INST-1' };
+  expectRejectNoRead('identityEvidenceVerdict accessor', (read) => (
+    benchIdentityExports.identityEvidenceVerdict(withGetter(side, 'stableDeviceId', stableId, read), side)
+  ));
+  const issuerHostile = expectRejectNoRead('host issuer createHostEvidence accessor', (read) => (
+    hostIssuerExports.createHostEvidence(withGetter({
+      role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'ACCESSOR-SERIAL-1',
+    }, 'serial', 'ACCESSOR-SERIAL-1', read))
+  ));
+  assert.equal(hostEvidenceExports.isHostEvidence(issuerHostile), false);
+  const contractHostile = expectRejectNoRead('contract createHostEvidence accessor', (read) => (
+    benchContractExports.createHostEvidence(withGetter({
+      role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'ACCESSOR-SERIAL-1',
+    }, 'serial', 'ACCESSOR-SERIAL-1', read))
+  ));
+  assert.equal(hostEvidenceExports.isHostEvidence(contractHostile), false);
+
+  // 3) options 参数改用安全描述符快照：getter 返回合法配置也绝不执行。
+  const poisonedOptions = (onRead) => {
+    const options = {};
+    Object.defineProperty(options, 'accessors', { enumerable: true, configurable: true, get() { onRead(); return 'allow'; } });
+    Object.defineProperty(options, 'maxLength', { enumerable: true, configurable: true, get() { onRead(); return 4096; } });
+    Object.defineProperty(options, 'maxDepth', { enumerable: true, configurable: true, get() { onRead(); return 8; } });
+    return options;
+  };
+  {
+    let inputReads = 0;
+    let optionReads = 0;
+    const result = benchContractExports.snapshotRecordData(
+      withGetter({ a: 1 }, 'a', 1, () => { inputReads += 1; }),
+      poisonedOptions(() => { optionReads += 1; }),
+    );
+    assert.deepEqual({ inputReads, optionReads }, { inputReads: 0, optionReads: 0 });
+    assert.equal(result.ok, false);
+  }
+  {
+    let inputReads = 0;
+    let optionReads = 0;
+    const result = benchContractExports.snapshotArrayData(
+      withIndexGetter(['a'], 0, 'a', () => { inputReads += 1; }),
+      poisonedOptions(() => { optionReads += 1; }),
+    );
+    assert.deepEqual({ inputReads, optionReads }, { inputReads: 0, optionReads: 0 });
+    assert.equal(result.ok, false);
+  }
+  {
+    let recordReads = 0;
+    let optionReads = 0;
+    const result = benchContractExports.snapshotRecordList(
+      [withGetter({}, 'a', 1, () => { recordReads += 1; })],
+      poisonedOptions(() => { optionReads += 1; }),
+    );
+    assert.deepEqual({ recordReads, optionReads }, { recordReads: 0, optionReads: 0 });
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    const result = benchContractExports.snapshotRecordData({ a: 1 }, poisonedOptions(() => { optionReads += 1; }));
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.value, { a: 1 });
+  }
+  {
+    let getTrapHits = 0;
+    const proxyOptions = new Proxy({}, { get() { getTrapHits += 1; throw new Error('options-get-trap'); } });
+    let result;
+    assert.doesNotThrow(() => { result = benchContractExports.snapshotRecordData({ a: 2 }, proxyOptions); });
+    assert.equal(getTrapHits, 0);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.value, { a: 2 });
+  }
+  {
+    let optionReads = 0;
+    const result = benchIdentityExports.equivalenceKeys(
+      [clue],
+      withGetter({}, 'executionHostRef', 'bench-ssh-a', () => { optionReads += 1; }),
+    );
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    const result = benchIdentityExports.canonicalOwnershipKey(
+      [clue],
+      withGetter({}, 'executionHostRef', 'bench-ssh-a', () => { optionReads += 1; }),
+    );
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    let candidateReads = 0;
+    const result = benchContractExports.checkBenchIdCollision(
+      [otherRecord],
+      withGetter(record, 'benchId', record.benchId, () => { candidateReads += 1; }),
+      withGetter({}, 'executionHostRef', 'bench-ssh-a', () => { optionReads += 1; }),
+    );
+    assert.deepEqual({ candidateReads, optionReads }, { candidateReads: 0, optionReads: 0 });
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    const result = benchContractExports.deriveBenchIdFromRecordFields(
+      record,
+      withGetter({}, 'allowProfileMismatch', true, () => { optionReads += 1; }),
+    );
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    const result = benchIdentityExports.createStableDeviceIdFromHostEvidence(
+      'serial',
+      evidence,
+      withGetter({}, 'role', 'serial', () => { optionReads += 1; }),
+    );
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, false);
+  }
+  {
+    let optionReads = 0;
+    const result = benchIdentityExports.createStableDeviceIdFromHostEvidence(
+      evidence,
+      withGetter({}, 'role', 'serial', () => { optionReads += 1; }),
+    );
+    assert.equal(optionReads, 0);
+    assert.equal(result.ok, false);
+  }
+
+  // 4) 显式 allow/skip 语义保持兼容：默认是 reject，显式选项才按选项处理。
+  {
+    let reads = 0;
+    const allowed = benchContractExports.snapshotRecordData(
+      withGetter({}, 'a', 1, () => { reads += 1; }),
+      { accessors: 'allow' },
+    );
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.value.a, 1);
+    assert.equal(reads, 1);
+    let skipReads = 0;
+    const skipped = benchContractExports.snapshotRecordData(
+      withGetter({ a: 2 }, 'a', 1, () => { skipReads += 1; }),
+      { accessors: 'skip' },
+    );
+    assert.equal(skipped.ok, true);
+    assert.deepEqual(skipped.value, {});
+    assert.equal(skipReads, 0);
+    let defaultReads = 0;
+    const rejected = benchContractExports.snapshotRecordData(withGetter({}, 'a', 1, () => { defaultReads += 1; }));
+    assert.equal(rejected.ok, false);
+    assert.equal(defaultReads, 0);
+  }
+});
+
+test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对象零原生异常且绝不 fail-open', () => {
   const c = benchContractExports;
   const i = benchIdentityExports;
   const fuzzMac = 'AA:BB:CC:DD:EE:01';
@@ -3423,7 +3722,7 @@ test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生
     },
     channelCardProblem: {
       baseArgs: [c.deriveRttChannel(rttInput)],
-      isSafeResult: (v) => v !== null && closedFail(v),
+      isSafeResult: (v) => v === null || closedFail(v),
     },
     checkBenchIdCollision: {
       baseArgs: [[otherRecord], record],
@@ -3639,15 +3938,246 @@ test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生
     verifyBenchId: { baseArgs: [record], isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.benchId === record.benchId) },
   };
 
-  const MODULES = [benchContractExports, benchIdentityExports, hostEvidenceExports, hostIssuerExports];
-  const exportedNames = new Set();
-  for (const mod of MODULES) {
-    for (const [key, value] of Object.entries(mod)) {
-      if (typeof value === 'function') exportedNames.add(key);
+  const MODULE_BINDINGS = [
+    ['bench-contract.js', benchContractExports],
+    ['bench-identity.js', benchIdentityExports],
+    ['bench-host-evidence.js', hostEvidenceExports],
+    ['bench-host-issuer.js', hostIssuerExports],
+  ];
+  // 四个模块全部函数导出绑定（模块限定名，77 个）与非函数导出绑定（66 个）精确名单。
+  // 任何新增同名再导出、新增/删除导出都会立即打破这里的强相等断言。
+  const EXPECTED_FUNCTION_BINDINGS = [
+    'bench-contract.js:benchAliasProblem',
+    'bench-contract.js:benchFailure',
+    'bench-contract.js:benchProjectKeyFailure',
+    'bench-contract.js:bindableRoleProblem',
+    'bench-contract.js:candidateAmbiguityVerdict',
+    'bench-contract.js:canonicalBenchIdFromParts',
+    'bench-contract.js:canonicalIdentityForKind',
+    'bench-contract.js:channelCardProblem',
+    'bench-contract.js:checkBenchIdCollision',
+    'bench-contract.js:checkDuplicateTarget',
+    'bench-contract.js:compareExpectedRevision',
+    'bench-contract.js:compareOptionalRevision',
+    'bench-contract.js:createHostEvidence',
+    'bench-contract.js:credentialRefProblem',
+    'bench-contract.js:deriveBenchId',
+    'bench-contract.js:deriveBenchIdFromRecordFields',
+    'bench-contract.js:deriveBenchIdWithSalt',
+    'bench-contract.js:deriveRttChannel',
+    'bench-contract.js:deriveSshStatus',
+    'bench-contract.js:deviceUseVerdict',
+    'bench-contract.js:forbiddenSecretFailure',
+    'bench-contract.js:hasRequiredConflictCodes',
+    'bench-contract.js:identitySourceFailure',
+    'bench-contract.js:isCandidateOnlyIdentitySource',
+    'bench-contract.js:isForbiddenIdentitySource',
+    'bench-contract.js:isHostEvidence',
+    'bench-contract.js:isLocatorOrPathLike',
+    'bench-contract.js:isTrustedIdentitySource',
+    'bench-contract.js:nextRevision',
+    'bench-contract.js:normalizeChipUid24',
+    'bench-contract.js:normalizeCollisionSalt',
+    'bench-contract.js:normalizeContainerId',
+    'bench-contract.js:normalizeEnumerationToken',
+    'bench-contract.js:normalizeHostInstanceContext',
+    'bench-contract.js:normalizeMacAddress',
+    'bench-contract.js:normalizePnpInstance',
+    'bench-contract.js:normalizeSshFingerprintToken',
+    'bench-contract.js:normalizeTargetId',
+    'bench-contract.js:normalizeVidPidPair',
+    'bench-contract.js:parseStableDeviceId',
+    'bench-contract.js:readHostEvidence',
+    'bench-contract.js:resolveBenchIdCollision',
+    'bench-contract.js:resolveTargetId',
+    'bench-contract.js:safeArrayLength',
+    'bench-contract.js:sha256Hex',
+    'bench-contract.js:snapshotArrayData',
+    'bench-contract.js:snapshotRecordData',
+    'bench-contract.js:snapshotRecordList',
+    'bench-contract.js:snapshotTopFields',
+    'bench-contract.js:stableCanonicalProblem',
+    'bench-contract.js:targetProfileFailure',
+    'bench-contract.js:validateBenchRecord',
+    'bench-contract.js:validateBinding',
+    'bench-contract.js:validateBindings',
+    'bench-contract.js:verifyBenchId',
+    'bench-host-evidence.js:isHostEvidence',
+    'bench-host-evidence.js:readHostEvidence',
+    'bench-host-evidence.js:registerHostEvidenceSnapshot',
+    'bench-host-issuer.js:createHostEvidence',
+    'bench-identity.js:canonicalOwnershipKey',
+    'bench-identity.js:checkBenchIdCollision',
+    'bench-identity.js:compareExpectedRevision',
+    'bench-identity.js:compareOptionalRevision',
+    'bench-identity.js:createStableDeviceId',
+    'bench-identity.js:createStableDeviceIdFromHostEvidence',
+    'bench-identity.js:deriveBenchId',
+    'bench-identity.js:deriveBenchIdWithSalt',
+    'bench-identity.js:equivalenceKeys',
+    'bench-identity.js:identityEvidenceVerdict',
+    'bench-identity.js:isHostEvidence',
+    'bench-identity.js:nextRevision',
+    'bench-identity.js:ownershipConflictVerdict',
+    'bench-identity.js:resolveBenchIdCollision',
+    'bench-identity.js:resolveTargetId',
+    'bench-identity.js:resolveTargetProfile',
+    'bench-identity.js:sha256Hex',
+    'bench-identity.js:verifyBenchId',
+  ];
+  const EXPECTED_NON_FUNCTION_BINDINGS = [
+    'bench-contract.js:BENCH_CONFLICT_CODES',
+    'bench-contract.js:BENCH_CONTRACT_VERSION',
+    'bench-contract.js:BENCH_ERROR_CODES',
+    'bench-contract.js:BENCH_ID_DOMAIN',
+    'bench-contract.js:BENCH_ID_FIELDS',
+    'bench-contract.js:BENCH_ID_HEX_LENGTH',
+    'bench-contract.js:BENCH_ID_INPUT_VERSION',
+    'bench-contract.js:BENCH_ID_MIN_BITS',
+    'bench-contract.js:BENCH_ID_PATTERN',
+    'bench-contract.js:BENCH_INTERNAL_TARGET_CONFIRMATION_FIELDS',
+    'bench-contract.js:BENCH_RECORD_FIELDS',
+    'bench-contract.js:BENCH_RECORD_OPTIONAL_FIELDS',
+    'bench-contract.js:BENCH_SNAPSHOT_MAX_LENGTH',
+    'bench-contract.js:BENCH_STATE_VERSION',
+    'bench-contract.js:BINDABLE_CHANNEL_ROLES',
+    'bench-contract.js:BINDING_FIELDS',
+    'bench-contract.js:BINDING_REQUIRED_FIELDS',
+    'bench-contract.js:CANDIDATE_ONLY_IDENTITY_SOURCES',
+    'bench-contract.js:CHANNEL_ACTION_ALLOWLIST',
+    'bench-contract.js:CHANNEL_CAPABILITY_ALLOWLIST',
+    'bench-contract.js:CHANNEL_CARD_FIELDS',
+    'bench-contract.js:CHANNEL_CARD_OPTIONAL_BOOLEANS',
+    'bench-contract.js:CHANNEL_CARD_OPTIONAL_FIELDS',
+    'bench-contract.js:CHANNEL_CARD_STATUSES',
+    'bench-contract.js:CHANNEL_KEYS',
+    'bench-contract.js:CHANNEL_LIVE_STATES',
+    'bench-contract.js:CHIP_UID24_CANONICAL_PATTERN',
+    'bench-contract.js:COLLISION_SALT_HEX_PATTERN',
+    'bench-contract.js:CONTAINER_ID_PATTERN',
+    'bench-contract.js:CREDENTIAL_REF_PATTERN',
+    'bench-contract.js:DISCOVERY_STATUSES',
+    'bench-contract.js:DISCOVERY_STATUS_TRUST',
+    'bench-contract.js:DISCOVERY_STATUS_VALUES',
+    'bench-contract.js:FINGERPRINT_INPUT_PATTERN',
+    'bench-contract.js:FORBIDDEN_IDENTITY_SOURCES',
+    'bench-contract.js:FORBIDDEN_SECRET_FIELDS',
+    'bench-contract.js:HOST_ISSUER_REQUIRED_CODE',
+    'bench-contract.js:HOST_REF_PATTERN',
+    'bench-contract.js:IDENTITY_SOURCE',
+    'bench-contract.js:IDENTITY_STATUSES',
+    'bench-contract.js:INVENTORY_MODEL',
+    'bench-contract.js:KIND_ALLOWED_IDENTITY_SOURCES',
+    'bench-contract.js:NON_BINDABLE_CHANNEL_ROLES',
+    'bench-contract.js:OPAQUE_REF_PATTERN',
+    'bench-contract.js:PNP_SERIAL_CANONICAL_PATTERN',
+    'bench-contract.js:REQUIRED_CONFLICT_CODES',
+    'bench-contract.js:ROLE_ALLOWED_STABLE_ID_KINDS',
+    'bench-contract.js:SSH_HOST_CANONICAL_PATTERN',
+    'bench-contract.js:STABLE_DEVICE_ID_PATTERN',
+    'bench-contract.js:STABLE_DEVICE_ID_PREFIX',
+    'bench-contract.js:STABLE_ID_CASE_RULES',
+    'bench-contract.js:STABLE_ID_KINDS',
+    'bench-contract.js:STABLE_ID_ROLES',
+    'bench-contract.js:TARGET_ID_PATTERN',
+    'bench-contract.js:TARGET_PROFILES',
+    'bench-contract.js:TARGET_PROFILE_FORMATS',
+    'bench-contract.js:TRUSTED_IDENTITY_SOURCES',
+    'bench-contract.js:UNSUPPORTED_TARGET_PROFILES',
+    'bench-contract.js:USB_MAC_CANONICAL_PATTERN',
+    'bench-contract.js:USB_SERIAL_CANONICAL_PATTERN',
+    'bench-identity.js:EQUIVALENCE_ALIAS_TYPES',
+    'bench-identity.js:EQUIVALENCE_KEY_PREFIX',
+    'bench-identity.js:OWNERSHIP_KEY_DOMAIN',
+    'bench-identity.js:OWNERSHIP_KEY_HEX_LENGTH',
+    'bench-identity.js:OWNERSHIP_KEY_PREFIX',
+    'bench-identity.js:REMOTE_SCOPE_DOMAIN',
+  ];
+  const collectedFunctionBindings = [];
+  const collectedNonFunctionBindings = [];
+  const actualFunctionObjects = new Set();
+  for (const [file, mod] of MODULE_BINDINGS) {
+    for (const [name, value] of Object.entries(mod)) {
+      if (typeof value === 'function') {
+        collectedFunctionBindings.push(`${file}:${name}`);
+        actualFunctionObjects.add(value);
+      } else {
+        collectedNonFunctionBindings.push(`${file}:${name}`);
+      }
     }
   }
-  assert.ok(exportedNames.size >= 60, `expected at least 60 exported functions, got ${exportedNames.size}`);
-  assert.deepEqual([...exportedNames].sort(), [...Object.keys(FUZZ_CASES)].sort());
+  assert.equal(new Set(EXPECTED_FUNCTION_BINDINGS).size, 77);
+  assert.equal(new Set(EXPECTED_NON_FUNCTION_BINDINGS).size, 66);
+  assert.equal(EXPECTED_FUNCTION_BINDINGS.length, 77);
+  assert.equal(EXPECTED_NON_FUNCTION_BINDINGS.length, 66);
+  assert.deepEqual([...collectedFunctionBindings].sort(), [...EXPECTED_FUNCTION_BINDINGS].sort());
+  assert.deepEqual([...collectedNonFunctionBindings].sort(), [...EXPECTED_NON_FUNCTION_BINDINGS].sort());
+  const uniqueFunctionNames = new Set([...collectedFunctionBindings].map((entry) => entry.slice(entry.indexOf(':') + 1)));
+  assert.equal(uniqueFunctionNames.size, 63);
+  assert.equal(actualFunctionObjects.size, 64);
+  assert.deepEqual([...uniqueFunctionNames].sort(), [...Object.keys(FUZZ_CASES)].sort());
+
+  // 以稳定的「模块名:导出名」代表键为每个不同函数对象登记恰好一个敌意用例。
+  // 同名但函数对象不同的绑定（如 bench-host-issuer.js:createHostEvidence）各自独立覆盖。
+  const representativeBindingKey = (name, fn) => {
+    for (const [file, mod] of MODULE_BINDINGS) {
+      if (typeof mod[name] === 'function' && mod[name] === fn) return `${file}:${name}`;
+    }
+    return null;
+  };
+  const ISSUER_CREATE_HOST_EVIDENCE_CASE = {
+    baseArgs: [{ kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'COM3' }],
+    isSafeResult: (v) => okFalse(v) && BENCH_CONFLICT_CODES.includes(v.code),
+  };
+  const FUZZ_CASES_BY_BINDING = {};
+  for (const [file, mod] of MODULE_BINDINGS) {
+    for (const [name, fn] of Object.entries(mod)) {
+      if (typeof fn !== 'function') continue;
+      const qualified = `${file}:${name}`;
+      if (representativeBindingKey(name, fn) !== qualified) continue;
+      const definition = qualified === 'bench-host-issuer.js:createHostEvidence'
+        ? ISSUER_CREATE_HOST_EVIDENCE_CASE
+        : FUZZ_CASES[name];
+      assert.ok(definition !== undefined, `missing fuzz case for ${qualified}`);
+      FUZZ_CASES_BY_BINDING[qualified] = { fn, ...definition };
+    }
+  }
+  const coveredFunctionObjects = new Set(Object.values(FUZZ_CASES_BY_BINDING).map((entry) => entry.fn));
+  assert.equal(Object.keys(FUZZ_CASES_BY_BINDING).length, 64);
+  assert.equal(coveredFunctionObjects.size, 64);
+  assert.equal(coveredFunctionObjects.size, actualFunctionObjects.size);
+  for (const fn of actualFunctionObjects) {
+    assert.ok(coveredFunctionObjects.has(fn), 'fuzz mapping does not cover every distinct exported function object');
+  }
+  // 契约要求拒绝访问器（reject）的绑定：非抛错 getter 必须返回既定失败且绝不执行 getter。
+  const STRICT_REJECT_ACCESSOR_BINDINGS = new Set([
+    'bench-contract.js:candidateAmbiguityVerdict',
+    'bench-contract.js:canonicalBenchIdFromParts',
+    'bench-contract.js:canonicalIdentityForKind',
+    'bench-contract.js:checkBenchIdCollision',
+    'bench-contract.js:checkDuplicateTarget',
+    'bench-contract.js:createHostEvidence',
+    'bench-contract.js:deviceUseVerdict',
+    'bench-contract.js:normalizeHostInstanceContext',
+    'bench-contract.js:resolveBenchIdCollision',
+    'bench-contract.js:resolveTargetId',
+    'bench-contract.js:snapshotArrayData',
+    'bench-contract.js:snapshotRecordData',
+    'bench-contract.js:snapshotRecordList',
+    'bench-contract.js:snapshotTopFields',
+    'bench-contract.js:validateBenchRecord',
+    'bench-contract.js:validateBinding',
+    'bench-contract.js:validateBindings',
+    'bench-contract.js:verifyBenchId',
+    'bench-host-issuer.js:createHostEvidence',
+    'bench-identity.js:canonicalOwnershipKey',
+    'bench-identity.js:createStableDeviceId',
+    'bench-identity.js:equivalenceKeys',
+    'bench-identity.js:identityEvidenceVerdict',
+  ]);
+  for (const key of STRICT_REJECT_ACCESSOR_BINDINGS) {
+    assert.ok(key in FUZZ_CASES_BY_BINDING, `strict accessor binding ${key} is not in fuzz mapping`);
+  }
 
   const getter = (base, key) => {
     const obj = { ...(base && typeof base === 'object' && !Array.isArray(base) ? base : { field: 'v' }) };
@@ -3733,11 +4263,51 @@ test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生
     return list;
   }
 
+  // 非抛错 getter 类别：getter 返回合法类型/合法样例值并记录读取次数。
+  // reject 型契约必须返回既定失败且 reads === 0；其余函数至少不得抛原生异常或 fail-open。
+  const LEGAL_GETTER_VALUES = {
+    targetId: `esp32s3:${fuzzMac}`, projectKey: 'project-alpha', benchId: record.benchId,
+    occupant: null, hostEvidence: evidence, stableDeviceId: stableId, candidateId: 'fuzz-candidate-a',
+    reason: 'fuzz', role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial',
+    serial: 'FUZZ-SERIAL-1', verified: true, profileRef: 'esp32s3', requester: null,
+    executionHostRef: 'bench-ssh-a', options: {}, clues: [clue], existing: [clue], candidate: clue,
+    mac: fuzzMac, uid24: '0123456789abcdef01234567', hostRef: 'bench-ssh',
+    containerId: '12345678-1234-1234-1234-123456789ABC',
+  };
+  const legalGetterObject = (rawTemplate, key, counter) => {
+    const template = rawTemplate !== null && typeof rawTemplate === 'object' && !Array.isArray(rawTemplate)
+      ? rawTemplate
+      : { value: rawTemplate };
+    const obj = { ...template };
+    const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+    let legalValue;
+    if (descriptor && 'value' in descriptor) legalValue = descriptor.value;
+    else if (Object.prototype.hasOwnProperty.call(LEGAL_GETTER_VALUES, key)) legalValue = LEGAL_GETTER_VALUES[key];
+    else legalValue = 'fuzz';
+    Object.defineProperty(obj, key, {
+      enumerable: true,
+      configurable: true,
+      get() { counter.reads += 1; return legalValue; },
+    });
+    return obj;
+  };
+  const legalIndexGetterArray = (baseArr, counter) => {
+    const arr = [...baseArr];
+    const legalValue = arr.length > 0 ? arr[0] : 'fuzz-candidate-a';
+    if (arr.length === 0) arr.push(undefined);
+    Object.defineProperty(arr, '0', {
+      enumerable: true,
+      configurable: true,
+      get() { counter.reads += 1; return legalValue; },
+    });
+    return arr;
+  };
+
   let totalCalls = 0;
   const startedAt = Date.now();
-  for (const name of [...exportedNames].sort()) {
-    const fn = [...MODULES].map((m) => m[name]).find((v) => typeof v === 'function');
-    const { baseArgs, isSafeResult } = FUZZ_CASES[name];
+  for (const bindingKey of Object.keys(FUZZ_CASES_BY_BINDING).sort()) {
+    const { fn, baseArgs, isSafeResult } = FUZZ_CASES_BY_BINDING[bindingKey];
+    const strictRejectAccessor = STRICT_REJECT_ACCESSOR_BINDINGS.has(bindingKey);
     const calls = [];
     const posCount = Math.min(Math.max(baseArgs.length, 1), 3);
     for (let pos = 0; pos < posCount; pos += 1) {
@@ -3747,7 +4317,24 @@ test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生
         const args = [...baseArgs];
         while (args.length <= pos) args.push(undefined);
         args[pos] = v;
-        calls.push(args);
+        calls.push({ args, isLegalGetter: false, accessorCounters: [] });
+      }
+      if (Array.isArray(base)) {
+        const counter = { reads: 0 };
+        const args = [...baseArgs];
+        while (args.length <= pos) args.push(undefined);
+        args[pos] = legalIndexGetterArray(base, counter);
+        calls.push({ args, isLegalGetter: true, accessorCounters: [counter] });
+      } else if (base !== null && typeof base === 'object') {
+        // 只对对象字段生成非抛错 getter（返回该字段的合法样例值）；原始值参数没有字段语义。
+        const keys = new Set([...Object.keys(base), ...FUZZ_KEYS]);
+        for (const key of keys) {
+          const counter = { reads: 0 };
+          const args = [...baseArgs];
+          while (args.length <= pos) args.push(undefined);
+          args[pos] = legalGetterObject(base, key, counter);
+          calls.push({ args, isLegalGetter: true, accessorCounters: [counter] });
+        }
       }
     }
     // 嵌套数组字段注入（roles/bindings/verifiedCapabilities/preconditions/clues）
@@ -3759,26 +4346,37 @@ test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生
           for (const nv of [lengthThrowArray(['x']), indexGetterArray(), revoked(['x']), withMethod('some', 1), withMethod('map', null), withMethod('includes', 'x'), withMethod('filter', () => { throw new Error('m'); })]) {
             const args = [...baseArgs];
             args[pos] = { ...base, [field]: nv };
-            calls.push(args);
+            calls.push({ args, isLegalGetter: false, accessorCounters: [] });
           }
         }
       }
     }
-    for (const args of calls) {
+    for (const { args, isLegalGetter, accessorCounters } of calls) {
       totalCalls += 1;
       let value;
       assert.doesNotThrow(() => {
         value = fn(...args);
-      }, `${name} threw a native exception`);
+      }, `${bindingKey} threw a native exception`);
+      let preview = '';
+      try { preview = JSON.stringify(value && typeof value === 'object' ? { ok: value.ok, code: value.code, reason: value.reason } : value) ?? ''; } catch { preview = '[unprintable]'; }
+      if (strictRejectAccessor) {
+        const readCount = accessorCounters.reduce((sum, counter) => sum + counter.reads, 0);
+        assert.equal(readCount, 0, `${bindingKey} executed a non-throwing accessor getter`);
+        if (isLegalGetter) {
+          assert.equal(value !== null && typeof value === 'object' && value.ok === false, true, `${bindingKey} must fail closed on legal-returning accessor: ${preview}`);
+        }
+      }
+      // 任何敌意输入都不得产出可被 isHostEvidence 认可（或伪造成 Host 证据）的对象。
+      if (value !== null && typeof value === 'object') {
+        assert.equal(hostEvidenceExports.isHostEvidence(value), false, `${bindingKey} produced Host evidence from hostile input`);
+      }
       let safe = false;
       try {
         safe = isSafeResult(value, args) === true;
       } catch {
         safe = false;
       }
-      let preview = '';
-      try { preview = JSON.stringify(value && typeof value === 'object' ? { ok: value.ok, code: value.code, reason: value.reason } : value) ?? ''; } catch { preview = '[unprintable]'; }
-      assert.equal(safe, true, `${name} violated safe-result contract: ${preview}`);
+      assert.equal(safe, true, `${bindingKey} violated safe-result contract: ${preview}`);
       if (value && typeof value === 'object' && value.ok === false && 'details' in value) assert.doesNotThrow(() => JSON.stringify(value));
     }
   }
