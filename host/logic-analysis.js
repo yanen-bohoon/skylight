@@ -363,7 +363,7 @@ export function buildIntegrity({
         'wrap-ambiguous': counts.seqWrapAmbiguous,
       },
       ambiguousCount: counts.seqAmbiguousEvents,
-      note: 'seqGaps/gapFrames preserve the legacy u16 forward-delta accounting; duplicate/out-of-order/wrap-ambiguous gaps are not definite missing-frame counts',
+      note: 'gapFrames counts only definite missing frames from forward-jump seq gaps; duplicate/out-of-order/wrap-ambiguous gaps contribute 0 (their legacy u16 forward delta remains only on seq-gap events as legacyGapFrames)',
     },
     badMagic: counts.badMagic,
     badLength: counts.badLength,

@@ -13,6 +13,7 @@ import {
 import {
   BREAK_TABLE_OVERFLOW_REASON,
   MAX_STORE_BREAKS,
+  createBreakTracker,
   createBurstStore,
   createLogicEventRing,
   createStreamRing,
@@ -579,6 +580,59 @@ test('break table capacity boundary keeps 16384 entries and overflow is fail-clo
     taintToEnd: true,
     droppedBreaks: 1,
   });
+});
+
+test('overflow sentinel copied from a source break table merges droppedBreaks, earliest offset and dedupes reasons', () => {
+  const source = createBreakTracker({ maxBreaks: 1 });
+  source.add(0, 'seq-gap');
+  for (let index = 1; index <= 5; index += 1) source.add(index, 'seq-gap');
+  assert.equal(source.stats().breaksDropped, 5);
+  const sourceList = source.list();
+  assert.deepEqual(sourceList.at(-1), {
+    offsetBytes: 1,
+    reason: BREAK_TABLE_OVERFLOW_REASON,
+    reasons: [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'],
+    overflow: true,
+    taintToEnd: true,
+    droppedBreaks: 5,
+  });
+
+  const target = createBreakTracker({ maxBreaks: 1 });
+  for (const entry of sourceList) target.add(entry.offsetBytes, entry.reasons, entry);
+  const targetStats = target.stats();
+  assert.equal(targetStats.breakCount, 1);
+  assert.equal(targetStats.breaksDropped, 5);
+  assert.equal(targetStats.breaksOverflow, true);
+  assert.equal(targetStats.firstDroppedOffsetBytes, 1);
+  const targetList = target.list();
+  assert.equal(targetList.length, 2);
+  assert.deepEqual(targetList.at(-1), {
+    offsetBytes: 1,
+    reason: BREAK_TABLE_OVERFLOW_REASON,
+    reasons: [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'],
+    overflow: true,
+    taintToEnd: true,
+    droppedBreaks: 5,
+  });
+
+  // Accumulate into an existing overflow and keep the earliest dropped offset.
+  const earlier = createBreakTracker({ maxBreaks: 1 });
+  earlier.add(0, 'seq-gap');
+  earlier.add(4, 'bad-frame');
+  earlier.add(1, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'], {
+    overflow: true,
+    taintToEnd: true,
+    droppedBreaks: 5,
+  });
+  const earlierStats = earlier.stats();
+  assert.equal(earlierStats.breaksDropped, 6);
+  assert.equal(earlierStats.firstDroppedOffsetBytes, 1);
+  const earlierSentinel = earlier.list().at(-1);
+  assert.equal(earlierSentinel.offsetBytes, 1);
+  assert.equal(earlierSentinel.overflow, true);
+  assert.equal(earlierSentinel.taintToEnd, true);
+  assert.equal(earlierSentinel.droppedBreaks, 6);
+  assert.deepEqual(earlierSentinel.reasons, [BREAK_TABLE_OVERFLOW_REASON, 'bad-frame', 'seq-gap']);
 });
 
 test('overflowed break table never splices the tainted suffix into fake pulse/period/duty', () => {

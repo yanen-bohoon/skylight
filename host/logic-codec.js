@@ -902,7 +902,8 @@ export function createSeqTracker() {
         prev = value;
         return { first: false, gap: false, delta: 0, seq: value };
       }
-      // Legacy u16 forward-delta accounting is kept verbatim for seqGaps/gapFrames.
+      // Legacy u16 forward delta is kept only on event.legacyGapFrames for
+      // compatibility; gapFrames counts definite forward-jump missing frames.
       const delta = (value - expected) & 0xffff;
       // Circular distance on the u16 sequence space decides the classification:
       // a smaller forward distance is a definite forward jump; a smaller backward
@@ -930,8 +931,12 @@ export function createSeqTracker() {
         ambiguity = 'sequence moved backward: delayed/out-of-order frame, or a forward jump across the u16 wrap with a legacy delta that is not a definite missing count';
       }
       const ambiguous = wrapAmbiguous === true;
+      const missingFramesDefinite = classification === 'forward-jump';
       gaps += 1;
-      gapFrames += delta === 0 ? 1 : delta;
+      // Only a definite forward jump has a known missing-frame count. Duplicate,
+      // out-of-order and wrap-ambiguous gaps are not definite missing frames and
+      // contribute 0 instead of the misleading legacy u16 forward delta.
+      if (missingFramesDefinite) gapFrames += missingFrames;
       classificationCounts[classification] += 1;
       if (ambiguous) ambiguousCount += 1;
       const event = {
@@ -941,11 +946,12 @@ export function createSeqTracker() {
         expectedSeq: expected,
         classification,
         missingFrames,
-        missingFramesDefinite: classification === 'forward-jump',
+        missingFramesDefinite,
         wrapAmbiguous,
         ambiguous,
         ambiguity,
         legacyGapFrames: delta,
+        legacyGapFramesMeaning: 'legacy u16 forward delta; not a definite missing-frame count unless classification is forward-jump',
         forwardAdvanceFrames: forwardAdvance,
         backwardAdvanceFrames: backwardAdvance,
       };
@@ -983,7 +989,7 @@ export function createSeqTracker() {
           classificationCounts: { ...classificationCounts },
           ambiguousCount,
           events,
-          note: 'seqGaps/gapFrames preserve legacy u16 forward-delta accounting; event.classification/missingFrames/wrapAmbiguous distinguish definite forward jumps from duplicate, out-of-order and wrap-ambiguous gaps',
+          note: 'gapFrames counts only definite missing frames from forward-jump seq gaps; duplicate/out-of-order/wrap-ambiguous gaps contribute 0. event.legacyGapFrames keeps the legacy u16 forward delta for compatibility and is not a definite missing-frame count',
         },
       };
     },

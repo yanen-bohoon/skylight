@@ -16,6 +16,10 @@ import {
   fixtureBytes,
   sampleDevice,
 } from './logic-test-helpers.mjs';
+import {
+  BREAK_TABLE_OVERFLOW_REASON,
+  MAX_STORE_BREAKS,
+} from '../host/logic-stream.js';
 
 const CONFIG_8 = { width: 8, clkSrc: 1, sampleCount: 64 };
 
@@ -150,6 +154,81 @@ test('bad frames during READ_BURST are counted/isolated and never enter sample d
     const page = session.readSamples({ limit: 64 });
     assert.equal(page.ok, true);
     assert.deepEqual(page.value.samples, [1, 2, 3, 4, 5, 6, 7, 8]);
+  } finally {
+    await session.close();
+  }
+});
+
+test('burst collector overflow sentinel copies into the capture store with merged droppedBreaks and fail-closed measurement', async () => {
+  const expectedDropped = 5;
+  const gapCount = MAX_STORE_BREAKS + expectedDropped;
+  const frameCount = gapCount + 1;
+  const totalBytes = 16392; // 4-byte aligned; last frame carries the remaining 3 bytes
+  const frames = [];
+  let seq = 0x100;
+  for (let index = 0; index < frameCount; index += 1) {
+    const payloadLength = index === frameCount - 1 ? totalBytes - (frameCount - 1) : 1;
+    frames.push(encodeSkylFrame(seq & 0xffff, new Uint8Array(payloadLength)));
+    seq = (seq + 2) & 0xffff;
+  }
+  const encodedTotal = frames.reduce((sum, frame) => sum + frame.length, 0);
+  const encoded = new Uint8Array(encodedTotal);
+  let cursor = 0;
+  for (const frame of frames) {
+    encoded.set(frame, cursor);
+    cursor += frame.length;
+  }
+  let injected = false;
+  const { session } = await makeSession({
+    sampleData: new Uint8Array(totalBytes),
+    injectReadBurst(fakeApi) {
+      if (injected) return;
+      injected = true;
+      fakeApi.transport.pushRaw(encoded);
+    },
+    corruptReadBurst() {
+      return new Uint8Array(0);
+    },
+  });
+  try {
+    const result = await session.startBurst({
+      config: { width: 8, clkSrc: 1, sampleCount: totalBytes },
+    });
+    assert.equal(result.ok, true, result.error ? JSON.stringify(result.error) : 'startBurst failed');
+    const capture = result.value;
+    assert.equal(capture.breaksDropped, expectedDropped);
+    assert.equal(capture.breaksOverflow, true);
+    assert.equal(capture.firstDroppedOffsetBytes, MAX_STORE_BREAKS + 1);
+    assert.equal(capture.breaks.length, MAX_STORE_BREAKS + 1);
+    const sentinel = capture.breaks.at(-1);
+    assert.equal(sentinel.offsetBytes, MAX_STORE_BREAKS + 1);
+    assert.equal(sentinel.reason, BREAK_TABLE_OVERFLOW_REASON);
+    assert.deepEqual(sentinel.reasons, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap']);
+    assert.equal(sentinel.overflow, true);
+    assert.equal(sentinel.taintToEnd, true);
+    assert.equal(sentinel.droppedBreaks, expectedDropped);
+    assert.equal(sentinel.reasons.filter((reason) => reason === BREAK_TABLE_OVERFLOW_REASON).length, 1);
+    assert.equal(sentinel.reasons.filter((reason) => reason === 'seq-gap').length, 1);
+
+    const measured = session.measure({ channels: [0] });
+    assert.equal(measured.ok, true, measured.error ? JSON.stringify(measured.error) : 'measure failed');
+    assert.equal(measured.value.complete, false);
+    assert.ok(measured.value.completeness.reasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+    assert.ok(measured.value.completeness.reasons.includes('seq-gap'));
+    const overflowGap = measured.value.gapRanges.find((gap) => gap.overflow === true);
+    assert.ok(overflowGap, 'overflow sentinel gap range must be present');
+    assert.equal(overflowGap.startSample, MAX_STORE_BREAKS + 1);
+    assert.equal(overflowGap.endSample, totalBytes);
+    assert.equal(overflowGap.taintToEnd, true);
+    assert.equal(overflowGap.droppedBreaks, expectedDropped);
+    assert.deepEqual(overflowGap.reasons, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap']);
+    // The tainted suffix from the earliest dropped break onward is excluded
+    // from measurement: no segment may cover samples >= firstDroppedOffset.
+    assert.equal(
+      measured.value.segments.every((segment) => segment.endSample <= MAX_STORE_BREAKS + 1),
+      true,
+    );
+    assert.equal(measured.value.channels[0].complete, false);
   } finally {
     await session.close();
   }
@@ -1126,13 +1205,13 @@ test('readEdges accepts capture breaks and never returns a deltaSamples=1 edge a
   }
 });
 
-test('stream sequence gaps keep legacy counters while classifying duplicate/out-of-order/forward-jump/wrap', async () => {
+test('stream sequence gaps count definite missing frames only while classifying duplicate/out-of-order/forward-jump/wrap', async () => {
   const cases = [
-    { label: 'duplicate', seqs: [10, 10], classification: 'duplicate', missingFrames: null, gapFrames: 65535, ambiguous: true, complete: false },
-    { label: 'out-of-order', seqs: [10, 9], classification: 'out-of-order', missingFrames: null, gapFrames: 65534, ambiguous: true, complete: false },
-    { label: 'forward-gap', seqs: [10, 12], classification: 'forward-jump', missingFrames: 1, gapFrames: 1, ambiguous: false, complete: false },
-    { label: 'large-jump', seqs: [10, 500], classification: 'forward-jump', missingFrames: 489, gapFrames: 489, ambiguous: false, complete: false },
-    { label: 'normal-wrap', seqs: [65535, 0], classification: null, missingFrames: null, gapFrames: 0, ambiguous: false, complete: true },
+    { label: 'duplicate', seqs: [10, 10], classification: 'duplicate', missingFrames: null, gapFrames: 0, legacyGapFrames: 65535, ambiguous: true, complete: false },
+    { label: 'out-of-order', seqs: [10, 9], classification: 'out-of-order', missingFrames: null, gapFrames: 0, legacyGapFrames: 65534, ambiguous: true, complete: false },
+    { label: 'forward-gap', seqs: [10, 12], classification: 'forward-jump', missingFrames: 1, gapFrames: 1, legacyGapFrames: 1, ambiguous: false, complete: false },
+    { label: 'large-jump', seqs: [10, 500], classification: 'forward-jump', missingFrames: 489, gapFrames: 489, legacyGapFrames: 489, ambiguous: false, complete: false },
+    { label: 'normal-wrap', seqs: [65535, 0], classification: null, missingFrames: null, gapFrames: 0, legacyGapFrames: 0, ambiguous: false, complete: true },
   ];
   const emptyCounts = {
     duplicate: 0,
@@ -1164,6 +1243,14 @@ test('stream sequence gaps keep legacy counters while classifying duplicate/out-
       }
       assert.equal(integrity.seqGaps, 1, entry.label);
       assert.equal(integrity.gapFrames, entry.gapFrames, entry.label);
+      if (entry.gapFrames === 0 && entry.legacyGapFrames > 0) {
+        // Duplicate/out-of-order have no definite missing frames: outward
+        // gapFrames must be 0, never the misleading legacy 65535/65534 delta.
+        assert.equal(integrity.gapFrames, 0, entry.label);
+        assert.notEqual(integrity.gapFrames, entry.legacyGapFrames, entry.label);
+        assert.notEqual(integrity.gapFrames, 65535, entry.label);
+        assert.notEqual(integrity.gapFrames, 65534, entry.label);
+      }
       assert.equal(integrity.sequence.classificationCounts[entry.classification], 1, entry.label);
       assert.equal(
         Object.entries(integrity.sequence.classificationCounts)
@@ -1186,7 +1273,8 @@ test('stream sequence gaps keep legacy counters while classifying duplicate/out-
       assert.equal(data.missingFramesDefinite, entry.classification === 'forward-jump', entry.label);
       assert.equal(data.wrapAmbiguous, entry.ambiguous, entry.label);
       assert.equal(data.ambiguous, entry.ambiguous, entry.label);
-      assert.equal(data.legacyGapFrames, entry.gapFrames, entry.label);
+      assert.equal(data.legacyGapFrames, entry.legacyGapFrames, entry.label);
+      assert.equal(typeof data.legacyGapFramesMeaning, 'string', entry.label);
       if (entry.ambiguous) assert.equal(typeof data.ambiguity, 'string', entry.label);
       else assert.equal(data.ambiguity, null, entry.label);
     } finally {

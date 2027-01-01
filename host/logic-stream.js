@@ -45,35 +45,80 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
   let dropped = 0;
   let firstDroppedOffset = null;
   const droppedReasons = [];
+
+  function isOverflowInput(normalized, meta) {
+    return meta?.overflow === true || normalized.includes(BREAK_TABLE_OVERFLOW_REASON);
+  }
+
+  function canonicalOverflowReasons(normalized) {
+    const merged = [BREAK_TABLE_OVERFLOW_REASON];
+    for (const reason of normalized) {
+      if (reason !== BREAK_TABLE_OVERFLOW_REASON && !merged.includes(reason)) merged.push(reason);
+    }
+    return merged;
+  }
+
+  function sourceDroppedBreaks(meta) {
+    return Number.isInteger(meta?.droppedBreaks) && meta.droppedBreaks > 0 ? meta.droppedBreaks : 0;
+  }
+
+  function recordDropped(offset, reasons, count) {
+    dropped += count;
+    if (firstDroppedOffset === null || offset < firstDroppedOffset) firstDroppedOffset = offset;
+    for (const reason of reasons) {
+      if (reason === BREAK_TABLE_OVERFLOW_REASON) continue;
+      if (!droppedReasons.includes(reason)) droppedReasons.push(reason);
+    }
+  }
+
   return {
     add(offsetBytes, reasons, meta = null) {
       if (!Number.isFinite(offsetBytes) || offsetBytes < 0) return null;
       const offset = Math.trunc(offsetBytes);
       const normalized = normalizeBreakReasons(reasons);
       if (normalized.length === 0) return null;
+      const overflowInput = isOverflowInput(normalized, meta);
+      const sourceDropped = sourceDroppedBreaks(meta);
       const last = entries[entries.length - 1];
       if (last !== undefined && last.offsetBytes === offset) {
-        for (const reason of normalized) {
-          if (!last.reasons.includes(reason)) last.reasons.push(reason);
+        if (overflowInput) {
+          const merged = canonicalOverflowReasons([...last.reasons, ...normalized]);
+          last.reasons = merged;
+          last.reason = merged[0];
+          last.overflow = true;
+          last.taintToEnd = true;
+          if (sourceDropped > 0) {
+            const prior = Number.isInteger(last.droppedBreaks) ? last.droppedBreaks : 0;
+            last.droppedBreaks = prior + sourceDropped;
+          }
+        } else {
+          for (const reason of normalized) {
+            if (!last.reasons.includes(reason)) last.reasons.push(reason);
+          }
+          if (meta?.taintToEnd === true) last.taintToEnd = true;
         }
-        if (meta?.taintToEnd === true) last.taintToEnd = true;
         return last;
       }
       if (entries.length >= maxBreaks) {
-        dropped += 1;
-        if (firstDroppedOffset === null || offset < firstDroppedOffset) firstDroppedOffset = offset;
-        for (const reason of normalized) {
-          if (!droppedReasons.includes(reason)) droppedReasons.push(reason);
+        if (overflowInput) {
+          // Copying an overflow sentinel from another store is not a new
+          // ordinary dropped break: merge its real dropped count, earliest
+          // dropped offset, taint-to-end and deduplicated reasons.
+          recordDropped(offset, canonicalOverflowReasons(normalized), sourceDropped > 0 ? sourceDropped : 1);
+        } else {
+          recordDropped(offset, normalized, 1);
         }
         return null;
       }
-      const entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
-      if (meta?.overflow === true || normalized.includes(BREAK_TABLE_OVERFLOW_REASON)) {
+      let entry;
+      if (overflowInput) {
+        const merged = canonicalOverflowReasons(normalized);
+        entry = { offsetBytes: offset, reason: merged[0], reasons: merged };
         entry.overflow = true;
-        entry.taintToEnd = meta?.taintToEnd !== false;
-        if (Number.isInteger(meta?.droppedBreaks) && meta.droppedBreaks > 0) {
-          entry.droppedBreaks = meta.droppedBreaks;
-        }
+        entry.taintToEnd = true;
+        if (sourceDropped > 0) entry.droppedBreaks = sourceDropped;
+      } else {
+        entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
       }
       entries.push(entry);
       return entry;
@@ -92,10 +137,14 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
           : {}),
       }));
       if (dropped > 0) {
+        const reasons = [BREAK_TABLE_OVERFLOW_REASON];
+        for (const reason of droppedReasons) {
+          if (reason !== BREAK_TABLE_OVERFLOW_REASON && !reasons.includes(reason)) reasons.push(reason);
+        }
         result.push({
           offsetBytes: firstDroppedOffset,
           reason: BREAK_TABLE_OVERFLOW_REASON,
-          reasons: [BREAK_TABLE_OVERFLOW_REASON, ...droppedReasons],
+          reasons,
           overflow: true,
           taintToEnd: true,
           droppedBreaks: dropped,

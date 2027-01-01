@@ -483,6 +483,7 @@ export class LogicSession {
           ambiguous: observed.event.ambiguous,
           ambiguity: observed.event.ambiguity,
           legacyGapFrames: observed.event.legacyGapFrames,
+          legacyGapFramesMeaning: observed.event.legacyGapFramesMeaning,
           forwardAdvanceFrames: observed.event.forwardAdvanceFrames,
           backwardAdvanceFrames: observed.event.backwardAdvanceFrames,
         });
@@ -533,6 +534,7 @@ export class LogicSession {
         ambiguous: observed.event.ambiguous,
         ambiguity: observed.event.ambiguity,
         legacyGapFrames: observed.event.legacyGapFrames,
+        legacyGapFramesMeaning: observed.event.legacyGapFramesMeaning,
         forwardAdvanceFrames: observed.event.forwardAdvanceFrames,
         backwardAdvanceFrames: observed.event.backwardAdvanceFrames,
       });
