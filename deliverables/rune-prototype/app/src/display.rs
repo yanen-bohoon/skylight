@@ -2467,7 +2467,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .items_center()
         .gap(6.0)
         .child(
-            el().key("origin-badge")
+            el().key(format!("origin-badge-{}", session.id))
                 .h(16.0)
                 .min_w(16.0)
                 .px(5.0)
@@ -2611,7 +2611,7 @@ fn host_debug_session_row(s: &State, session: &host_source::SessionInfo, t: &tok
                 .items_center()
                 .gap(6.0)
                 .child(
-                    el().key("origin-badge")
+                    el().key(format!("origin-badge-{}", session.id))
                         .h(16.0)
                         .min_w(16.0)
                         .px(5.0)
@@ -2703,7 +2703,7 @@ fn host_cleanup_failure_row(
                 .items_center()
                 .gap(6.0)
                 .child(
-                    el().key("origin-badge")
+                    el().key(format!("origin-badge-{}", failure.session_id))
                         .h(16.0)
                         .min_w(16.0)
                         .px(5.0)
@@ -5082,6 +5082,82 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
+        if crate::power::is_power_active(s) {
+            let active = crate::power::view(s, t);
+            if s.host_mode {
+                if let Some(split_id) = s.host_split.clone() {
+                    return page.child(split_panes_container(
+                        s.host_split_vertical,
+                        active,
+                        split_pane(s, &split_id, t),
+                        t,
+                    ));
+                }
+            }
+            return page.child(active);
+        }
+        if s.scene == Scene::LogicAnalyzer
+            && s.logic_analyzer.is_some()
+            && s.host_selected.as_deref() == Some("la-1")
+        {
+            let (win_w, win_h) = s.layout_window.get();
+            let narrow = crate::persistent::is_narrow(win_w);
+            let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
+            let content_w = (win_w - side_w).max(320.0);
+            let content_h = (win_h - 40.0 - 40.0).max(200.0);
+            let has_split = s.host_split.is_some();
+            // Account for split-panes padding (6px*2 = 12px) and gap (1px).
+            let pane_w = if has_split {
+                if s.host_split_vertical {
+                    (content_w - 12.0).max(180.0)
+                } else {
+                    ((content_w - 13.0) * 0.5).max(180.0)
+                }
+            } else {
+                content_w
+            };
+            let pane_h = if has_split {
+                if s.host_split_vertical {
+                    ((content_h - 13.0) * 0.5).max(180.0)
+                } else {
+                    (content_h - 12.0).max(180.0)
+                }
+            } else {
+                content_h
+            };
+            let active = crate::logic_analyzer::logic_pane(s, t, pane_w, pane_h);
+            if let Some(split_id) = s.host_split.clone() {
+                page = if s.host_split_vertical {
+                    page.child(
+                        col()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                } else {
+                    page.child(
+                        row()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                };
+                return page;
+            }
+            return page.child(active);
+        }
         if crate::startup::confirmed(s) && s.ssh.id.is_some() && s.ssh.id == s.host_selected {
             let terminal = ssh_terminal(s, t);
             if let Some(id) = &s.host_split {
@@ -5114,34 +5190,12 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 }
                 let active = active.child(log_area(s, t)).child(send_bar(s, t));
                 // R2 34：旧 panel-css.js:880-919 + window.html:837（壳里 gap 1px）——外 padding 6。
-                page = if s.host_split_vertical {
-                    page.child(
-                        col()
-                            .key("split-panes")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .padding(6.0)
-                            .gap(1.0)
-                            .fill(t.bg0)
-                            .child(active)
-                            .child(split_pane(s, &split_id, t)),
-                    )
-                } else {
-                    page.child(
-                        row()
-                            .key("split-panes")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .padding(6.0)
-                            .gap(1.0)
-                            .fill(t.bg0)
-                            .child(active)
-                            .child(split_pane(s, &split_id, t)),
-                    )
-                };
-                return page;
+                return page.child(split_panes_container(
+                    s.host_split_vertical,
+                    active,
+                    split_pane(s, &split_id, t),
+                    t,
+                ));
             }
         }
         page = page.child(pane_actions(s, t));
@@ -5514,6 +5568,19 @@ fn split_empty_label(is_ssh: bool) -> &'static str {
     if is_ssh { "SSH 终端" } else { "等待该会话日志…" }
 }
 
+fn split_panes_container(vertical: bool, active: El, secondary: El, t: &tokens::Tokens) -> El {
+    let base = if vertical { col() } else { row() };
+    base.key("split-panes")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(6.0)
+        .gap(1.0)
+        .fill(t.bg0)
+        .child(active)
+        .child(secondary)
+}
+
 fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
     // 视图级 memo 只负责在副栏数据/主题未变时复用整个已构建视图（不承担行构建）；
     // 行元素仍全部由统一 RowCache 构建/复用。
@@ -5522,9 +5589,10 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
     let lines_revision = buffer.map_or(0, |b| b.lines_revision);
     let is_ssh = host_session(s, id).is_some_and(|session| session.session_type == "ssh");
     let dark = crate::theme::is_dark(s);
+    let power_linked = crate::power::is_power_active(s);
     memo(
         format!("split-pane-{id}"),
-        (lines_revision, line_count, is_ssh, dark),
+        (lines_revision, line_count, is_ssh, dark, power_linked),
         || split_pane_inner(s, id, t),
     )
 }
@@ -5556,6 +5624,7 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
         .on_wheel(split_wheel_noop)
         .overscroll_behavior(OverscrollBehavior::None)
         .scroll_drag_pointer_kinds(std::iter::empty::<rune::PointerKind>());
+    let power_linked = crate::power::is_power_active(s);
     if line_count == 0 {
         let label = if s.host_mode && !crate::startup::confirmed(s) {
             "正在恢复会话…"
@@ -5595,7 +5664,7 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
                         let Some(line) = buffer.lines.get(index) else {
                             return row().h(0.0);
                         };
-                        log_row_el(
+                        let el_row = log_row_el(
                             s,
                             &theme,
                             line,
@@ -5611,7 +5680,17 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
                                 dark,
                             },
                             None,
-                        )
+                        );
+                        if power_linked {
+                            let sid = build_id.to_string();
+                            let txt = line.text.to_string();
+                            let seq = line.seq;
+                            el_row.focusable(true).on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                s.power.sync_from_serial_row(&sid, &txt, seq);
+                            })
+                        } else {
+                            el_row
+                        }
                     },
                 )
                 .virtual_rows_version(version)

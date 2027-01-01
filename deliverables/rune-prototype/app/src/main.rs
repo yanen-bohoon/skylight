@@ -20,8 +20,10 @@ mod flash;
 mod guard;
 mod history;
 mod layout;
+mod logic_analyzer;
 mod observe;
 mod persistent;
+mod power;
 mod projects;
 mod rows;
 mod serial;
@@ -60,6 +62,9 @@ enum Scene {
     Flashing,
     LogLight,
     TerminalReplay,
+    PowerAnalyzer,
+    PowerAnalyzerLight,
+    LogicAnalyzer,
 }
 
 /// R1（item 20）：新建会话的乐观行（旧 tree.js:1550,1573-1580 的「打开中」胶囊）。
@@ -608,6 +613,8 @@ struct State {
     history: history::HistoryState,
     /// B6：历史/归档只读请求号。
     b6_seq: u64,
+    /// 低功耗分析仪原生视图状态（方案 2）。
+    power: power::PowerPanel,
     /// 持久化项目注册表（壳专用 `projects.list`/`projects.create`，与会话项目键解耦）。
     host_projects: Vec<host_source::ProjectInfo>,
     host_projects_requested: bool,
@@ -615,6 +622,8 @@ struct State {
     project_dialog: projects::ProjectDialog,
     /// 客户端自动更新（正式生产入口启用；策略/空闲安全门/失败回滚状态见 `update`）。
     update: update::Update,
+    /// item 327：8/16-bit 数字逻辑分析仪（纯 Rune UI + 可替换数据源；host 模式默认 None，不把 Mock 当真实会话）。
+    logic_analyzer: Option<logic_analyzer::LogicAnalyzerState>,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -1170,6 +1179,7 @@ impl Default for State {
             host_cmd: None,
             host_action_error: None,
             host_rename: None,
+            logic_analyzer: None,
             persistent: persistent::PersistentState::default(),
             host_connection: 0,
             host_status: host_source::LogStatus::default(),
@@ -1186,6 +1196,7 @@ impl Default for State {
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),
             b6_seq: 0,
+            power: power::PowerPanel::default(),
             host_projects: Vec::new(),
             host_projects_requested: false,
             projects_seq: 0,
@@ -1313,6 +1324,61 @@ fn r2_scene_base(s: &mut State) {
     s.first_visible = 0;
     s.last_visible = 21;
     s.thumb_top = 13.0;
+}
+
+fn la_scene_base(
+    s: &mut State,
+    width: logic_analyzer::LogicWidth,
+    split: Option<&str>,
+    split_vertical: bool,
+    dark: bool,
+) {
+    s.scene = Scene::LogicAnalyzer;
+    s.dark = dark;
+    s.host_mode = true;
+    s.host_preview = true;
+    s.host_running = true;
+    s.host_sessions_loaded = true;
+    s.host_sessions = vec![
+        r1_scene_session(
+            "la-1",
+            "Mock 逻辑预览",
+            "MOCK",
+            0,
+            "MockPreview",
+            "logic",
+            "open",
+            "online",
+            "human",
+            "",
+            1730000000000.0,
+        ),
+        r1_scene_session(
+            "s2",
+            "串口日志镜像 (模拟)",
+            "SIM_UART",
+            115200,
+            "MockPreview",
+            "serial",
+            "open",
+            "online",
+            "human",
+            "",
+            1730000000000.0,
+        ),
+    ];
+    s.host_tabs = vec!["la-1".to_string(), "s2".to_string()];
+    s.host_selected = Some("la-1".to_string());
+    s.host_split = split.map(str::to_string);
+    s.host_split_vertical = split_vertical;
+    let mut b = SessionBuffer::default();
+    b.lines = (0..24u64).map(fixture_line_entry).collect();
+    b.next_seq = 24;
+    s.host_buffers.insert("s2".to_string(), b);
+    s.logic_analyzer = Some(logic_analyzer::LogicAnalyzerState::mock(width));
+    s.selected = true;
+    s.tab_open = true;
+    s.live = false;
 }
 
 fn r2_scene_split(s: &mut State, vertical: bool) {
@@ -1545,6 +1611,21 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.thumb_top = 524.0;
         s.send_focused = true;
     }),
+    ("la8", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, true);
+    }),
+    ("la16", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits16, None, false, true);
+    }),
+    ("la-light", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, false);
+    }),
+    ("la-split-h", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), false, true);
+    }),
+    ("la-split-v", |s| {
+        la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), true, true);
+    }),
     ("r1-startup", |s| {
         // 启动体验场景：Host 尚未确认（未知态）首帧——顶栏/侧栏骨架/内容骨架完整框架，
         // 不再有「正在启动主机…」整页等待占位。
@@ -1609,6 +1690,24 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.live = false;
         s.auto_scroll = false;
         s.pin_bottom = false;
+    }),
+    ("power-analyzer", |s| {
+        s.host_mode = false;
+        s.scene = Scene::PowerAnalyzer;
+        s.dark = true;
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+    }),
+    ("power-analyzer-light", |s| {
+        s.host_mode = false;
+        s.scene = Scene::PowerAnalyzerLight;
+        s.dark = false;
+        s.appearance_choice = crate::theme::MODE_LIGHT;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
     }),
     ("r2-tabs-log", |s| {
         r2_scene_base(s);
@@ -2775,9 +2874,14 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
-    if ev.key == rune::Key::Escape && s.dropdown_open.is_some() {
-        s.dropdown_open = None;
-        return true;
+    if ev.key == rune::Key::Escape {
+        if s.dropdown_open.is_some() {
+            s.dropdown_open = None;
+            return true;
+        }
+        if s.power.cancel_pending_confirm() {
+            return true;
+        }
     }
     false
 }

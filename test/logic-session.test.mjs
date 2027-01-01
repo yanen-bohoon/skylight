@@ -588,3 +588,222 @@ test('startStream firmware TIMEOUT enters error state like startBurst; other sta
     await rejected.session.close();
   }
 });
+
+const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitUntil(predicate, budgetMs = 500) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > budgetMs) throw new Error('timed out waiting for condition');
+    await waitMs(2);
+  }
+}
+
+test('STOP total budget covers write-lock queueing and an expired STOP is never sent', async () => {
+  const fake = createFakeProbeTransport();
+  const normalized = normalizeLogicDevice(sampleDevice());
+  assert.equal(normalized.ok, true);
+  const session = new LogicSession({
+    sessionId: 'stop-lock-budget',
+    device: normalized.device,
+    transport: fake.transport,
+    readPollMs: 2,
+    commandTimeoutMs: 400,
+    stopTimeoutMs: 80,
+    closeTimeoutMs: 150,
+  });
+  try {
+    const opened = await session.initialize();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const originalWrite = fake.transport.write.bind(fake.transport);
+    let holdFirst = true;
+    let writesWhileHeld = 0;
+    fake.transport.write = (frame, options) => {
+      if (holdFirst) {
+        holdFirst = false;
+        return new Promise(() => {}); // emulate a native write stuck in transport.write
+      }
+      writesWhileHeld += 1;
+      return originalWrite(frame, options);
+    };
+    const blockedCommand = session.queryStatus({ refresh: true });
+    await waitMs(15);
+    const started = Date.now();
+    const stopped = await session.stop();
+    const elapsed = Date.now() - started;
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal(stopped.executed, true);
+    assert.equal(stopped.outcome, 'unknown');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.ok(elapsed >= 50 && elapsed < 190, `STOP took ${elapsed}ms with stopTimeoutMs 80`);
+    const queryResult = await blockedCommand;
+    assert.equal(queryResult.ok, false);
+    await waitMs(30);
+    assert.equal(writesWhileHeld, 0, 'expired STOP must not be sent after the write lock is released');
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 0);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
+
+test('concurrent close is idempotent, rejects requests during the close window and keeps closed terminal', async () => {
+  const { fake, session } = await makeSession();
+  let releaseClose = null;
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const originalClose = fake.transport.close.bind(fake.transport);
+    let closeCalls = 0;
+    fake.transport.close = () => {
+      closeCalls += 1;
+      return new Promise((resolve) => {
+        releaseClose = () => {
+          originalClose();
+          resolve();
+        };
+      });
+    };
+    const first = session.close();
+    assert.equal(session.closed, true, 'closed getter is true during the close window');
+    const second = session.close();
+    assert.equal(first, second, 'concurrent close calls share one in-flight close');
+    await waitUntil(() => closeCalls === 1);
+    assert.equal(closeCalls, 1);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 1, 'concurrent close must not send duplicate STOP');
+    const statusDuringClose = await session.queryStatus({ refresh: false });
+    assert.equal(statusDuringClose.ok, false);
+    assert.equal(statusDuringClose.error.code, LOGIC_ERROR_CODES.NOT_OPEN);
+    assert.equal(statusDuringClose.error.details.reason, 'closed');
+    const startDuringClose = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(startDuringClose.ok, false);
+    assert.equal(startDuringClose.error.code, LOGIC_ERROR_CODES.NOT_OPEN);
+    const stopDuringClose = await session.stop();
+    assert.equal(stopDuringClose.ok, false);
+    assert.equal(stopDuringClose.error.code, LOGIC_ERROR_CODES.NOT_OPEN);
+    releaseClose();
+    releaseClose = null;
+    const [closedA, closedB] = await Promise.all([first, second]);
+    assert.deepEqual(closedA, closedB);
+    assert.equal(closedA.ok, true);
+    assert.equal(closedA.value.closed, true);
+    assert.equal(closedA.value.captureState, 'closed');
+    assert.equal(closedA.value.dirty, false);
+    assert.equal(session.captureState, 'closed');
+    assert.equal(session.dirty, false);
+    assert.equal(session.closed, true);
+    const third = await session.close();
+    assert.equal(third.ok, true);
+    assert.equal(third.value.captureState, 'closed');
+    assert.equal(third.value.dirty, false);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 1);
+  } finally {
+    if (releaseClose !== null) releaseClose();
+    await session.close().catch(() => {});
+  }
+});
+
+test('close total budget spans STOP and transport close without per-step stacking', async () => {
+  const { fake, session } = await makeSession({}, { closeTimeoutMs: 120, commandTimeoutMs: 400, stopTimeoutMs: 400 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    let closeTimeoutSeen = null;
+    fake.transport.write = () => new Promise(() => {}); // STOP write stalls forever
+    fake.transport.close = (options) => {
+      closeTimeoutSeen = options?.timeoutMs;
+      return new Promise(() => {});
+    };
+    const closeStarted = Date.now();
+    const closed = await session.close();
+    const elapsed = Date.now() - closeStarted;
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.value.closed, true);
+    assert.equal(closed.value.stopAttempted, true);
+    assert.equal(closed.value.stopSucceeded, false);
+    assert.equal(closed.value.captureState, 'unknown');
+    assert.ok(elapsed >= 80 && elapsed < 220, `close took ${elapsed}ms with closeTimeoutMs 120`);
+    assert.ok(closeTimeoutSeen !== null && closeTimeoutSeen <= 20, `transport close budget was ${closeTimeoutSeen}ms, expected remaining budget only`);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
+
+test('pump idle waiting is bounded: empty and timed-out reads do not busy-spin', async () => {
+  for (const mode of ['empty', 'timeout-flag', 'timeout-error']) {
+    const fake = createFakeProbeTransport();
+    const normalized = normalizeLogicDevice(sampleDevice());
+    assert.equal(normalized.ok, true);
+    const session = new LogicSession({
+      sessionId: `poll-${mode}`,
+      device: normalized.device,
+      transport: fake.transport,
+      readPollMs: 5,
+    });
+    try {
+      const opened = await session.initialize();
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      let reads = 0;
+      fake.transport.read = () => {
+        reads += 1;
+        if (mode === 'timeout-error') {
+          return Promise.reject(Object.assign(new Error('read timeout'), { code: 'LOGIC_READ_TIMEOUT', timeout: true }));
+        }
+        const empty = new Uint8Array(0);
+        if (mode === 'timeout-flag') Object.defineProperty(empty, 'timeout', { value: true });
+        return Promise.resolve(empty);
+      };
+      await waitMs(10);
+      const before = reads;
+      await waitMs(100);
+      const delta = reads - before;
+      assert.ok(delta >= 1, `${mode}: pump kept polling`);
+      assert.ok(delta < 80, `${mode}: pump did ${delta} idle reads in 100ms (busy loop regression)`);
+    } finally {
+      await session.close().catch(() => {});
+    }
+  }
+});
+
+test('command timeout aborts an in-flight transport write so it cannot be delivered late', async () => {
+  const fake = createFakeProbeTransport();
+  const normalized = normalizeLogicDevice(sampleDevice());
+  assert.equal(normalized.ok, true);
+  const session = new LogicSession({
+    sessionId: 'late-write',
+    device: normalized.device,
+    transport: fake.transport,
+    readPollMs: 2,
+    commandTimeoutMs: 40,
+  });
+  try {
+    const opened = await session.initialize();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    let sawSignal = false;
+    let aborted = false;
+    let configWrites = 0;
+    fake.transport.write = (frame, options) => {
+      configWrites += 1;
+      const signal = options?.signal;
+      sawSignal = signal instanceof AbortSignal;
+      return new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(Object.assign(new Error('write cancelled'), { code: 'LOGIC_WRITE_TIMEOUT', timeout: true }));
+        }, { once: true });
+      });
+    };
+    const result = await session.config({ width: 8, clkSrc: 1, sampleCount: 32 });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(sawSignal, true, 'session passes an abort signal and timeout budget to transport.write');
+    assert.equal(aborted, true, 'timed-out command aborts its pending transport write');
+    assert.equal(configWrites, 1);
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_CONFIG), 0);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});

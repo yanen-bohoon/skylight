@@ -88,6 +88,28 @@ function parserDelta(current, base) {
   };
 }
 
+function raceWithTimeout(promise, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true, value: undefined });
+    }, Math.max(1, timeoutMs));
+    Promise.resolve(promise).then((value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ timedOut: false, value });
+    }, (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ timedOut: false, error });
+    });
+  });
+}
+
 function mapValidity(logicErrorObject, { executed, outcome }) {
   return {
     ...logicErrorObject,
@@ -129,6 +151,7 @@ export class LogicSession {
   #dirty = false;
   #writeBlocked = false;
   #closed = false;
+  #closing = false;
   #generation = 0;
   #capture = null;
   #pendingStreamCapture = null;
@@ -140,6 +163,7 @@ export class LogicSession {
   #lastConfig = null;
   #cmdSeq = 0;
   #writeChain = Promise.resolve();
+  #closePromise = null;
   #waiters = new Map();
   #pumpTask = null;
   #unsubscribeData = null;
@@ -207,7 +231,7 @@ export class LogicSession {
   get captureState() { return this.#captureState; }
   get dirty() { return this.#dirty; }
   get writeBlocked() { return this.#writeBlocked; }
-  get closed() { return this.#closed; }
+  get closed() { return this.#closed || this.#closing; }
   get generation() { return this.#generation; }
   get currentCapture() { return this.#capture; }
   get lastDeviceStatus() { return this.#lastDeviceStatus; }
@@ -320,14 +344,23 @@ export class LogicSession {
   }
 
   async #pumpLoop() {
+    const pollMs = Number.isFinite(Number(this.#readPollMs))
+      ? Math.max(1, Math.trunc(Number(this.#readPollMs)))
+      : 25;
+    const initialIdleMs = Math.max(1, Math.min(5, pollMs));
+    let idleDelayMs = initialIdleMs;
+    const waitIdle = async () => {
+      await new Promise((resolve) => setTimeout(resolve, idleDelayMs));
+      idleDelayMs = Math.min(pollMs, idleDelayMs * 2);
+    };
     while (!this.#closed && this.#linkState === 'open') {
       let chunk;
       try {
-        chunk = await this.#transport.read({ timeoutMs: this.#readPollMs });
+        chunk = await this.#transport.read({ timeoutMs: pollMs });
       } catch (error) {
         if (this.#closed || this.#linkState !== 'open') break;
         if (error?.code === 'ETIMEDOUT' || error?.code === 'LOGIC_READ_TIMEOUT' || error?.timeout === true) {
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await waitIdle();
           continue;
         }
         this.#handleDisconnect(error);
@@ -335,6 +368,7 @@ export class LogicSession {
       }
       if (this.#closed || this.#linkState !== 'open') break;
       if (chunk !== null && chunk !== undefined && chunk.length > 0) {
+        idleDelayMs = initialIdleMs;
         try {
           this.#ingestChunk(chunk);
         } catch (error) {
@@ -342,7 +376,7 @@ export class LogicSession {
           this.#appendEvent('protocol-error', { reason: 'ingest-exception', detail: this.#lastError });
         }
       } else {
-        await new Promise((resolve) => setImmediate(resolve));
+        await waitIdle();
       }
     }
   }
@@ -461,8 +495,8 @@ export class LogicSession {
     return run;
   }
 
-  async #sendLocked({ opcode, payload = new Uint8Array(0), timeoutMs }) {
-    if (this.#closed || this.#linkState === 'closed') {
+  async #sendLocked({ opcode, payload = new Uint8Array(0), timeoutMs, allowClosing = false }) {
+    if (((this.#closed || this.#closing) && !allowClosing) || this.#linkState === 'closed') {
       return { kind: 'not-open', error: logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' }) };
     }
     if (this.#linkState !== 'open') {
@@ -481,13 +515,25 @@ export class LogicSession {
       }
     }, Math.max(1, timeoutMs));
     this.#waiters.set(key, { resolve: resolveWaiter, timer, opcode, seq });
-    try {
+    const writeController = new AbortController();
+    const writeFailure = Promise.resolve().then(() => {
       if (typeof this.#transport.write !== 'function') throw new Error('transport has no write()');
-      await this.#transport.write(frame);
-    } catch (error) {
+      return this.#transport.write(frame, { timeoutMs, signal: writeController.signal });
+    }).then(() => null, (error) => error ?? new Error('logic transport write failed'));
+    const result = await Promise.race([
+      promise,
+      writeFailure.then((error) => (error === null ? new Promise(() => {}) : { kind: 'write-error', error })),
+    ]);
+    if (result.kind !== 'response' && result.kind !== 'write-error') {
+      writeController.abort();
+    }
+    if (result.kind === 'write-error') {
       clearTimeout(timer);
       this.#waiters.delete(key);
-      this.#lastError = error instanceof Error ? error.message : String(error);
+      this.#lastError = result.error instanceof Error ? result.error.message : String(result.error ?? 'write failed');
+      if (result.error?.timeout === true || result.error?.code === 'LOGIC_WRITE_TIMEOUT') {
+        return { kind: 'timeout', writeTimeout: true };
+      }
       if (this.#capture !== null && this.#capture.final !== true) {
         this.#markUnknown('write-error');
       }
@@ -499,7 +545,8 @@ export class LogicSession {
         }),
       };
     }
-    const result = await promise;
+    clearTimeout(timer);
+    this.#waiters.delete(key);
     if (result.kind === 'timeout') {
       return { kind: 'timeout' };
     }
@@ -743,7 +790,7 @@ export class LogicSession {
   }
 
   #requireOpen() {
-    if (this.#closed || this.#linkState === 'closed') {
+    if (this.#closed || this.#closing || this.#linkState === 'closed') {
       return logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' });
     }
     if (this.#linkState !== 'open') {
@@ -1348,7 +1395,7 @@ export class LogicSession {
   }
 
   async stop({ client = null } = {}) {
-    if (this.#closed || this.#linkState === 'closed') {
+    if (this.#closed || this.#closing || this.#linkState === 'closed') {
       return mapValidity(logicError(LOGIC_ERROR_CODES.NOT_OPEN, 'logic session is closed', { reason: 'closed' }), {
         executed: false,
         outcome: 'not-executed',
@@ -1360,11 +1407,31 @@ export class LogicSession {
         captureState: this.#captureState,
       }), { executed: false, outcome: 'unknown' });
     }
-    return this.#withWriteLock(async () => {
-      const result = await this.#sendLocked({
+    const stopTimeoutMs = Math.max(1, this.#timeouts.stop);
+    const stopDeadlineAt = Date.now() + stopTimeoutMs;
+    const stopTask = this.#withWriteLock(async () => {
+      const remainingMs = stopDeadlineAt - Date.now();
+      if (remainingMs <= 0) return { kind: 'timeout', expiredBeforeSend: true };
+      return this.#sendLocked({
         opcode: SKY_OPCODES.LA_STOP,
-        timeoutMs: this.#timeouts.stop,
+        timeoutMs: remainingMs,
       });
+    });
+    // The outer deadline covers both lock queueing and the write/response
+    // round-trip; a queued STOP that misses the deadline must never send.
+    const raced = await raceWithTimeout(stopTask, stopTimeoutMs);
+    const result = raced.timedOut
+      ? { kind: 'timeout' }
+      : raced.error !== undefined
+        ? {
+          kind: 'write-error',
+          error: logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'STOP failed while waiting for the write lock', {
+            reason: 'stop-error',
+            detail: raced.error instanceof Error ? raced.error.message : String(raced.error),
+          }),
+        }
+        : (raced.value ?? { kind: 'timeout' });
+    {
       if (result.kind !== 'response') {
         if (result.kind === 'timeout') {
           this.#markUnknown('stop-timeout');
@@ -1460,7 +1527,7 @@ export class LogicSession {
         leaseId: this.#leaseId,
       };
       return logicOk(value);
-    });
+    }
   }
 
   /** Read-only LA_STATUS query used for post-timeout/disconnect reconciliation. */
@@ -1559,39 +1626,56 @@ export class LogicSession {
     });
   }
 
-  async close() {
+  close() {
+    if (this.#closePromise !== null) return this.#closePromise;
     if (this.#closed) {
-      return logicOk({
+      this.#closePromise = Promise.resolve(logicOk({
         sessionId: this.#sessionId,
         closed: true,
         captureState: this.#captureState,
         stopAttempted: false,
         stopSucceeded: null,
         leaseReleased: false,
-      });
+      }));
+      return this.#closePromise;
     }
+    this.#closing = true;
+    this.#closePromise = this.#performClose();
+    return this.#closePromise;
+  }
+
+  async #performClose() {
+    const closeDeadlineAt = Date.now() + Math.max(1, this.#timeouts.close);
+    const remainingCloseMs = () => Math.max(1, closeDeadlineAt - Date.now());
     let stopAttempted = false;
     let stopSucceeded = null;
     const active = this.#capture !== null && this.#capture.final !== true;
     if (this.#linkState === 'open' && (active || this.#captureState === 'streaming' || this.#dirty)) {
       stopAttempted = true;
-      try {
-        const stopped = await this.#withWriteLock(() => this.#sendLocked({
+      const stopBudgetMs = Math.max(1, Math.min(this.#timeouts.close, remainingCloseMs()));
+      const stopDeadlineAt = Date.now() + stopBudgetMs;
+      const stopTask = this.#withWriteLock(async () => {
+        const remainingMs = stopDeadlineAt - Date.now();
+        if (remainingMs <= 0 || this.#linkState !== 'open') return { kind: 'timeout', expiredBeforeSend: true };
+        return this.#sendLocked({
           opcode: SKY_OPCODES.LA_STOP,
-          timeoutMs: this.#timeouts.close,
-        }));
-        stopSucceeded = stopped.kind === 'response' && stopped.status === SKY_STATUS.OK;
-      } catch {
-        stopSucceeded = false;
-      }
+          timeoutMs: remainingMs,
+          allowClosing: true,
+        });
+      }).then((stopped) => stopped.kind === 'response' && stopped.status === SKY_STATUS.OK, () => false);
+      const raced = await raceWithTimeout(stopTask, stopBudgetMs);
+      stopSucceeded = raced.timedOut ? false : raced.value === true;
       if (stopSucceeded !== true) this.#markUnknown('close-stop-failed');
     }
     this.#linkState = 'closing';
     this.#closed = true;
+    this.#closing = false;
     this.#unsubscribeAll();
     this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic session closed') });
     this.#failBurstCollector({ kind: 'disconnected' });
-    try { await this.#transport.close?.(); } catch { /* best effort */ }
+    const closeBudgetMs = remainingCloseMs();
+    const transportClose = Promise.resolve().then(() => this.#transport.close?.({ timeoutMs: closeBudgetMs }));
+    await raceWithTimeout(transportClose, closeBudgetMs);
     this.#linkState = 'closed';
     if (this.#captureState !== 'unknown') this.#captureState = 'closed';
     this.#appendEvent('session.closed', {
