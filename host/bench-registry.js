@@ -907,7 +907,10 @@ function defaultSerialize(document) {
 /* ─────────────────────────── 默认文件系统适配器 ─────────────────────────── */
 
 async function defaultFsyncFile(filePath) {
-  const handle = await nodeOpen(filePath, 'r');
+  // Windows 的 FlushFileBuffers（FileHandle.sync）要求句柄带写权限，只读 'r' 会返回 EPERM；
+  // 临时文件由本模块在 fsync 前创建并 chmod 0600（POSIX），用 'r+' 打开不改变权限，
+  // 同时覆盖 POSIX 与 Windows 的文件持久化路径。
+  const handle = await nodeOpen(filePath, 'r+');
   try {
     await handle.sync();
   } finally {
