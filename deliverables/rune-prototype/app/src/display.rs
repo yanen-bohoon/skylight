@@ -5054,8 +5054,10 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     if let Some(pane) = debug_pane(s, t) {
         return body.child(pane);
     }
-    // item 346：注入 BenchProvider 且无 Host 会话占位时，主区呈现目标板卡四通道闭环视图。
-    if s.bench.has_directory() && s.host_selected.is_none() {
+    // item 346：统一活动视图。显式进入 Bench 路由、或默认无 Host 会话占位时呈现目标板卡闭环；
+    // Host 选中项（含 route 暂存）优先于闭环展示，返回 Host 后不再被旧 bench 目录抢回。
+    let bench_route_active = s.active_view == crate::ActiveView::Bench || !s.bench_explicit_host;
+    if bench_route_active && s.host_selected.is_none() && s.bench.has_directory() {
         return body.child(crate::bench::closure_view(s, t));
     }
     // PR-3：选中的持久会话使用固定标题 + 按轮时间线（无审批 UI；不显示 tab/发送栏）。

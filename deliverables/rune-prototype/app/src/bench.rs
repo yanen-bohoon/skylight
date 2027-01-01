@@ -21,7 +21,7 @@
 
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 
-use crate::host_source::{Json, parse_json};
+use crate::host_source::{Json, parse_json, parse_json_strict};
 use crate::{State, tokens};
 
 /* ─────────────────────────── 契约常量镜像（host/bench-contract.js） ─────────────────────────── */
@@ -38,11 +38,36 @@ pub const NON_BINDABLE_CHANNEL_ROLES: &[&str] = &["debug", "rtt"];
 pub const STABLE_ID_ROLES: &[&str] = &["probe", "serial", "power", "logic", "ssh", "target"];
 pub const STABLE_DEVICE_ID_PREFIX: &str = "bench-v1";
 pub const STABLE_ID_KINDS: &[&str] = &["usb-serial", "pnp-serial", "usb-mac", "chip-uid24", "ssh-host"];
+pub const STABLE_ID_CASE_RULES: &[(&str, &str)] = &[
+    ("usb-serial", "case-sensitive"),
+    ("pnp-serial", "case-insensitive-uppercase"),
+    ("usb-mac", "case-insensitive-uppercase"),
+    ("chip-uid24", "case-insensitive-lowercase"),
+    ("ssh-host", "host-ref-lowercase-fingerprint-preserved"),
+];
 pub const TARGET_PROFILES: &[&str] = &["esp32s3", "stm32u5a5"];
 pub const UNSUPPORTED_TARGET_PROFILES: &[&str] = &["arm-cortex-m"];
+pub const TARGET_PROFILE_FORMATS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "esp32s3",
+        "esp32s3",
+        "mac",
+        "uppercase-colon",
+        "^esp32s3:[0-9A-F]{2}(?::[0-9A-F]{2}){5}$",
+    ),
+    (
+        "stm32u5a5",
+        "stm32u5a5",
+        "uid24",
+        "lowercase-hex",
+        "^stm32u5a5:[0-9a-f]{24}$",
+    ),
+];
 pub const BENCH_ID_DOMAIN: &str = "skylight-bench-v1";
 pub const BENCH_ID_INPUT_VERSION: u32 = 1;
 pub const BENCH_ID_HEX_LENGTH: usize = 32;
+pub const BENCH_ID_FIELDS: &[&str] = &["domain", "version", "projectKey", "targetId", "roleSet"];
+pub const BENCH_SNAPSHOT_MAX_LENGTH: usize = 4096;
 
 pub const BENCH_RECORD_FIELDS: &[&str] = &[
     "benchId",
@@ -80,7 +105,7 @@ pub const ROLE_ALLOWED_STABLE_ID_KINDS: &[(&str, &[&str])] = &[
     ("target", &["usb-mac", "chip-uid24", "usb-serial", "pnp-serial"]),
 ];
 
-pub const IDENTITY_SOURCE_TRUSTED: &[&str] = &[
+pub const TRUSTED_IDENTITY_SOURCES: &[&str] = &[
     "usb-descriptor-serial",
     "pnp-serial-verified",
     "usb-mac",
@@ -88,8 +113,8 @@ pub const IDENTITY_SOURCE_TRUSTED: &[&str] = &[
     "emk-pnp-serial",
     "ssh-configured-host-key",
 ];
-pub const IDENTITY_SOURCE_CANDIDATE_ONLY: &[&str] = &["mdns-discovery", "dns-discovery", "lan-scan"];
-pub const IDENTITY_SOURCE_FORBIDDEN: &[&str] = &[
+pub const CANDIDATE_ONLY_IDENTITY_SOURCES: &[&str] = &["mdns-discovery", "dns-discovery", "lan-scan"];
+pub const FORBIDDEN_IDENTITY_SOURCES: &[&str] = &[
     "pnp-instance",
     "path",
     "label",
@@ -100,6 +125,9 @@ pub const IDENTITY_SOURCE_FORBIDDEN: &[&str] = &[
     "device-path",
     "interface-path",
 ];
+pub const IDENTITY_SOURCE_TRUSTED: &[&str] = TRUSTED_IDENTITY_SOURCES;
+pub const IDENTITY_SOURCE_CANDIDATE_ONLY: &[&str] = CANDIDATE_ONLY_IDENTITY_SOURCES;
+pub const IDENTITY_SOURCE_FORBIDDEN: &[&str] = FORBIDDEN_IDENTITY_SOURCES;
 
 pub const KIND_ALLOWED_IDENTITY_SOURCES: &[(&str, &[&str])] = &[
     ("usb-serial", &["usb-descriptor-serial"]),
@@ -150,6 +178,8 @@ pub mod codes {
     pub const INVALID_CARD: &str = "bench/invalid-card";
     /// 前端生产路径（无注入 provider）的显式不可用码：不是后端契约冲突码，不伪装成空目录。
     pub const PROVIDER_UNAVAILABLE: &str = "bench/provider-unavailable";
+    /// provider 返回的快照未通过严格验证（版本/项目/重复/引用完整性）：显式 fail-closed。
+    pub const PROVIDER_SNAPSHOT_INVALID: &str = "bench/provider-snapshot-invalid";
 }
 
 pub const BENCH_ERROR_CODES: &[&str] = &[
@@ -699,6 +729,55 @@ fn parse_ssh_host_canonical(canonical: &str) -> Option<(String, String)> {
     Some((host_ref.to_string(), token.to_string()))
 }
 
+fn stable_id_segment_syntax(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn stable_canonical_problem(kind: &str, canonical: &str) -> Option<&'static str> {
+    match kind {
+        "usb-serial" => {
+            if is_locator_or_path_like(canonical) {
+                Some("locator-or-path")
+            } else if valid_usb_serial_canonical(canonical) {
+                None
+            } else {
+                Some("invalid-usb-serial")
+            }
+        }
+        "pnp-serial" => {
+            if is_locator_or_path_like(canonical) {
+                Some("locator-or-path")
+            } else if valid_pnp_serial_canonical(canonical) {
+                None
+            } else {
+                Some("invalid-pnp-serial")
+            }
+        }
+        "usb-mac" => {
+            if valid_usb_mac_canonical(canonical) {
+                None
+            } else {
+                Some("invalid-mac")
+            }
+        }
+        "chip-uid24" => {
+            if valid_chip_uid24_canonical(canonical) {
+                None
+            } else {
+                Some("invalid-uid24")
+            }
+        }
+        "ssh-host" => {
+            if parse_ssh_host_canonical(canonical).is_some() {
+                None
+            } else {
+                Some("invalid-ssh-host")
+            }
+        }
+        _ => Some("unknown-kind"),
+    }
+}
+
 fn parse_stable_device_id(value: &str) -> Result<ParsedStableDeviceId, BenchFailure> {
     if value.is_empty() || is_locator_or_path_like(value) {
         return Err(fail(
@@ -707,27 +786,25 @@ fn parse_stable_device_id(value: &str) -> Result<ParsedStableDeviceId, BenchFail
             "stableDeviceId must be a typed bench-v1 identity",
         ));
     }
-    let Some(rest) = value.strip_prefix("bench-v1:") else {
-        return Err(fail(
+    let malformed = || {
+        fail(
             codes::UNSTABLE_DEVICE_ID,
             "stable-id-malformed",
             "stableDeviceId must match bench-v1:<role>:<kind>:<canonical>",
-        ));
+        )
+    };
+    let Some(rest) = value.strip_prefix("bench-v1:") else {
+        return Err(malformed());
     };
     let Some((role, rest)) = rest.split_once(':') else {
-        return Err(fail(
-            codes::UNSTABLE_DEVICE_ID,
-            "stable-id-malformed",
-            "stableDeviceId must match bench-v1:<role>:<kind>:<canonical>",
-        ));
+        return Err(malformed());
     };
     let Some((kind, canonical)) = rest.split_once(':') else {
-        return Err(fail(
-            codes::UNSTABLE_DEVICE_ID,
-            "stable-id-malformed",
-            "stableDeviceId must match bench-v1:<role>:<kind>:<canonical>",
-        ));
+        return Err(malformed());
     };
+    if !stable_id_segment_syntax(role) || !stable_id_segment_syntax(kind) || canonical.is_empty() {
+        return Err(malformed());
+    }
     if !STABLE_ID_ROLES.contains(&role) {
         if role == "rtt" {
             return Err(fail(
@@ -749,29 +826,20 @@ fn parse_stable_device_id(value: &str) -> Result<ParsedStableDeviceId, BenchFail
             format!("stableDeviceId kind {kind} is not allowed"),
         ));
     };
-    let mut host_ref = None;
-    let mut fingerprint_token = None;
-    let canonical_ok = match kind_static {
-        "usb-serial" => valid_usb_serial_canonical(canonical),
-        "pnp-serial" => valid_pnp_serial_canonical(canonical),
-        "usb-mac" => valid_usb_mac_canonical(canonical),
-        "chip-uid24" => valid_chip_uid24_canonical(canonical),
-        "ssh-host" => match parse_ssh_host_canonical(canonical) {
-            Some((host, token)) => {
-                host_ref = Some(host);
-                fingerprint_token = Some(token);
-                true
-            }
-            None => false,
-        },
-        _ => false,
-    };
-    if !canonical_ok {
+    if let Some(problem) = stable_canonical_problem(kind_static, canonical) {
         return Err(fail(
             codes::UNSTABLE_DEVICE_ID,
-            "invalid-canonical",
+            problem,
             format!("stableDeviceId canonical segment is invalid for kind {kind_static}"),
         ));
+    }
+    let mut host_ref = None;
+    let mut fingerprint_token = None;
+    if kind_static == "ssh-host" {
+        if let Some((host, token)) = parse_ssh_host_canonical(canonical) {
+            host_ref = Some(host);
+            fingerprint_token = Some(token);
+        }
     }
     Ok(ParsedStableDeviceId {
         raw: value.to_string(),
@@ -808,25 +876,32 @@ fn identity_source_failure(kind: &str, source_json: Option<&Json>) -> Result<Str
             ));
         }
     };
-    if IDENTITY_SOURCE_FORBIDDEN.contains(&source.as_str()) {
+    if FORBIDDEN_IDENTITY_SOURCES.contains(&source.as_str()) {
         return Err(fail(
             codes::UNSTABLE_DEVICE_ID,
             "identity-source-forbidden",
             format!("identitySource {source} is positional/fallback and cannot prove device identity"),
         ));
     }
-    if IDENTITY_SOURCE_CANDIDATE_ONLY.contains(&source.as_str()) {
+    if CANDIDATE_ONLY_IDENTITY_SOURCES.contains(&source.as_str()) {
         return Err(fail(
             codes::UNSTABLE_DEVICE_ID,
             "identity-source-untrusted-candidate",
             format!("identitySource {source} is discovery-only and is untrusted for binding"),
         ));
     }
-    if !IDENTITY_SOURCE_TRUSTED.contains(&source.as_str()) {
+    if !TRUSTED_IDENTITY_SOURCES.contains(&source.as_str()) {
         return Err(fail(
             codes::UNSTABLE_DEVICE_ID,
             "identity-source-unknown",
             format!("identitySource {source} is not in the closed host enum"),
+        ));
+    }
+    if !STABLE_ID_KINDS.contains(&kind) {
+        return Err(fail(
+            codes::UNSTABLE_DEVICE_ID,
+            "stable-id-kind-unknown",
+            format!("stable device kind {kind} is not supported"),
         ));
     }
     if !kind_allowed_sources(kind).contains(&source.as_str()) {
@@ -1004,6 +1079,26 @@ fn entry<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
     entries.iter().find(|(name, _)| name == key).map(|(_, value)| value)
 }
 
+/// 递归检查 Json 对象中的重复键（按解码后的键比较）；文本入口由严格解析器先拒绝。
+fn duplicate_json_key(value: &Json) -> Option<String> {
+    match value {
+        Json::Array(items) => items.iter().find_map(duplicate_json_key),
+        Json::Object(entries) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for (key, child) in entries {
+                if !seen.insert(key.as_str()) {
+                    return Some(key.clone());
+                }
+                if let Some(duplicate) = duplicate_json_key(child) {
+                    return Some(duplicate);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn forbidden_secret_failure(value: &Json) -> Option<BenchFailure> {
     fn walk(value: &Json) -> Option<BenchFailure> {
         match value {
@@ -1047,6 +1142,12 @@ fn forbidden_secret_failure(value: &Json) -> Option<BenchFailure> {
 
 /// 解析并校验一条 Binding JSON（契约结构校验；拒绝原型演示字段与秘密字段）。
 pub fn binding_from_json(value: &Json) -> Result<Binding, BenchFailure> {
+    if let Some(key) = duplicate_json_key(value) {
+        return Err(invalid_binding(
+            "duplicate-key",
+            format!("binding JSON contains duplicate object key {key}"),
+        ));
+    }
     let Some(entries) = json_entries(value) else {
         return Err(invalid_binding("binding-unreadable", "binding must be a plain object"));
     };
@@ -1529,6 +1630,12 @@ fn validate_bindings_json(value: &Json) -> Result<Vec<Binding>, BenchFailure> {
 
 /// 解析并校验一条 BenchRecord JSON（字段白名单、目标 profile、绑定、revision、salt）。
 pub fn bench_record_from_json(value: &Json) -> Result<BenchRecord, BenchFailure> {
+    if let Some(key) = duplicate_json_key(value) {
+        return Err(invalid_bench(
+            "duplicate-key",
+            format!("bench record JSON contains duplicate object key {key}"),
+        ));
+    }
     let Some(entries) = json_entries(value) else {
         return Err(invalid_bench("invalid-bench", "bench record must be a plain object"));
     };
@@ -1660,7 +1767,7 @@ fn salt_key(salt: &CollisionSalt) -> String {
 
 /// 便捷入口：JSON 文本 → 校验后的 BenchRecord。
 pub fn bench_record_from_json_text(json_text: &str) -> Result<BenchRecord, BenchFailure> {
-    let value = parse_json(json_text).map_err(|_| invalid_bench("invalid-bench", "bench record JSON is invalid"))?;
+    let value = parse_json_strict(json_text).map_err(|_| invalid_bench("invalid-bench", "bench record JSON is invalid"))?;
     bench_record_from_json(&value)
 }
 
@@ -1824,6 +1931,9 @@ impl DiscoveredDevice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectorySnapshot {
+    /// 快照信封/契约版本（对齐 BENCH_CONTRACT_VERSION / BENCH_STATE_VERSION）。
+    pub schema_version: u32,
+    pub state_version: u32,
     pub project_key: String,
     pub project_label: String,
     pub benches: Vec<BenchRecord>,
@@ -1834,6 +1944,8 @@ pub struct DirectorySnapshot {
 impl DirectorySnapshot {
     pub fn new(project_key: &str, project_label: &str) -> Self {
         Self {
+            schema_version: BENCH_CONTRACT_VERSION,
+            state_version: BENCH_STATE_VERSION,
             project_key: project_key.to_string(),
             project_label: project_label.to_string(),
             benches: Vec::new(),
@@ -1909,15 +2021,29 @@ pub struct BenchDraft {
     pub bench_id: String,
     pub bindings: Vec<Binding>,
     pub dirty: bool,
+    /// Host 原子 CAS 基线：草稿基于该记录的 bindingRevision 创建。
+    pub base_binding_revision: u64,
+    /// 草稿创建时所基于的快照代次（每次成功 load/refresh 递增）。
+    pub snapshot_generation: u64,
 }
 
 impl BenchDraft {
-    fn new(bench_id: &str) -> Self {
+    fn new(bench_id: &str, base_binding_revision: u64, snapshot_generation: u64) -> Self {
         Self {
             bench_id: bench_id.to_string(),
             bindings: Vec::new(),
             dirty: false,
+            base_binding_revision,
+            snapshot_generation,
         }
+    }
+
+    pub fn base_binding_revision(&self) -> u64 {
+        self.base_binding_revision
+    }
+
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
     }
 
     fn binding(&self, role: BindingRole) -> Option<&Binding> {
@@ -1931,15 +2057,169 @@ impl BenchDraft {
     }
 }
 
+/// 未来写入接口的原子 CAS 请求：expectedBindingRevision 必须等于草稿基线；
+/// Host 侧按该 revision 执行 compare-and-swap，过期即返回 bench/revision-conflict。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BenchWriteRequest {
+    pub bench_id: String,
+    pub project_key: String,
+    pub expected_binding_revision: u64,
+    pub snapshot_generation: u64,
+    pub bindings: Vec<Binding>,
+}
+
+/// 设备所有权索引项（跨所有持久记录与本地草稿）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceOwner {
+    pub bench_id: String,
+    pub role: BindingRole,
+    pub source: &'static str,
+}
+
+struct SnapshotInvalid {
+    reason: &'static str,
+    message: String,
+}
+
+impl SnapshotInvalid {
+    fn unavailable(&self) -> BenchUnavailable {
+        BenchUnavailable {
+            code: codes::PROVIDER_SNAPSHOT_INVALID,
+            message: format!("目标板卡快照无效（{}）：{}", self.reason, self.message),
+        }
+    }
+
+    fn failure(&self) -> BenchFailure {
+        fail(codes::PROVIDER_SNAPSHOT_INVALID, self.reason, self.message.clone())
+    }
+}
+
+/// provider 快照严格验证（with_provider / refresh 共用入口）：
+/// 信封/契约版本、根 projectKey 与每条记录的 projectKey 必须等于当前项目、每条记录必须通过
+/// BenchRecord::validated()、benchId/targetId/设备所有权/runtime 条目唯一、runtime 引用完整性。
+/// 任何一项失败都 fail-closed，绝不静默取首项或继续返回 UniqueOnline。
+fn validate_snapshot(project_key: &str, mut snapshot: DirectorySnapshot) -> Result<DirectorySnapshot, SnapshotInvalid> {
+    let invalid = |reason: &'static str, message: String| SnapshotInvalid { reason, message };
+    if snapshot.schema_version != BENCH_CONTRACT_VERSION {
+        return Err(invalid(
+            "schema-version",
+            format!(
+                "schemaVersion={} 与契约版本 {} 不一致",
+                snapshot.schema_version, BENCH_CONTRACT_VERSION
+            ),
+        ));
+    }
+    if snapshot.state_version != BENCH_STATE_VERSION {
+        return Err(invalid(
+            "state-version",
+            format!(
+                "stateVersion={} 与契约状态版本 {} 不一致",
+                snapshot.state_version, BENCH_STATE_VERSION
+            ),
+        ));
+    }
+    if let Some(failure) = project_key_failure(&snapshot.project_key) {
+        return Err(invalid(failure.reason, format!("快照 projectKey 非法：{}", failure.message)));
+    }
+    if snapshot.project_key != project_key {
+        return Err(invalid(
+            "foreign-project",
+            format!(
+                "快照 projectKey {} 与当前活动项目 {} 不一致",
+                snapshot.project_key, project_key
+            ),
+        ));
+    }
+    let mut bench_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut target_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut device_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut validated_benches = Vec::with_capacity(snapshot.benches.len());
+    for bench in snapshot.benches.drain(..) {
+        if bench.project_key != project_key {
+            return Err(invalid(
+                "foreign-project-record",
+                format!(
+                    "bench {} 的 projectKey {} 与当前活动项目 {} 不一致",
+                    bench.bench_id, bench.project_key, project_key
+                ),
+            ));
+        }
+        let validated = bench.validated().map_err(|failure| {
+            invalid(
+                "invalid-bench-record",
+                format!(
+                    "bench {} 校验失败：{}（{}）",
+                    bench.bench_id, failure.code, failure.reason
+                ),
+            )
+        })?;
+        if !bench_ids.insert(validated.bench_id.clone()) {
+            return Err(invalid(
+                "duplicate-bench-id",
+                format!("快照包含重复 benchId {}", validated.bench_id),
+            ));
+        }
+        if !target_ids.insert(validated.target_id.clone()) {
+            return Err(invalid(
+                "duplicate-target-id",
+                format!("快照包含重复 targetId {}", validated.target_id),
+            ));
+        }
+        for binding in &validated.bindings {
+            if !device_ids.insert(binding.stable_device_id.clone()) {
+                return Err(invalid(
+                    "duplicate-device-owner",
+                    format!("快照中 stableDeviceId {} 被多个 bench/role 绑定", binding.stable_device_id),
+                ));
+            }
+        }
+        validated_benches.push(validated);
+    }
+    let mut runtime_bench_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut validated_runtime = Vec::with_capacity(snapshot.runtime.len());
+    for runtime in snapshot.runtime.drain(..) {
+        if !bench_ids.contains(&runtime.bench_id) {
+            return Err(invalid(
+                "runtime-unknown-bench",
+                format!("runtime 引用了不存在的 benchId {}", runtime.bench_id),
+            ));
+        }
+        if !runtime_bench_ids.insert(runtime.bench_id.clone()) {
+            return Err(invalid(
+                "duplicate-runtime",
+                format!("快照包含重复 runtime 条目 benchId {}", runtime.bench_id),
+            ));
+        }
+        let mut roles = std::collections::BTreeSet::new();
+        for channel in &runtime.channels {
+            if !roles.insert(channel.role) {
+                return Err(invalid(
+                    "duplicate-runtime-channel",
+                    format!(
+                        "runtime {} 包含重复通道 {}",
+                        runtime.bench_id,
+                        channel.role.as_str()
+                    ),
+                ));
+            }
+        }
+        validated_runtime.push(runtime);
+    }
+    snapshot.benches = validated_benches;
+    snapshot.runtime = validated_runtime;
+    Ok(snapshot)
+}
+
 pub struct BenchUi {
     provider: Option<Box<dyn BenchProvider>>,
     project_key: String,
     snapshot: Option<DirectorySnapshot>,
+    snapshot_generation: u64,
     unavailable: Option<BenchUnavailable>,
     selected_bench_id: Option<String>,
     selected_channel: BindingRole,
     selected_slot: Option<BindingRole>,
-    draft: Option<BenchDraft>,
+    drafts: std::collections::BTreeMap<String, BenchDraft>,
     note: Option<String>,
     last_error: Option<BenchFailure>,
 }
@@ -1951,30 +2231,47 @@ impl BenchUi {
             provider: None,
             project_key: String::new(),
             snapshot: None,
+            snapshot_generation: 0,
             unavailable: Some(default_unavailable()),
             selected_bench_id: None,
             selected_channel: BindingRole::Serial,
             selected_slot: Some(BindingRole::Serial),
-            draft: None,
+            drafts: std::collections::BTreeMap::new(),
             note: None,
             last_error: None,
         }
     }
 
-    /// 显式注入 provider（测试夹具或未来真实数据源接入点）；加载失败按不可用展示。
+    /// 显式注入 provider（测试夹具或未来真实数据源接入点）；加载/快照验证失败按不可用展示。
     pub fn with_provider(project_key: &str, mut provider: Box<dyn BenchProvider>) -> Self {
         match provider.load(project_key) {
-            Ok(snapshot) => Self::from_snapshot(project_key, Some(provider), snapshot),
+            Ok(snapshot) => match validate_snapshot(project_key, snapshot) {
+                Ok(snapshot) => Self::from_snapshot(project_key, Some(provider), snapshot),
+                Err(invalid) => Self {
+                    provider: Some(provider),
+                    project_key: project_key.to_string(),
+                    snapshot: None,
+                    snapshot_generation: 0,
+                    unavailable: Some(invalid.unavailable()),
+                    selected_bench_id: None,
+                    selected_channel: BindingRole::Serial,
+                    selected_slot: Some(BindingRole::Serial),
+                    drafts: std::collections::BTreeMap::new(),
+                    note: None,
+                    last_error: Some(invalid.failure()),
+                },
+            },
             Err(unavailable) => Self {
                 // 加载失败仍保留 provider：后续 refresh 可重试，但当前显式不可用。
                 provider: Some(provider),
                 project_key: project_key.to_string(),
                 snapshot: None,
+                snapshot_generation: 0,
                 unavailable: Some(unavailable),
                 selected_bench_id: None,
                 selected_channel: BindingRole::Serial,
                 selected_slot: Some(BindingRole::Serial),
-                draft: None,
+                drafts: std::collections::BTreeMap::new(),
                 note: None,
                 last_error: None,
             },
@@ -1987,14 +2284,55 @@ impl BenchUi {
             provider,
             project_key: project_key.to_string(),
             snapshot: Some(snapshot),
+            snapshot_generation: 1,
             unavailable: None,
             selected_bench_id,
             selected_channel: BindingRole::Serial,
             selected_slot: Some(BindingRole::Serial),
-            draft: None,
+            drafts: std::collections::BTreeMap::new(),
             note: None,
             last_error: None,
         }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: DirectorySnapshot) {
+        self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+        let keep = self
+            .selected_bench_id
+            .as_deref()
+            .is_some_and(|id| snapshot.benches.iter().any(|bench| bench.bench_id == id));
+        if !keep {
+            self.selected_bench_id = snapshot.benches.first().map(|bench| bench.bench_id.clone());
+        }
+        let mut stale: Vec<String> = Vec::new();
+        let mut conflict: Option<BenchFailure> = None;
+        for (bench_id, draft) in &self.drafts {
+            match snapshot.benches.iter().find(|bench| bench.bench_id == *bench_id) {
+                None => stale.push(bench_id.clone()),
+                Some(bench) => {
+                    if bench.binding_revision != draft.base_binding_revision {
+                        stale.push(bench_id.clone());
+                        conflict = Some(fail(
+                            codes::REVISION_CONFLICT,
+                            "draft-revision-conflict",
+                            format!(
+                                "板卡 {} 的 bindingRevision 已从 {} 变为 {}；基于旧 revision 的本地草稿已失效",
+                                bench.alias, draft.base_binding_revision, bench.binding_revision
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for bench_id in stale {
+            self.drafts.remove(&bench_id);
+        }
+        if let Some(failure) = conflict {
+            self.last_error = Some(failure);
+            self.note = Some("板卡 bindingRevision 已更新，过期本地草稿已失效（重新编辑后按新 revision 提交流程）".to_string());
+        }
+        self.snapshot = Some(snapshot);
+        self.unavailable = None;
     }
 
     pub fn refresh(&mut self) {
@@ -2003,24 +2341,19 @@ impl BenchUi {
         };
         let project_key = self.project_key.clone();
         match provider.load(&project_key) {
-            Ok(snapshot) => {
-                let keep = self
-                    .selected_bench_id
-                    .as_deref()
-                    .is_some_and(|id| snapshot.benches.iter().any(|bench| bench.bench_id == id));
-                if !keep {
-                    self.selected_bench_id = snapshot.benches.first().map(|bench| bench.bench_id.clone());
+            Ok(snapshot) => match validate_snapshot(&project_key, snapshot) {
+                Ok(snapshot) => self.apply_snapshot(snapshot),
+                Err(invalid) => {
+                    self.snapshot = None;
+                    self.unavailable = Some(invalid.unavailable());
+                    self.last_error = Some(invalid.failure());
+                    self.drafts.clear();
                 }
-                if self.draft.as_ref().is_some_and(|draft| Some(draft.bench_id.as_str()) != self.selected_bench_id.as_deref()) {
-                    self.draft = None;
-                }
-                self.snapshot = Some(snapshot);
-                self.unavailable = None;
-            }
+            },
             Err(unavailable) => {
                 self.snapshot = None;
                 self.unavailable = Some(unavailable);
-                self.draft = None;
+                self.drafts.clear();
             }
         }
     }
@@ -2068,7 +2401,37 @@ impl BenchUi {
     }
 
     pub fn draft(&self) -> Option<&BenchDraft> {
-        self.draft.as_ref()
+        let bench_id = self.selected_bench_id.as_deref()?;
+        self.drafts.get(bench_id)
+    }
+
+    pub fn draft_for(&self, bench_id: &str) -> Option<&BenchDraft> {
+        self.drafts.get(bench_id)
+    }
+
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    /// 草稿数量（按 bench 保留；切换板卡不丢弃）。
+    pub fn draft_count(&self) -> usize {
+        self.drafts.len()
+    }
+
+    /// 未来 Host 写入接口的原子 CAS 请求（携带草稿基线与 expectedBindingRevision）。
+    pub fn pending_write_request(&self) -> Option<BenchWriteRequest> {
+        let draft = self.draft()?;
+        Some(BenchWriteRequest {
+            bench_id: draft.bench_id.clone(),
+            project_key: self.project_key.clone(),
+            expected_binding_revision: draft.base_binding_revision,
+            snapshot_generation: draft.snapshot_generation,
+            bindings: draft.bindings.clone(),
+        })
+    }
+
+    pub(crate) fn report_failure(&mut self, failure: BenchFailure) {
+        self.last_error = Some(failure);
     }
 
     pub fn select_bench(&mut self, bench_id: &str) {
@@ -2081,7 +2444,7 @@ impl BenchUi {
         }
         if self.selected_bench_id.as_deref() != Some(bench_id) {
             self.selected_bench_id = Some(bench_id.to_string());
-            self.draft = None;
+            // 每块板卡的本地草稿独立保留；切换板卡不清空草稿。
             self.note = None;
             self.last_error = None;
         }
@@ -2111,11 +2474,9 @@ impl BenchUi {
 
     /// 有效绑定：草稿覆盖持久记录（草稿只在本机 UI 状态，不写入 Host）。
     pub fn effective_binding(&self, role: BindingRole) -> Option<&Binding> {
-        if let Some(draft) = self.draft.as_ref() {
-            if Some(draft.bench_id.as_str()) == self.selected_bench_id.as_deref() {
-                if let Some(binding) = draft.binding(role) {
-                    return Some(binding);
-                }
+        if let Some(draft) = self.draft() {
+            if let Some(binding) = draft.binding(role) {
+                return Some(binding);
             }
         }
         self.selected_bench()?.binding(role)
@@ -2126,9 +2487,94 @@ impl BenchUi {
     }
 
     pub fn binding_is_draft(&self, role: BindingRole) -> bool {
-        self.draft
+        self.draft().is_some_and(|draft| draft.binding(role).is_some())
+    }
+
+    /// 设备所有权索引：跨所有持久记录与全部本地草稿（按稳定设备 ID）。
+    pub fn device_owner(&self, stable_id: &str) -> Option<DeviceOwner> {
+        if let Some(snapshot) = self.snapshot.as_ref() {
+            for bench in &snapshot.benches {
+                for binding in &bench.bindings {
+                    if binding.stable_device_id == stable_id {
+                        return Some(DeviceOwner {
+                            bench_id: bench.bench_id.clone(),
+                            role: binding.role,
+                            source: "persisted",
+                        });
+                    }
+                }
+            }
+        }
+        for (bench_id, draft) in &self.drafts {
+            for binding in &draft.bindings {
+                if binding.stable_device_id == stable_id {
+                    return Some(DeviceOwner {
+                        bench_id: bench_id.clone(),
+                        role: binding.role,
+                        source: "draft",
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn ownership_conflict_for(&self, bench_id: &str, role: BindingRole, stable_id: &str) -> Option<DeviceOwner> {
+        let owner = self.device_owner(stable_id)?;
+        if owner.bench_id == bench_id && owner.role == role {
+            None
+        } else {
+            Some(owner)
+        }
+    }
+
+    /// 候选设备是否可用于指定板卡槽位（未被其他记录/草稿占用）。
+    pub fn device_available_for_slot(&self, bench_id: &str, role: BindingRole, stable_id: &str) -> bool {
+        self.ownership_conflict_for(bench_id, role, stable_id).is_none()
+    }
+
+    fn ownership_failure(&self, bench_id: &str, role: BindingRole, stable_id: &str) -> Option<BenchFailure> {
+        let owner = self.ownership_conflict_for(bench_id, role, stable_id)?;
+        Some(fail(
+            codes::DEVICE_ALREADY_BOUND,
+            "device-already-bound",
+            format!(
+                "stableDeviceId {} 已由 {} 绑定到 {} 的 {} 槽位；受控接管需在 Host 侧显式解绑/重新分配，只读原型不静默抢占",
+                stable_id,
+                owner.source,
+                owner.bench_id,
+                owner.role.as_str()
+            ),
+        ))
+    }
+
+    fn draft_entry_for(&mut self, bench_id: &str) -> Result<&mut BenchDraft, BenchFailure> {
+        let Some(bench_revision) = self
+            .snapshot
             .as_ref()
-            .is_some_and(|draft| draft.bench_id == self.selected_bench_id.clone().unwrap_or_default() && draft.binding(role).is_some())
+            .and_then(|snapshot| snapshot.benches.iter().find(|bench| bench.bench_id == bench_id))
+            .map(|bench| bench.binding_revision)
+        else {
+            return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有可用的目标板卡数据源"));
+        };
+        let stale = self
+            .drafts
+            .get(bench_id)
+            .is_some_and(|draft| draft.base_binding_revision != bench_revision);
+        if stale {
+            return Err(fail(
+                codes::REVISION_CONFLICT,
+                "draft-revision-conflict",
+                "本地草稿基线 bindingRevision 已过期，请刷新后重新编辑",
+            ));
+        }
+        if !self.drafts.contains_key(bench_id) {
+            self.drafts.insert(
+                bench_id.to_string(),
+                BenchDraft::new(bench_id, bench_revision, self.snapshot_generation),
+            );
+        }
+        Ok(self.drafts.get_mut(bench_id).expect("draft inserted"))
     }
 
     pub fn channel_badge(&self, bench_id: &str, role: BindingRole) -> ChannelBadge {
@@ -2149,10 +2595,27 @@ impl BenchUi {
     }
 
     /// 草稿绑定一个槽位（来自发现设备；只更新本地草稿）。
+    /// 所有失败路径都写入 last_error 且不修改草稿/当前选择。
     pub fn set_slot_from_device(&mut self, role: BindingRole, device: &DiscoveredDevice) -> Result<(), BenchFailure> {
+        match self.try_set_slot_from_device(role, device) {
+            Ok(()) => {
+                self.last_error = None;
+                Ok(())
+            }
+            Err(failure) => {
+                self.last_error = Some(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    fn try_set_slot_from_device(&mut self, role: BindingRole, device: &DiscoveredDevice) -> Result<(), BenchFailure> {
         let Some(bench_id) = self.selected_bench_id.clone() else {
             return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有可用的目标板卡数据源"));
         };
+        if self.selected_bench().is_none() {
+            return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有选中的目标板卡"));
+        }
         if device.role != role {
             return Err(invalid_binding("role-kind-mismatch", "device role does not match slot role"));
         }
@@ -2163,55 +2626,151 @@ impl BenchUi {
                 "device is offline or ambiguous and cannot be bound",
             ));
         }
+        if let Some(failure) = self.ownership_failure(&bench_id, role, &device.stable_device_id) {
+            return Err(failure);
+        }
         let binding = Binding::new(role, device.stable_device_id.clone(), device.identity_source.clone());
         let validated = binding.validated()?;
-        let draft = self
-            .draft
-            .get_or_insert_with(|| BenchDraft::new(&bench_id));
-        if draft.bench_id != bench_id {
-            *draft = BenchDraft::new(&bench_id);
-        }
+        let draft = self.draft_entry_for(&bench_id)?;
         draft.set(validated);
         self.note = Some(format!(
             "{} 已加入本地绑定草稿（未写入 Host）",
             role.slot_label()
         ));
-        self.last_error = None;
         Ok(())
     }
 
     pub fn discard_draft(&mut self) {
-        self.draft = None;
+        if let Some(bench_id) = self.selected_bench_id.clone() {
+            self.drafts.remove(&bench_id);
+        }
         self.note = Some("已丢弃本地绑定草稿".to_string());
         self.last_error = None;
     }
 
-    /// 复合探针一键挂载提示：当当前 SWD(probe) 已绑定的复合探针存在同硬件身份的
-    /// 在线串口/逻辑接口索引，且至少一个槽位尚未指向该接口时提供。
-    pub fn composite_offer(&self) -> Option<CompositeOffer> {
-        let snapshot = self.snapshot.as_ref()?;
-        let probe_binding = self.effective_binding(BindingRole::Probe)?;
-        let probe_device = snapshot
-            .discovered
-            .iter()
-            .find(|device| device.role == BindingRole::Probe && device.stable_device_id == probe_binding.stable_device_id)?;
-        let composite_key = probe_device.composite_key.clone()?;
+    /// 复合探针锚点：已绑定的 SWD 探针必须在线、非歧义，且 runtime 的 verified 在线证据齐全。
+    fn composite_anchor(&self) -> Result<Option<(&DiscoveredDevice, String)>, BenchFailure> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有可用的目标板卡数据源"));
+        };
+        let Some(bench_id) = self.selected_bench_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(probe_binding) = self.effective_binding(BindingRole::Probe) else {
+            return Ok(None);
+        };
+        let Some(probe_device) = snapshot.discovered.iter().find(|device| {
+            device.role == BindingRole::Probe && device.stable_device_id == probe_binding.stable_device_id
+        }) else {
+            return Err(fail(
+                codes::DEVICE_AMBIGUOUS,
+                "composite-anchor-unavailable",
+                "复合探针锚点设备不在当前发现列表中，拒绝挂载",
+            ));
+        };
+        if !probe_device.online || probe_device.ambiguous {
+            return Err(fail(
+                codes::DEVICE_AMBIGUOUS,
+                "device-ambiguous",
+                "复合探针锚点离线或歧义，拒绝挂载",
+            ));
+        }
+        let Some(runtime) = self.runtime_for(bench_id) else {
+            return Err(fail(
+                codes::TARGET_UNVERIFIED,
+                "composite-anchor-unverified",
+                "复合探针锚点缺少运行时 verified 证据，拒绝挂载",
+            ));
+        };
+        if !runtime.online || !runtime.verified || runtime.is_ambiguous() {
+            return Err(fail(
+                codes::TARGET_UNVERIFIED,
+                "composite-anchor-unverified",
+                "复合探针锚点运行时状态未验证或不在线，拒绝挂载",
+            ));
+        }
+        let Some(channel) = runtime.channel(BindingRole::Probe) else {
+            return Err(fail(
+                codes::TARGET_UNVERIFIED,
+                "composite-anchor-unverified",
+                "复合探针锚点缺少 probe 通道运行时证据，拒绝挂载",
+            ));
+        };
+        if !channel.online
+            || !channel.verified
+            || channel.ambiguous
+            || channel.presence != Presence::Online
+            || channel.occupied
+        {
+            return Err(fail(
+                codes::TARGET_UNVERIFIED,
+                "composite-anchor-unverified",
+                "复合探针锚点 probe 通道未 verified 在线或处于歧义/占用状态，拒绝挂载",
+            ));
+        }
+        let Some(composite_key) = probe_device.composite_key.clone() else {
+            return Ok(None);
+        };
+        Ok(Some((probe_device, composite_key)))
+    }
+
+    fn composite_plan(&self) -> Result<Option<(CompositeOffer, Vec<Binding>)>, BenchFailure> {
+        let Some((probe_device, composite_key)) = self.composite_anchor()? else {
+            return Ok(None);
+        };
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Ok(None);
+        };
+        let Some(bench_id) = self.selected_bench_id.as_deref() else {
+            return Ok(None);
+        };
         let mut candidate_roles = Vec::new();
+        let mut planned: Vec<Binding> = Vec::new();
         for role in [BindingRole::Serial, BindingRole::Logic] {
-            let candidates = self.composite_candidates(snapshot, &composite_key, role);
+            let candidates: Vec<&DiscoveredDevice> = snapshot
+                .discovered
+                .iter()
+                .filter(|device| {
+                    device.role == role && device.composite_key.as_deref() == Some(composite_key.as_str())
+                })
+                .collect();
             if candidates.is_empty() {
                 continue;
             }
-            let already = candidates.len() == 1
-                && self
-                    .persisted_binding(role)
-                    .is_some_and(|binding| binding.stable_device_id == candidates[0].stable_device_id);
-            if !already {
-                candidate_roles.push(role);
+            if candidates.len() > 1 {
+                return Err(fail(
+                    codes::DEVICE_AMBIGUOUS,
+                    "device-ambiguous",
+                    format!(
+                        "{} 存在 {} 个同硬件身份候选，拒绝静默猜测",
+                        role.slot_label(),
+                        candidates.len()
+                    ),
+                ));
             }
+            let device = candidates[0];
+            if !device.online || device.ambiguous {
+                return Err(fail(
+                    codes::DEVICE_AMBIGUOUS,
+                    "composite-candidate-unreliable",
+                    format!("{} 复合候选离线或歧义，拒绝整组挂载", role.slot_label()),
+                ));
+            }
+            if let Some(failure) = self.ownership_failure(bench_id, role, &device.stable_device_id) {
+                return Err(failure);
+            }
+            let already = self
+                .effective_binding(role)
+                .is_some_and(|binding| binding.stable_device_id == device.stable_device_id);
+            if already {
+                continue;
+            }
+            let binding = Binding::new(role, device.stable_device_id.clone(), device.identity_source.clone()).validated()?;
+            candidate_roles.push(role);
+            planned.push(binding);
         }
         if candidate_roles.is_empty() {
-            return None;
+            return Ok(None);
         }
         let hint = format!(
             "检测到复合探针 {}，可一键挂载同板串口与逻辑分析",
@@ -2220,78 +2779,49 @@ impl BenchUi {
                 .clone()
                 .unwrap_or_else(|| probe_device.label.clone())
         );
-        Some(CompositeOffer {
-            probe_stable_device_id: probe_device.stable_device_id.clone(),
-            composite_key,
-            candidate_roles,
-            hint,
-        })
+        Ok(Some((
+            CompositeOffer {
+                probe_stable_device_id: probe_device.stable_device_id.clone(),
+                composite_key,
+                candidate_roles,
+                hint,
+            },
+            planned,
+        )))
     }
 
-    fn composite_candidates<'a>(
-        &self,
-        snapshot: &'a DirectorySnapshot,
-        composite_key: &str,
-        role: BindingRole,
-    ) -> Vec<&'a DiscoveredDevice> {
-        snapshot
-            .discovered
-            .iter()
-            .filter(|device| {
-                device.role == role
-                    && device.online
-                    && !device.ambiguous
-                    && device.composite_key.as_deref() == Some(composite_key)
-            })
-            .collect()
+    /// 复合探针一键挂载提示：当当前 SWD(probe) 已绑定的复合探针存在同硬件身份的
+    /// 在线串口/逻辑接口索引，且至少一个槽位尚未指向该接口时提供。
+    /// 锚点不可靠、候选不唯一/不可靠、或跨记录/草稿所有权冲突时不提供。
+    pub fn composite_offer(&self) -> Option<CompositeOffer> {
+        self.composite_plan().ok().flatten().map(|(offer, _)| offer)
     }
 
     /// 复合探针一键挂载：把同硬件身份的 serial / logic 接口写入本地绑定草稿。
-    /// 候选不唯一时返回结构化 `bench/device-ambiguous` 且不修改任何槽位（绝不盲选）。
+    /// 先完成锚点/候选/所有权/绑定的全部预检（原子），任何失败都不修改任何槽位。
     pub fn mount_composite_probe(&mut self) -> Result<CompositeMountOutcome, BenchFailure> {
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有可用的目标板卡数据源"));
-        };
-        let Some(offer) = self.composite_offer() else {
-            return Ok(CompositeMountOutcome { mounted: Vec::new() });
-        };
-        if offer.probe_stable_device_id.is_empty() {
-            return Ok(CompositeMountOutcome { mounted: Vec::new() });
-        }
-        let mut planned: Vec<Binding> = Vec::new();
-        for role in &offer.candidate_roles {
-            let candidates = self.composite_candidates(snapshot, &offer.composite_key, *role);
-            if candidates.len() > 1 {
-                let failure = fail(
-                    codes::DEVICE_AMBIGUOUS,
-                    "device-ambiguous",
-                    format!(
-                        "{} 存在 {} 个同硬件身份候选，拒绝静默猜测",
-                        role.slot_label(),
-                        candidates.len()
-                    ),
-                );
-                self.last_error = Some(failure.clone());
-                self.note = Some("复合探针候选不唯一，未挂载任何槽位".to_string());
-                return Err(failure);
+        match self.try_mount_composite_probe() {
+            Ok(outcome) => {
+                self.last_error = None;
+                Ok(outcome)
             }
-            let Some(device) = candidates.first() else {
-                continue;
-            };
-            let binding = Binding::new(*role, device.stable_device_id.clone(), device.identity_source.clone()).validated()?;
-            planned.push(binding);
+            Err(failure) => {
+                self.last_error = Some(failure.clone());
+                self.note = Some(format!("复合探针挂载失败：{}", failure.message));
+                Err(failure)
+            }
         }
-        if planned.is_empty() {
+    }
+
+    fn try_mount_composite_probe(&mut self) -> Result<CompositeMountOutcome, BenchFailure> {
+        let Some((_, planned)) = self.composite_plan()? else {
             return Ok(CompositeMountOutcome { mounted: Vec::new() });
-        }
-        let bench_id = self
-            .selected_bench_id
-            .clone()
-            .ok_or_else(|| fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有选中的目标板卡"))?;
-        let draft = self.draft.get_or_insert_with(|| BenchDraft::new(&bench_id));
-        if draft.bench_id != bench_id {
-            *draft = BenchDraft::new(&bench_id);
-        }
+        };
+        let Some(bench_id) = self.selected_bench_id.clone() else {
+            return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有选中的目标板卡"));
+        };
+        // 预检全部通过后才解析草稿；以下不会失败，整组一次性写入。
+        let draft = self.draft_entry_for(&bench_id)?;
         let mut mounted = Vec::new();
         for binding in planned {
             let role = binding.role;
@@ -2300,7 +2830,6 @@ impl BenchUi {
             mounted.push((role, stable_id));
         }
         self.note = Some("复合探针已加入本地绑定草稿（未写入 Host）".to_string());
-        self.last_error = None;
         Ok(CompositeMountOutcome { mounted })
     }
 
@@ -2315,7 +2844,7 @@ impl BenchUi {
                 bound.push(binding.stable_device_id.as_str());
             }
         }
-        if let Some(draft) = self.draft.as_ref() {
+        for draft in self.drafts.values() {
             for binding in &draft.bindings {
                 bound.push(binding.stable_device_id.as_str());
             }
@@ -2327,7 +2856,8 @@ impl BenchUi {
             .collect()
     }
 
-    fn compute_ambiguity(snapshot: &DirectorySnapshot) -> Option<AmbiguityReport> {
+    /// 板卡解析歧义：只由当前项目的 BenchRecord + BenchRuntime 决定（发现设备歧义不阻塞）。
+    fn bench_resolution_ambiguity(snapshot: &DirectorySnapshot) -> Option<AmbiguityReport> {
         let online_benches: Vec<&BenchRecord> = snapshot
             .benches
             .iter()
@@ -2350,13 +2880,8 @@ impl BenchUi {
                     .is_some_and(BenchRuntime::is_ambiguous)
             })
             .collect();
-        let ambiguous_devices: Vec<&DiscoveredDevice> = snapshot
-            .discovered
-            .iter()
-            .filter(|device| device.ambiguous)
-            .collect();
         let multiple_online = online_benches.len() > 1;
-        if !multiple_online && ambiguous_benches.is_empty() && ambiguous_devices.is_empty() {
+        if !multiple_online && ambiguous_benches.is_empty() {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
@@ -2381,21 +2906,10 @@ impl BenchUi {
                 }
             }
         }
-        if !ambiguous_devices.is_empty() {
-            let names: Vec<String> = ambiguous_devices.iter().map(|device| device.label.clone()).collect();
-            parts.push(format!("歧义设备（{}）", names.join(" / ")));
-            for device in &ambiguous_devices {
-                if !labels.contains(&device.label) {
-                    labels.push(device.label.clone());
-                }
-            }
-        }
         let reason = if multiple_online {
             "multiple-online-benches"
-        } else if !ambiguous_benches.is_empty() {
-            "ambiguous-runtime"
         } else {
-            "device-ambiguous"
+            "ambiguous-runtime"
         };
         Some(AmbiguityReport {
             code: codes::DEVICE_AMBIGUOUS,
@@ -2405,11 +2919,31 @@ impl BenchUi {
         })
     }
 
+    /// 板卡解析歧义报告（未归属发现设备的歧义单列，不参与 resolve）。
     pub fn ambiguity_report(&self) -> Option<AmbiguityReport> {
-        Self::compute_ambiguity(self.snapshot.as_ref()?)
+        Self::bench_resolution_ambiguity(self.snapshot.as_ref()?)
     }
 
-    /// bench_resolve 省略 benchId 时的解析结论（唯一在线自动解析；>=2 或歧义报结构化错误）。
+    /// 未归属设备的歧义报告：仅用于提示，不影响 bench_resolve 唯一在线解析。
+    pub fn unassigned_ambiguity_report(&self) -> Option<AmbiguityReport> {
+        let ambiguous: Vec<&DiscoveredDevice> = self
+            .unassigned_devices()
+            .into_iter()
+            .filter(|device| device.ambiguous)
+            .collect();
+        if ambiguous.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = ambiguous.iter().map(|device| device.label.clone()).collect();
+        Some(AmbiguityReport {
+            code: codes::DEVICE_AMBIGUOUS,
+            reason: "unassigned-device-ambiguous",
+            summary: format!("未归属设备歧义（{}）", labels.join(" / ")),
+            labels,
+        })
+    }
+
+    /// bench_resolve 省略 benchId 时的解析结论（唯一在线自动解析；>=2 或 runtime 歧义报结构化错误）。
     pub fn resolve_outcome(&self) -> ResolveOutcome {
         let Some(snapshot) = self.snapshot.as_ref() else {
             let unavailable = self.unavailable.clone().unwrap_or_else(default_unavailable);
@@ -2418,7 +2952,7 @@ impl BenchUi {
                 message: unavailable.message,
             };
         };
-        if let Some(report) = Self::compute_ambiguity(snapshot) {
+        if let Some(report) = Self::bench_resolution_ambiguity(snapshot) {
             return ResolveOutcome::Ambiguous {
                 code: report.code,
                 reason: report.reason,
@@ -2626,6 +3160,7 @@ fn bench_row(s: &State, bench: &BenchRecord, snapshot: &DirectorySnapshot, t: &t
         badges = badges.child(channel_badge_chip(&bench.bench_id, role, badge, t));
     }
     let id = bench.bench_id.clone();
+    let id_key = bench.bench_id.clone();
     row()
         .key(format!("bench-row-{}", bench.bench_id))
         .w_full()
@@ -2642,7 +3177,19 @@ fn bench_row(s: &State, bench: &BenchRecord, snapshot: &DirectorySnapshot, t: &t
         .focusable(true)
         .role("button")
         .label(format!("目标板卡 {}", bench.alias))
-        .on_press(move |s: &mut State, _tx: &mut rune::Tx| s.bench.select_bench(&id))
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.enter_bench_closure(Some(&id), None);
+        })
+        .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+            let activate = matches!(ev.key, rune::Key::Enter)
+                || matches!(&ev.key, rune::Key::Text(value) if value == " ");
+            if activate {
+                s.enter_bench_closure(Some(&id_key), None);
+                true
+            } else {
+                false
+            }
+        })
         .child(
             row()
                 .items_center()
@@ -2716,6 +3263,7 @@ fn channel_row(s: &State, bench: &BenchRecord, role: BindingRole, t: &tokens::To
         }
     };
     let id = bench.bench_id.clone();
+    let id_key = bench.bench_id.clone();
     row()
         .key(format!("bench-channel-{}-{}", bench.bench_id, role.as_str()))
         .w_full()
@@ -2734,8 +3282,17 @@ fn channel_row(s: &State, bench: &BenchRecord, role: BindingRole, t: &tokens::To
         .role("button")
         .label(format!("{} {}", role.ui_title(), badge.label()))
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            s.bench.select_bench(&id);
-            s.bench.select_channel(role);
+            s.enter_bench_closure(Some(&id), Some(role));
+        })
+        .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+            let activate = matches!(ev.key, rune::Key::Enter)
+                || matches!(&ev.key, rune::Key::Text(value) if value == " ");
+            if activate {
+                s.enter_bench_closure(Some(&id_key), Some(role));
+                true
+            } else {
+                false
+            }
         })
         .child(
             row()
@@ -2933,8 +3490,10 @@ pub(crate) fn drawer_panel(s: &State, t: &tokens::Tokens) -> El {
                 .radius(7.0)
                 .fill(t.danger_soft)
                 .border(0.5, t.danger)
+                .role("alert")
+                .label(format!("{} · {} · {}", failure.code, failure.reason, failure.message))
                 .child(
-                    text(format!("{} · {}", failure.code, failure.message))
+                    text(format!("{} · {} · {}", failure.code, failure.reason, failure.message))
                         .font(tokens::UI_11)
                         .color(t.danger_ink)
                         .max_lines(3),
@@ -3041,7 +3600,9 @@ fn composite_hint_row(s: &State, offer: &CompositeOffer, t: &tokens::Tokens) -> 
                 .role("button")
                 .label("复合探针一键挂载")
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    let _ = s.bench.mount_composite_probe();
+                    if let Err(failure) = s.bench.mount_composite_probe() {
+                        s.bench.report_failure(failure);
+                    }
                 })
                 .child(
                     text("一键挂载")
@@ -3052,7 +3613,6 @@ fn composite_hint_row(s: &State, offer: &CompositeOffer, t: &tokens::Tokens) -> 
 }
 
 fn candidate_picker(s: &State, snapshot: &DirectorySnapshot, slot: BindingRole, t: &tokens::Tokens) -> El {
-    let _ = s;
     let mut list = col().key("bench-candidate-list").w_full().gap(4.0).padding(6.0).radius(9.0).fill(t.bg0).border(0.5, t.border2);
     list = list.child(
         row()
@@ -3070,10 +3630,19 @@ fn candidate_picker(s: &State, snapshot: &DirectorySnapshot, slot: BindingRole, 
                     .color(t.text3),
             ),
     );
+    let selected_bench_id = s.bench.selected_bench_id();
     let candidates: Vec<&DiscoveredDevice> = snapshot
         .discovered
         .iter()
-        .filter(|device| device.role == slot && device.online && !device.ambiguous)
+        .filter(|device| {
+            device.role == slot
+                && device.online
+                && !device.ambiguous
+                && selected_bench_id.is_some_and(|bench_id| {
+                    s.bench
+                        .device_available_for_slot(bench_id, slot, &device.stable_device_id)
+                })
+        })
         .collect();
     if candidates.is_empty() {
         list = list.child(text("无可用候选设备").font(tokens::UI_11).color(t.text3));
@@ -3104,7 +3673,9 @@ fn candidate_picker(s: &State, snapshot: &DirectorySnapshot, slot: BindingRole, 
                 .role("button")
                 .label(format!("绑定 {}", stable_id))
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    let _ = s.bench.set_slot_from_device(slot, &device_clone);
+                    if let Err(failure) = s.bench.set_slot_from_device(slot, &device_clone) {
+                        s.bench.report_failure(failure);
+                    }
                 })
                 .child(
                     text(label)
@@ -3127,7 +3698,6 @@ fn candidate_picker(s: &State, snapshot: &DirectorySnapshot, slot: BindingRole, 
 }
 
 fn hardware_list(s: &State, snapshot: &DirectorySnapshot, t: &tokens::Tokens) -> El {
-    let _ = s;
     let mut list = col().key("bench-hardware-list").w_full().gap(4.0);
     list = list.child(
         row()
@@ -3145,11 +3715,22 @@ fn hardware_list(s: &State, snapshot: &DirectorySnapshot, t: &tokens::Tokens) ->
         return list;
     }
     for (index, device) in snapshot.discovered.iter().enumerate() {
-        let assigned = snapshot
-            .benches
-            .iter()
-            .find(|bench| bench.binding(device.role).is_some_and(|binding| binding.stable_device_id == device.stable_device_id))
-            .map(|bench| bench.alias.clone());
+        let assigned = s
+            .bench
+            .device_owner(&device.stable_device_id)
+            .and_then(|owner| {
+                snapshot
+                    .benches
+                    .iter()
+                    .find(|bench| bench.bench_id == owner.bench_id)
+                    .map(|bench| {
+                        if owner.source == "draft" {
+                            format!("{}（草稿）", bench.alias)
+                        } else {
+                            bench.alias.clone()
+                        }
+                    })
+            });
         let warn = device.ambiguous;
         let right = match (&assigned, warn) {
             (_, true) => ("待绑定".to_string(), t.warn_ink),
@@ -3233,8 +3814,42 @@ pub(crate) fn closure_view(s: &State, t: &tokens::Tokens) -> El {
             .px(12.0)
             .items_center()
             .justify_between()
+            .gap(8.0)
             .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-            .child(text(title).font(tokens::UI_13_MED).color(t.text1).max_lines(1).truncate())
+            .child(
+                text(title)
+                    .font(tokens::UI_13_MED)
+                    .color(t.text1)
+                    .max_lines(1)
+                    .truncate()
+                    .grow(1.0),
+            )
+            .child(
+                row()
+                    .key("bench-back-to-host")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(t.bg2)
+                    .border(0.5, t.border2)
+                    .hover_fill(t.hover)
+                    .center()
+                    .focusable(true)
+                    .role("button")
+                    .label("返回 Host")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.return_to_host())
+                    .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                        let activate = matches!(ev.key, rune::Key::Enter)
+                            || matches!(&ev.key, rune::Key::Text(value) if value == " ");
+                        if activate {
+                            s.return_to_host();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(text("返回 Host").font(tokens::UI_10_5).color(t.text2)),
+            )
             .child(
                 text("本地只读投影 · 不写入 Host")
                     .font(tokens::UI_10_5)
@@ -3242,7 +3857,9 @@ pub(crate) fn closure_view(s: &State, t: &tokens::Tokens) -> El {
                     .max_lines(1),
             ),
     );
-    if let Some(report) = s.bench.ambiguity_report() {
+    let resolution = s.bench.resolve_outcome();
+    let bench_ambiguity = s.bench.ambiguity_report();
+    if let Some(report) = &bench_ambiguity {
         page = page.child(display::presence_banner(
             t,
             display::PresenceTone::Warn,
@@ -3253,7 +3870,18 @@ pub(crate) fn closure_view(s: &State, t: &tokens::Tokens) -> El {
             )),
         ));
     } else {
-        match s.bench.resolve_outcome() {
+        if let Some(report) = s.bench.unassigned_ambiguity_report() {
+            page = page.child(display::presence_banner(
+                t,
+                display::PresenceTone::Warn,
+                format!("未归属设备歧义：{}", report.summary),
+                Some(format!(
+                    "{}（{}）：未归属发现设备不参与 bench_resolve 唯一在线板卡解析；请在左下角「设备管理」显式归属。",
+                    report.code, report.reason
+                )),
+            ));
+        }
+        match resolution {
             ResolveOutcome::UniqueOnline { alias, .. } => {
                 page = page.child(
                     row()
@@ -3600,125 +4228,768 @@ mod tests {
             .unwrap_or("")
     }
 
-    /* ── 契约常量交叉核对 ── */
+    /* ── 契约常量 / 行为向量交叉核对（执行真实 host/bench-contract.js） ── */
 
-    fn js_string_array(source: &str, name: &str) -> Vec<String> {
-        let marker = format!("export const {name} = Object.freeze([");
-        let start = source
-            .find(&marker)
-            .unwrap_or_else(|| panic!("missing JS const {name}"))
-            + marker.len();
-        let end = source[start..]
-            .find(']')
-            .unwrap_or_else(|| panic!("unterminated JS const {name}"))
-            + start;
-        let mut values = Vec::new();
-        for part in source[start..end].split(',') {
-            let item = part.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some(spread) = item.strip_prefix("...") {
-                values.extend(js_string_array(source, spread.trim()));
-            } else {
-                values.push(item.trim_matches('\'').trim_matches('"').to_string());
+    const CONTRACT_NODE_SCRIPT: &str = r#"
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const contract = await import(pathToFileURL(process.argv[1]).href);
+const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
+const constants = {};
+for (const key of Object.keys(contract).sort()) {
+  const value = contract[key];
+  if (typeof value === 'function') continue;
+  constants[key] = value instanceof RegExp ? { source: value.source, flags: value.flags } : value;
+}
+const utf8 = new TextEncoder().encode(JSON.stringify(constants));
+let hash = 0xcbf29ce484222325n;
+for (const byte of utf8) {
+  hash ^= BigInt(byte);
+  hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+}
+const failure = (r) => ({ ok: false, code: r.code, reason: r.reason });
+const vectors = {};
+if (input.normalizeMac !== undefined) {
+  vectors.normalizeMac = input.normalizeMac.map((v) => contract.normalizeMacAddress(v));
+  vectors.normalizeTarget = input.normalizeTarget.map((v) => {
+    const r = contract.normalizeTargetId(v);
+    return r.ok ? { ok: true, targetId: r.targetId, profileRef: r.profileRef } : failure(r);
+  });
+  vectors.parseStable = input.parseStable.map((v) => {
+    const r = contract.parseStableDeviceId(v);
+    return r.ok
+      ? { ok: true, role: r.role, kind: r.kind, canonical: r.canonical, caseRule: r.caseRule }
+      : failure(r);
+  });
+  vectors.normalizeSsh = input.normalizeSsh.map((v) => contract.normalizeSshFingerprintToken(v));
+  vectors.normalizeVidPid = input.normalizeVidPid.map(([v, p]) => {
+    const r = contract.normalizeVidPidPair(v === null ? undefined : v, p === null ? undefined : p);
+    return r.ok ? { ok: true, vidPid: r.vidPid } : { ok: false, reason: r.reason };
+  });
+  vectors.identitySource = input.identitySource.map(([kind, source]) => {
+    const r = contract.identitySourceFailure(kind, source === null ? undefined : source);
+    return r === null ? { ok: true } : failure(r);
+  });
+  vectors.bindableRole = input.bindableRole.map((role) => {
+    const r = contract.bindableRoleProblem(role);
+    return r === null ? { ok: true } : failure(r);
+  });
+  vectors.credentialRef = input.credentialRef.map((v) => contract.credentialRefProblem(v === null ? undefined : v));
+  vectors.alias = input.alias.map((v) => contract.benchAliasProblem(v) === null);
+  vectors.collisionSalt = input.collisionSalt.map((v) => {
+    const r = contract.normalizeCollisionSalt(v);
+    return r.ok ? { ok: true, kind: r.kind, canonical: r.canonical } : { ok: false, reason: r.reason };
+  });
+  {
+    const r = contract.normalizeCollisionSalt(-0);
+    vectors.collisionSaltNegZero = r.ok ? { ok: true, kind: r.kind, canonical: r.canonical } : { ok: false, reason: r.reason };
+  }
+  vectors.bindings = input.bindings.map((record) => {
+    const r = contract.validateBinding(record, undefined, false);
+    return r.ok ? { ok: true } : failure(r);
+  });
+}
+process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16).padStart(16, '0'), vectors }));
+"#;
+
+    fn node_binary() -> std::path::PathBuf {
+        let candidates: Vec<std::path::PathBuf> = [
+            std::env::var("NODE_BIN").ok().map(std::path::PathBuf::from),
+            Some(std::path::PathBuf::from("node")),
+            Some(std::path::PathBuf::from(r"C:\Program Files\nodejs\node.exe")),
+            Some(std::path::PathBuf::from("/mnt/c/Program Files/nodejs/node.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for candidate in candidates {
+            let ok = std::process::Command::new(&candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if ok {
+                return candidate;
             }
         }
-        values
+        panic!("node executable not found for cross-language contract probe");
     }
 
-    fn js_object_string_values(source: &str, name: &str) -> Vec<String> {
-        let marker = format!("export const {name} = Object.freeze({{");
-        let start = source
-            .find(&marker)
-            .unwrap_or_else(|| panic!("missing JS const {name}"))
-            + marker.len();
-        let end = source[start..]
-            .find("});")
-            .unwrap_or_else(|| panic!("unterminated JS const {name}"))
-            + start;
-        let block = &source[start..end];
-        let mut values = Vec::new();
-        for piece in block.split(',') {
-            let Some((_, right)) = piece.split_once(':') else { continue };
-            let value = right.trim().trim_matches('\'').trim_matches('"');
-            if !value.is_empty() {
-                values.push(value.to_string());
-            }
+    fn contract_js_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../host/bench-contract.js")
+    }
+
+    fn run_contract_probe(input: &Json) -> Json {
+        use std::io::Write as _;
+        let path = contract_js_path();
+        let mut command = std::process::Command::new(node_binary());
+        command
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(CONTRACT_NODE_SCRIPT)
+            .arg(path.to_string_lossy().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap_or_else(|error| panic!("spawn node: {error}"));
+        {
+            let mut stdin = child.stdin.take().expect("node stdin");
+            let mut text = String::new();
+            super::write_json(input, &mut text);
+            stdin.write_all(text.as_bytes()).expect("write probe input");
         }
-        values
+        let output = child.wait_with_output().expect("wait node probe");
+        assert!(
+            output.status.success(),
+            "node contract probe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        parse_json(&String::from_utf8_lossy(&output.stdout)).expect("node probe output JSON")
+    }
+
+    fn j_str(value: &str) -> Json {
+        Json::String(value.to_string())
+    }
+
+    fn j_strs(items: &[&str]) -> Json {
+        Json::Array(items.iter().map(|item| j_str(item)).collect())
+    }
+
+    fn j_opt_str(value: Option<&str>) -> Json {
+        value.map_or(Json::Null, j_str)
+    }
+
+    fn j_failure(code: &str, reason: &str) -> Json {
+        Json::Object(vec![
+            ("ok".to_string(), Json::Bool(false)),
+            ("code".to_string(), j_str(code)),
+            ("reason".to_string(), j_str(reason)),
+        ])
+    }
+
+    fn j_failure_reason(reason: &str) -> Json {
+        Json::Object(vec![
+            ("ok".to_string(), Json::Bool(false)),
+            ("reason".to_string(), j_str(reason)),
+        ])
+    }
+
+    fn j_obj_strs(pairs: &[(&str, &str)]) -> Json {
+        Json::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), j_str(value)))
+                .collect(),
+        )
+    }
+
+    fn j_obj_arrays(pairs: &[(&str, &[&str])]) -> Json {
+        Json::Object(
+            pairs
+                .iter()
+                .map(|(key, values)| (key.to_string(), j_strs(values)))
+                .collect(),
+        )
+    }
+
+    fn j_regex(source: &str, flags: &str) -> Json {
+        Json::Object(vec![
+            ("source".to_string(), j_str(source)),
+            ("flags".to_string(), j_str(flags)),
+        ])
+    }
+
+    fn json_text(value: &Json) -> String {
+        let mut out = String::new();
+        super::write_json(value, &mut out);
+        out
+    }
+
+    fn assert_json_eq(actual: &Json, expected: &Json, label: &str) {
+        assert_eq!(
+            json_text(actual),
+            json_text(expected),
+            "contract mismatch for {label}"
+        );
+    }
+
+    fn lookup_case_rule(kind: &str) -> &'static str {
+        STABLE_ID_CASE_RULES
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map(|(_, rule)| *rule)
+            .unwrap_or("")
     }
 
     #[test]
     fn contract_constants_cross_check_against_host_bench_contract_js() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../host/bench-contract.js");
-        let source = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        let as_strings = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
-
-        assert_eq!(js_string_array(&source, "CHANNEL_KEYS"), as_strings(CHANNEL_KEYS));
-        assert_eq!(
-            js_string_array(&source, "BINDABLE_CHANNEL_ROLES"),
-            as_strings(BINDABLE_CHANNEL_ROLES)
+        let path = contract_js_path();
+        assert!(path.is_file(), "missing contract JS at {}", path.display());
+        let probe = run_contract_probe(&Json::Object(Vec::new()));
+        let constants = probe.get("constants").expect("constants");
+        let as_strings: Vec<&str> = BENCH_ERROR_CODES.to_vec();
+        let error_keys: &[&str] = &[
+            "UNSTABLE_DEVICE_ID",
+            "DUPLICATE_TARGET",
+            "DUPLICATE_BINDING",
+            "BINDING_CONFLICT",
+            "DEVICE_ALREADY_BOUND",
+            "DEVICE_AMBIGUOUS",
+            "IDENTITY_MISMATCH",
+            "DEVICE_IN_USE",
+            "TARGET_UNVERIFIED",
+            "SCOPE_REQUIRED",
+            "TARGET_PROFILE_UNSUPPORTED",
+            "ID_COLLISION",
+            "REVISION_CONFLICT",
+            "UNSUPPORTED_BINDING_ROLE",
+            "RTT_NOT_BINDABLE",
+            "SECRET_FIELD_FORBIDDEN",
+            "INVALID_BINDING",
+            "INVALID_BENCH",
+            "INVALID_CREDENTIAL_REF",
+            "INVALID_CARD",
+        ];
+        assert_eq!(error_keys.len(), as_strings.len());
+        let expected_codes = Json::Object(
+            error_keys
+                .iter()
+                .zip(as_strings.iter())
+                .map(|(key, value)| ((*key).to_string(), j_str(value)))
+                .collect(),
         );
-        assert_eq!(
-            js_string_array(&source, "NON_BINDABLE_CHANNEL_ROLES"),
-            as_strings(NON_BINDABLE_CHANNEL_ROLES)
+        let identity_keys: &[&str] = &[
+            "USB_DESCRIPTOR_SERIAL",
+            "PNP_SERIAL_VERIFIED",
+            "USB_MAC",
+            "CHIP_UID24",
+            "EMK_PNP_SERIAL",
+            "SSH_CONFIGURED_HOST_KEY",
+        ];
+        assert_eq!(identity_keys.len(), TRUSTED_IDENTITY_SOURCES.len());
+        let expected_identity_source = Json::Object(
+            identity_keys
+                .iter()
+                .zip(TRUSTED_IDENTITY_SOURCES.iter())
+                .map(|(key, value)| ((*key).to_string(), j_str(value)))
+                .collect(),
         );
-        assert_eq!(js_string_array(&source, "STABLE_ID_ROLES"), as_strings(STABLE_ID_ROLES));
-        assert_eq!(js_string_array(&source, "STABLE_ID_KINDS"), as_strings(STABLE_ID_KINDS));
-        assert_eq!(js_string_array(&source, "TARGET_PROFILES"), as_strings(TARGET_PROFILES));
-        assert_eq!(
-            js_string_array(&source, "UNSUPPORTED_TARGET_PROFILES"),
-            as_strings(UNSUPPORTED_TARGET_PROFILES)
+        let expected_profile_formats = Json::Object(
+            TARGET_PROFILE_FORMATS
+                .iter()
+                .map(|(key, profile, kind, case_rule, pattern)| {
+                    (
+                        (*key).to_string(),
+                        Json::Object(vec![
+                            ("profileRef".to_string(), j_str(profile)),
+                            ("idKind".to_string(), j_str(kind)),
+                            ("caseRule".to_string(), j_str(case_rule)),
+                            ("pattern".to_string(), j_str(pattern)),
+                        ]),
+                    )
+                })
+                .collect(),
         );
-        assert_eq!(
-            js_string_array(&source, "BENCH_RECORD_FIELDS"),
-            as_strings(BENCH_RECORD_FIELDS)
-        );
-        assert_eq!(
-            js_string_array(&source, "BENCH_RECORD_OPTIONAL_FIELDS"),
-            as_strings(BENCH_RECORD_OPTIONAL_FIELDS)
-        );
-        assert_eq!(js_string_array(&source, "BINDING_FIELDS"), as_strings(BINDING_FIELDS));
-        assert_eq!(
-            js_string_array(&source, "BINDING_REQUIRED_FIELDS"),
-            as_strings(BINDING_REQUIRED_FIELDS)
-        );
-        assert_eq!(
-            js_string_array(&source, "FORBIDDEN_SECRET_FIELDS"),
-            as_strings(FORBIDDEN_SECRET_FIELDS)
-        );
-        assert_eq!(
-            js_object_string_values(&source, "IDENTITY_SOURCE"),
-            as_strings(IDENTITY_SOURCE_TRUSTED)
-        );
-        assert_eq!(js_object_string_values(&source, "BENCH_ERROR_CODES"), as_strings(BENCH_ERROR_CODES));
-        assert_eq!(
-            js_string_array(&source, "REQUIRED_CONFLICT_CODES"),
-            as_strings(REQUIRED_CONFLICT_CODES)
-        );
-        for (role, kinds) in ROLE_ALLOWED_STABLE_ID_KINDS {
-            let needle = format!(
-                "{role}: Object.freeze([{}])",
-                kinds.iter().map(|kind| format!("'{kind}'")).collect::<Vec<_>>().join(", ")
-            );
-            assert!(source.contains(&needle), "ROLE_ALLOWED_STABLE_ID_KINDS missing {needle}");
+        let checks: Vec<(&str, Json)> = vec![
+            ("BENCH_CONTRACT_VERSION", Json::Number(1.0)),
+            ("BENCH_STATE_VERSION", Json::Number(1.0)),
+            ("BENCH_SNAPSHOT_MAX_LENGTH", Json::Number(BENCH_SNAPSHOT_MAX_LENGTH as f64)),
+            ("CHANNEL_KEYS", j_strs(CHANNEL_KEYS)),
+            ("BINDABLE_CHANNEL_ROLES", j_strs(BINDABLE_CHANNEL_ROLES)),
+            ("NON_BINDABLE_CHANNEL_ROLES", j_strs(NON_BINDABLE_CHANNEL_ROLES)),
+            ("STABLE_ID_ROLES", j_strs(STABLE_ID_ROLES)),
+            ("STABLE_DEVICE_ID_PREFIX", j_str(STABLE_DEVICE_ID_PREFIX)),
+            ("STABLE_ID_KINDS", j_strs(STABLE_ID_KINDS)),
+            ("STABLE_ID_CASE_RULES", j_obj_strs(STABLE_ID_CASE_RULES)),
+            ("ROLE_ALLOWED_STABLE_ID_KINDS", j_obj_arrays(ROLE_ALLOWED_STABLE_ID_KINDS)),
+            ("IDENTITY_SOURCE", expected_identity_source),
+            ("TRUSTED_IDENTITY_SOURCES", j_strs(TRUSTED_IDENTITY_SOURCES)),
+            ("CANDIDATE_ONLY_IDENTITY_SOURCES", j_strs(CANDIDATE_ONLY_IDENTITY_SOURCES)),
+            ("FORBIDDEN_IDENTITY_SOURCES", j_strs(FORBIDDEN_IDENTITY_SOURCES)),
+            ("KIND_ALLOWED_IDENTITY_SOURCES", j_obj_arrays(KIND_ALLOWED_IDENTITY_SOURCES)),
+            ("TARGET_PROFILES", j_strs(TARGET_PROFILES)),
+            ("UNSUPPORTED_TARGET_PROFILES", j_strs(UNSUPPORTED_TARGET_PROFILES)),
+            ("TARGET_PROFILE_FORMATS", expected_profile_formats),
+            ("BENCH_ID_DOMAIN", j_str(BENCH_ID_DOMAIN)),
+            ("BENCH_ID_INPUT_VERSION", Json::Number(BENCH_ID_INPUT_VERSION as f64)),
+            ("BENCH_ID_HEX_LENGTH", Json::Number(BENCH_ID_HEX_LENGTH as f64)),
+            ("BENCH_ID_FIELDS", j_strs(BENCH_ID_FIELDS)),
+            ("BINDING_FIELDS", j_strs(BINDING_FIELDS)),
+            ("BINDING_REQUIRED_FIELDS", j_strs(BINDING_REQUIRED_FIELDS)),
+            ("FORBIDDEN_SECRET_FIELDS", j_strs(FORBIDDEN_SECRET_FIELDS)),
+            ("BENCH_RECORD_FIELDS", j_strs(BENCH_RECORD_FIELDS)),
+            ("BENCH_RECORD_OPTIONAL_FIELDS", j_strs(BENCH_RECORD_OPTIONAL_FIELDS)),
+            ("REQUIRED_CONFLICT_CODES", j_strs(REQUIRED_CONFLICT_CODES)),
+            ("BENCH_ERROR_CODES", expected_codes),
+            ("BENCH_CONFLICT_CODES", j_strs(BENCH_ERROR_CODES)),
+            (
+                "STABLE_DEVICE_ID_PATTERN",
+                j_regex(r"^bench-v1:([a-z0-9-]+):([a-z0-9-]+):(.+)$", ""),
+            ),
+            (
+                "USB_SERIAL_CANONICAL_PATTERN",
+                j_regex(r"^[A-Za-z0-9._:-]{1,128}$", ""),
+            ),
+            (
+                "PNP_SERIAL_CANONICAL_PATTERN",
+                j_regex(r"^[A-Z0-9._:-]{1,128}$", ""),
+            ),
+            (
+                "USB_MAC_CANONICAL_PATTERN",
+                j_regex(r"^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$", ""),
+            ),
+            (
+                "CHIP_UID24_CANONICAL_PATTERN",
+                j_regex(r"^[0-9a-f]{24}$", ""),
+            ),
+            (
+                "SSH_HOST_CANONICAL_PATTERN",
+                j_regex(r"^[a-z][a-z0-9-]{0,63}:sha256-[A-Za-z0-9_-]{43}$", ""),
+            ),
+            ("HOST_REF_PATTERN", j_regex(r"^[a-z][a-z0-9-]{0,63}$", "")),
+            (
+                "FINGERPRINT_INPUT_PATTERN",
+                j_regex(r"^SHA256:([A-Za-z0-9+/_-]{43})(?:={0,2})$", "iu"),
+            ),
+            ("CREDENTIAL_REF_PATTERN", j_regex(r"^credref:v1:[A-Za-z0-9_-]{8,128}$", "")),
+            ("OPAQUE_REF_PATTERN", j_regex(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "")),
+            ("BENCH_ID_PATTERN", j_regex(r"^bench-[0-9a-f]{32}$", "")),
+            ("COLLISION_SALT_HEX_PATTERN", j_regex(r"^[0-9a-fA-F]{1,32}$", "u")),
+        ];
+        for (name, expected) in &checks {
+            let actual = constants
+                .get(name)
+                .unwrap_or_else(|| panic!("host contract missing exported constant {name}"));
+            assert_json_eq(actual, expected, name);
         }
-        for (kind, sources) in KIND_ALLOWED_IDENTITY_SOURCES {
-            let needle = format!(
-                "'{kind}': Object.freeze([{}])",
-                sources.iter().map(|source| format!("'{source}'")).collect::<Vec<_>>().join(", ")
-            );
-            assert!(source.contains(&needle), "KIND_ALLOWED_IDENTITY_SOURCES missing {needle}");
-        }
-        assert!(source.contains("export const CHANNEL_KEYS = Object.freeze(['serial', 'debug', 'rtt', 'ssh', 'logic', 'power'])"));
+        // 全量导出常量指纹：任何一侧（含卡片/清单常量）新增/删除/改值都会使本测试变红。
+        assert_eq!(
+            probe.get("constantsHash").and_then(Json::as_str),
+            Some("3d4b158a51706dad"),
+            "host/bench-contract.js exported constants drifted; update Rust cross-check and mirrors together"
+        );
         assert_eq!(BENCH_CONTRACT_VERSION, 1);
         assert_eq!(BENCH_STATE_VERSION, 1);
-        assert!(source.contains("export const BENCH_CONTRACT_VERSION = 1;"));
-        assert!(source.contains("export const BENCH_STATE_VERSION = 1;"));
     }
+
+    fn binding_edit(base: &Json, key: &str, value: Option<Json>) -> Json {
+        let mut entries = match base {
+            Json::Object(entries) => entries.clone(),
+            _ => panic!("binding fixture must be object"),
+        };
+        entries.retain(|(name, _)| name != key);
+        if let Some(value) = value {
+            entries.push((key.to_string(), value));
+        }
+        Json::Object(entries)
+    }
+
+    fn json_pairs(pairs: &[(&str, Json)]) -> Json {
+        Json::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn contract_behavior_vectors_match_host_bench_contract_js() {
+        let fingerprint = format!("SHA256:{}", "A".repeat(43));
+        let ssh_id = format!("bench-v1:ssh:ssh-host:bench-host-1:sha256-{}", "A".repeat(43));
+        let ssh_json = Binding::new(BindingRole::Ssh, &ssh_id, "ssh-configured-host-key")
+            .with_host("bench-host-1", &fingerprint, "credref:v1:abcdefgh")
+            .to_json();
+
+        // 归一化 / 大小写 / 格式向量（输入由 Rust 侧构造并交给真实 JS 合约执行）。
+        let normalize_mac: Vec<&str> = vec![
+            "AA:BB:CC:DD:EE:FF",
+            "aa-bb-cc-dd-ee-ff",
+            "AABBCCDDEEFF",
+            "aa:bb:cc:dd:ee",
+            " AA:BB:CC:DD:EE:FF",
+            "COM23",
+            "USB#VID_1209&PID_0001",
+        ];
+        let normalize_target: Vec<&str> = vec![
+            "esp32s3:aa-bb-cc-dd-ee-ff",
+            "esp32s3:AA:BB:CC:DD:EE:FF",
+            "STM32U5A5:0123456789ABCDEF01234567",
+            "stm32u5a5:0123456789abcdef01234567",
+            "stm32u5a5:xyz",
+            "arm-cortex-m:xyz",
+            "esp32s3",
+            " COM3",
+            "COM23",
+            "esp32s3:COM23",
+            "",
+        ];
+        let ssh_ok_token = format!("{}E", "A".repeat(42));
+        let ssh_ok_inputs = vec![
+            format!("SHA256:{ssh_ok_token}"),
+            format!("sha256:{ssh_ok_token}"),
+            format!("SHA256:{ssh_ok_token}=="),
+            format!("SHA256:{}D", "A".repeat(42)),
+            format!("SHA256:{}E", "a".repeat(42)),
+            "SHA256:short".to_string(),
+            "not-a-fingerprint".to_string(),
+        ];
+        let ssh_ok_refs: Vec<&str> = ssh_ok_inputs.iter().map(String::as_str).collect();
+        let parse_stable_inputs: Vec<String> = vec![
+            "bench-v1:probe:usb-serial:PROBE17001300".to_string(),
+            "bench-v1:probe:usb-serial:probe17001300".to_string(),
+            "bench-v1:probe:pnp-serial:AB-12".to_string(),
+            "bench-v1:probe:pnp-serial:ab-12".to_string(),
+            "bench-v1:serial:usb-mac:AA:BB:CC:DD:EE:FF".to_string(),
+            "bench-v1:serial:usb-mac:aa:bb:cc:dd:ee:ff".to_string(),
+            "bench-v1:serial:usb-mac:AA-BB-CC-DD-EE-FF".to_string(),
+            "bench-v1:serial:chip-uid24:0123456789abcdef01234567".to_string(),
+            "bench-v1:serial:chip-uid24:0123456789ABCDEF01234567".to_string(),
+            ssh_id.clone(),
+            "bench-v1:rtt:usb-serial:X".to_string(),
+            "bench-v1:debug:usb-serial:X".to_string(),
+            "bench-v1:probe:weird:X".to_string(),
+            "bench-v1:probe:usb-serial:".to_string(),
+            "bench-v1:PROBE:usb-serial:X".to_string(),
+            "COM23".to_string(),
+            "bench-v1:probe:usb-serial:COM23".to_string(),
+        ];
+        let parse_stable_refs: Vec<&str> = parse_stable_inputs.iter().map(String::as_str).collect();
+        let vid_pid_inputs: Vec<(Option<&str>, Option<&str>)> = vec![
+            (None, None),
+            (Some("0x1209"), Some("0001")),
+            (Some("0x1209"), None),
+            (None, Some("0001")),
+            (Some("abcd"), Some("xyz")),
+            (Some(" 0x1a2b "), Some(" 0X000C ")),
+        ];
+        let identity_source_inputs: Vec<(&str, Option<&str>)> = vec![
+            ("usb-serial", None),
+            ("usb-serial", Some("")),
+            ("usb-serial", Some("com-path")),
+            ("usb-serial", Some("mdns-discovery")),
+            ("usb-serial", Some("nope")),
+            ("unknown-kind", Some("usb-descriptor-serial")),
+            ("usb-serial", Some("usb-mac")),
+            ("pnp-serial", Some("pnp-serial-verified")),
+            ("pnp-serial", Some("emk-pnp-serial")),
+            ("usb-mac", Some("usb-mac")),
+            ("chip-uid24", Some("chip-uid24")),
+            ("ssh-host", Some("ssh-configured-host-key")),
+            ("usb-serial", Some("pnp-serial-verified")),
+            ("usb-serial", Some("pnp-instance")),
+            ("pnp-serial", Some("lan-scan")),
+        ];
+        let bindable_roles = vec!["rtt", "debug", "probe", "target", "unknown", ""];
+        let credential_refs = vec![
+            None,
+            Some(""),
+            Some("credref:v1:abcdefgh"),
+            Some("credref:v1:abc"),
+            Some("credref:v1:abcdefgh!"),
+            Some("plain-secret"),
+            Some("credref:v1:abc_def-123"),
+        ];
+        let long_alias = "a".repeat(128);
+        let too_long_alias = "a".repeat(129);
+        let alias_inputs = vec![
+            "U5A5-主控板",
+            " U5A5",
+            "U5A5 ",
+            "",
+            "   ",
+            long_alias.as_str(),
+            too_long_alias.as_str(),
+            "x\u{202e}y",
+            "\u{0007}",
+        ];
+        let collision_salt_inputs: Vec<Json> = vec![
+            Json::Null,
+            Json::Number(0.0),
+            Json::Number(1.0),
+            Json::Number(-1.0),
+            Json::Number(1.5),
+            Json::Number(9007199254740991.0),
+            Json::Number(9007199254740992.0),
+            j_str("000A"),
+            j_str("00"),
+            j_str("zz"),
+            j_str(&"a".repeat(33)),
+            j_str(""),
+            Json::Bool(true),
+            Json::Array(Vec::new()),
+        ];
+        let probe_json = full_record().binding(BindingRole::Probe).unwrap().to_json();
+        let serial_json = full_record().binding(BindingRole::Serial).unwrap().to_json();
+        let ssh_other_fp = format!("SHA256:{}Q", "A".repeat(42));
+        let binding_cases: Vec<Json> = vec![
+            probe_json.clone(),
+            binding_edit(&probe_json, "password", Some(j_str("secret"))),
+            binding_edit(&probe_json, "bogus", Some(Json::Bool(true))),
+            binding_edit(
+                &binding_edit(&probe_json, "role", Some(j_str("rtt"))),
+                "bogus",
+                Some(Json::Bool(true)),
+            ),
+            binding_edit(&probe_json, "role", Some(j_str("debug"))),
+            binding_edit(&probe_json, "role", None),
+            binding_edit(&probe_json, "stableDeviceId", None),
+            binding_edit(&probe_json, "stableDeviceId", Some(j_str("COM23"))),
+            binding_edit(
+                &probe_json,
+                "stableDeviceId",
+                Some(j_str("bench-v1:serial:usb-serial:OTHERPROBE")),
+            ),
+            binding_edit(
+                &binding_edit(&probe_json, "role", Some(j_str("serial"))),
+                "stableDeviceId",
+                Some(j_str(&ssh_id)),
+            ),
+            binding_edit(&serial_json, "identitySource", Some(j_str("com-path"))),
+            binding_edit(&serial_json, "identitySource", Some(j_str("mdns-discovery"))),
+            binding_edit(&serial_json, "identitySource", Some(Json::Null)),
+            binding_edit(&serial_json, "probeRef", Some(j_str("probe-ref"))),
+            binding_edit(&serial_json, "deviceRef", Some(j_str("COM23"))),
+            binding_edit(&serial_json, "vendorId", Some(j_str("0x1209"))),
+            binding_edit(&serial_json, "credentialRef", Some(j_str("plain"))),
+            binding_edit(&serial_json, "hostRef", Some(j_str("bench-host-1"))),
+            ssh_json.clone(),
+            binding_edit(&ssh_json, "credentialRef", None),
+            binding_edit(&ssh_json, "hostRef", None),
+            binding_edit(&ssh_json, "hostKeyFingerprint", None),
+            binding_edit(&ssh_json, "fingerprint", Some(j_str(&ssh_other_fp))),
+            binding_edit(&ssh_json, "hostRef", Some(j_str("other-host"))),
+            binding_edit(
+                &serial_json,
+                "stableDeviceId",
+                Some(j_str("bench-v1:serial:pnp-serial:lower")),
+            ),
+            binding_edit(
+                &probe_json,
+                "stableDeviceId",
+                Some(j_str("bench-v1:probe:usb-serial:COM23")),
+            ),
+        ];
+
+        let mut input_pairs: Vec<(&str, Json)> = Vec::new();
+        input_pairs.push(("normalizeMac", j_strs(&normalize_mac)));
+        input_pairs.push(("normalizeTarget", j_strs(&normalize_target)));
+        input_pairs.push((
+            "parseStable",
+            Json::Array(parse_stable_refs.iter().map(|v| j_str(v)).collect()),
+        ));
+        input_pairs.push((
+            "normalizeSsh",
+            Json::Array(ssh_ok_refs.iter().map(|v| j_str(v)).collect()),
+        ));
+        input_pairs.push((
+            "normalizeVidPid",
+            Json::Array(
+                vid_pid_inputs
+                    .iter()
+                    .map(|(vendor, product)| Json::Array(vec![j_opt_str(*vendor), j_opt_str(*product)]))
+                    .collect(),
+            ),
+        ));
+        input_pairs.push((
+            "identitySource",
+            Json::Array(
+                identity_source_inputs
+                    .iter()
+                    .map(|(kind, source)| Json::Array(vec![j_str(kind), j_opt_str(*source)]))
+                    .collect(),
+            ),
+        ));
+        input_pairs.push(("bindableRole", j_strs(&bindable_roles)));
+        input_pairs.push((
+            "credentialRef",
+            Json::Array(credential_refs.iter().map(|v| j_opt_str(*v)).collect()),
+        ));
+        input_pairs.push(("alias", j_strs(&alias_inputs)));
+        input_pairs.push(("collisionSalt", Json::Array(collision_salt_inputs.clone())));
+        input_pairs.push(("bindings", Json::Array(binding_cases.clone())));
+        let probe = run_contract_probe(&json_pairs(&input_pairs));
+        let vectors = probe.get("vectors").expect("vectors");
+
+        // normalizeMac
+        let expected_mac = Json::Array(
+            normalize_mac
+                .iter()
+                .map(|value| j_opt_str(normalize_mac_address(value).as_deref()))
+                .collect(),
+        );
+        assert_json_eq(vectors.get("normalizeMac").unwrap(), &expected_mac, "normalizeMac");
+
+        // normalizeTarget
+        let expected_target = Json::Array(
+            normalize_target
+                .iter()
+                .map(|value| match normalize_target_id(value) {
+                    Ok(target) => json_pairs(&[
+                        ("ok", Json::Bool(true)),
+                        ("targetId", j_str(&target.target_id)),
+                        ("profileRef", j_str(target.profile_ref)),
+                    ]),
+                    Err(failure) => j_failure(failure.code, failure.reason),
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("normalizeTarget").unwrap(), &expected_target, "normalizeTarget");
+
+        // parseStable
+        let expected_stable = Json::Array(
+            parse_stable_refs
+                .iter()
+                .map(|value| match parse_stable_device_id(value) {
+                    Ok(parsed) => json_pairs(&[
+                        ("ok", Json::Bool(true)),
+                        ("role", j_str(&parsed.role)),
+                        ("kind", j_str(parsed.kind)),
+                        ("canonical", j_str(&parsed.canonical)),
+                        ("caseRule", j_str(lookup_case_rule(parsed.kind))),
+                    ]),
+                    Err(failure) => j_failure(failure.code, failure.reason),
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("parseStable").unwrap(), &expected_stable, "parseStable");
+
+        // normalizeSsh
+        let expected_ssh = Json::Array(
+            ssh_ok_refs
+                .iter()
+                .map(|value| j_opt_str(normalize_ssh_fingerprint_token(value).as_deref()))
+                .collect(),
+        );
+        assert_json_eq(vectors.get("normalizeSsh").unwrap(), &expected_ssh, "normalizeSsh");
+
+        // normalizeVidPid
+        let expected_vid_pid = Json::Array(
+            vid_pid_inputs
+                .iter()
+                .map(|(vendor, product)| {
+                    let vendor_json = j_opt_str(*vendor);
+                    let product_json = j_opt_str(*product);
+                    match normalize_vid_pid_pair(Some(&vendor_json), Some(&product_json)) {
+                        Ok(None) => json_pairs(&[("ok", Json::Bool(true)), ("vidPid", Json::Null)]),
+                        Ok(Some((vendor, product))) => json_pairs(&[
+                            ("ok", Json::Bool(true)),
+                            ("vidPid", j_str(&format!("{vendor}:{product}"))),
+                        ]),
+                        Err(failure) => j_failure_reason(failure.reason),
+                    }
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("normalizeVidPid").unwrap(), &expected_vid_pid, "normalizeVidPid");
+
+        // identitySource
+        let expected_identity = Json::Array(
+            identity_source_inputs
+                .iter()
+                .map(|(kind, source)| {
+                    let source_json = j_opt_str(*source);
+                    let result = identity_source_failure(kind, source.map(|_| &source_json));
+                    match result {
+                        Ok(_) => json_pairs(&[("ok", Json::Bool(true))]),
+                        Err(failure) => j_failure(failure.code, failure.reason),
+                    }
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("identitySource").unwrap(), &expected_identity, "identitySource");
+
+        // bindableRole
+        let expected_role = Json::Array(
+            bindable_roles
+                .iter()
+                .map(|role| match bindable_role_problem(role) {
+                    Ok(_) => json_pairs(&[("ok", Json::Bool(true))]),
+                    Err(failure) => j_failure(failure.code, failure.reason),
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("bindableRole").unwrap(), &expected_role, "bindableRole");
+
+        // credentialRef
+        let expected_credential = Json::Array(
+            credential_refs
+                .iter()
+                .map(|value| {
+                    let json = j_opt_str(*value);
+                    let problem = credential_ref_problem(&json);
+                    if problem.is_empty() {
+                        Json::Null
+                    } else {
+                        j_str(problem)
+                    }
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("credentialRef").unwrap(), &expected_credential, "credentialRef");
+
+        // alias
+        let expected_alias = Json::Array(
+            alias_inputs
+                .iter()
+                .map(|value| Json::Bool(!alias_problem(value)))
+                .collect(),
+        );
+        assert_json_eq(vectors.get("alias").unwrap(), &expected_alias, "alias");
+
+        // collisionSalt (+ -0)
+        let salt_json = |salt: &CollisionSalt| -> Json {
+            match salt {
+                CollisionSalt::Zero => json_pairs(&[
+                    ("ok", Json::Bool(true)),
+                    ("kind", j_str("zero")),
+                    ("canonical", Json::Number(0.0)),
+                ]),
+                CollisionSalt::Int(value) => json_pairs(&[
+                    ("ok", Json::Bool(true)),
+                    ("kind", j_str("int")),
+                    ("canonical", Json::Number(*value as f64)),
+                ]),
+                CollisionSalt::Hex(value) => json_pairs(&[
+                    ("ok", Json::Bool(true)),
+                    ("kind", j_str("hex")),
+                    ("canonical", j_str(value)),
+                ]),
+            }
+        };
+        let expected_salt = Json::Array(
+            collision_salt_inputs
+                .iter()
+                .map(|value| match normalize_collision_salt(value) {
+                    Ok(salt) => salt_json(&salt),
+                    Err(failure) => j_failure_reason(failure.reason),
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("collisionSalt").unwrap(), &expected_salt, "collisionSalt");
+        let expected_neg_zero = match normalize_collision_salt(&Json::Number(-0.0)) {
+            Ok(salt) => salt_json(&salt),
+            Err(failure) => j_failure_reason(failure.reason),
+        };
+        assert_json_eq(
+            vectors.get("collisionSaltNegZero").unwrap(),
+            &expected_neg_zero,
+            "collisionSaltNegZero",
+        );
+
+        // binding 错误优先级向量
+        let expected_bindings = Json::Array(
+            binding_cases
+                .iter()
+                .map(|record| match binding_from_json(record) {
+                    Ok(_) => json_pairs(&[("ok", Json::Bool(true))]),
+                    Err(failure) => j_failure(failure.code, failure.reason),
+                })
+                .collect(),
+        );
+        assert_json_eq(vectors.get("bindings").unwrap(), &expected_bindings, "bindings");
+    }
+
 
     /* ── 契约模型校验 ── */
 
@@ -4226,19 +5497,69 @@ mod tests {
                 .ambiguous(),
         );
         let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
-        let report = ui.ambiguity_report().expect("ambiguity report");
+        // 未归属发现设备的歧义不参与 bench_resolve：仍解析唯一在线板卡。
+        assert!(ui.ambiguity_report().is_none(), "unassigned device must not create bench resolution ambiguity");
+        match ui.resolve_outcome() {
+            ResolveOutcome::UniqueOnline { bench_id, alias } => {
+                assert_eq!(bench_id, BENCH_ID);
+                assert_eq!(alias, "U5A5-主控板");
+            }
+            other => panic!("expected unique online, got {other:?}"),
+        }
+        let report = ui.unassigned_ambiguity_report().expect("unassigned ambiguity report");
         assert_eq!(report.code, codes::DEVICE_AMBIGUOUS);
-        assert!(report.summary.contains("歧义设备"));
-        assert!(matches!(ui.resolve_outcome(), ResolveOutcome::Ambiguous { .. }));
+        assert_eq!(report.reason, "unassigned-device-ambiguous");
+        assert!(report.summary.contains("未归属设备歧义"));
+        assert!(report.summary.contains("探针 #99028811"));
         // ambiguous 设备进入未归属裸设备分组并带待归属提示。
         let unassigned = ui.unassigned_devices();
         assert!(unassigned.iter().any(|device| device.ambiguous));
 
         let s = bench_state(ui.directory().unwrap().clone());
         let elements = render_view(s, 1280.0, 900.0);
+        // banner 由解析状态驱动：唯一在线 + 未归属设备歧义，不得显示为目标板卡歧义。
+        assert!(has_key(&elements, "bench-auto-resolve"));
         assert!(has_key(&elements, "presence-banner"));
+        assert!(has_text(&elements, "未归属设备歧义"));
+        assert!(!has_text(&elements, "目标板卡歧义"));
         assert!(has_text(&elements, "探针 #99028811"));
         assert!(has_text(&elements, "待归属"));
+    }
+
+    #[test]
+    fn unique_online_resolution_ignores_unrelated_ambiguous_unassigned_serial_device() {
+        const AMBIG_SERIAL_ID: &str = "bench-v1:serial:usb-serial:AMBIGSERIAL1";
+        let mut snapshot = full_snapshot();
+        snapshot.discovered.push(
+            DiscoveredDevice::new(
+                BindingRole::Serial,
+                AMBIG_SERIAL_ID,
+                SERIALIZER,
+                "CH340 歧义串口",
+                Some("COM19"),
+            )
+            .ambiguous(),
+        );
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+        match ui.resolve_outcome() {
+            ResolveOutcome::UniqueOnline { bench_id, alias } => {
+                assert_eq!(bench_id, BENCH_ID);
+                assert_eq!(alias, "U5A5-主控板");
+            }
+            other => panic!("expected unique online, got {other:?}"),
+        }
+        assert!(ui.ambiguity_report().is_none());
+        let unassigned = ui.unassigned_ambiguity_report().expect("unassigned report");
+        assert!(unassigned.labels.iter().any(|label| label == "CH340 歧义串口"));
+        let s = bench_state(ui.directory().unwrap().clone());
+        let elements = render_view(s, 1280.0, 900.0);
+        assert!(has_key(&elements, "bench-auto-resolve"));
+        assert!(has_text(&elements, "已自动解析唯一在线板卡：U5A5-主控板"));
+        assert!(has_key(&elements, "presence-banner"));
+        assert!(has_text(&elements, "未归属设备歧义"));
+        assert!(!has_text(&elements, "目标板卡歧义"));
+        assert!(!has_text(&elements, "multiple-online-benches"));
+        assert!(!has_text(&elements, "ambiguous-runtime"));
     }
 
     #[test]
@@ -4275,5 +5596,655 @@ mod tests {
         assert!(has_text(&elements, "便利目录"));
         assert!(has_text(&elements, "审计留痕"));
         assert_eq!(BENCH_DIRECTORY_MODEL, "permissive-convenience-directory");
+    }
+
+    /* ── 回归探针：快照验证 / 严格 JSON / 草稿 CAS / 所有权 / 复合锚点 / 路由 / 失败可见 ── */
+
+    const CH341_ID: &str = "bench-v1:serial:usb-serial:CH341SLOT5";
+    const BAD_SOURCE_ID: &str = "bench-v1:serial:usb-serial:BADSOURCE1";
+    const SECOND_TARGET: &str = "stm32u5a5:aaaaaaaaaaaaaaaaaaaaaaaa";
+    const SECOND_PROBE_ID: &str = "bench-v1:probe:usb-serial:PROBE99028811";
+
+    struct SequenceBenchProvider {
+        queue: std::collections::VecDeque<Result<DirectorySnapshot, BenchUnavailable>>,
+    }
+
+    impl SequenceBenchProvider {
+        fn new(items: Vec<Result<DirectorySnapshot, BenchUnavailable>>) -> Self {
+            Self {
+                queue: items.into_iter().collect(),
+            }
+        }
+    }
+
+    impl BenchProvider for SequenceBenchProvider {
+        fn load(&mut self, _project_key: &str) -> Result<DirectorySnapshot, BenchUnavailable> {
+            self.queue.pop_front().unwrap_or_else(|| Err(default_unavailable()))
+        }
+    }
+
+    fn state_with_ui(ui: BenchUi, drawer_open: bool) -> State {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_sessions.clear();
+        s.host_projects.clear();
+        s.host_selected = None;
+        s.host_tabs.clear();
+        s.selected = false;
+        s.tab_open = false;
+        s.drawer_open = drawer_open;
+        s.bench = ui;
+        s
+    }
+
+    fn snapshot_with_second_bench(bindings: Vec<Binding>) -> DirectorySnapshot {
+        let mut snapshot = full_snapshot();
+        snapshot.benches.push(BenchRecord::new(
+            SECOND_BENCH_ID,
+            PROJECT,
+            SECOND_TARGET,
+            "U5A5-副板",
+            "stm32u5a5",
+            bindings,
+            0,
+        ));
+        let mut runtime = BenchRuntime::for_bench(
+            SECOND_BENCH_ID,
+            vec![ChannelRuntime::online(BindingRole::Probe, "#99028811")],
+        );
+        runtime.online = false;
+        snapshot.runtime.push(runtime);
+        snapshot
+    }
+
+    fn discovered_device(snapshot: &DirectorySnapshot, stable_id: &str) -> DiscoveredDevice {
+        snapshot
+            .discovered
+            .iter()
+            .find(|device| device.stable_device_id == stable_id)
+            .unwrap_or_else(|| panic!("missing discovered device {stable_id}"))
+            .clone()
+    }
+
+    fn candidate_labels(elements: &[rune::ElementInfo], slot: BindingRole) -> Vec<String> {
+        let prefix = format!("bench-candidate-{}-", slot.as_str());
+        elements
+            .iter()
+            .filter(|element| !element.exiting)
+            .filter(|element| element.key.as_deref().is_some_and(|key| key.starts_with(&prefix)))
+            .filter_map(|element| element.label.clone())
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_validation_fails_closed_for_foreign_project_duplicates_and_references() {
+        let mut foreign_root = full_snapshot();
+        foreign_root.project_key = "other-project".into();
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(foreign_root)));
+        assert!(ui.is_unavailable());
+        assert!(!ui.has_directory());
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert_eq!(reason.code, codes::PROVIDER_SNAPSHOT_INVALID);
+        assert!(reason.message.contains("foreign-project"), "{}", reason.message);
+        assert!(matches!(ui.resolve_outcome(), ResolveOutcome::Unavailable { .. }));
+        assert!(ui.last_error().is_some());
+
+        let mut foreign_record = full_snapshot();
+        foreign_record.benches[0].project_key = "other-project".into();
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(foreign_record)));
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert_eq!(reason.code, codes::PROVIDER_SNAPSHOT_INVALID);
+        assert!(reason.message.contains("foreign-project-record"), "{}", reason.message);
+        assert!(matches!(ui.resolve_outcome(), ResolveOutcome::Unavailable { .. }));
+
+        let mut invalid_record = full_snapshot();
+        invalid_record.benches[0]
+            .bindings
+            .push(Binding::new(BindingRole::Serial, CH340_ID, SERIALIZER));
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(invalid_record)));
+        assert!(!ui.has_directory());
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert!(reason.message.contains("invalid-bench-record"), "{}", reason.message);
+
+        let mut duplicate_bench = full_snapshot();
+        duplicate_bench.benches.push(full_record());
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(duplicate_bench)));
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert!(reason.message.contains("duplicate-bench-id"), "{}", reason.message);
+
+        let mut duplicate_target = full_snapshot();
+        duplicate_target.benches.push(BenchRecord::new(
+            SECOND_BENCH_ID,
+            PROJECT,
+            TARGET_U5A5,
+            "U5A5-副板",
+            "stm32u5a5",
+            vec![Binding::new(BindingRole::Probe, SECOND_PROBE_ID, SERIALIZER)],
+            0,
+        ));
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(duplicate_target)));
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert!(reason.message.contains("duplicate-target-id"), "{}", reason.message);
+
+        let mut duplicate_runtime = full_snapshot();
+        let runtime = duplicate_runtime.runtime[0].clone();
+        duplicate_runtime.runtime.push(runtime);
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(duplicate_runtime)));
+        assert!(ui.is_unavailable());
+        assert!(!ui.has_directory());
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert_eq!(reason.code, codes::PROVIDER_SNAPSHOT_INVALID);
+        assert!(reason.message.contains("duplicate-runtime"), "{}", reason.message);
+        // Duplicate runtime must not mask conflict or fall through to UniqueOnline.
+        assert!(matches!(
+            ui.resolve_outcome(),
+            ResolveOutcome::Unavailable { code: codes::PROVIDER_SNAPSHOT_INVALID, .. }
+        ));
+
+        let mut unknown_runtime = full_snapshot();
+        unknown_runtime.runtime[0].bench_id = "bench-00000000000000000000000000000000".into();
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(unknown_runtime)));
+        let reason = ui.unavailable_reason().expect("unavailable reason");
+        assert!(reason.message.contains("runtime-unknown-bench"), "{}", reason.message);
+
+        let mut bad_schema_version = full_snapshot();
+        bad_schema_version.schema_version = BENCH_CONTRACT_VERSION + 1;
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(bad_schema_version)));
+        assert_eq!(ui.unavailable_reason().unwrap().code, codes::PROVIDER_SNAPSHOT_INVALID);
+        assert!(ui.unavailable_reason().unwrap().message.contains("schema-version"));
+
+        let mut bad_state_version = full_snapshot();
+        bad_state_version.state_version = BENCH_STATE_VERSION + 1;
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(bad_state_version)));
+        assert_eq!(ui.unavailable_reason().unwrap().code, codes::PROVIDER_SNAPSHOT_INVALID);
+        assert!(ui.unavailable_reason().unwrap().message.contains("state-version"));
+    }
+
+    #[test]
+    fn refresh_fails_closed_when_snapshot_is_invalid() {
+        let mut invalid_runtime = full_snapshot();
+        let duplicate = invalid_runtime.runtime[0].clone();
+        invalid_runtime.runtime.push(duplicate);
+        let provider = SequenceBenchProvider::new(vec![Ok(full_snapshot()), Ok(invalid_runtime)]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(provider));
+        assert!(matches!(ui.resolve_outcome(), ResolveOutcome::UniqueOnline { .. }));
+        ui.refresh();
+        assert!(ui.is_unavailable());
+        assert!(!ui.has_directory());
+        assert!(matches!(
+            ui.resolve_outcome(),
+            ResolveOutcome::Unavailable { code: codes::PROVIDER_SNAPSHOT_INVALID, .. }
+        ));
+        assert_eq!(ui.last_error().unwrap().code, codes::PROVIDER_SNAPSHOT_INVALID);
+    }
+
+    #[test]
+    fn strict_json_and_bench_text_reject_duplicate_keys_at_every_level() {
+        assert!(parse_json("{\"a\":1,\"a\":2}").is_err());
+        assert!(parse_json("{\"a\":{\"b\":1,\"b\":2}}").is_err());
+        assert!(parse_json("[{\"x\":1,\"x\":2}]").is_err());
+        assert!(parse_json("{\"a\":1,\"\\u0061\":2}").is_err());
+        assert!(parse_json("{\"a\":1,\"b\":2}").is_ok());
+        assert!(parse_json("{\"a\":01}").is_err());
+        assert!(parse_json(&format!("{{\"a\":{}}}", "9".repeat(400))).is_err());
+        assert!(parse_json_strict("{\"a\":\"raw\ncontrol\"}").is_err());
+        assert!(parse_json_strict("{\"a\":1,\"b\":2}").is_ok());
+        let raw_control_text = format!("{{\"alias\":\"raw\ncontrol\"}}{}", &full_record().to_json_text()[1..]);
+        assert_eq!(bench_record_from_json_text(&raw_control_text).unwrap_err().code, codes::INVALID_BENCH);
+
+        let text = full_record().to_json_text();
+        assert!(text.starts_with('{'));
+        for (needle, duplicate) in [
+            (
+                "\"alias\":",
+                format!("{{\"alias\":\"dup\",{}", &text[1..]),
+            ),
+            (
+                "\"bindings\":",
+                format!("{{\"bindings\":[],{}", &text[1..]),
+            ),
+            (
+                "\"bindingRevision\":",
+                format!("{{\"bindingRevision\":99,{}", &text[1..]),
+            ),
+        ] {
+            assert!(text.contains(needle));
+            let failure = bench_record_from_json_text(&duplicate).unwrap_err();
+            assert_eq!(failure.code, codes::INVALID_BENCH, "{needle}");
+            assert!(
+                failure.reason == "invalid-bench" || failure.reason == "duplicate-key",
+                "{needle}: {:?}",
+                failure
+            );
+        }
+        let nested = text.replacen(
+            "\"role\":\"probe\"",
+            "\"role\":\"probe\",\"role\":\"serial\"",
+            1,
+        );
+        assert_ne!(nested, text);
+        let failure = bench_record_from_json_text(&nested).unwrap_err();
+        assert_eq!(failure.code, codes::INVALID_BENCH);
+
+        let base = full_record().to_json();
+        let mut entries = match &base {
+            Json::Object(entries) => entries.clone(),
+            _ => panic!("record fixture must be object"),
+        };
+        entries.push(("alias".into(), Json::String("dup".into())));
+        let failure = bench_record_from_json(&Json::Object(entries)).unwrap_err();
+        assert_eq!(failure.code, codes::INVALID_BENCH);
+        assert_eq!(failure.reason, "duplicate-key");
+    }
+
+    #[test]
+    fn draft_cas_baseline_refresh_invalidates_on_advanced_revision() {
+        let mut same_revision = full_snapshot();
+        same_revision.project_label = "2Mjiakongxian（刷新）".into();
+        same_revision.runtime[0].channels[1].locator = Some("COM24".into());
+        let mut advanced = full_snapshot();
+        advanced.benches[0].binding_revision = 1;
+        advanced.benches[0].alias = "U5A5-主控板-v2".into();
+        let provider = SequenceBenchProvider::new(vec![
+            Ok(full_snapshot()),
+            Ok(same_revision),
+            Ok(advanced),
+        ]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(provider));
+        assert_eq!(ui.snapshot_generation(), 1);
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        let draft = ui.draft().expect("draft");
+        assert_eq!(draft.base_binding_revision, 0);
+        assert_eq!(draft.snapshot_generation, 1);
+        assert!(draft.dirty);
+        let request = ui.pending_write_request().expect("write request");
+        assert_eq!(request.bench_id, BENCH_ID);
+        assert_eq!(request.project_key, PROJECT);
+        assert_eq!(request.expected_binding_revision, 0);
+        assert_eq!(request.snapshot_generation, 1);
+        assert_eq!(request.bindings.len(), 1);
+        assert_eq!(request.bindings[0].stable_device_id, CH340_ID);
+
+        ui.refresh();
+        assert_eq!(ui.snapshot_generation(), 2);
+        let kept = ui.draft().expect("same revision keeps draft");
+        assert_eq!(kept.base_binding_revision, 0);
+        assert_eq!(kept.snapshot_generation, 1);
+        assert_eq!(ui.effective_binding(BindingRole::Serial).unwrap().stable_device_id, CH340_ID);
+        assert!(ui.last_error().is_none());
+
+        ui.refresh();
+        assert_eq!(ui.snapshot_generation(), 3);
+        assert!(ui.draft().is_none(), "advanced revision must invalidate stale draft");
+        assert!(ui.pending_write_request().is_none());
+        let failure = ui.last_error().expect("revision conflict recorded");
+        assert_eq!(failure.code, codes::REVISION_CONFLICT);
+        assert_eq!(failure.reason, "draft-revision-conflict");
+        assert_eq!(
+            ui.effective_binding(BindingRole::Serial).unwrap().stable_device_id,
+            SERIAL_ID,
+            "stale draft binding must not remain effective"
+        );
+    }
+
+    #[test]
+    fn switching_benches_preserves_per_bench_drafts_and_cross_bench_ownership() {
+        let mut snapshot = snapshot_with_second_bench(vec![Binding::new(
+            BindingRole::Probe,
+            SECOND_PROBE_ID,
+            SERIALIZER,
+        )]);
+        snapshot.discovered.push(DiscoveredDevice::new(
+            BindingRole::Serial,
+            CH341_ID,
+            SERIALIZER,
+            "CH340 USB-TTL",
+            Some("COM20"),
+        ));
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        let ch341 = discovered_device(ui.directory().unwrap(), CH341_ID);
+        let serial_device = discovered_device(ui.directory().unwrap(), SERIAL_ID);
+
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        assert_eq!(ui.draft_count(), 1);
+        ui.select_bench(SECOND_BENCH_ID);
+        assert!(ui.draft().is_none(), "second bench has no draft yet");
+        assert_eq!(ui.draft_count(), 1, "switching must preserve bench A draft");
+        ui.set_slot_from_device(BindingRole::Serial, &ch341).unwrap();
+        assert_eq!(ui.draft_count(), 2);
+
+        // Device bound by bench A's persisted record or draft cannot be set on bench B.
+        let failure = ui.set_slot_from_device(BindingRole::Serial, &serial_device).unwrap_err();
+        assert_eq!(failure.code, codes::DEVICE_ALREADY_BOUND);
+        assert_eq!(failure.reason, "device-already-bound");
+        assert_eq!(ui.last_error().unwrap().code, codes::DEVICE_ALREADY_BOUND);
+        assert_eq!(ui.selected_bench_id(), Some(SECOND_BENCH_ID));
+        assert_eq!(ui.effective_binding(BindingRole::Serial).unwrap().stable_device_id, CH341_ID);
+
+        // Candidate display hides devices owned by other records/drafts.
+        let s = state_with_ui(ui, true);
+        let elements = render_view(s, 1280.0, 900.0);
+        let labels = candidate_labels(&elements, BindingRole::Serial);
+        assert!(!labels.iter().any(|label| label.contains(CH340_ID)), "{labels:?}");
+        assert!(!labels.iter().any(|label| label.contains(SERIAL_ID)), "{labels:?}");
+        assert!(labels.iter().any(|label| label.contains(CH341_ID)), "{labels:?}");
+    }
+
+    #[test]
+    fn persisted_bench_a_device_cannot_be_set_or_candidate_on_bench_b() {
+        let snapshot = snapshot_with_second_bench(vec![Binding::new(
+            BindingRole::Probe,
+            SECOND_PROBE_ID,
+            SERIALIZER,
+        )]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+        let serial_device = discovered_device(ui.directory().unwrap(), SERIAL_ID);
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.select_bench(SECOND_BENCH_ID);
+        ui.select_slot(BindingRole::Serial);
+        let failure = ui.set_slot_from_device(BindingRole::Serial, &serial_device).unwrap_err();
+        assert_eq!(failure.code, codes::DEVICE_ALREADY_BOUND);
+        assert_eq!(ui.last_error().unwrap().code, codes::DEVICE_ALREADY_BOUND);
+        assert!(ui.draft().is_none(), "rejected bind must preserve empty draft");
+        assert_eq!(ui.selected_bench_id(), Some(SECOND_BENCH_ID));
+        assert_eq!(ui.selected_slot(), Some(BindingRole::Serial));
+
+        let s = state_with_ui(ui, true);
+        let elements = render_view(s, 1280.0, 900.0);
+        let labels = candidate_labels(&elements, BindingRole::Serial);
+        assert!(!labels.iter().any(|label| label.contains(SERIAL_ID)), "{labels:?}");
+        assert!(labels.iter().any(|label| label.contains(CH340_ID)), "{labels:?}");
+        // Other bench's persisted device still shows in hardware list as owned by bench A.
+        assert!(has_text(&elements, "→ U5A5-主控板"));
+    }
+
+    #[test]
+    fn composite_anchor_must_be_online_unambiguous_and_runtime_verified() {
+        let cases: Vec<(&str, fn(&mut DirectorySnapshot))> = vec![
+            ("probe-offline", |snapshot| {
+                let probe = snapshot
+                    .discovered
+                    .iter_mut()
+                    .find(|device| device.stable_device_id == PROBE_ID)
+                    .unwrap();
+                probe.online = false;
+            }),
+            ("probe-ambiguous", |snapshot| {
+                let probe = snapshot
+                    .discovered
+                    .iter_mut()
+                    .find(|device| device.stable_device_id == PROBE_ID)
+                    .unwrap();
+                probe.ambiguous = true;
+            }),
+            ("runtime-probe-unverified", |snapshot| {
+                snapshot.runtime[0].channels[0].verified = false;
+            }),
+            ("runtime-probe-offline", |snapshot| {
+                snapshot.runtime[0].channels[0].online = false;
+                snapshot.runtime[0].channels[0].presence = Presence::Offline;
+            }),
+            ("runtime-probe-ambiguous", |snapshot| {
+                snapshot.runtime[0].channels[0].ambiguous = true;
+            }),
+            ("runtime-probe-missing", |snapshot| {
+                snapshot.runtime[0].channels.retain(|channel| channel.role != BindingRole::Probe);
+            }),
+            ("runtime-bench-unverified", |snapshot| {
+                snapshot.runtime[0].verified = false;
+            }),
+            ("runtime-bench-ambiguous", |snapshot| {
+                snapshot.runtime[0].ambiguous = true;
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut snapshot = composite_snapshot();
+            mutate(&mut snapshot);
+            let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+            assert!(ui.composite_offer().is_none(), "{name}: offer must be None");
+            let failure = ui.mount_composite_probe().unwrap_err();
+            assert_eq!(ui.last_error().unwrap(), &failure, "{name}");
+            assert!(ui.draft().is_none(), "{name}: failed mount must not add draft");
+            let elements = render_view(state_with_ui(ui, true), 1280.0, 900.0);
+            let note = find_key(&elements, "bench-error-note")
+                .unwrap_or_else(|| panic!("{name}: missing error alert"));
+            assert_eq!(note.role, "alert", "{name}");
+        }
+    }
+
+    #[test]
+    fn composite_mount_rejects_whole_group_on_ownership_conflict_or_unreliable_candidate() {
+        // Ownership conflict: serial composite candidate already bound by bench B.
+        let mut snapshot = composite_snapshot();
+        snapshot.benches.push(BenchRecord::new(
+            SECOND_BENCH_ID,
+            PROJECT,
+            SECOND_TARGET,
+            "U5A5-副板",
+            "stm32u5a5",
+            vec![Binding::new(BindingRole::Serial, SERIAL_ID, SERIALIZER)],
+            0,
+        ));
+        let mut runtime = BenchRuntime::for_bench(
+            SECOND_BENCH_ID,
+            vec![ChannelRuntime::online(BindingRole::Serial, "COM23")],
+        );
+        runtime.online = false;
+        snapshot.runtime.push(runtime);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+        assert!(ui.composite_offer().is_none());
+        let failure = ui.mount_composite_probe().unwrap_err();
+        assert_eq!(failure.code, codes::DEVICE_ALREADY_BOUND);
+        assert_eq!(failure.reason, "device-already-bound");
+        assert_eq!(ui.last_error().unwrap().code, codes::DEVICE_ALREADY_BOUND);
+        assert!(ui.draft().is_none(), "atomic: no partial composite mount");
+        assert_eq!(ui.effective_binding(BindingRole::Serial), None);
+        assert_eq!(ui.effective_binding(BindingRole::Logic), None);
+
+        for (name, mutate) in [
+            (
+                "offline-candidate",
+                (|snapshot: &mut DirectorySnapshot| {
+                    let device = snapshot
+                        .discovered
+                        .iter_mut()
+                        .find(|device| device.stable_device_id == SERIAL_ID)
+                        .unwrap();
+                    device.online = false;
+                }) as fn(&mut DirectorySnapshot),
+            ),
+            ("ambiguous-candidate", |snapshot: &mut DirectorySnapshot| {
+                let device = snapshot
+                    .discovered
+                    .iter_mut()
+                    .find(|device| device.stable_device_id == SERIAL_ID)
+                    .unwrap();
+                device.ambiguous = true;
+            }),
+        ] {
+            let mut snapshot = composite_snapshot();
+            mutate(&mut snapshot);
+            let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+            assert!(ui.composite_offer().is_none(), "{name}");
+            let failure = ui.mount_composite_probe().unwrap_err();
+            assert_eq!(failure.code, codes::DEVICE_AMBIGUOUS, "{name}");
+            assert_eq!(failure.reason, "composite-candidate-unreliable", "{name}");
+            assert_eq!(ui.last_error().unwrap(), &failure, "{name}");
+            assert!(ui.draft().is_none(), "{name}: atomic no draft");
+        }
+    }
+
+    #[test]
+    fn bench_route_switches_from_host_session_to_closure_and_back() {
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(full_snapshot())));
+        let mut s = state_with_ui(ui, false);
+        s.host_mode = true;
+        s.host_selected = Some("session-1".into());
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!has_key(&rt.elements(), "bench-closure"));
+
+        rt.click(&format!("bench-row-{BENCH_ID}"));
+        assert_eq!(rt.state.active_view, crate::ActiveView::Bench);
+        assert_eq!(rt.state.host_selected, None);
+        assert_eq!(rt.state.bench_return_host.as_deref(), Some("session-1"));
+        assert!(has_key(&rt.elements(), "bench-closure"));
+        assert!(has_key(&rt.elements(), "bench-auto-resolve"));
+
+        rt.click("bench-back-to-host");
+        assert_eq!(rt.state.active_view, crate::ActiveView::Host);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("session-1"));
+        assert!(!has_key(&rt.elements(), "bench-closure"));
+
+        // Channel row click must also enter the closure view and select the channel.
+        rt.click(&format!("bench-channel-{BENCH_ID}-power"));
+        assert_eq!(rt.state.active_view, crate::ActiveView::Bench);
+        assert_eq!(rt.state.host_selected, None);
+        assert_eq!(rt.state.bench.selected_channel(), BindingRole::Power);
+        assert!(has_key(&rt.elements(), "bench-closure"));
+    }
+
+    #[test]
+    fn narrow_window_drawer_bench_click_shows_closure() {
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(full_snapshot())));
+        let mut s = state_with_ui(ui, false);
+        s.sidebar_drawer_open = true;
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rt = rune::Runtime::new(s, crate::display::view, (800.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(has_key(&rt.elements(), "sidebar-drawer-layer"));
+        assert!(has_key(&rt.elements(), "bench-sidebar"));
+        assert!(has_key(&rt.elements(), &format!("bench-row-{BENCH_ID}")));
+        rt.click(&format!("bench-row-{BENCH_ID}"));
+        assert!(!rt.state.sidebar_drawer_open);
+        assert_eq!(rt.state.active_view, crate::ActiveView::Bench);
+        assert!(has_key(&rt.elements(), "bench-closure"));
+    }
+
+    #[test]
+    fn keyboard_activation_opens_closure_from_bench_and_channel_rows() {
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(full_snapshot())));
+        let mut s = state_with_ui(ui, false);
+        s.host_mode = true;
+        s.host_selected = Some("session-1".into());
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let bench_key = format!("bench-row-{BENCH_ID}");
+        rt.update(|_, tx| tx.focus(&bench_key, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_view, crate::ActiveView::Bench);
+        assert_eq!(rt.state.host_selected, None);
+        assert!(has_key(&rt.elements(), "bench-closure"));
+
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(full_snapshot())));
+        let mut s = state_with_ui(ui, false);
+        s.host_mode = true;
+        s.host_selected = Some("session-1".into());
+        let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let channel_key = format!("bench-channel-{BENCH_ID}-power");
+        rt.update(|_, tx| tx.focus(&channel_key, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_view, crate::ActiveView::Bench);
+        assert_eq!(rt.state.host_selected, None);
+        assert_eq!(rt.state.bench.selected_channel(), BindingRole::Power);
+        assert!(has_key(&rt.elements(), "bench-closure"));
+    }
+
+    #[test]
+    fn bind_and_composite_failures_render_accessible_alert_and_preserve_draft_and_selection() {
+        // Candidate rejection path: online candidate with forbidden identity source is visible
+        // in the picker, clicking it fails validation and must surface an alert without losing draft.
+        let mut snapshot = full_snapshot();
+        snapshot.discovered.push(DiscoveredDevice::new(
+            BindingRole::Serial,
+            BAD_SOURCE_ID,
+            "com-path",
+            "Bad Source TTL",
+            Some("COM99"),
+        ));
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        ui.select_slot(BindingRole::Serial);
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut s = state_with_ui(ui, true);
+        s.bench.select_slot(BindingRole::Serial);
+        let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let candidate_key = rt
+            .elements()
+            .into_iter()
+            .find(|element| {
+                !element.exiting
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("bench-candidate-serial-"))
+                    && element
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.contains(BAD_SOURCE_ID))
+            })
+            .and_then(|element| element.key)
+            .expect("invalid-source candidate should be visible");
+        rt.click(&candidate_key);
+        let failure = rt.state.bench.last_error().expect("candidate failure recorded").clone();
+        assert_eq!(failure.code, codes::UNSTABLE_DEVICE_ID);
+        assert_eq!(failure.reason, "identity-source-forbidden");
+        assert_eq!(rt.state.bench.selected_bench_id(), Some(BENCH_ID));
+        assert_eq!(rt.state.bench.selected_slot(), Some(BindingRole::Serial));
+        assert_eq!(
+            rt.state.bench.effective_binding(BindingRole::Serial).unwrap().stable_device_id,
+            CH340_ID,
+            "existing draft must be preserved on rejected bind"
+        );
+        let elements = rt.elements();
+        let note = find_key(&elements, "bench-error-note").expect("error note rendered");
+        assert_eq!(note.role, "alert");
+        assert!(note.label.as_deref().is_some_and(|label| label.contains("identity-source-forbidden")));
+        assert!(has_text(&elements, "identity-source-forbidden"));
+        assert!(label_of(&elements, "bench-slot-serial").contains(CH340_ID));
+
+        // Composite callback failure path: stale draft baseline makes mount fail from the button.
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(composite_snapshot())));
+        ui.drafts.insert(BENCH_ID.to_string(), BenchDraft::new(BENCH_ID, 99, 1));
+        let mut s = state_with_ui(ui, true);
+        s.bench.select_slot(BindingRole::Serial);
+        let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(has_key(&rt.elements(), "bench-composite-mount"));
+        rt.click("bench-composite-mount");
+        let failure = rt.state.bench.last_error().expect("composite failure recorded").clone();
+        assert_eq!(failure.code, codes::REVISION_CONFLICT);
+        assert_eq!(failure.reason, "draft-revision-conflict");
+        assert_eq!(rt.state.bench.selected_bench_id(), Some(BENCH_ID));
+        assert_eq!(rt.state.bench.draft().unwrap().base_binding_revision, 99);
+        let elements = rt.elements();
+        let note = find_key(&elements, "bench-error-note").expect("error note rendered");
+        assert_eq!(note.role, "alert");
+        assert!(has_text(&elements, "draft-revision-conflict"));
     }
 }

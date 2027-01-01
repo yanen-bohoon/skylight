@@ -314,6 +314,14 @@ struct DebugCleanupFailure {
     reason: String,
 }
 
+/// 主区统一活动视图：Host 会话或 Bench 闭环（sidebar bench/channel 点击进入 Bench 路由）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ActiveView {
+    #[default]
+    Host,
+    Bench,
+}
+
 struct State {
     scene: Scene,
     dark: bool,
@@ -555,6 +563,10 @@ struct State {
     host_version: String,
     host_sessions: Vec<host_source::SessionInfo>,
     host_selected: Option<String>,
+    /// item 346：统一主区路由；进入 Bench 闭环时暂存原 Host 选中项并清除 host_selected 显示占位。
+    active_view: ActiveView,
+    bench_return_host: Option<String>,
+    bench_explicit_host: bool,
     host_error: Option<String>,
     /// P1：Host 事件总线（分会话独立有界队列 + 控制队列 + 公平轮转）；断开后清空。
     host_hub: Option<Arc<event_hub::EventHub>>,
@@ -653,6 +665,37 @@ impl State {
             deadline: now + RENAME_TOAST_SECS,
         });
         id
+    }
+
+    /// item 346：从侧栏/通道行进入目标板卡闭环主视图；暂存并清除 Host 选中占位，
+    /// 保证 Host 会话选中时点击 bench/channel 行也能真正切换主区渲染。
+    pub(crate) fn enter_bench_closure(
+        &mut self,
+        bench_id: Option<&str>,
+        channel: Option<bench::BindingRole>,
+    ) {
+        if let Some(id) = bench_id {
+            self.bench.select_bench(id);
+        }
+        if let Some(role) = channel {
+            self.bench.select_channel(role);
+        }
+        if self.active_view != ActiveView::Bench || self.host_selected.is_some() {
+            self.bench_return_host = self.host_selected.take();
+        }
+        self.active_view = ActiveView::Bench;
+        self.bench_explicit_host = false;
+        self.host_selected = None;
+        self.sidebar_drawer_open = false;
+    }
+
+    /// item 346：从 Bench 闭环返回 Host 视图（恢复进入前的 Host 选中项）。
+    pub(crate) fn return_to_host(&mut self) {
+        self.active_view = ActiveView::Host;
+        self.bench_explicit_host = true;
+        if self.host_selected.is_none() {
+            self.host_selected = self.bench_return_host.take();
+        }
     }
 
     /// 标记受影响区域为脏：记录本次待刷新区域标签（是否重绘由数据版/待刷新位决定）。
@@ -1164,6 +1207,9 @@ impl Default for State {
             host_version: String::new(),
             host_sessions: Vec::new(),
             host_selected: None,
+            active_view: ActiveView::Host,
+            bench_return_host: None,
+            bench_explicit_host: false,
             host_error: None,
             host_hub: None,
             host_queue_drops: std::collections::HashMap::new(),
