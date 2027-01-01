@@ -269,7 +269,7 @@ export class LogicSession {
     return this.#parser.counters;
   }
 
-  #markUnknown(reason, { disconnect = false } = {}) {
+  #markUnknown(reason, { disconnect = false, activeTimeout = false } = {}) {
     this.#captureState = 'unknown';
     this.#dirty = true;
     this.#writeBlocked = true;
@@ -278,7 +278,12 @@ export class LogicSession {
       this.#capture.stopUnknown = true;
       this.#capture.unknownReason = reason;
     }
-    this.#appendEvent('capture_unknown', { reason, captureState: 'unknown', dirty: true });
+    this.#appendEvent('capture_unknown', {
+      reason,
+      captureState: 'unknown',
+      dirty: true,
+      ...(activeTimeout ? { activeTimeout: true } : {}),
+    });
   }
 
   #unsubscribeAll() {
@@ -290,19 +295,40 @@ export class LogicSession {
     this.#unsubscribeError = null;
   }
 
+  #isTransportFault(error) {
+    return error?.transportFault === true
+      || error?.transportBroken === true
+      || error?.activeTimeout === true
+      || error?.code === 'LOGIC_DISCONNECTED';
+  }
+
   #handleDisconnect(error) {
     if (this.#closed) return;
+    if (this.#linkState === 'disconnected' || this.#linkState === 'closed' || this.#linkState === 'closing') return;
     this.#lastError = error instanceof Error ? error.message : String(error ?? 'disconnected');
     const active = this.#capture !== null && this.#capture.final !== true;
     const pending = this.#pendingStreamCapture !== null;
+    const faultReason = typeof error?.reason === 'string' && error.reason !== '' ? error.reason : null;
+    const activeTimeout = error?.activeTimeout === true;
+    const disconnectReason = activeTimeout && faultReason !== null ? faultReason : 'disconnected';
     this.#linkState = 'disconnected';
     if (active || pending || this.#burstCollector !== null) {
-      this.#markUnknown('disconnected', { disconnect: true });
+      this.#markUnknown(disconnectReason, { disconnect: true, activeTimeout });
     } else {
       this.#writeBlocked = true;
-      this.#appendEvent('session_disconnected', { reason: 'transport-disconnected' });
+      this.#appendEvent('session_disconnected', {
+        reason: activeTimeout && faultReason !== null ? faultReason : 'transport-disconnected',
+        ...(activeTimeout ? { activeTimeout: true } : {}),
+      });
     }
-    this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected', { reason: 'disconnected' }) });
+    this.#failAllWaiters({
+      kind: 'disconnected',
+      error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected', {
+        reason: activeTimeout && faultReason !== null ? faultReason : 'disconnected',
+        ...(activeTimeout ? { activeTimeout: true } : {}),
+        ...(error?.transportBroken === true ? { transportBroken: true } : {}),
+      }),
+    });
     this.#failBurstCollector({ kind: 'disconnected' });
   }
 
@@ -359,6 +385,10 @@ export class LogicSession {
         chunk = await this.#transport.read({ timeoutMs: pollMs });
       } catch (error) {
         if (this.#closed || this.#linkState !== 'open') break;
+        if (this.#isTransportFault(error)) {
+          this.#handleDisconnect(error);
+          break;
+        }
         if (error?.code === 'ETIMEDOUT' || error?.code === 'LOGIC_READ_TIMEOUT' || error?.timeout === true) {
           await waitIdle();
           continue;
@@ -531,6 +561,17 @@ export class LogicSession {
       clearTimeout(timer);
       this.#waiters.delete(key);
       this.#lastError = result.error instanceof Error ? result.error.message : String(result.error ?? 'write failed');
+      if (this.#isTransportFault(result.error)) {
+        this.#handleDisconnect(result.error);
+        return {
+          kind: 'disconnected',
+          error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected while writing', {
+            reason: result.error?.reason ?? 'disconnected',
+            ...(result.error?.activeTimeout === true ? { activeTimeout: true } : {}),
+            detail: this.#lastError,
+          }),
+        };
+      }
       if (result.error?.timeout === true || result.error?.code === 'LOGIC_WRITE_TIMEOUT') {
         return { kind: 'timeout', writeTimeout: true };
       }

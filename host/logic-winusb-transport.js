@@ -44,6 +44,7 @@ const READ_BUFFER_BYTES = 16384;
 const DEFAULT_OPEN_TIMEOUT_MS = 3000;
 const DEFAULT_REQUEST_SLACK_MS = 250;
 const DEFAULT_TERMINATE_GRACE_MS = 150;
+const ACTIVE_DEADLINE_TOLERANCE_MS = 5;
 const MAX_QUEUED_REQUESTS = 64;
 
 function parseGuid(text) {
@@ -430,6 +431,8 @@ export function createWinUsbLogicTransport({
   let closed = false;
   let closing = false;
   let broken = false;
+  let faultError = null;
+  let faultTerminate = null;
   let openPromise = null;
   let closePromise = null;
   let closeWait = null;
@@ -452,15 +455,28 @@ export function createWinUsbLogicTransport({
     wait.onGraceful();
   };
 
-  const finalizeEntry = (entry, outcome) => {
-    if (entry.settled) return;
-    entry.settled = true;
+  const clearEntryTimer = (entry) => {
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
       entry.timer = null;
     }
+  };
+
+  const clearActiveTimer = (entry) => {
+    if (entry.activeTimer !== null) {
+      clearTimeout(entry.activeTimer);
+      entry.activeTimer = null;
+    }
+  };
+
+  const finalizeEntry = (entry, outcome, { keepActiveTimer = false } = {}) => {
+    if (entry.settled) return;
+    entry.settled = true;
+    clearEntryTimer(entry);
+    if (!keepActiveTimer) clearActiveTimer(entry);
     if (entry.signal !== null && entry.onAbort !== null) {
       try { entry.signal.removeEventListener('abort', entry.onAbort); } catch { /* best effort */ }
+      entry.onAbort = null;
     }
     if (outcome.ok === true) entry.resolve(outcome.message);
     else entry.reject(outcome.error);
@@ -475,11 +491,54 @@ export function createWinUsbLogicTransport({
     if (activeEntry !== null) {
       const entry = activeEntry;
       activeEntry = null;
+      clearActiveTimer(entry);
       finalizeEntry(entry, { ok: false, error });
     }
     while (queue.length > 0) {
       finalizeEntry(queue.shift(), { ok: false, error });
     }
+  };
+
+  const activeTimeoutError = (entry) => transportError(
+    `WinUSB ${entry.op} active I/O exceeded native timeout policy ${entry.policyTimeoutMs}ms plus ${entry.slackMs}ms slack`,
+    'LOGIC_DISCONNECTED',
+    {
+      reason: `${entry.op}-active-timeout`,
+      op: entry.op,
+      timeout: true,
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+      policyTimeoutMs: entry.policyTimeoutMs,
+      slackMs: entry.slackMs,
+      budgetMs: entry.activeBudgetMs,
+    },
+  );
+
+  const faultActiveTimeout = (entry) => {
+    if (broken || closed || closing) {
+      if (!entry.settled) finalizeEntry(entry, { ok: false, error: activeTimeoutError(entry) });
+      return;
+    }
+    const error = activeTimeoutError(entry);
+    broken = true;
+    opened = false;
+    faultError = error;
+    const target = worker;
+    worker = null;
+    const active = activeEntry;
+    activeEntry = null;
+    if (active !== null) {
+      clearActiveTimer(active);
+      finalizeEntry(active, { ok: false, error });
+    }
+    while (queue.length > 0) {
+      finalizeEntry(queue.shift(), { ok: false, error });
+    }
+    if (target !== null) {
+      faultTerminate = terminateWorker(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget));
+    }
+    fail(error);
   };
 
   const pumpQueue = () => {
@@ -493,6 +552,15 @@ export function createWinUsbLogicTransport({
       }
       entry.sent = true;
       activeEntry = entry;
+      if (entry.activeBudgetMs !== null) {
+        entry.activeDeadlineAt = Date.now() + entry.activeBudgetMs;
+        entry.activeTimer = setTimeout(() => {
+          entry.activeTimer = null;
+          if (broken || closed || closing) return;
+          if (activeEntry !== entry) return;
+          faultActiveTimeout(entry);
+        }, entry.activeBudgetMs);
+      }
       try {
         worker.postMessage({ id: entry.id, op: entry.op, ...entry.payload });
       } catch (error) {
@@ -507,11 +575,15 @@ export function createWinUsbLogicTransport({
   const handleWorkerFailure = (target, rawError) => {
     if (target !== worker) return;
     if (closing || closed) return;
+    if (broken) return;
     const error = rawError instanceof Error ? rawError : new Error(String(rawError ?? 'WinUSB worker failed'));
     if (error.code === undefined) error.code = 'LOGIC_DISCONNECTED';
     if (error.reason === undefined) error.reason = 'worker-failure';
     error.workerFailure = true;
+    error.transportBroken = true;
+    error.transportFault = true;
     broken = true;
+    faultError = error;
     opened = false;
     worker = null;
     rejectAll(error);
@@ -527,6 +599,7 @@ export function createWinUsbLogicTransport({
           releaseCloseWait();
           return;
         }
+        if (broken) return;
         handleWorkerFailure(target, deserializeWinUsbError(message.error));
         return;
       }
@@ -534,9 +607,10 @@ export function createWinUsbLogicTransport({
         closeWait.onGraceful();
         return;
       }
-      if (activeEntry === null || message?.id !== activeEntry.id) return;
+      if (broken || activeEntry === null || message?.id !== activeEntry.id) return;
       const entry = activeEntry;
       activeEntry = null;
+      clearActiveTimer(entry);
       if (!entry.settled) {
         if (message.ok === true) finalizeEntry(entry, { ok: true, message });
         else finalizeEntry(entry, { ok: false, error: deserializeWinUsbError(message.error) });
@@ -549,6 +623,7 @@ export function createWinUsbLogicTransport({
         releaseCloseWait();
         return;
       }
+      if (broken) return;
       handleWorkerFailure(target, error);
     });
     target.on('exit', (code) => {
@@ -557,17 +632,33 @@ export function createWinUsbLogicTransport({
         releaseCloseWait();
         return;
       }
+      if (broken) return;
       handleWorkerFailure(target, transportError(`WinUSB worker exited unexpectedly (${String(code)})`, 'LOGIC_DISCONNECTED', {
         reason: 'worker-exit',
       }));
     });
   };
 
-  const request = (target, op, payload, { timeoutMs, timeoutCode, timeoutMessage, signal = null }) => new Promise((resolve, reject) => {
+  const request = (target, op, payload, {
+    timeoutMs,
+    timeoutCode,
+    timeoutMessage,
+    signal = null,
+    policyTimeoutMs = null,
+    slackMs = 0,
+  }) => new Promise((resolve, reject) => {
     const budget = normalizePositiveMs(timeoutMs, 1);
+    const policyTimeout = policyTimeoutMs === null ? null : normalizePositiveMs(policyTimeoutMs, budget);
+    const slack = Number.isFinite(Number(slackMs))
+      ? Math.max(0, Math.min(0x7fffffff, Math.trunc(Number(slackMs))))
+      : 0;
+    const activeBudgetMs = policyTimeout === null
+      ? null
+      : Math.max(1, Math.min(0x7fffffff, policyTimeout + slack));
     const requestError = () => transportError(timeoutMessage ?? `WinUSB ${op} timed out after ${budget}ms`, timeoutCode ?? 'LOGIC_TIMEOUT', {
       reason: `${op}-timeout`,
       timeout: true,
+      requestTimeout: true,
     });
     if (signal !== null && signal.aborted === true) {
       reject(requestError());
@@ -575,6 +666,16 @@ export function createWinUsbLogicTransport({
     }
     if (target !== worker || closed || closing) {
       reject(transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'closed' }));
+      return;
+    }
+    if (broken) {
+      reject(transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+        reason: faultError?.reason ?? 'transport-broken',
+        transportBroken: true,
+        transportFault: true,
+        ...(faultError?.timeout === true ? { timeout: true } : {}),
+        ...(faultError?.activeTimeout === true ? { activeTimeout: true } : {}),
+      }));
       return;
     }
     if (queue.length >= MAX_QUEUED_REQUESTS) {
@@ -594,6 +695,11 @@ export function createWinUsbLogicTransport({
       timeoutCode,
       timeoutMessage,
       timeoutError: requestError,
+      policyTimeoutMs: policyTimeout,
+      slackMs: slack,
+      activeBudgetMs,
+      activeDeadlineAt: null,
+      activeTimer: null,
       deadlineAt: Date.now() + budget,
       timer: null,
       signal,
@@ -603,12 +709,24 @@ export function createWinUsbLogicTransport({
       entry.onAbort = () => {
         if (entry.settled) return;
         removeQueued(entry);
+        if (entry === activeEntry) {
+          finalizeEntry(entry, { ok: false, error: requestError() }, { keepActiveTimer: true });
+          return;
+        }
         finalizeEntry(entry, { ok: false, error: requestError() });
       };
       signal.addEventListener('abort', entry.onAbort, { once: true });
     }
     entry.timer = setTimeout(() => {
       if (entry.settled) return;
+      if (entry === activeEntry && entry.sent && entry.activeDeadlineAt !== null) {
+        if (entry.activeDeadlineAt - Date.now() <= ACTIVE_DEADLINE_TOLERANCE_MS) {
+          faultActiveTimeout(entry);
+          return;
+        }
+        finalizeEntry(entry, { ok: false, error: requestError() }, { keepActiveTimer: true });
+        return;
+      }
       removeQueued(entry);
       finalizeEntry(entry, { ok: false, error: requestError() });
     }, budget);
@@ -621,7 +739,14 @@ export function createWinUsbLogicTransport({
       throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'closed' });
     }
     if (broken) {
-      throw transportError('logic transport is not open', 'LOGIC_DISCONNECTED', { reason: 'disconnected' });
+      throw transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+        reason: faultError?.reason ?? 'transport-broken',
+        ...(faultError?.op === undefined ? {} : { op: faultError.op }),
+        ...(faultError?.timeout === true ? { timeout: true } : {}),
+        ...(faultError?.activeTimeout === true ? { activeTimeout: true } : {}),
+        transportBroken: true,
+        transportFault: true,
+      });
     }
     if (!opened || worker === null) {
       throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'not-open' });
@@ -690,15 +815,24 @@ export function createWinUsbLogicTransport({
       ? Math.max(1, Math.trunc(Number(options.timeoutMs)))
       : closeBudget;
     const budget = Math.max(1, Math.min(closeBudget, requested));
+    const closeDeadlineAt = Date.now() + budget;
     closing = true;
     closed = true;
     rejectAll(transportError('logic transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' }));
     const target = worker;
-    if (target !== null) {
-      const terminateGrace = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(budget / 2)));
-      const gracefulBudget = Math.max(1, budget - terminateGrace);
+    const pendingFaultTermination = faultTerminate;
+    faultTerminate = null;
+    if (pendingFaultTermination !== null) {
+      worker = null;
+      await settleWithin(pendingFaultTermination, Math.max(1, closeDeadlineAt - Date.now()));
+    } else if (target !== null) {
+      const remaining = Math.max(1, closeDeadlineAt - Date.now());
+      const terminateGrace = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(remaining / 2)));
+      const gracefulBudget = Math.max(1, remaining - terminateGrace);
       const graceful = await waitForWorkerClose(target, gracefulBudget);
-      if (!graceful) await terminateWorker(target, terminateGrace);
+      if (!graceful) {
+        await terminateWorker(target, Math.max(1, Math.min(terminateGrace, closeDeadlineAt - Date.now())));
+      }
       if (worker === target) worker = null;
     }
     opened = false;
@@ -714,6 +848,15 @@ export function createWinUsbLogicTransport({
     maxPacketSize,
     async open() {
       if (closed) throw transportError('logic WinUSB transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' });
+      if (broken) {
+        throw transportError('logic WinUSB transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+          reason: 'transport-broken',
+          ...(faultError?.reason === undefined ? {} : { causeReason: faultError.reason }),
+          ...(faultError?.activeTimeout === true ? { activeTimeout: true, timeout: true } : {}),
+          transportBroken: true,
+          transportFault: true,
+        });
+      }
       if (opened && worker !== null) return;
       if (openPromise !== null) return openPromise;
       openPromise = performOpen().finally(() => { openPromise = null; });
@@ -739,9 +882,12 @@ export function createWinUsbLogicTransport({
           timeoutCode: 'LOGIC_WRITE_TIMEOUT',
           timeoutMessage: `WinUsb_WritePipe timed out after ${writeTimeout}ms`,
           signal,
+          policyTimeoutMs: writeTimeout,
+          slackMs: writeSlack,
         });
       } catch (error) {
-        if (!closed && error?.workerFailure !== true) fail(error);
+        if (!closed && error?.workerFailure !== true && error?.transportFault !== true
+          && error?.transportBroken !== true && error?.requestTimeout !== true) fail(error);
         throw error;
       }
       const transferred = message.transferred;
@@ -774,10 +920,12 @@ export function createWinUsbLogicTransport({
           timeoutMs: normalizedTimeout + readSlack,
           timeoutCode: 'LOGIC_READ_TIMEOUT',
           timeoutMessage: `WinUsb_ReadPipe timed out after ${normalizedTimeout}ms`,
+          policyTimeoutMs: normalizedTimeout,
+          slackMs: readSlack,
         });
       } catch (error) {
         if (error?.code === 'LOGIC_READ_TIMEOUT' || error?.timeout === true) throw error;
-        if (!closed && error?.workerFailure !== true) fail(error);
+        if (!closed && error?.workerFailure !== true && error?.transportFault !== true && error?.transportBroken !== true) fail(error);
         throw error;
       }
       const data = message.data instanceof Uint8Array ? message.data : Uint8Array.from(message.data ?? []);

@@ -267,14 +267,23 @@ test('stalled native worker read is bounded by the host deadline and bounded clo
     harness.blockRead();
     const started = Date.now();
     await assert.rejects(() => transport.read({ timeoutMs: 40 }), (error) => {
-      assert.equal(error.code, 'LOGIC_READ_TIMEOUT');
+      assert.equal(error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(error.reason, 'read-active-timeout');
       assert.equal(error.timeout, true);
+      assert.equal(error.activeTimeout, true);
+      assert.equal(error.transportBroken, true);
+      assert.equal(error.transportFault, true);
+      assert.equal(error.policyTimeoutMs, 40);
+      assert.equal(error.slackMs, 40);
+      assert.equal(error.budgetMs, 80);
       return true;
     });
     const elapsed = Date.now() - started;
-    assert.ok(elapsed >= 30 && elapsed < 500, `read deadline ${elapsed}ms while native pipe blocked`);
+    assert.ok(elapsed >= 60 && elapsed < 500, `read deadline ${elapsed}ms while native pipe blocked`);
     await waitForSlot(harness, 'blockedReadStarted', 1000);
-    assert.equal(errors.length, 0, 'read timeout is not an error event');
+    assert.equal(errors.length, 1, 'active native timeout emits one structured transport fault');
+    assert.equal(errors[0].code, 'LOGIC_DISCONNECTED');
+    assert.equal(errors[0].reason, 'read-active-timeout');
     const closeStarted = Date.now();
     await transport.close();
     const closeElapsed = Date.now() - closeStarted;
@@ -545,28 +554,39 @@ test('timed-out queued reads are cancelled without reaching ReadPipe or consumin
       { ok: true, bytes: [0xcc] },
     ],
   });
-  const transport = makeTransport(harness, { readTimeoutMs: 30, readDeadlineSlackMs: 20, closeTimeoutMs: 150 });
+  const transport = makeTransport(harness, { readTimeoutMs: 200, readDeadlineSlackMs: 200, closeTimeoutMs: 150 });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
   try {
     await transport.open();
     harness.blockRead();
+    const active = transport.read({ timeoutMs: 200 }).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error }),
+    );
+    await waitForSlot(harness, 'blockedReadStarted', 1000);
     const pending = Array.from({ length: 5 }, () => transport.read({ timeoutMs: 30 }).then(
       (data) => ({ ok: true, data }),
       (error) => ({ ok: false, error }),
     ));
-    await waitForSlot(harness, 'blockedReadStarted', 1000);
     await wait(90);
     const results = await Promise.all(pending);
     for (const result of results) {
       assert.equal(result.ok, false);
       assert.equal(result.error.code, 'LOGIC_READ_TIMEOUT');
       assert.equal(result.error.timeout, true);
+      assert.equal(result.error.activeTimeout, undefined, 'queued expiry is not an active native timeout');
+      assert.equal(result.error.transportBroken, undefined);
     }
-    harness.unblockRead();
-    await wait(80);
     assert.equal(harness.slot('readCalls'), 1, 'only the already in-flight read reached WinUsb_ReadPipe');
+    harness.unblockRead();
+    const activeResult = await active;
+    assert.equal(activeResult.ok, true);
+    assert.deepEqual([...activeResult.data], [0xaa, 0xaa], 'the active read still receives its own data');
     const next = await transport.read({ timeoutMs: 30 });
     assert.deepEqual([...next], [0xbb], 'timed-out queued reads did not consume later device data');
     assert.equal(harness.slot('readCalls'), 2);
+    assert.equal(errors.length, 0, 'queued read expiry does not mark the transport broken');
   } finally {
     harness.unblockRead();
     await transport.close().catch(() => {});
@@ -629,35 +649,42 @@ test('aborting a queued write signal cancels it before it reaches WinUsb_WritePi
 
 test('late and unknown worker responses never mis-bind to another pending request', async () => {
   const worker = createManualWorker();
-  const transport = makeManualTransport(worker);
+  const transport = makeManualTransport(worker, { readDeadlineSlackMs: 500 });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
   try {
     await transport.open();
-    const first = transport.read({ timeoutMs: 25 }).then(() => null, (error) => error);
-    await wait(45);
-    const firstError = await first;
-    assert.equal(firstError.code, 'LOGIC_READ_TIMEOUT');
     const readMessages = () => worker.sent.filter((message) => message.op === 'read');
+    const first = transport.read({ timeoutMs: 25 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
+    await wait(5);
     assert.equal(readMessages().length, 1);
-    const second = transport.read({ timeoutMs: 500 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
-    await wait(10);
-    assert.equal(readMessages().length, 1, 'the next request waits until the worker slot is free');
     worker.emit('message', { id: 987654, ok: true, data: new Uint8Array([0x66]) });
+    await wait(5);
     worker.emit('message', { id: readMessages()[0].id, ok: true, data: new Uint8Array([0xaa]) });
-    for (let index = 0; index < 100 && readMessages().length < 2; index += 1) await wait(2);
-    assert.equal(readMessages().length, 2, 'late response frees the slot for the next request');
+    const firstResult = await first;
+    assert.equal(firstResult.ok, true);
+    assert.deepEqual([...firstResult.data], [0xaa], 'unknown id responses never resolve a live pending request');
+    const second = transport.read({ timeoutMs: 25 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
+    await wait(5);
+    assert.equal(readMessages().length, 2, 'the response frees the slot for the next request');
+    worker.emit('message', { id: readMessages()[0].id, ok: true, data: new Uint8Array([0xee]) });
     worker.emit('message', { id: 999999, ok: true, data: new Uint8Array([0x77]) });
+    await wait(5);
     worker.emit('message', { id: readMessages()[1].id, ok: true, data: new Uint8Array([0xbb]) });
     const secondResult = await second;
     assert.equal(secondResult.ok, true);
     assert.deepEqual([...secondResult.data], [0xbb], 'unknown/late responses never leak into the next request');
     const third = transport.read({ timeoutMs: 500 }).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error }));
-    for (let index = 0; index < 100 && readMessages().length < 3; index += 1) await wait(2);
+    await wait(5);
     assert.equal(readMessages().length, 3);
     worker.emit('message', { id: 123, ok: true, data: new Uint8Array([0x66]) });
+    await wait(5);
     worker.emit('message', { id: readMessages()[2].id, ok: true, data: new Uint8Array([0xcc]) });
     const thirdResult = await third;
     assert.equal(thirdResult.ok, true);
     assert.deepEqual([...thirdResult.data], [0xcc], 'unknown id responses must not resolve a live pending request');
+    assert.equal(errors.length, 0, 'responses within the active deadline are not transport faults');
+    assert.equal(worker.terminated, 0);
   } finally {
     await transport.close();
   }
@@ -706,5 +733,490 @@ test('transport close keeps total duration within the requested budget even when
     assert.equal(worker.terminated, 1);
   } finally {
     await transport.close().catch(() => {});
+  }
+});
+
+test('active native read timeout beyond policy plus slack marks transport broken and rejects queued mixed I/O without dispatch', async () => {
+  const harness = createFakeWinUsbHarness({
+    readResults: [{ ok: true, bytes: [0xaa] }],
+    writeResults: [{ ok: true }],
+  });
+  const transport = makeTransport(harness, {
+    readTimeoutMs: 30,
+    readDeadlineSlackMs: 20,
+    writeTimeoutMs: 500,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 150,
+  });
+  const errors = [];
+  const closedEvents = [];
+  transport.onError((error) => errors.push(error));
+  transport.onClose((reason) => closedEvents.push(reason));
+  try {
+    await transport.open();
+    harness.blockRead();
+    const started = Date.now();
+    const activeRead = transport.read({ timeoutMs: 30 }).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error }),
+    );
+    await waitForSlot(harness, 'blockedReadStarted', 1000);
+    const queuedWrite = transport.write(Uint8Array.from([1, 2, 3]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    const queuedRead = transport.read({ timeoutMs: 500 }).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error }),
+    );
+    const [activeResult, writeResult, readResult] = await Promise.all([activeRead, queuedWrite, queuedRead]);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 30 && elapsed < 800, `active read fault settled in ${elapsed}ms`);
+    for (const result of [activeResult, writeResult, readResult]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(result.error.reason, 'read-active-timeout');
+      assert.equal(result.error.activeTimeout, true);
+      assert.equal(result.error.transportBroken, true);
+      assert.equal(result.error.transportFault, true);
+      assert.equal(result.error.timeout, true);
+    }
+    assert.equal(errors.length, 1, 'the active timeout fault is emitted exactly once');
+    assert.equal(errors[0].reason, 'read-active-timeout');
+    assert.equal(harness.slot('readCalls'), 1, 'only the active read reached ReadPipe');
+    assert.equal(harness.slot('writeCalls'), 0, 'queued mixed write never reached WritePipe');
+    harness.unblockRead();
+    await wait(60);
+    assert.equal(harness.slot('readCalls'), 1, 'late native completion never dispatches queued reads');
+    assert.equal(harness.slot('writeCalls'), 0, 'late native completion never dispatches queued writes');
+    assert.equal(errors.length, 1, 'late worker activity never duplicates the fault');
+    const nextRead = await transport.read({ timeoutMs: 10 }).then(() => null, (error) => error);
+    assert.ok(nextRead !== null);
+    assert.equal(nextRead.code, 'LOGIC_DISCONNECTED');
+    assert.equal(nextRead.reason, 'read-active-timeout');
+    assert.equal(nextRead.activeTimeout, true);
+    assert.equal(nextRead.transportBroken, true);
+    const nextWrite = await transport.write(Uint8Array.from([4]), { timeoutMs: 10 }).then(() => null, (error) => error);
+    assert.ok(nextWrite !== null);
+    assert.equal(nextWrite.code, 'LOGIC_DISCONNECTED');
+    assert.equal(nextWrite.reason, 'read-active-timeout');
+    const reopen = await transport.open().then(() => null, (error) => error);
+    assert.ok(reopen !== null);
+    assert.equal(reopen.code, 'LOGIC_DISCONNECTED');
+    assert.equal(reopen.reason, 'transport-broken');
+    assert.equal(reopen.transportBroken, true);
+    assert.equal(harness.slot('readCalls'), 1);
+    assert.equal(harness.slot('writeCalls'), 0);
+    const closeStarted = Date.now();
+    await transport.close();
+    const closeElapsed = Date.now() - closeStarted;
+    assert.ok(closeElapsed < 800, `close took ${closeElapsed}ms after an active read fault`);
+    assert.deepEqual(closedEvents, ['closed']);
+    await transport.close();
+    assert.deepEqual(closedEvents, ['closed'], 'close stays idempotent after a fault');
+    const afterClose = await transport.read({ timeoutMs: 10 }).then(() => null, (error) => error);
+    assert.ok(afterClose !== null);
+    assert.equal(afterClose.code, 'LOGIC_NOT_OPEN');
+    assert.equal(afterClose.reason, 'closed');
+  } finally {
+    harness.unblockRead();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('active native write timeout beyond policy plus slack marks transport broken and rejects queued mixed I/O without dispatch', async () => {
+  const harness = createFakeWinUsbHarness({
+    readResults: [{ ok: true, bytes: [0x55] }],
+    writeResults: [{ ok: true }],
+  });
+  const transport = makeTransport(harness, {
+    readTimeoutMs: 500,
+    readDeadlineSlackMs: 20,
+    writeTimeoutMs: 30,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 150,
+  });
+  const errors = [];
+  const closedEvents = [];
+  transport.onError((error) => errors.push(error));
+  transport.onClose((reason) => closedEvents.push(reason));
+  try {
+    await transport.open();
+    harness.blockWrite();
+    const started = Date.now();
+    const activeWrite = transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await waitForSlot(harness, 'blockedWriteStarted', 1000);
+    const queuedRead = transport.read({ timeoutMs: 500 }).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error }),
+    );
+    const queuedWrite = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    const [activeResult, readResult, writeResult] = await Promise.all([activeWrite, queuedRead, queuedWrite]);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 30 && elapsed < 800, `active write fault settled in ${elapsed}ms`);
+    for (const result of [activeResult, readResult, writeResult]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, 'LOGIC_DISCONNECTED');
+      assert.equal(result.error.reason, 'write-active-timeout');
+      assert.equal(result.error.op, 'write');
+      assert.equal(result.error.activeTimeout, true);
+      assert.equal(result.error.transportBroken, true);
+      assert.equal(result.error.transportFault, true);
+      assert.equal(result.error.timeout, true);
+    }
+    assert.equal(errors.length, 1, 'the active write fault is emitted exactly once');
+    assert.equal(errors[0].reason, 'write-active-timeout');
+    assert.equal(harness.slot('writeCalls'), 1, 'only the active write reached WritePipe');
+    assert.equal(harness.slot('readCalls'), 0, 'queued mixed read never reached ReadPipe');
+    harness.unblockWrite();
+    await wait(60);
+    assert.equal(harness.slot('writeCalls'), 1, 'late native completion never dispatches queued writes');
+    assert.equal(harness.slot('readCalls'), 0, 'late native completion never dispatches queued reads');
+    assert.equal(errors.length, 1, 'late worker activity never duplicates the fault');
+    const nextWrite = await transport.write(Uint8Array.from([5]), { timeoutMs: 10 }).then(() => null, (error) => error);
+    assert.ok(nextWrite !== null);
+    assert.equal(nextWrite.code, 'LOGIC_DISCONNECTED');
+    assert.equal(nextWrite.reason, 'write-active-timeout');
+    assert.equal(harness.slot('writeCalls'), 1);
+    assert.equal(harness.slot('readCalls'), 0);
+    const closeStarted = Date.now();
+    await transport.close();
+    const closeElapsed = Date.now() - closeStarted;
+    assert.ok(closeElapsed < 800, `close took ${closeElapsed}ms after an active write fault`);
+    assert.deepEqual(closedEvents, ['closed']);
+  } finally {
+    harness.unblockWrite();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('ordinary empty read poll timeouts never mark the transport broken', async () => {
+  const harness = createFakeWinUsbHarness({
+    readResults: [
+      { ok: false, errno: 121 },
+      { ok: false, errno: 995 },
+      { ok: false, errno: 1460 },
+      { ok: true, bytes: [0x42, 0x43] },
+    ],
+    writeResults: [{ ok: true }],
+  });
+  const transport = makeTransport(harness, {
+    readTimeoutMs: 30,
+    readDeadlineSlackMs: 20,
+    closeTimeoutMs: 150,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  try {
+    await transport.open();
+    for (const errno of [121, 995, 1460]) {
+      const chunk = await transport.read({ timeoutMs: 30 });
+      assert.equal(chunk.length, 0);
+      assert.equal(chunk.timeout, true);
+      assert.ok(errno > 0);
+    }
+    const data = await transport.read({ timeoutMs: 30 });
+    assert.deepEqual([...data], [0x42, 0x43]);
+    assert.equal(await transport.write(Uint8Array.from([1, 2])), 2);
+    assert.equal(errors.length, 0, 'ordinary poll timeouts are not transport faults');
+    assert.equal(harness.slot('readCalls'), 4);
+    assert.equal(harness.slot('writeCalls'), 1);
+    await transport.close();
+    assert.equal(harness.slot('freeCalls'), 1);
+    assert.equal(harness.slot('closeHandleCalls'), 1);
+  } finally {
+    await transport.close().catch(() => {});
+  }
+});
+
+test('active timeout close terminates the stuck worker and a rebuilt transport reconnects cleanly', async () => {
+  const harness = createFakeWinUsbHarness({
+    readResults: [{ ok: true, bytes: [0x11, 0x22] }],
+    writeResults: [{ ok: true }, { ok: true }],
+  });
+  const first = makeTransport(harness, { readTimeoutMs: 30, readDeadlineSlackMs: 20, closeTimeoutMs: 150 });
+  const firstErrors = [];
+  first.onError((error) => firstErrors.push(error));
+  try {
+    await first.open();
+    const firstWorker = harness.workers[0];
+    assert.ok(firstWorker !== undefined);
+    const exitPromise = new Promise((resolve) => firstWorker.once('exit', (code) => resolve(code)));
+    harness.blockRead();
+    const started = Date.now();
+    const fault = await first.read({ timeoutMs: 30 }).then(() => null, (error) => error);
+    const elapsed = Date.now() - started;
+    assert.ok(fault !== null);
+    assert.equal(fault.code, 'LOGIC_DISCONNECTED');
+    assert.equal(fault.reason, 'read-active-timeout');
+    assert.ok(elapsed >= 30 && elapsed < 800, `active read fault settled in ${elapsed}ms`);
+    assert.equal(firstErrors.length, 1);
+    const closeStarted = Date.now();
+    await first.close();
+    await first.close();
+    const closeElapsed = Date.now() - closeStarted;
+    assert.ok(closeElapsed < 800, `close took ${closeElapsed}ms with a stuck native read`);
+    const exitCode = await Promise.race([exitPromise, wait(500).then(() => 'timeout')]);
+    assert.notEqual(exitCode, 'timeout', 'the stuck worker thread exits within the bounded close');
+    assert.equal(firstErrors.length, 1, 'close does not emit another fault');
+    assert.equal(harness.workers.length, 1);
+    harness.unblockRead();
+    const readCallsBefore = harness.slot('readCalls');
+    const createCallsBefore = harness.slot('createFileCalls');
+    const second = makeTransport(harness, { readTimeoutMs: 30, readDeadlineSlackMs: 20, closeTimeoutMs: 150 });
+    const secondErrors = [];
+    second.onError((error) => secondErrors.push(error));
+    try {
+      await second.open();
+      assert.equal(harness.slot('createFileCalls'), createCallsBefore + 1);
+      assert.equal(harness.workers.length, 2);
+      assert.equal(await second.write(Uint8Array.from([0x53, 0x4b])), 2);
+      const chunk = await second.read({ timeoutMs: 30 });
+      assert.deepEqual([...chunk], [0x11, 0x22]);
+      assert.equal(harness.slot('readCalls'), readCallsBefore + 1);
+      assert.equal(secondErrors.length, 0);
+    } finally {
+      await second.close();
+    }
+    assert.equal(harness.slot('freeCalls'), 1);
+    assert.equal(harness.slot('closeHandleCalls'), 1);
+    assert.equal(firstErrors.length, 1);
+  } finally {
+    harness.unblockRead();
+    await first.close().catch(() => {});
+  }
+});
+
+test('active native read timeout disconnects a logic session once and keeps status, STOP and close bounded', async () => {
+  const device = normalizedDevice();
+  const fake = createFakeProbeTransport();
+  const harness = createFakeWinUsbHarness({ readResults: [{ ok: true, bytes: [0x11] }] });
+  const nativeTransport = makeTransport(harness, { readTimeoutMs: 20, readDeadlineSlackMs: 20, closeTimeoutMs: 150 });
+  let readImpl = (options) => fake.transport.read(options);
+  const transport = {
+    open: () => fake.transport.open(),
+    read: (options) => readImpl(options),
+    write: (frame, options) => fake.transport.write(frame, options),
+    onClose: (handler) => {
+      const offFake = fake.transport.onClose(handler);
+      const offNative = nativeTransport.onClose(handler);
+      return () => { offFake?.(); offNative?.(); };
+    },
+    onError: (handler) => {
+      const offFake = fake.transport.onError(handler);
+      const offNative = nativeTransport.onError(handler);
+      return () => { offFake?.(); offNative?.(); };
+    },
+    close: async (options) => {
+      try { await fake.transport.close(); } catch { /* best effort */ }
+      await nativeTransport.close(options);
+    },
+  };
+  const session = new LogicSession({
+    sessionId: 'active-read-fault',
+    device,
+    transport,
+    readPollMs: 2,
+    stopTimeoutMs: 100,
+    closeTimeoutMs: 150,
+  });
+  try {
+    await nativeTransport.open();
+    const opened = await session.initialize();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    harness.blockRead();
+    readImpl = (options) => nativeTransport.read(options);
+    await waitForSlot(harness, 'blockedReadStarted', 1500);
+    const deadline = Date.now() + 1500;
+    while (session.linkState !== 'disconnected' && Date.now() < deadline) await wait(5);
+    assert.equal(session.linkState, 'disconnected');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.equal(session.writeBlocked, true);
+    assert.equal(harness.slot('readCalls'), 1);
+    assert.equal(harness.slot('writeCalls'), 0);
+    const events = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(events.ok, true);
+    const unknownEvents = events.value.events.filter((event) => event.type === 'capture_unknown');
+    assert.equal(unknownEvents.length, 1, 'the capture is invalidated exactly once');
+    assert.equal(unknownEvents[0].data.reason, 'read-active-timeout');
+    assert.equal(unknownEvents[0].data.activeTimeout, true);
+    const snapshotStart = Date.now();
+    const snapshot = session.snapshot();
+    const samples = session.readSamples({ limit: 64 });
+    const eventsRead = session.readEvents({ afterCursor: 0, limit: 100 });
+    const status = await session.queryStatus({ refresh: false });
+    const refreshed = await session.queryStatus({ refresh: true });
+    const readsElapsed = Date.now() - snapshotStart;
+    assert.ok(readsElapsed < 150, `snapshot/status reads took ${readsElapsed}ms after fault`);
+    assert.equal(snapshot.sessionId, 'active-read-fault');
+    assert.equal(snapshot.linkState, 'disconnected');
+    assert.equal(samples.ok, true);
+    assert.equal(eventsRead.ok, true);
+    assert.equal(status.ok, false);
+    assert.equal(status.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(status.executed, false);
+    assert.equal(status.outcome, 'not-executed');
+    assert.equal(refreshed.ok, false);
+    assert.equal(refreshed.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(refreshed.executed, false);
+    assert.equal(refreshed.outcome, 'not-executed');
+    const stopStarted = Date.now();
+    const stopped = await session.stop();
+    const stopElapsed = Date.now() - stopStarted;
+    assert.ok(stopElapsed < 100, `STOP took ${stopElapsed}ms on a faulted session`);
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(stopped.executed, false);
+    assert.equal(stopped.outcome, 'unknown');
+    const writeStart = Date.now();
+    const startAgain = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    const writeElapsed = Date.now() - writeStart;
+    assert.ok(writeElapsed < 100, `rejected write took ${writeElapsed}ms on a faulted session`);
+    assert.equal(startAgain.ok, false);
+    assert.equal(startAgain.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    fake.transport.fail(Object.assign(new Error('duplicate disconnect'), {
+      code: 'LOGIC_DISCONNECTED',
+      reason: 'read-active-timeout',
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+    }));
+    const eventsAfterDuplicate = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(eventsAfterDuplicate.ok, true);
+    assert.equal(eventsAfterDuplicate.value.events.filter((event) => event.type === 'capture_unknown').length, 1);
+    assert.equal(eventsAfterDuplicate.value.events.filter((event) => event.type === 'session_disconnected').length, 0);
+    const closeStarted = Date.now();
+    const closed = await session.close();
+    const closeElapsed = Date.now() - closeStarted;
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.value.closed, true);
+    assert.equal(closed.value.stopAttempted, false);
+    assert.equal(closed.value.captureState, 'unknown');
+    assert.ok(closeElapsed < 800, `session close took ${closeElapsed}ms after a fault`);
+    const closedAgain = await session.close();
+    assert.equal(closedAgain.ok, true);
+    assert.equal(closedAgain.value.closed, true);
+    const eventsAfterClose = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(eventsAfterClose.ok, true);
+    assert.equal(eventsAfterClose.value.events.filter((event) => event.type === 'capture_unknown').length, 1);
+    await wait(30);
+    assert.equal(harness.slot('readCalls'), 1, 'no further native read is dispatched after the fault');
+    assert.equal(harness.slot('writeCalls'), 0);
+  } finally {
+    harness.unblockRead();
+    await session.close().catch(() => {});
+  }
+});
+
+test('active native write timeout during STOP disconnects a logic session once, cancels queued writes and stays bounded', async () => {
+  const device = normalizedDevice();
+  const fake = createFakeProbeTransport();
+  const harness = createFakeWinUsbHarness({ writeResults: [{ ok: true }] });
+  const nativeTransport = makeTransport(harness, {
+    readTimeoutMs: 200,
+    readDeadlineSlackMs: 20,
+    writeTimeoutMs: 20,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 150,
+  });
+  let writeImpl = (frame, options) => fake.transport.write(frame, options);
+  const transport = {
+    open: () => fake.transport.open(),
+    read: (options) => fake.transport.read(options),
+    write: (frame, options) => writeImpl(frame, options),
+    onClose: (handler) => {
+      const offFake = fake.transport.onClose(handler);
+      const offNative = nativeTransport.onClose(handler);
+      return () => { offFake?.(); offNative?.(); };
+    },
+    onError: (handler) => {
+      const offFake = fake.transport.onError(handler);
+      const offNative = nativeTransport.onError(handler);
+      return () => { offFake?.(); offNative?.(); };
+    },
+    close: async (options) => {
+      try { await fake.transport.close(); } catch { /* best effort */ }
+      await nativeTransport.close(options);
+    },
+  };
+  const session = new LogicSession({
+    sessionId: 'active-write-fault',
+    device,
+    transport,
+    readPollMs: 2,
+    stopTimeoutMs: 500,
+    closeTimeoutMs: 150,
+  });
+  try {
+    await nativeTransport.open();
+    const opened = await session.initialize();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    harness.blockWrite();
+    writeImpl = (frame, options) => nativeTransport.write(frame, options);
+    const stopStarted = Date.now();
+    const stopPromise = session.stop();
+    await waitForSlot(harness, 'blockedWriteStarted', 1500);
+    const queuedStopPromise = session.stop();
+    const stopped = await stopPromise;
+    const stopElapsed = Date.now() - stopStarted;
+    const queuedStop = await queuedStopPromise;
+    assert.ok(stopElapsed >= 20 && stopElapsed < 800, `STOP bounded in ${stopElapsed}ms after active write fault`);
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(stopped.error.details.reason, 'write-active-timeout');
+    assert.equal(stopped.error.details.activeTimeout, true);
+    assert.equal(stopped.executed, true);
+    assert.equal(stopped.outcome, 'unknown');
+    assert.equal(queuedStop.ok, false);
+    assert.equal(queuedStop.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(queuedStop.executed, true);
+    assert.equal(queuedStop.outcome, 'unknown');
+    assert.equal(session.linkState, 'disconnected');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.equal(session.writeBlocked, true);
+    assert.equal(harness.slot('writeCalls'), 1, 'only the active STOP write reached WritePipe');
+    const events = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(events.ok, true);
+    const unknownEvents = events.value.events.filter((event) => event.type === 'capture_unknown');
+    assert.equal(unknownEvents.length, 1, 'the capture is invalidated exactly once');
+    assert.equal(unknownEvents[0].data.reason, 'write-active-timeout');
+    assert.equal(unknownEvents[0].data.activeTimeout, true);
+    const statusStart = Date.now();
+    const status = await session.queryStatus({ refresh: true });
+    const statusElapsed = Date.now() - statusStart;
+    assert.ok(statusElapsed < 100, `status took ${statusElapsed}ms after write fault`);
+    assert.equal(status.ok, false);
+    assert.equal(status.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    const secondStopStart = Date.now();
+    const secondStop = await session.stop();
+    assert.ok(Date.now() - secondStopStart < 100);
+    assert.equal(secondStop.ok, false);
+    assert.equal(secondStop.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    const eventsAfterSecondStop = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(eventsAfterSecondStop.value.events.filter((event) => event.type === 'capture_unknown').length, 1);
+    const closeStarted = Date.now();
+    const closed = await session.close();
+    const closeElapsed = Date.now() - closeStarted;
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.value.closed, true);
+    assert.equal(closed.value.stopAttempted, false);
+    assert.ok(closeElapsed < 800, `session close took ${closeElapsed}ms after write fault`);
+    await wait(30);
+    assert.equal(harness.slot('writeCalls'), 1, 'queued writes are never dispatched after the fault');
+  } finally {
+    harness.unblockWrite();
+    await session.close().catch(() => {});
   }
 });

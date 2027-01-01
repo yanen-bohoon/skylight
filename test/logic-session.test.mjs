@@ -807,3 +807,67 @@ test('command timeout aborts an in-flight transport write so it cannot be delive
     await session.close().catch(() => {});
   }
 });
+
+test('structured active timeout read error invalidates a session exactly once without a transport error callback', async () => {
+  const { fake, session } = await makeSession({}, { stopTimeoutMs: 80, closeTimeoutMs: 150 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const fault = Object.assign(new Error('WinUSB read active I/O exceeded native timeout policy'), {
+      code: 'LOGIC_DISCONNECTED',
+      reason: 'read-active-timeout',
+      timeout: true,
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+    });
+    fake.transport.read = () => Promise.reject(fault);
+    await waitUntil(() => session.linkState === 'disconnected', 500);
+    assert.equal(session.linkState, 'disconnected');
+    assert.equal(session.captureState, 'unknown');
+    assert.equal(session.dirty, true);
+    assert.equal(session.writeBlocked, true);
+    const events = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(events.ok, true);
+    const unknownEvents = events.value.events.filter((event) => event.type === 'capture_unknown');
+    assert.equal(unknownEvents.length, 1, 'capture invalidation is emitted once');
+    assert.equal(unknownEvents[0].data.reason, 'read-active-timeout');
+    assert.equal(unknownEvents[0].data.activeTimeout, true);
+    fake.transport.fail(fault);
+    fake.transport.fail(fault);
+    await waitMs(10);
+    const repeated = session.readEvents({ afterCursor: 0, limit: 100 });
+    assert.equal(repeated.ok, true);
+    assert.equal(repeated.value.events.filter((event) => event.type === 'capture_unknown').length, 1);
+    assert.equal(repeated.value.events.filter((event) => event.type === 'session_disconnected').length, 0);
+    const statusStart = Date.now();
+    const status = await session.queryStatus({ refresh: false });
+    const statusElapsed = Date.now() - statusStart;
+    assert.ok(statusElapsed < 100, `status read took ${statusElapsed}ms after structured fault`);
+    assert.equal(status.ok, false);
+    assert.equal(status.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(status.executed, false);
+    assert.equal(status.outcome, 'not-executed');
+    const stopStart = Date.now();
+    const stopped = await session.stop();
+    const stopElapsed = Date.now() - stopStart;
+    assert.ok(stopElapsed < 100, `STOP took ${stopElapsed}ms after structured fault`);
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    assert.equal(stopped.executed, false);
+    assert.equal(stopped.outcome, 'unknown');
+    const closeStart = Date.now();
+    const closed = await session.close();
+    const closeElapsed = Date.now() - closeStart;
+    assert.ok(closeElapsed < 600, `close took ${closeElapsed}ms after structured fault`);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    assert.equal(closed.value.closed, true);
+    assert.equal(closed.value.stopAttempted, false);
+    assert.equal(closed.value.captureState, 'unknown');
+    const closedAgain = await session.close();
+    assert.equal(closedAgain.ok, true);
+    assert.equal(closedAgain.value.closed, true);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
