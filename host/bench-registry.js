@@ -8,6 +8,8 @@
  *   不读取环境变量/用户目录、不提供隐式默认路径，也不负责 `device-claims.json` 或
  *   `createSshStorage` 的 `<root>/ssh` 目录。
  * - 消费方只注入依赖：`path`、可替换 `fs`、`platform`、`now`、`tmpIdFactory`、`serialize`。
+ *   `fs` 必须提供九个异步方法（含 `realpath`）；`readFile` 只接受 `Buffer`/`Uint8Array`
+ *   字节，返回字符串或其它类型一律按稳定适配器错误拒绝。
  *
  * 写准入
  * - `put` 与 `updateBench` 必须携带 Host 签发的 `hostEvidence`，并统一走 P1 live
@@ -18,7 +20,9 @@
  * - 所有项目间共享同一 canonical `targetId` 与 `stableDeviceId` 的全局占用检查；`targetId`
  *   是持久记录可重建的权威目标身份，跨越绑定角色/身份来源的物理等价别名无法仅凭持久
  *   记录重建，因此不另外臆造等价关系。跨项目冲突错误不携带另一项目的键或 benchId。
- * - 字节读取使用 fatal UTF-8 解码；非法 UTF-8 返回稳定 `bench-registry/invalid-json`。
+ * - 字节读取使用 fatal UTF-8 解码；`readFile` 返回字符串等非字节结果返回稳定
+ *   `bench-registry/storage-unavailable`（reason `invalid-read-result`），模块没有可信文本入口；
+ *   非法 UTF-8 返回稳定 `bench-registry/invalid-json`。
  *
  * 持久模型（封闭 schema，未知/派生/运行时字段一律拒绝）
  * ```
@@ -45,9 +49,12 @@
  *
  * 单队列事务与 revision
  * - 所有公开读/写都进入按规范化绝对路径共享的串行事务资源。路径键在构造时固化绝对路径，
- *   解析符号链接（文件不存在时解析最近存在的祖先再拼回余段），Windows 路径折叠大小写；
- *   同进程内不同实例/相对路径/大小写/符号链接别名都落到同一条队列。跨进程并发不由本模块
- *   串行化，组合根必须保证单一写入 Host 进程或在外层加文件锁。
+ *   每个事务通过必需的注入能力 `realpath` 解析符号链接（文件不存在时解析最近存在的祖先
+ *   再拼回余段），Windows 路径折叠大小写；`realpath` 缺失、返回值无效或抛出非 `ENOENT`
+ *   错误时返回稳定 `bench-registry/storage-unavailable`（reason `canonicalize-failed`），
+ *   绝不退回未规范化路径进入共享队列。同进程内不同实例/相对路径/大小写/符号链接别名都
+ *   落到同一条队列。跨进程并发不由本模块串行化，组合根必须保证单一写入 Host 进程或在外层
+ *   加文件锁。
  * - 每个事务都在队列内重新读取磁盘文本、严格解析、校验、比较 revision、检查冲突、构造私有
  *   副本、原子写入；只有写入成功后才把结果返回给调用方。本模块不保留跨事务的权威内存副本，
  *   因此失败事务不可能留下“内存已变、磁盘未变”的状态；同实例/冷启动读取都只能看到完整的
@@ -162,6 +169,8 @@ export const BENCH_REGISTRY_SECURITY_CONTRACT = Object.freeze({
   powerLossDurability: 'posix-file-and-created-directory-chain-fsync; windows-file-only-no-directory-guarantee',
   persistedSecretFields: 'forbidden-by-P1-contract',
   concurrencyScope: 'single-process-shared-queue-by-canonical-path; cross-process-lock-not-provided',
+  pathCanonicalization: 'required-realpath; failure-returns-storage-unavailable-never-unresolved-key',
+  readFileResult: 'buffer-or-uint8array-only; string-or-other-results-rejected-as-adapter-error',
 });
 
 const DOCUMENT_FIELD_SET = new Set(BENCH_REGISTRY_DOCUMENT_FIELDS);
@@ -1048,7 +1057,7 @@ const DEFAULT_FILE_SYSTEM = Object.freeze({
 });
 
 const REQUIRED_FS_METHODS = Object.freeze([
-  'readFile', 'writeFile', 'rename', 'mkdir', 'chmod', 'unlink', 'fsyncFile', 'fsyncDirectory',
+  'readFile', 'writeFile', 'rename', 'mkdir', 'chmod', 'unlink', 'realpath', 'fsyncFile', 'fsyncDirectory',
 ]);
 
 function assertFileSystem(fileSystem) {
@@ -1155,39 +1164,68 @@ export class BenchRegistry {
     return pathModule.posix.resolve(process.cwd(), raw);
   }
 
+  #canonicalizeFailure(cause) {
+    return registryFailure(
+      BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE,
+      'bench registry path cannot be canonicalized',
+      { path: safePath(this.#path), cause: safeLabel(cause, 64) },
+      'canonicalize-failed',
+    );
+  }
+
   /**
-   * 解析真实路径：绝对化/规范化 → 解析符号链接（文件或父目录不存在时逐级解析最近存在的
-   * 祖先，再拼回剩余段）。失败时退回规范化绝对路径，不阻断存储错误语义。
+   * 解析真实路径：绝对化/规范化 → 通过必需的注入能力 `realpath` 解析符号链接（文件或父
+   * 目录不存在时逐级解析最近存在的祖先，再拼回剩余段）。
+   * 能力缺失、返回值无效或 non-ENOENT 失败一律返回稳定存储错误：绝不退回未规范化路径，
+   * 否则同一物理文件的两个别名会被分进不同共享队列。
    */
   async #resolveCanonicalPath() {
-    let resolved = this.#resolvedPath;
+    const resolved = this.#resolvedPath;
     const realpath = this.#fs.realpath;
-    if (typeof realpath === 'function') {
-      let probe = resolved;
-      const suffix = [];
-      const pathOps = /^[A-Za-z]:/u.test(resolved) || resolved.startsWith('\\\\') ? pathModule.win32 : pathModule.posix;
-      for (let depth = 0; depth < 256; depth += 1) {
-        try {
-          const real = await realpath.call(this.#fs, probe);
-          if (typeof real === 'string' && real.length > 0) {
-            resolved = suffix.length === 0 ? real : pathOps.join(real, ...suffix);
-          }
-          break;
-        } catch (error) {
-          if (!isEnoent(error)) break;
-          const parent = pathOps.dirname(probe);
-          if (parent === probe) break;
-          suffix.unshift(pathOps.basename(probe));
-          probe = parent;
-        }
-      }
+    if (typeof realpath !== 'function') {
+      return { ok: false, failure: this.#canonicalizeFailure('missing-realpath') };
     }
-    return resolved;
+    let probe = resolved;
+    const suffix = [];
+    const pathOps = /^[A-Za-z]:/u.test(resolved) || resolved.startsWith('\\\\') ? pathModule.win32 : pathModule.posix;
+    for (let depth = 0; depth < 256; depth += 1) {
+      let real;
+      try {
+        real = await realpath.call(this.#fs, probe);
+      } catch (error) {
+        if (!isEnoent(error)) {
+          return { ok: false, failure: this.#canonicalizeFailure(errorCodeOf(error)) };
+        }
+        const parent = pathOps.dirname(probe);
+        if (parent === probe) {
+          // 根路径也不存在：无法规范化，不能继续用未解析的键。
+          return { ok: false, failure: this.#canonicalizeFailure('unresolvable-root') };
+        }
+        suffix.unshift(pathOps.basename(probe));
+        probe = parent;
+        continue;
+      }
+      if (typeof real !== 'string' || real.length === 0 || !pathOps.isAbsolute(real)) {
+        return { ok: false, failure: this.#canonicalizeFailure('invalid-realpath') };
+      }
+      return {
+        ok: true,
+        path: suffix.length === 0 ? real : pathOps.join(real, ...suffix),
+      };
+    }
+    return { ok: false, failure: this.#canonicalizeFailure('realpath-depth-exceeded') };
   }
 
   #enqueue(operation) {
     const ready = this.#queue.then(async () => {
-      const canonicalPath = await this.#resolveCanonicalPath();
+      let canonical;
+      try {
+        canonical = await this.#resolveCanonicalPath();
+      } catch {
+        canonical = { ok: false, failure: this.#canonicalizeFailure('realpath-threw') };
+      }
+      if (!canonical.ok) return canonical.failure;
+      const canonicalPath = canonical.path;
       const key = this.#platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
       return enqueueSharedPath(key, () => operation(canonicalPath));
     });
@@ -1219,10 +1257,8 @@ export class BenchRegistry {
       };
     }
     let text;
-    if (typeof raw === 'string') {
-      // 注入 fs 已返回字符串时无法再检查原始字节；默认适配器与新注入 fs 返回字节并走 fatal 解码。
-      text = raw;
-    } else if (raw instanceof Uint8Array) {
+    if (raw instanceof Uint8Array) {
+      // Buffer 是 Uint8Array 子类；只有字节结果能走 fatal UTF-8 解码。
       try {
         text = UTF8_DECODER.decode(raw);
       } catch {
@@ -1237,13 +1273,16 @@ export class BenchRegistry {
         };
       }
     } else {
+      // 字符串结果可能已在上游被非 fatal 解码，无法区分真实 U+FFFD 与替换字符，
+      // 因此严格入口只接受字节，不提供隐式文本入口。
+      const cause = typeof raw === 'string' ? 'string-read-result' : 'unsupported-read-result';
       return {
         ok: false,
         failure: registryFailure(
           BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE,
-          'bench registry read did not return text',
-          { path: safePath(this.#path) },
-          'read-failed',
+          'bench registry readFile must return a Buffer or Uint8Array',
+          { path: safePath(this.#path), cause },
+          'invalid-read-result',
         ),
       };
     }

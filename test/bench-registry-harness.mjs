@@ -24,7 +24,9 @@ const makeFault = (input) => {
 };
 
 /**
- * 假文件系统：实现 bench-registry 需要的 8 个异步方法并记录操作历史。
+ * 假文件系统：实现 bench-registry 需要的 9 个异步方法（含 `realpath`）并记录操作历史。
+ * - `readFile` 只返回字节（`Buffer`），与严格入口的 fatal UTF-8 契约一致；
+ *   `setFileBytes(path, bytes)` 可直接写入原始字节（用于 byte-level 损坏回归）。
  * - `caseInsensitive` 模拟 Windows 大小写不敏感文件系统路径解析；
  * - `holdNext(op, { write })` 在指定操作中途挂起（write: 'full' | 'partial'），返回 entered/release；
  * - `failNext(op, { code, skipCount, after })` / `failAlways(op, { code })` 注入稳定失败；
@@ -47,6 +49,8 @@ const parentPath = (value) => {
 
 export function createFakeFileSystem(initial = {}, { caseInsensitive = false } = {}) {
   const files = new Map();
+  // 原始字节文件（损坏 UTF-8 用例）；存在时优先于 files 返回。
+  const byteFiles = new Map();
   const modes = new Map();
   const directories = new Set();
   const writes = [];
@@ -57,6 +61,8 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
   const fsyncFiles = [];
   const fsyncDirs = [];
   const operations = [];
+  // 路径规范化查询单独记录，不混入存储操作序列（operations）。
+  const realpaths = [];
   const faults = new Map();
   const alwaysFaults = new Map();
   let pendingHold = null;
@@ -77,11 +83,23 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
 
   const install = (path, text, mode = undefined) => {
     const key = keyOf(path);
+    byteFiles.delete(key);
     files.set(key, String(text));
     if (mode !== undefined) modes.set(key, mode);
     else if (!modes.has(key)) modes.set(key, 0o600);
     ensureAncestors(path);
   };
+
+  const installBytes = (path, bytes, mode = undefined) => {
+    const key = keyOf(path);
+    files.delete(key);
+    byteFiles.set(key, Buffer.from(bytes));
+    if (mode !== undefined) modes.set(key, mode);
+    else if (!modes.has(key)) modes.set(key, 0o600);
+    ensureAncestors(path);
+  };
+
+  const hasEntry = (key) => files.has(key) || byteFiles.has(key);
 
   for (const [path, text] of Object.entries(initial)) install(path, text);
 
@@ -120,8 +138,12 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
     fsyncFiles,
     fsyncDirs,
     operations,
+    realpaths,
     setFile(path, text, mode = undefined) {
       install(path, text, mode);
+    },
+    setFileBytes(path, bytes, mode = undefined) {
+      installBytes(path, bytes, mode);
     },
     setCaseInsensitive(value) {
       const next = value === true;
@@ -129,10 +151,19 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       throw new Error('caseInsensitive is fixed at construction time');
     },
     readText(path) {
-      return files.has(keyOf(path)) ? files.get(keyOf(path)) : undefined;
+      const key = keyOf(path);
+      if (files.has(key)) return files.get(key);
+      if (byteFiles.has(key)) return byteFiles.get(key).toString('utf8');
+      return undefined;
+    },
+    readBytes(path) {
+      const key = keyOf(path);
+      if (byteFiles.has(key)) return Buffer.from(byteFiles.get(key));
+      if (files.has(key)) return Buffer.from(files.get(key), 'utf8');
+      return undefined;
     },
     hasFile(path) {
-      return files.has(keyOf(path));
+      return hasEntry(keyOf(path));
     },
     modeOf(path) {
       return modes.get(keyOf(path));
@@ -141,7 +172,7 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       return directories.has(keyOf(path));
     },
     tempFiles() {
-      return [...files.keys()].filter((key) => key.endsWith('.tmp'));
+      return [...files.keys(), ...byteFiles.keys()].filter((key) => key.endsWith('.tmp'));
     },
     holdNext(op, options = {}) {
       if (pendingHold !== null) throw new Error('a hold is already armed');
@@ -178,13 +209,15 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       operations.push({ op: 'readFile', path });
       const fault = takeFault('readFile');
       if (fault !== null) throw fault.error;
-      if (!files.has(keyOf(path))) {
+      const key = keyOf(path);
+      if (!hasEntry(key)) {
         const error = new Error(`ENOENT: ${path}`);
         error.code = 'ENOENT';
         throw error;
       }
       void encoding;
-      return files.get(keyOf(path));
+      // 测试替身只提供字节；严格模式由 bench-registry 自己 fatal 解码。
+      return byteFiles.has(key) ? Buffer.from(byteFiles.get(key)) : Buffer.from(files.get(key), 'utf8');
     },
 
     async writeFile(path, data, options = {}) {
@@ -194,6 +227,7 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       if (fault !== null) {
         if (fault.after === 'partial') {
           const text = String(data);
+          byteFiles.delete(key);
           files.set(key, text.slice(0, Math.max(1, Math.floor(text.length / 2))));
           writes.push({ path, data: String(data), mode: options.mode, partial: true });
           throw fault.error;
@@ -204,9 +238,11 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       if (hold !== null) {
         if (hold.write === 'partial') {
           const text = String(data);
+          byteFiles.delete(key);
           files.set(key, text.slice(0, Math.max(1, Math.floor(text.length / 2))));
           await hold.released;
         } else if (hold.write === 'full') {
+          byteFiles.delete(key);
           files.set(key, String(data));
           await hold.released;
         } else {
@@ -214,6 +250,7 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
         }
       }
       const text = String(data);
+      byteFiles.delete(key);
       files.set(key, text);
       if (options.mode !== undefined) modes.set(key, options.mode);
       else if (!modes.has(key)) modes.set(key, 0o600);
@@ -225,14 +262,21 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       const fault = takeFault('rename');
       if (fault !== null) throw fault.error;
       const fromKey = keyOf(from);
-      if (!files.has(fromKey)) {
+      if (!hasEntry(fromKey)) {
         const error = new Error(`ENOENT: ${from}`);
         error.code = 'ENOENT';
         throw error;
       }
       const toKey = keyOf(to);
-      files.set(toKey, files.get(fromKey));
-      files.delete(fromKey);
+      if (byteFiles.has(fromKey)) {
+        byteFiles.set(toKey, byteFiles.get(fromKey));
+        byteFiles.delete(fromKey);
+        files.delete(toKey);
+      } else {
+        byteFiles.delete(toKey);
+        files.set(toKey, files.get(fromKey));
+        files.delete(fromKey);
+      }
       if (modes.has(fromKey)) {
         modes.set(toKey, modes.get(fromKey));
         modes.delete(fromKey);
@@ -267,7 +311,7 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       const fault = takeFault('chmod');
       if (fault !== null) throw fault.error;
       const key = keyOf(path);
-      if (!files.has(key)) {
+      if (!hasEntry(key)) {
         const error = new Error(`ENOENT: ${path}`);
         error.code = 'ENOENT';
         throw error;
@@ -281,12 +325,13 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       const fault = takeFault('unlink');
       if (fault !== null) throw fault.error;
       const key = keyOf(path);
-      if (!files.has(key)) {
+      if (!hasEntry(key)) {
         const error = new Error(`ENOENT: ${path}`);
         error.code = 'ENOENT';
         throw error;
       }
       files.delete(key);
+      byteFiles.delete(key);
       modes.delete(key);
       unlinks.push(path);
     },
@@ -295,12 +340,24 @@ export function createFakeFileSystem(initial = {}, { caseInsensitive = false } =
       operations.push({ op: 'fsyncFile', path });
       const fault = takeFault('fsyncFile');
       if (fault !== null) throw fault.error;
-      if (!files.has(keyOf(path))) {
+      if (!hasEntry(keyOf(path))) {
         const error = new Error(`ENOENT: ${path}`);
         error.code = 'ENOENT';
         throw error;
       }
       fsyncFiles.push(path);
+    },
+
+    async realpath(path) {
+      const text = String(path);
+      realpaths.push(text);
+      const fault = takeFault('realpath');
+      if (fault !== null) throw fault.error;
+      const key = keyOf(text);
+      if (isRootPath(text) || hasEntry(key) || directories.has(key)) return text;
+      const error = new Error(`ENOENT: ${text}`);
+      error.code = 'ENOENT';
+      throw error;
     },
 
     async fsyncDirectory(path) {

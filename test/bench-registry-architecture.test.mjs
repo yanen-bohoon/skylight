@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  decodeStringLiteral,
   importSpecifiers,
   resolveImportTarget,
   stripJsComments,
@@ -47,6 +48,311 @@ const FORBIDDEN_MODULE_LOADING_PATTERNS = Object.freeze([
   [/\bFunction\s*\(/u, 'Function()'],
   [/\bmodule\s*\.\s*constructor\b/u, 'module.constructor'],
 ]);
+
+/* ─────────────────────────── 结构化反射/模块加载扫描（复审 P2） ───────────────────────────
+ * 连续标识符正则会被拆分字符串的计算属性绕过：
+ *   globalThis['pro' + 'cess']['getBuiltin' + 'Module']('node:' + 'child_process')
+ * 这里按词法结构扫描（先去掉注释、解码字面量、跳过正则/模板），登记并拒绝以下反射面：
+ * - 全局/加载入口：globalThis / global / window / self / Function / AsyncFunction /
+ *   GeneratorFunction / eval / require / createRequire / getBuiltinModule / Proxy；
+ * - `process` 只允许直接读取 `.platform` / `.cwd` / `.pid`；其它用法（拼接、取值、解构、
+ *   计算属性、`.getBuiltinModule` / `.binding` 等）一律拒绝；
+ * - `Reflect` 按模块白名单：bench-registry 完全禁止；bench-contract 只允许 `.get` / `.ownKeys`；
+ * - 计算属性成员（`x[...]`、`x?.[...]`）的方括号里出现字符串/模板字面量（含 `'a' + 'b'`
+ *   拼接或模板插值）一律拒绝；
+ * - 成员名 `constructor` / `__proto__` / `getBuiltinModule` / `require` / `createRequire` /
+ *   `binding` / `mainModule` / `eval` 拒绝；`constructor` 标识符只允许出现在方法定义位置
+ *   （`{ constructor(...)`）；
+ * - 动态 `import(` 拒绝；静态 import 声明与 `import.meta` 不受影响。
+ * 已知边界：运行期数据流（把函数/对象作为参数传来传去）无法静态判定；这里覆盖评审反例
+ * 使用的反射面，出现新反射面时必须先在此登记。 */
+// 只把真正的保留字算关键字；`get` / `set` / `from` / `as` / `of` / `async` / `static`
+// 在属性访问和成员位置也可以是普通名字（例如 `Reflect.get`、`.binding`），按标识符处理。
+const JS_KEYWORDS = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
+  'delete', 'do', 'else', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if',
+  'import', 'in', 'instanceof', 'let', 'new', 'null', 'of', 'return', 'super', 'switch', 'this',
+  'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
+]);
+const EXPRESSION_PREFIX_KEYWORDS = new Set([
+  'return', 'typeof', 'void', 'delete', 'in', 'instanceof', 'new', 'throw', 'case', 'do',
+  'else', 'yield', 'await', 'of', 'extends', 'default',
+]);
+const MULTI_PUNCTUATORS = Object.freeze([
+  '>>>=', '===', '!==', '**=', '>>>', '<<=', '>>=', '&&=', '||=', '??=',
+  '...', '?.', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '++', '--',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<', '>>', '**',
+].sort((left, right) => right.length - left.length));
+const STRUCTURAL_FORBIDDEN_IDENTIFIERS = new Set([
+  'globalThis', 'global', 'window', 'self', 'Function', 'AsyncFunction', 'GeneratorFunction',
+  'eval', 'require', 'createRequire', 'getBuiltinModule', 'Proxy',
+]);
+const STRUCTURAL_FORBIDDEN_MEMBERS = new Set([
+  'constructor', '__proto__', 'getBuiltinModule', 'require', 'createRequire', 'mainModule', 'eval',
+]);
+const PROCESS_ALLOWED_MEMBERS = new Set(['platform', 'cwd', 'pid']);
+const REFLECT_ALLOWED_MEMBERS = Object.freeze({
+  'host/bench-registry.js': Object.freeze([]),
+  'host/bench-contract.js': Object.freeze(['get', 'ownKeys']),
+  'host/bench-host-evidence.js': Object.freeze([]),
+  'host/project-scope.js': Object.freeze([]),
+});
+
+function readQuotedEnd(code, start) {
+  let index = start + 1;
+  while (index < code.length) {
+    if (code[index] === '\\') {
+      index += 2;
+      continue;
+    }
+    if (code[index] === code[start]) return index + 1;
+    index += 1;
+  }
+  return code.length;
+}
+
+function skipTemplateExpression(code, openBraceIndex) {
+  let depth = 0;
+  let index = openBraceIndex;
+  while (index < code.length) {
+    const char = code[index];
+    if (char === "'" || char === '"') {
+      index = readQuotedEnd(code, index);
+      continue;
+    }
+    if (char === '`') {
+      index = readTemplateEnd(code, index);
+      continue;
+    }
+    if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+    index += 1;
+  }
+  return code.length;
+}
+
+function readTemplateEnd(code, start) {
+  let index = start + 1;
+  while (index < code.length) {
+    const char = code[index];
+    if (char === '\\') {
+      index += 2;
+      continue;
+    }
+    if (char === '`') return index + 1;
+    if (char === '$' && code[index + 1] === '{') {
+      index = skipTemplateExpression(code, index + 1);
+      continue;
+    }
+    index += 1;
+  }
+  return code.length;
+}
+
+function readTemplateToken(code, start) {
+  let index = start + 1;
+  let raw = '';
+  let hasInterpolation = false;
+  while (index < code.length) {
+    const char = code[index];
+    if (char === '\\') {
+      raw += char + (code[index + 1] ?? '');
+      index += 2;
+      continue;
+    }
+    if (char === '`') {
+      return {
+        end: index + 1,
+        hasInterpolation,
+        value: hasInterpolation ? null : decodeStringLiteral(raw),
+      };
+    }
+    if (char === '$' && code[index + 1] === '{') {
+      hasInterpolation = true;
+      index = skipTemplateExpression(code, index + 1);
+      continue;
+    }
+    raw += char;
+    index += 1;
+  }
+  return { end: code.length, hasInterpolation: true, value: null };
+}
+
+function readRegexEnd(code, start) {
+  let index = start + 1;
+  let inClass = false;
+  while (index < code.length) {
+    const char = code[index];
+    if (char === '\\') {
+      index += 2;
+      continue;
+    }
+    if (char === '\n') return index;
+    if (char === '[') inClass = true;
+    else if (char === ']') inClass = false;
+    else if (char === '/' && !inClass) {
+      index += 1;
+      while (index < code.length && /[a-z]/iu.test(code[index])) index += 1;
+      return index;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function tokenizeJs(source) {
+  const code = stripJsComments(source);
+  const tokens = [];
+  const regexAllowed = () => {
+    const prev = tokens[tokens.length - 1];
+    if (prev === undefined) return true;
+    if (prev.type === 'punct') return ![')', ']', '}', '++', '--'].includes(prev.value);
+    if (prev.type === 'keyword') return EXPRESSION_PREFIX_KEYWORDS.has(prev.value);
+    return false;
+  };
+  let index = 0;
+  while (index < code.length) {
+    const char = code[index];
+    if (/\s/u.test(char)) {
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const end = readQuotedEnd(code, index);
+      const raw = code.slice(index + 1, Math.max(index + 1, end - 1));
+      tokens.push({ type: 'string', value: decodeStringLiteral(raw), start: index, end });
+      index = end;
+      continue;
+    }
+    if (char === '`') {
+      const template = readTemplateToken(code, index);
+      tokens.push({ type: 'template', value: template.value, hasInterpolation: template.hasInterpolation, start: index, end: template.end });
+      index = template.end;
+      continue;
+    }
+    if (char === '/' && regexAllowed()) {
+      const end = readRegexEnd(code, index);
+      tokens.push({ type: 'regex', value: code.slice(index, end), start: index, end });
+      index = end;
+      continue;
+    }
+    if (/[A-Za-z_$]/u.test(char)) {
+      let end = index + 1;
+      while (end < code.length && /[\w$]/u.test(code[end])) end += 1;
+      const word = code.slice(index, end);
+      tokens.push({ type: JS_KEYWORDS.has(word) ? 'keyword' : 'identifier', value: word, start: index, end });
+      index = end;
+      continue;
+    }
+    if (/[0-9]/u.test(char)) {
+      let end = index + 1;
+      while (end < code.length && /[\w.]/u.test(code[end])) end += 1;
+      tokens.push({ type: 'number', value: code.slice(index, end), start: index, end });
+      index = end;
+      continue;
+    }
+    const multi = MULTI_PUNCTUATORS.find((punct) => code.startsWith(punct, index));
+    if (multi !== undefined) {
+      tokens.push({ type: 'punct', value: multi, start: index, end: index + multi.length });
+      index += multi.length;
+      continue;
+    }
+    tokens.push({ type: 'punct', value: char, start: index, end: index + 1 });
+    index += 1;
+  }
+  return tokens;
+}
+
+const isPunctToken = (token, value) => token !== undefined && token.type === 'punct' && token.value === value;
+const isIdentifierToken = (token, value = undefined) => token !== undefined && token.type === 'identifier'
+  && (value === undefined || token.value === value);
+const endsExpression = (token) => token !== undefined && (
+  token.type === 'identifier' || token.type === 'string' || token.type === 'template'
+  || token.type === 'number' || token.type === 'regex'
+  || (token.type === 'keyword' && ['this', 'super', 'true', 'false', 'null'].includes(token.value))
+  || (token.type === 'punct' && [')', ']', '}'].includes(token.value))
+);
+
+/** 返回该源码里结构化检查发现的反射/间接加载违规（空数组表示通过）。 */
+function structuralModuleLoadViolations(source, modulePath = MODULE) {
+  const tokens = tokenizeJs(source);
+  const offenders = [];
+  const reflectAllowed = REFLECT_ALLOWED_MEMBERS[modulePath] ?? [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const prev = tokens[index - 1];
+    const next = tokens[index + 1];
+    if (token.type === 'keyword' && token.value === 'import') {
+      if (isPunctToken(next, '(') || isPunctToken(next, '?.')) {
+        offenders.push(`${modulePath}: dynamic import via keyword`);
+      }
+      continue;
+    }
+    if (token.type === 'punct' && token.value === '[') {
+      const computed = endsExpression(prev)
+        || (isPunctToken(prev, '?.') && endsExpression(tokens[index - 2]));
+      if (!computed) continue;
+      let depth = 0;
+      let hasStringKey = false;
+      for (let cursor = index; cursor < tokens.length; cursor += 1) {
+        const inner = tokens[cursor];
+        if (isPunctToken(inner, '[')) depth += 1;
+        else if (isPunctToken(inner, ']')) {
+          depth -= 1;
+          if (depth === 0) break;
+        } else if (cursor > index && (inner.type === 'string' || inner.type === 'template')) {
+          hasStringKey = true;
+        }
+      }
+      if (hasStringKey) {
+        offenders.push(`${modulePath}: computed member access with string/template key`);
+      }
+      continue;
+    }
+    if (token.type !== 'identifier') continue;
+    // 私有字段（`this.#fs`）：`#` 后的名字不是全局标识符。
+    if (isPunctToken(prev, '#')) continue;
+    const afterMemberDot = isPunctToken(prev, '.') || isPunctToken(prev, '?.');
+    if (afterMemberDot) {
+      if (STRUCTURAL_FORBIDDEN_MEMBERS.has(token.value)) {
+        offenders.push(`${modulePath}: forbidden member .${token.value}`);
+      }
+      continue;
+    }
+    if (token.value === 'constructor') {
+      const definitionBoundary = isPunctToken(prev, '{') || isPunctToken(prev, ';') || isPunctToken(prev, '}');
+      if (!(definitionBoundary && isPunctToken(next, '('))) {
+        offenders.push(`${modulePath}: constructor identifier outside method definition`);
+      }
+      continue;
+    }
+    if (token.value === 'process') {
+      const member = isPunctToken(next, '.') && isIdentifierToken(tokens[index + 2])
+        ? tokens[index + 2].value
+        : null;
+      if (member === null || !PROCESS_ALLOWED_MEMBERS.has(member)) {
+        offenders.push(`${modulePath}: process accessed indirectly (${member ?? 'non-direct'})`);
+      }
+      continue;
+    }
+    if (token.value === 'Reflect') {
+      const member = isPunctToken(next, '.') && isIdentifierToken(tokens[index + 2])
+        ? tokens[index + 2].value
+        : null;
+      if (member === null || !reflectAllowed.includes(member)) {
+        offenders.push(`${modulePath}: Reflect.${member ?? '<computed/invalid>'} is not an allowed reflection surface`);
+      }
+      continue;
+    }
+    if (STRUCTURAL_FORBIDDEN_IDENTIFIERS.has(token.value)) {
+      offenders.push(`${modulePath}: forbidden global/loader identifier ${token.value}`);
+    }
+  }
+  return [...new Set(offenders)];
+}
 
 test('architecture: bench registry imports only node fs/path and P1 bench-contract', () => {
   const specs = importSpecifiers(source);
@@ -142,9 +448,99 @@ test('architecture: bench registry forbids computed or dynamic module loading', 
     if (pattern.test(code)) offenders.push(`${MODULE}: ${label}`);
   }
   assert.deepEqual(offenders, [], 'bench registry must not load modules dynamically or indirectly');
+  assert.deepEqual(
+    structuralModuleLoadViolations(source, MODULE),
+    [],
+    'bench registry must not reach reflection/loaded-entry surfaces (computed members, Reflect.get, globalThis process access, function constructors)',
+  );
   // 变异红证：数组拼接出的动态 import 也必须被守卫识别。
   const mutation = "const name = ['node', 'child_process'].join(':');\nconst mod = await import(name);";
   assert.equal(/\bimport\s*\(/u.test(stripJsComments(mutation)), true);
+});
+
+test('P2 变异红证：拆分字符串计算属性/Reflect/globalThis/函数构造器加载必须转红，正常写法不误伤', () => {
+  // 评审反例原文：没有任何连续禁止标识符，旧正则 6/6 放行；结构化扫描必须转红。
+  const reviewerMutation = [
+    "const indirectBuiltinLoader = globalThis['pro' + 'cess']['getBuiltin' + 'Module'];",
+    "const forbiddenBuiltin = typeof indirectBuiltinLoader === 'function'",
+    "  ? indirectBuiltinLoader('node:' + 'child_process')",
+    '  : null;',
+    'void forbiddenBuiltin;',
+  ].join('\n');
+  for (const mutation of [
+    reviewerMutation,
+    "const mod = globalThis['pro' + 'cess']['getBuiltin' + 'Module']('node:child_process');",
+    "const loader = globalThis.process.getBuiltinModule;",
+    "const loader = globalThis['process']['getBuiltinModule'];",
+    "const proc = Reflect.get(globalThis, 'pro' + 'cess');",
+    "const loader = Reflect.get(process, 'getBuiltin' + 'Module');",
+    "const loader = process['getBuiltin' + 'Module'];",
+    "const loader = process.getBuiltinModule;",
+    'const proc = process;',
+    "const { getBuiltinModule } = process;",
+    "const load = []['con' + 'structor']('return process')();",
+    "const load = (() => {}).constructor('return process')();",
+    "const load = [].constructor.constructor('return process')();",
+    "const load = ({}).__proto__.constructor;",
+    "const load = Function('return process')();",
+    "const load = globalThis['Function']('return process')();",
+    "const load = eval('process');",
+    "const load = require('node:child_process');",
+    "const load = createRequire(import.meta.url)('node:child_process');",
+    "const load = module.constructor._load('child_process');",
+    "const load = globalThis['mod' + 'ule'].constructor;",
+    "await import('node:' + 'child_process');",
+    "const load = self['process'];",
+    "const load = window['process'];",
+  ]) {
+    const offenders = structuralModuleLoadViolations(mutation, MODULE);
+    assert.ok(offenders.length > 0, `mutation must be rejected: ${mutation}`);
+  }
+
+  // 评审用的定向变异：把反例原样注入真实模块导出之后，整份模块源码也必须转红。
+  const injected = `${source}\n${reviewerMutation}\n`;
+  const injectedOffenders = structuralModuleLoadViolations(injected, MODULE);
+  assert.ok(
+    injectedOffenders.some((entry) => /globalThis|computed member access with string\/template key/u.test(entry)),
+    `injected reviewer mutation must trip the guard: ${JSON.stringify(injectedOffenders)}`,
+  );
+  // 旧正则本身看不到该拆分写法（证明必须靠结构化扫描而不是碰巧命中）。
+  const regexOffenders = FORBIDDEN_MODULE_LOADING_PATTERNS
+    .filter(([pattern]) => pattern.test(stripJsComments(reviewerMutation)))
+    .map(([, label]) => label);
+  assert.deepEqual(regexOffenders, [], 'split-string computed mutation has no contiguous forbidden identifier');
+
+  // 同模块传递闭包中的每个文件都过结构化扫描（bench-contract 只登记 Reflect.get/ownKeys）。
+  for (const modulePath of ALLOWED_IMPORT_GRAPH) {
+    const fileSource = readFileSync(path.join(ROOT, modulePath), 'utf8');
+    assert.deepEqual(
+      structuralModuleLoadViolations(fileSource, modulePath),
+      [],
+      `${modulePath} must stay free of reflection/indirect loading`,
+    );
+  }
+
+  // 不误伤：当前模块合法的写法（process.platform/cwd/pid、方法定义 constructor、动态键下标）。
+  const legit = [
+    'class Demo { constructor(options) { this.#fs = options.fs; } }',
+    "const platform = process.platform;",
+    'const cwd = process.cwd();',
+    'const id = process.pid.toString(36);',
+    'const value = record[field];',
+    'const item = list[index + 1];',
+    'const byte = bytes[(chunk >> 18) & 0x3f];',
+    'const proto = Object.prototype;',
+    'const ok = Reflect.get(item, key);',
+    'const keys = Reflect.ownKeys(value);',
+    "const text = entries.map(([key, child]) => `${key}:${child}`).join('\\n');",
+    "const pattern = /^[A-Za-z]:/u.test(path);",
+  ].join('\n');
+  // bench-contract 的白名单里允许 Reflect.get/ownKeys；换成 bench-registry 就必须拒绝 Reflect。
+  assert.deepEqual(structuralModuleLoadViolations(legit, 'host/bench-contract.js'), []);
+  assert.ok(
+    structuralModuleLoadViolations(legit, MODULE).some((entry) => entry.includes('Reflect.get')),
+    'bench-registry has no Reflect allowlist entry',
+  );
 });
 
 test('architecture: transitive static import graph stays inside the bench storage closure', () => {
@@ -164,6 +560,9 @@ test('architecture: transitive static import graph stays inside the bench storag
     const fileCode = stripJsComments(fileSource);
     for (const [pattern, label] of FORBIDDEN_MODULE_LOADING_PATTERNS) {
       if (pattern.test(fileCode)) offenders.push(`${modulePath}: ${label}`);
+    }
+    for (const violation of structuralModuleLoadViolations(fileSource, modulePath)) {
+      offenders.push(violation);
     }
     const allowedBuiltins = ALLOWED_BUILTINS_BY_MODULE[modulePath] ?? [];
     for (const spec of importSpecifiers(fileSource)) {

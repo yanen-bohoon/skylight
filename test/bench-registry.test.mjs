@@ -2194,3 +2194,287 @@ test('M4 跨项目冲突错误不回显另一项目的 projectKey/benchId，只�
   assert.equal(loaded.details.existingProjectKey, undefined);
   assert.equal(loaded.details.existingBenchId, undefined);
 });
+
+/* ─────────────────────────── 9. 复审 P1 回归（realpath 必需 / 字节读取入口） ─────────────────────────── */
+
+// 模拟"适配器内部知道符号链接映射，但对外只暴露存储方法"的适配器：所有 I/O 都被映射到同一物理文件。
+const makeSymlinkAliasAdapter = (base, { link, real, renameDelayMs = 25 }) => {
+  const physical = (value) => {
+    const text = String(value);
+    if (text === link) return real;
+    if (text === '/entry') return '/physical';
+    if (text.startsWith(`${link}.`)) return `${real}${text.slice(link.length)}`;
+    return text;
+  };
+  const aliasRealpath = async (value) => {
+    const text = String(value);
+    if (text === link) return real;
+    if (text === '/entry') return '/physical';
+    if (text.startsWith(`${link}.`)) return `${real}${text.slice(link.length)}`;
+    if (text === real || text === '/physical' || text === '/') return text;
+    const error = new Error(`ENOENT: ${text}`);
+    error.code = 'ENOENT';
+    throw error;
+  };
+  return {
+    readFile: (value, ...rest) => base.readFile(physical(value), ...rest),
+    writeFile: (value, ...rest) => base.writeFile(physical(value), ...rest),
+    async rename(from, to) {
+      if (renameDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, renameDelayMs));
+      return base.rename(physical(from), physical(to));
+    },
+    mkdir: (value, ...rest) => base.mkdir(physical(value), ...rest),
+    chmod: (value, ...rest) => base.chmod(physical(value), ...rest),
+    unlink: (value, ...rest) => base.unlink(physical(value), ...rest),
+    fsyncFile: (value, ...rest) => base.fsyncFile(physical(value), ...rest),
+    fsyncDirectory: (value, ...rest) => base.fsyncDirectory(physical(value), ...rest),
+    aliasRealpath,
+  };
+};
+
+test('复审 P1(1)：realpath 是必需注入能力；缺失/无效/出错返回稳定存储错误，绝不退回未规范化键双成功', async () => {
+  const real = '/physical/benches.json';
+  const link = '/entry/benches.json';
+
+  // 构造器拒绝缺 realpath 的适配器（九项必需方法逐一核验）。
+  for (const method of ['readFile', 'writeFile', 'rename', 'mkdir', 'chmod', 'unlink', 'realpath', 'fsyncFile', 'fsyncDirectory']) {
+    const fs = createFakeFileSystem();
+    delete fs[method];
+    assert.throws(
+      () => createBenchRegistry({ path: real, fs, platform: 'linux' }),
+      (error) => error instanceof TypeError && error.message.includes(`must provide ${method}()`),
+      `missing ${method} must be rejected at construction`,
+    );
+  }
+
+  // 专家反例：适配器内部把符号链接映射到同一物理文件，但没有 realpath → 构造拒绝，不可能创建实例。
+  {
+    const base = createFakeFileSystem();
+    const noRealpath = makeSymlinkAliasAdapter(base, { link, real });
+    delete noRealpath.aliasRealpath;
+    assert.equal('realpath' in noRealpath, false);
+    assert.throws(
+      () => createBenchRegistry({ path: real, fs: noRealpath, platform: 'linux', tmpIdFactory: () => 'a' }),
+      /must provide realpath\(\)/u,
+      'adapter that hides symlink mapping without realpath is rejected at construction',
+    );
+    assert.equal(base.writes.length, 0);
+    assert.equal(base.hasFile(real), false);
+  }
+
+  // 构造后能力被移除：两个别名实例的事务都返回稳定存储错误，不写盘、不双成功。
+  {
+    const base = createFakeFileSystem();
+    const adapter = makeSymlinkAliasAdapter(base, { link, real });
+    adapter.realpath = adapter.aliasRealpath;
+    delete adapter.aliasRealpath;
+    const a = createBenchRegistry({ path: real, fs: adapter, platform: 'linux', tmpIdFactory: () => 'a' });
+    const b = createBenchRegistry({ path: link, fs: adapter, platform: 'linux', tmpIdFactory: () => 'b' });
+    delete adapter.realpath;
+    const benchA = makeBench({ projectKey: 'project-alias-a', mac: 'AA:BB:CC:DD:EE:F1', serial: 'ALIAS-A' });
+    const benchB = makeBench({ projectKey: 'project-alias-b', mac: 'AA:BB:CC:DD:EE:F2', serial: 'ALIAS-B' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    for (const result of results) {
+      assertFailure(result, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'canonicalize-failed');
+      assert.equal(result.details.cause, 'missing-realpath');
+    }
+    assert.equal(base.writes.length, 0, 'no uncanonicalized transaction writes');
+    assert.equal(base.hasFile(real), false);
+  }
+
+  // 适配器内部仍知道符号链接映射，但 realpath 抛非 ENOENT 错误：两个别名绝不双成功、不丢记录。
+  {
+    const base = createFakeFileSystem();
+    const adapter = makeSymlinkAliasAdapter(base, { link, real });
+    adapter.realpath = async () => {
+      const error = new Error('injected EIO');
+      error.code = 'EIO';
+      throw error;
+    };
+    delete adapter.aliasRealpath;
+    const a = createBenchRegistry({ path: real, fs: adapter, platform: 'linux', tmpIdFactory: () => 'a' });
+    const b = createBenchRegistry({ path: link, fs: adapter, platform: 'linux', tmpIdFactory: () => 'b' });
+    const benchA = makeBench({ projectKey: 'project-alias-a', mac: 'AA:BB:CC:DD:EE:F1', serial: 'ALIAS-A' });
+    const benchB = makeBench({ projectKey: 'project-alias-b', mac: 'AA:BB:CC:DD:EE:F2', serial: 'ALIAS-B' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    assert.equal(results.some((result) => result.ok), false, 'cannot both (or either) report success');
+    for (const result of results) {
+      assertFailure(result, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'canonicalize-failed');
+      assert.equal(result.details.cause, 'EIO');
+    }
+    assert.equal(base.writes.length, 0);
+    assert.equal(base.hasFile(real), false);
+  }
+
+  // 返回值无效（空串/非字符串/相对路径）→ 稳定存储错误，不继续使用未规范化键。
+  for (const [label, badValue] of [['empty', ''], ['non-string', 42], ['relative', 'relative/benches.json']]) {
+    const base = createFakeFileSystem();
+    const fs = { ...base, async realpath() { return badValue; } };
+    const store = makeStore(fs);
+    const listed = await store.list(PROJECT_A);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'canonicalize-failed');
+    assert.equal(listed.details.cause, 'invalid-realpath', label);
+    const bench = makeBench();
+    const putFailure = await store.put({
+      projectKey: PROJECT_A,
+      bench,
+      expectedRevision: 0,
+      hostEvidence: hostEvidenceFor(bench),
+    });
+    assertFailure(putFailure, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'canonicalize-failed');
+    assert.equal(putFailure.details.cause, 'invalid-realpath', label);
+    assert.equal(base.writes.length, 0, `${label}: no write with invalid canonical path`);
+  }
+
+  // 连根路径都报 ENOENT：无法规范化 → 稳定存储错误，不退回原路径。
+  {
+    const base = createFakeFileSystem();
+    const fs = {
+      ...base,
+      async realpath(value) {
+        const error = new Error(`ENOENT: ${value}`);
+        error.code = 'ENOENT';
+        throw error;
+      },
+    };
+    const store = makeStore(fs);
+    const listed = await store.list(PROJECT_A);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'canonicalize-failed');
+    assert.equal(listed.details.cause, 'unresolvable-root');
+    assert.equal(base.writes.length, 0);
+  }
+
+  // 有效 realpath 适配器行为保持：两个符号链接别名共享队列，两条记录都保留（revision 2）。
+  {
+    const base = createFakeFileSystem();
+    const adapter = makeSymlinkAliasAdapter(base, { link, real });
+    adapter.realpath = adapter.aliasRealpath;
+    delete adapter.aliasRealpath;
+    const a = createBenchRegistry({ path: real, fs: adapter, platform: 'linux', tmpIdFactory: () => 'a' });
+    const b = createBenchRegistry({ path: link, fs: adapter, platform: 'linux', tmpIdFactory: () => 'b' });
+    const benchA = makeBench({ projectKey: 'project-alias-a', mac: 'AA:BB:CC:DD:EE:F1', serial: 'ALIAS-A' });
+    const benchB = makeBench({ projectKey: 'project-alias-b', mac: 'AA:BB:CC:DD:EE:F2', serial: 'ALIAS-B' });
+    const results = await Promise.all([
+      a.put({ projectKey: benchA.projectKey, bench: benchA, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchA) }),
+      b.put({ projectKey: benchB.projectKey, bench: benchB, expectedRevision: 0, hostEvidence: hostEvidenceFor(benchB) }),
+    ]);
+    assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+    assert.equal(results[1].ok, true, JSON.stringify(results[1]));
+    const disk = JSON.parse(base.readText(real));
+    assert.equal(disk.revision, 2);
+    assert.deepEqual(Object.keys(disk.projects).sort(), ['project-alias-a', 'project-alias-b']);
+  }
+
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.pathCanonicalization, /required-realpath/u);
+});
+
+test('复审 P1(2)：readFile 只接受 Buffer/Uint8Array，字符串结果返回稳定适配器错误；byte-level 损坏走 fatal 解码', async () => {
+  // 测试替身本身返回字节（Buffer），默认路径走 fatal 解码。
+  {
+    const fs = createFakeFileSystem();
+    const store = makeStore(fs);
+    const bench = makeBench({ mac: 'AA:BB:CC:DD:EE:43', serial: 'BYTES-1', alias: 'café' });
+    assert.equal((await store.put({
+      projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench),
+    })).ok, true);
+    const raw = await fs.readFile(PATH);
+    assert.equal(raw instanceof Uint8Array, true, 'fake fs readFile returns bytes');
+    assert.equal(Buffer.isBuffer(raw), true);
+    assert.equal((await store.list(bench.projectKey)).benches[0].alias, 'café');
+  }
+
+  // 专家反例：上游适配器先用默认 UTF-8 解码，0xff 已变成 U+FFFD；字符串结果必须被拒绝。
+  {
+    const bench = makeBench({ projectKey: 'p', alias: 'café' });
+    const payload = JSON.stringify({ version: 1, revision: 1, projects: { p: { [bench.benchId]: bench } } });
+    const validBytes = Buffer.from(payload, 'utf8');
+    const pos = validBytes.lastIndexOf(0xa9);
+    const corrupt = Buffer.from(validBytes);
+    corrupt[pos] = 0xff;
+    const decoded = corrupt.toString('utf8');
+    assert.equal(decoded.includes('\ufffd'), true, 'upstream non-fatal decode produced replacement char');
+
+    const base = createFakeFileSystem();
+    const stringFs = { ...base, async readFile() { return decoded; } };
+    const store = createBenchRegistry({ path: '/string-adapter/benches.json', fs: stringFs, platform: 'linux' });
+    const listed = await store.list('p');
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(listed.details.cause, 'string-read-result');
+    assert.equal(listed.benches, undefined, 'corrupted text is never loaded as a record');
+    const putFailure = await store.put({
+      projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench),
+    });
+    assertFailure(putFailure, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(putFailure.details.cause, 'string-read-result');
+    assert.equal(base.writes.length, 0, 'string adapter never writes');
+
+    // 即使字符串内容是合法 JSON，也不提供隐式可信文本入口。
+    const validStringFs = { ...base, async readFile() { return payload; } };
+    const validListed = await createBenchRegistry({
+      path: '/string-adapter/benches.json', fs: validStringFs, platform: 'linux',
+    }).list('p');
+    assertFailure(validListed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(validListed.details.cause, 'string-read-result');
+  }
+
+  // 其它非字节类型同样拒绝（不把 ArrayBuffer/DataView/普通对象当文本）。
+  for (const [label, value] of [
+    ['array-buffer', new ArrayBuffer(4)],
+    ['uint16', new Uint16Array(2)],
+    ['plain-object', {}],
+    ['null', null],
+    ['undefined', undefined],
+  ]) {
+    const base = createFakeFileSystem();
+    const fs = { ...base, async readFile() { return value; } };
+    const listed = await makeStore(fs).list(PROJECT_A);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(listed.details.cause, 'unsupported-read-result', label);
+    assert.equal(base.writes.length, 0, label);
+  }
+
+  // byte-level 损坏（通过测试替身的原始字节存储）：fatal 解码拒绝且不覆盖原字节。
+  {
+    const bench = makeBench({ projectKey: 'project-alpha', mac: 'AA:BB:CC:DD:EE:44', serial: 'BYTES-2', alias: 'café' });
+    const text = `${JSON.stringify({
+      version: 1,
+      revision: 1,
+      projects: { [bench.projectKey]: { [bench.benchId]: bench } },
+    }, null, 2)}\n`;
+    const bytes = Buffer.from(text, 'utf8');
+    const needle = Buffer.from('café', 'utf8');
+    const at = bytes.indexOf(needle);
+    assert.ok(at > 0, 'fixture contains multibyte alias');
+    const corrupt = Buffer.from(bytes);
+    corrupt[at + needle.length - 1] = 0xff;
+
+    const fs = createFakeFileSystem();
+    fs.setFileBytes(PATH, corrupt);
+    const store = makeStore(fs);
+    const listed = await store.list(bench.projectKey);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.INVALID_JSON, 'invalid-utf8');
+    assert.equal(listed.details.cause, 'invalid-utf8');
+    assert.equal(listed.benches, undefined);
+    const putFailure = await store.put({
+      projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench),
+    });
+    assertFailure(putFailure, BENCH_REGISTRY_ERROR_CODES.INVALID_JSON, 'invalid-utf8');
+    assert.deepEqual(fs.readBytes(PATH), corrupt, 'corrupt bytes are preserved, never rewritten');
+    assert.equal(fs.writes.length, 0);
+
+    // 对照：同一份合法字节经测试替身的 byte readFile 正常加载（含多字节 alias）。
+    const goodFs = createFakeFileSystem();
+    goodFs.setFileBytes(PATH, bytes);
+    const good = await makeStore(goodFs).list(bench.projectKey);
+    assert.equal(good.ok, true, JSON.stringify(good));
+    assert.equal(good.benches[0].alias, 'café');
+  }
+
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.readFileResult, /buffer-or-uint8array-only/u);
+});
