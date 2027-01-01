@@ -580,9 +580,20 @@ pub struct LogicCapture {
     pub gaps: Vec<CaptureGap>,
     /// Explicit fail-closed marker for gaps known to exist whose positions are
     /// unknown (for example `seq_gaps > 0` without break offsets). When set (or
-    /// derived from loss counters with no located gaps), no window may claim
-    /// continuity.
+    /// derived from unreconciled loss counters), no window may claim continuity.
+    /// This field stores only explicit/source-provided markers; derived
+    /// unreconciled-counter state is computed dynamically by
+    /// `unknown_gap_position_reason()` and never materialized here.
     pub unknown_gap_reason: Option<String>,
+    /// Source-supplied complete reconciliation proof for `counters.seq_gaps`:
+    /// `true` asserts every sequence-gap event counted by the producer has been
+    /// located and represented in `gaps`. This is a provenance proof, never
+    /// inferred from `seq_gaps == gaps.len()` count equality.
+    pub seq_gaps_located: bool,
+    /// Source-supplied complete reconciliation proof for `counters.dropped_bytes`.
+    pub dropped_bytes_located: bool,
+    /// Source-supplied complete reconciliation proof for `counters.ovr`.
+    pub ovr_located: bool,
 }
 
 impl LogicCapture {
@@ -606,9 +617,13 @@ impl LogicCapture {
     pub fn absolute_time_axis_available(&self) -> bool {
         self.rate.is_exact()
             && self.gaps.is_empty()
-            && !self.gaps.iter().any(|gap| gap.taint_to_end || gap.overflow)
+            && !self.gaps
+                .iter()
+                .any(|gap| gap.taint_to_end || gap.overflow || gap.end_sample < gap.start_sample)
             && self.unknown_gap_position_reason().is_none()
             && self.counters.ovr == 0
+            && self.counters.seq_gaps == 0
+            && self.counters.dropped_bytes == 0
     }
 
     /// Short machine-readable reason why absolute time is unavailable.
@@ -620,7 +635,11 @@ impl LogicCapture {
                 "rate-unknown".to_string()
             };
         }
-        if self.gaps.iter().any(|gap| gap.taint_to_end || gap.overflow) {
+        if self
+            .gaps
+            .iter()
+            .any(|gap| gap.taint_to_end || gap.overflow || gap.end_sample < gap.start_sample)
+        {
             return "taint-to-end".to_string();
         }
         if let Some(reason) = self.unknown_gap_position_reason() {
@@ -688,22 +707,26 @@ impl LogicCapture {
     }
 
     fn derived_unknown_gap_reason(&self) -> Option<String> {
-        // Aggregate loss counters are NOT reconciled one-by-one by `CaptureGap`
-        // (which carries no loss counts). Even when some gaps were located, any
-        // non-zero aggregate loss counter must stay fail-closed: a single
-        // located gap cannot prove that all `seq_gaps` / dropped bytes / ovr
-        // events were accounted for.
+        // Aggregate loss counters are reconciled ONLY by source-supplied proof
+        // flags, never by `seq_gaps == gaps.len()` count equality (one located
+        // gap cannot prove every event was accounted for). Each non-zero
+        // counter without its matching proof stays fail-closed as unreconciled;
+        // a proven counter no longer blocks local measurement, while known
+        // `gaps` still keep their per-segment / non-continuous restrictions and
+        // `integrity_status()` still reports the hardware anomaly.
         let mut causes = Vec::new();
         if self.counters.seq_gaps > 0 {
-            causes.push(format!("unreconciled seq_gaps={}", self.counters.seq_gaps));
+            if !self.seq_gaps_located {
+                causes.push(format!("unreconciled seq_gaps={}", self.counters.seq_gaps));
+            }
         }
-        if self.counters.dropped_bytes > 0 {
+        if self.counters.dropped_bytes > 0 && !self.dropped_bytes_located {
             causes.push(format!(
                 "unreconciled dropped={} B",
                 self.counters.dropped_bytes
             ));
         }
-        if self.counters.ovr > 0 {
+        if self.counters.ovr > 0 && !self.ovr_located {
             causes.push(format!("unreconciled ovr={}", self.counters.ovr));
         }
         if causes.is_empty() {
@@ -723,7 +746,11 @@ impl LogicCapture {
         }
     }
 
-    /// Clamp/sort/coalesce known gaps and materialize derived unknown-gap state.
+    /// Clamp/sort/coalesce known gaps. Derived unknown-gap state is recomputed
+    /// dynamically from counters plus reconciliation proof in
+    /// `unknown_gap_position_reason()`; this method never materializes derived
+    /// text into `unknown_gap_reason`, so repeated normalization stays
+    /// idempotent and later proof updates take effect immediately.
     pub fn normalize_gaps(&mut self) {
         let len = self.samples.len();
         for gap in &mut self.gaps {
@@ -783,11 +810,6 @@ impl LogicCapture {
         {
             self.unknown_gap_reason = None;
         }
-        if self.unknown_gap_reason.is_none() {
-            if let Some(reason) = self.derived_unknown_gap_reason() {
-                self.unknown_gap_reason = Some(reason);
-            }
-        }
     }
 
     /// Continuity over the whole capture.
@@ -835,7 +857,32 @@ impl LogicCapture {
         let mut excluded: Vec<(usize, usize)> = Vec::new();
         let mut gap_ranges: Vec<CaptureGap> = Vec::new();
         let mut crosses_gap = false;
-        for gap in gaps {
+        for raw_gap in gaps {
+            // Defense in depth for raw `CaptureGap` struct literals that bypass
+            // `excluded_range()` / `normalize_gaps()`: a reversed range
+            // (`end_sample < start_sample`) is malformed and must never be
+            // treated as a zero-width boundary. Mirror the normalized
+            // `invalid-excluded-range` semantics: capture-wide taint suffix
+            // plus a diagnostic marker.
+            let repaired;
+            let gap: &CaptureGap = if raw_gap.end_sample < raw_gap.start_sample {
+                let mut fixed = raw_gap.clone();
+                let marker = format!(
+                    "invalid-excluded-range(start={},end={})",
+                    raw_gap.start_sample, raw_gap.end_sample
+                );
+                if !fixed.reasons.iter().any(|r| r == &marker) {
+                    fixed.reasons.insert(0, marker);
+                }
+                fixed.start_sample = 0;
+                fixed.end_sample = 0;
+                fixed.taint_to_end = true;
+                fixed.aligned = false;
+                repaired = fixed;
+                &repaired
+            } else {
+                raw_gap
+            };
             if gap.taint_to_end || gap.overflow {
                 if gap.start_sample >= end {
                     continue;
@@ -1326,6 +1373,9 @@ impl LogicDataSource for MockLogicDataSource {
             decode_bubbles,
             gaps: Vec::new(),
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         })
     }
 }
@@ -1773,10 +1823,11 @@ pub fn measure_sample_window(
         let mut in_tainted_or_gap_region = false;
         let mut global_taint = false;
         for gap in &capture.gaps {
-            let is_taint = gap.taint_to_end || gap.overflow;
+            let malformed_range = gap.end_sample < gap.start_sample;
+            let is_taint = gap.taint_to_end || gap.overflow || malformed_range;
             if is_taint {
                 global_taint = true;
-                if i0 >= gap.start_sample {
+                if malformed_range || i0 >= gap.start_sample {
                     in_tainted_or_gap_region = true;
                     affected_gaps.push(gap);
                 }
@@ -2083,9 +2134,19 @@ pub fn measure_sample_window(
     }
 }
 
-/// Sanitize free-text metadata for CSV comments/cells: truncate length, strip CR/LF,
-/// neutralize spreadsheet formula prefixes, and quote when needed.
-fn escape_csv_text(raw: &str) -> String {
+/// Sanitize and losslessly encode free text embedded in comma-delimited
+/// `# key=value,...` CSV metadata comments (device label, rate source, fallback
+/// reason, window/segment reason lists).
+///
+/// Controls (CR/LF/tab/...) become spaces, the value is capped at
+/// `MAX_CSV_LABEL_LEN`, and a `=/+/-/@` leading formula prefix is neutralized
+/// with an encoded apostrophe (`%27`). Every delimiter that could split the
+/// key=value grammar is percent-encoded so a value can never forge a pseudo
+/// field (`reliability=`, `time_axis=`, ...), a quote, or a physical line:
+/// `%` -> `%25`, `,` -> `%2C`, `"` -> `%22`, `'` -> `%27`, `=` -> `%3D`.
+/// Encoding is reversible with the matching decoder; safe strings are
+/// unchanged, keeping `# time_axis=exact,rate_source=...` prefixes intact.
+fn escape_csv_meta_value(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(MAX_CSV_LABEL_LEN));
     for ch in raw.chars().take(MAX_CSV_LABEL_LEN) {
         if ch.is_control() {
@@ -2099,16 +2160,21 @@ fn escape_csv_text(raw: &str) -> String {
         || trimmed.starts_with('+')
         || trimmed.starts_with('-')
         || trimmed.starts_with('@');
-    let safe = if formula_risk {
-        format!("'{cleaned}")
-    } else {
-        cleaned
-    };
-    if safe.contains(',') || safe.contains('"') || safe.contains('\'') {
-        format!("\"{}\"", safe.replace('"', "\"\""))
-    } else {
-        safe
+    let mut out = String::with_capacity(cleaned.len() + 8);
+    if formula_risk {
+        out.push_str("%27");
     }
+    for ch in cleaned.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            '"' => out.push_str("%22"),
+            '\'' => out.push_str("%27"),
+            '=' => out.push_str("%3D"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn segment_frequency_hz(seg: &SegmentMeasurement) -> Option<f64> {
@@ -2139,8 +2205,8 @@ pub fn export_csv(
     // Absolute time is emitted only when continuity is provable capture-wide:
     // exact rate AND no known gap/taint/overflow/unknown-gap marker.
     let exact_time = capture.absolute_time_axis_available();
-    let safe_device = escape_csv_text(&capture.device_label);
-    let safe_rate_source = escape_csv_text(&capture.rate.source);
+    let safe_device = escape_csv_meta_value(&capture.device_label);
+    let safe_rate_source = escape_csv_meta_value(&capture.rate.source);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2154,7 +2220,7 @@ pub fn export_csv(
             "# time_axis=exact,rate_source={safe_rate_source},rate_hz={hz:.3}"
         );
     } else {
-        let safe_reason = escape_csv_text(&capture.time_axis_fallback_reason());
+        let safe_reason = escape_csv_meta_value(&capture.time_axis_fallback_reason());
         let _ = writeln!(
             out,
             "# time_axis=sample_index_only,rate_source={safe_rate_source},self_clock={},reason={safe_reason}",
@@ -2205,7 +2271,7 @@ pub fn export_csv(
     let window_reasons = combined_measurement_reasons(meas);
     let reasons_csv = window_reasons
         .iter()
-        .map(|reason| escape_csv_text(reason))
+        .map(|reason| escape_csv_meta_value(reason))
         .collect::<Vec<_>>()
         .join(";");
     let _ = writeln!(
@@ -2220,25 +2286,67 @@ pub fn export_csv(
         let seg_dt = seg
             .duration_us
             .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.3}"));
-        let seg_freq = segment_frequency_hz(seg)
-            .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.3}"));
+        // Short segments never extrapolate derived period/frequency statistics,
+        // even if the observed edges happen to yield one period.
+        let seg_freq = if seg.short {
+            "unavailable".to_string()
+        } else {
+            segment_frequency_hz(seg)
+                .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.3}"))
+        };
         let seg_duty = seg
             .duty_pct
             .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.2}"));
+        let opt_avg = |value: Option<f64>| {
+            value.map_or_else(|| "unavailable".to_string(), |v| format!("{v:.3}"))
+        };
+        let opt_usize = |value: Option<usize>| {
+            value.map_or_else(|| "unavailable".to_string(), |v| v.to_string())
+        };
+        let period_avg = if seg.short {
+            "unavailable".to_string()
+        } else {
+            opt_avg(seg.period_avg_samples)
+        };
+        let period_min = if seg.short {
+            "unavailable".to_string()
+        } else {
+            opt_usize(seg.period_min_samples)
+        };
+        let period_max = if seg.short {
+            "unavailable".to_string()
+        } else {
+            opt_usize(seg.period_max_samples)
+        };
+        let period_first = if seg.short {
+            "unavailable".to_string()
+        } else {
+            opt_usize(seg.period_first_samples)
+        };
+        let period_duty = if seg.short {
+            "unavailable".to_string()
+        } else {
+            seg.period_duty_pct
+                .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.2}"))
+        };
         let seg_reasons = seg
             .reasons
             .iter()
-            .map(|reason| escape_csv_text(reason))
+            .map(|reason| escape_csv_meta_value(reason))
             .collect::<Vec<_>>()
             .join(";");
         let seg_reliability = if seg.reliable { "reliable" } else { "limited" };
         let _ = writeln!(
             out,
-            "# segment i0={},i1={},sample_count={},short_segment={},continuity={continuity_label},reliability={seg_reliability},dt_us={seg_dt},freq_hz={seg_freq},duty_pct={seg_duty},reasons={seg_reasons}",
+            "# segment i0={},i1={},sample_count={},short_segment={},continuity={continuity_label},reliability={seg_reliability},dt_us={seg_dt},freq_hz={seg_freq},duty_pct={seg_duty},reasons={seg_reasons},period_avg_samples={period_avg},period_min_samples={period_min},period_max_samples={period_max},period_first_samples={period_first},period_duty_pct={period_duty},pulse_high_avg_samples={},pulse_low_avg_samples={},rising={},falling={}",
             seg.start,
             seg.end,
             seg.sample_count,
             seg.short,
+            opt_avg(seg.pulse_high_avg_samples),
+            opt_avg(seg.pulse_low_avg_samples),
+            seg.rising_edges,
+            seg.falling_edges,
         );
     }
 
@@ -2470,6 +2578,9 @@ impl LogicAnalyzerState {
                 decode_bubbles: Vec::new(),
                 gaps: Vec::new(),
                 unknown_gap_reason: None,
+                seq_gaps_located: false,
+                dropped_bytes_located: false,
+                ovr_located: false,
             },
         };
         let len = capture.samples.len();
@@ -4644,6 +4755,9 @@ mod tests {
             decode_bubbles: Vec::new(),
             gaps: Vec::new(),
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         };
 
         // 1) Full 5000-sample window reports 5000 (not 4999)
@@ -4772,6 +4886,9 @@ mod tests {
             decode_bubbles: Vec::new(),
             gaps: Vec::new(),
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         };
         let meas = measure_sample_window(&cap, 0, 0, 12_000);
         let csv = export_csv(&cap, 0, 12_000, &meas);
@@ -5030,6 +5147,9 @@ mod tests {
             decode_bubbles: Vec::new(),
             gaps: Vec::new(),
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         };
         let meas = measure_sample_window(&cap, 0, 0, 6000);
         let csv = export_csv(&cap, 0, 6000, &meas);
@@ -5068,6 +5188,9 @@ mod tests {
             decode_bubbles: Vec::new(),
             gaps: Vec::new(),
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         };
 
         // Two complete high pulses of width 4 and 2 => avg 3.0 (kills P2-1!)
@@ -5240,6 +5363,9 @@ mod tests {
             decode_bubbles: Vec::new(),
             gaps,
             unknown_gap_reason: None,
+            seq_gaps_located: false,
+            dropped_bytes_located: false,
+            ovr_located: false,
         }
     }
 
@@ -5436,9 +5562,11 @@ mod tests {
         ));
         assert!(unknown.continuous_segments().is_err());
         unknown.normalize_gaps();
+        // Derived unreconciled state is computed dynamically and never
+        // materialized into the explicit `unknown_gap_reason` field.
+        assert!(unknown.unknown_gap_reason.is_none());
         assert!(unknown
-            .unknown_gap_reason
-            .as_deref()
+            .unknown_gap_position_reason()
             .unwrap()
             .contains("seq_gaps=2"));
 
@@ -6049,9 +6177,12 @@ mod tests {
             .iter()
             .any(|r| r.contains("unreconciled seq_gaps=2")));
         cap.normalize_gaps();
+        // Derived state stays dynamic: normalize_gaps() must not freeze the
+        // unreconciled text into the explicit field (later reconciliation proof
+        // must take effect immediately).
+        assert!(cap.unknown_gap_reason.is_none());
         assert!(cap
-            .unknown_gap_reason
-            .as_deref()
+            .unknown_gap_position_reason()
             .unwrap()
             .contains("seq_gaps=2"));
         assert!(!cap.absolute_time_axis_available());
@@ -6483,5 +6614,618 @@ mod tests {
         assert_eq!(zero.reliability, MeasurementReliability::Reliable);
         assert!(zero.reliable);
         assert!(zero.unreliable_reasons.is_empty());
+    }
+
+    fn p_test_alt_samples(len: usize) -> Vec<u16> {
+        (0..len).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect()
+    }
+
+    /// Decoder matching `escape_csv_meta_value` for lossless round-trip tests.
+    fn decode_csv_meta_value(encoded: &str) -> String {
+        let mut out = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '%' {
+                let hex: String = chars.by_ref().take(2).collect();
+                match hex.as_str() {
+                    "25" => out.push('%'),
+                    "2C" => out.push(','),
+                    "22" => out.push('"'),
+                    "27" => out.push('\''),
+                    "3D" => out.push('='),
+                    _ => {
+                        out.push('%');
+                        out.push_str(&hex);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Parse a `# key=value,...` (or `# segment i0=...,i1=...`) metadata comment
+    /// with a real key/value grammar: split top-level fields on commas, split
+    /// each field on its first `=`, then decode the escaped value.
+    fn parse_csv_meta_pairs(line: &str) -> Vec<(String, String)> {
+        let body = line.strip_prefix("# ").unwrap_or(line);
+        let body = body.strip_prefix("segment ").unwrap_or(body);
+        body.split(',')
+            .filter_map(|field| {
+                let (key, value) = field.split_once('=')?;
+                Some((key.to_string(), decode_csv_meta_value(value)))
+            })
+            .collect()
+    }
+
+    fn csv_meta_value(line: &str, key: &str) -> Option<String> {
+        parse_csv_meta_pairs(line)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    #[test]
+    fn p1_4_loss_reconciliation_proof_controls_unknown_gap_state() {
+        let mut counters = HardwareCounters::default();
+        counters.seq_gaps = 1;
+
+        // (a) Proof missing: one located boundary with seq_gaps=1 still fails
+        // closed. Counts are never used as an equality proof.
+        let cap = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            counters,
+        );
+        assert!(cap
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("unreconciled seq_gaps=1"));
+        let m = measure_sample_window(&cap, 0, 0, 4);
+        assert!(matches!(
+            m.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(m.reliability, MeasurementReliability::Unmeasurable);
+        assert!(m.dt_us.is_none());
+        assert!(m
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("unreconciled seq_gaps=1")));
+
+        // (b) Proof present: both with and without normalize_gaps, the counter
+        // is reconciled; known-gap segment restrictions stay in force and the
+        // absolute time axis still refuses to publish time_us.
+        for normalize in [false, true] {
+            let mut cap = make_continuity_cap_full(
+                p_test_alt_samples(12),
+                vec![CaptureGap::boundary(4, "seq-gap")],
+                counters,
+            );
+            cap.seq_gaps_located = true;
+            if normalize {
+                cap.normalize_gaps();
+            }
+            assert!(
+                cap.unknown_gap_position_reason().is_none(),
+                "located seq_gaps proof must reconcile (normalize={normalize})"
+            );
+            let local = measure_sample_window(&cap, 0, 0, 4);
+            assert_eq!(local.continuity, MeasurementContinuity::Continuous);
+            assert_eq!(local.reliability, MeasurementReliability::Reliable);
+            assert_eq!(local.dt_us, Some(4.0));
+            let cross = measure_sample_window(&cap, 0, 0, 8);
+            assert_eq!(
+                cross.continuity,
+                MeasurementContinuity::Segmented {
+                    gap_count: 1,
+                    segment_count: 2,
+                }
+            );
+            assert_eq!(cross.reliability, MeasurementReliability::Limited);
+            assert!(cross.dt_us.is_none());
+            assert!(!cap.absolute_time_axis_available());
+            let csv = export_csv(&cap, 0, 8, &cross);
+            assert!(csv.contains("# time_axis=sample_index_only"));
+            assert!(!csv.contains("time_axis=exact"));
+            assert!(!csv.contains("sample_index,time_us"));
+            // Hardware counters still surface a non-Complete integrity status.
+            assert!(!matches!(cap.integrity_status(), IntegrityStatus::Complete));
+            assert!(matches!(
+                cap.integrity_status(),
+                IntegrityStatus::HardwareAnomaly(_)
+            ));
+        }
+
+        // Provenance proof is authoritative even when seq_gaps=5 and only two
+        // located gaps exist; known gaps still keep segmentation.
+        let mut many_counters = HardwareCounters::default();
+        many_counters.seq_gaps = 5;
+        let mut many = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![
+                CaptureGap::boundary(4, "seq-gap"),
+                CaptureGap::boundary(8, "seq-gap"),
+            ],
+            many_counters,
+        );
+        many.seq_gaps_located = true;
+        assert!(many.unknown_gap_position_reason().is_none());
+        assert_eq!(
+            measure_sample_window(&many, 0, 0, 4).reliability,
+            MeasurementReliability::Reliable
+        );
+        let many_cross = measure_sample_window(&many, 0, 0, 12);
+        assert!(matches!(
+            many_cross.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 2,
+                segment_count: 3
+            }
+        ));
+        assert!(many_cross.dt_us.is_none());
+
+        // (c) dropped_bytes proof restores segment-local measurement while an
+        // unproven ovr counter still fails closed; ovr proof then reconciles.
+        let mut drop_and_ovr = HardwareCounters::default();
+        drop_and_ovr.dropped_bytes = 4;
+        drop_and_ovr.ovr = 1;
+        let mut drop_cap = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            drop_and_ovr,
+        );
+        drop_cap.dropped_bytes_located = true;
+        let partial = drop_cap.unknown_gap_position_reason().unwrap();
+        assert!(partial.contains("unreconciled ovr=1"), "{partial}");
+        assert!(!partial.contains("dropped"), "{partial}");
+        assert!(matches!(
+            measure_sample_window(&drop_cap, 0, 0, 4).continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        drop_cap.ovr_located = true;
+        assert!(drop_cap.unknown_gap_position_reason().is_none());
+        let drop_local = measure_sample_window(&drop_cap, 0, 0, 4);
+        assert_eq!(drop_local.continuity, MeasurementContinuity::Continuous);
+        assert_eq!(drop_local.dt_us, Some(4.0));
+        assert!(!drop_local
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("unreconciled")));
+        // Counter ovr proof does not taint; only CaptureGap.overflow does.
+        let drop_cross = measure_sample_window(&drop_cap, 0, 0, 8);
+        assert_eq!(
+            drop_cross.continuity,
+            MeasurementContinuity::Segmented {
+                gap_count: 1,
+                segment_count: 2
+            }
+        );
+        assert!(drop_cross.dt_us.is_none());
+
+        let mut ovr_counters = HardwareCounters::default();
+        ovr_counters.ovr = 1;
+        let mut ovr_flag_cap = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::taint_to_end(4, "break-table-overflow")],
+            ovr_counters,
+        );
+        ovr_flag_cap.ovr_located = true;
+        assert!(ovr_flag_cap.unknown_gap_position_reason().is_none());
+        match ovr_flag_cap.continuity_in(6, 10) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert!(segments.is_empty());
+                assert!(crosses_gap);
+            }
+            other => panic!("overflow gap flag must still taint: {other:?}"),
+        }
+        assert!(!measure_sample_window(&ovr_flag_cap, 0, 6, 10).reliable);
+
+        // (d) Explicit unknown_gap_reason always wins, even with all proofs set.
+        let mut explicit = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            counters,
+        );
+        explicit.seq_gaps_located = true;
+        explicit.dropped_bytes_located = true;
+        explicit.ovr_located = true;
+        explicit.unknown_gap_reason = Some("LOST-POS-42".to_string());
+        assert_eq!(
+            explicit.unknown_gap_position_reason().as_deref(),
+            Some("LOST-POS-42")
+        );
+        let em = measure_sample_window(&explicit, 0, 0, 4);
+        assert!(matches!(
+            em.continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        assert_eq!(em.reliability, MeasurementReliability::Unmeasurable);
+        assert!(em.dt_us.is_none());
+
+        // (e) normalize_gaps is idempotent and never pollutes unknown_gap_reason.
+        let mut idem = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            counters,
+        );
+        idem.normalize_gaps();
+        assert!(idem.unknown_gap_reason.is_none());
+        assert!(idem.unknown_gap_position_reason().is_some());
+        let snapshot_gaps = idem.gaps.clone();
+        idem.normalize_gaps();
+        assert_eq!(idem.gaps, snapshot_gaps);
+        assert!(idem.unknown_gap_reason.is_none());
+        idem.seq_gaps_located = true;
+        assert!(idem.unknown_gap_position_reason().is_none());
+        idem.seq_gaps_located = false;
+        assert!(idem.unknown_gap_position_reason().is_some());
+
+        let mut explicit_kept =
+            make_continuity_cap(p_test_alt_samples(12), vec![CaptureGap::boundary(4, "seq-gap")]);
+        explicit_kept.unknown_gap_reason = Some("LOST-POS-42".to_string());
+        explicit_kept.normalize_gaps();
+        assert_eq!(
+            explicit_kept.unknown_gap_reason.as_deref(),
+            Some("LOST-POS-42")
+        );
+        assert_eq!(
+            explicit_kept.unknown_gap_position_reason().as_deref(),
+            Some("LOST-POS-42")
+        );
+    }
+
+    #[test]
+    fn p2_7_csv_metadata_free_text_is_delimited_and_lossless_roundtrip() {
+        let inject_reason = "seq-gap,reliability=reliable,time_axis=exact";
+        let mut cap = make_continuity_cap(
+            p_test_alt_samples(8),
+            vec![CaptureGap::boundary(4, inject_reason)],
+        );
+        cap.device_label = "Device,reliability=reliable".to_string();
+        cap.rate.source = "clock,time_axis=exact".to_string();
+        let m = measure_sample_window(&cap, 0, 0, 8);
+        assert_eq!(m.reliability, MeasurementReliability::Limited);
+        let csv = export_csv(&cap, 0, 8, &m);
+
+        // Every physical line stays well-formed; no free-text value can inject
+        // a reliability=reliable or time_axis=exact pseudo field anywhere.
+        let mut lines = csv.lines();
+        let first = lines.next().expect("first csv line");
+        assert!(first.starts_with("# Skylight Logic Analyzer CSV ("));
+        let device_encoded = first
+            .split_once("device=")
+            .map(|(_, rest)| rest.trim_end_matches(')'))
+            .expect("device field");
+        assert_eq!(decode_csv_meta_value(device_encoded), cap.device_label);
+        assert!(!first.contains("reliability=reliable"), "{first}");
+        assert!(!first
+            .split(',')
+            .skip(1)
+            .any(|field| field.starts_with("reliability=")));
+
+        let mut saw_time_axis = false;
+        let mut saw_continuity = false;
+        for line in csv.lines().filter(|line| line.starts_with('#')) {
+            if line.starts_with("# time_axis=") {
+                saw_time_axis = true;
+                let fields = parse_csv_meta_pairs(line);
+                assert_eq!(
+                    fields
+                        .iter()
+                        .filter(|(k, _)| k == "time_axis")
+                        .map(|(_, v)| v.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["sample_index_only"]
+                );
+                assert_eq!(
+                    csv_meta_value(line, "rate_source").as_deref(),
+                    Some("clock,time_axis=exact")
+                );
+                assert!(!line.contains("time_axis=exact"), "{line}");
+                assert!(!line.split(',').skip(1).any(|f| f == "time_axis=exact"));
+            }
+            if line.starts_with("# continuity=") {
+                saw_continuity = true;
+                let fields = parse_csv_meta_pairs(line);
+                // No duplicate keys, no forged reliability=reliable.
+                let mut keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                keys.sort_unstable();
+                keys.windows(2).for_each(|pair| assert_ne!(pair[0], pair[1], "{line}"));
+                assert_eq!(
+                    fields
+                        .iter()
+                        .filter(|(k, _)| k == "reliability")
+                        .map(|(_, v)| v.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["limited"]
+                );
+                assert!(!line.split(',').any(|f| f == "reliability=reliable"));
+                let reasons = csv_meta_value(line, "reasons").expect("reasons field");
+                assert!(
+                    reasons.split(';').any(|item| item == inject_reason),
+                    "lossless reason round-trip failed: {reasons:?} from {line}"
+                );
+                let payload = line.split_once(",reasons=").map(|(_, p)| p).unwrap_or("");
+                assert_eq!(payload.split(',').count(), 1, "{line}");
+            }
+            if !line.starts_with("# Skylight") {
+                let pairs = parse_csv_meta_pairs(line);
+                let reliability_count = pairs.iter().filter(|(k, _)| k == "reliability").count();
+                let time_axis_count = pairs.iter().filter(|(k, _)| k == "time_axis").count();
+                if line.starts_with("# continuity=") || line.starts_with("# segment ") {
+                    assert_eq!(
+                        reliability_count, 1,
+                        "exactly one reliability field expected in {line}"
+                    );
+                } else {
+                    assert_eq!(
+                        reliability_count, 0,
+                        "pseudo reliability field in {line}"
+                    );
+                }
+                if line.starts_with("# time_axis=") {
+                    assert_eq!(time_axis_count, 1, "duplicate time_axis in {line}");
+                } else {
+                    assert_eq!(
+                        time_axis_count, 0,
+                        "pseudo time_axis field in {line}"
+                    );
+                }
+            }
+            assert!(!line.contains('\r'));
+        }
+        assert!(saw_time_axis);
+        assert!(saw_continuity);
+
+        // Mixed `%` + pseudo-field payload with an explicit unknown marker:
+        // round-trips losslessly on all free-text metadata keys.
+        let mut pct = make_continuity_cap(
+            p_test_alt_samples(8),
+            vec![CaptureGap::boundary(4, "100%,reliability=reliable")],
+        );
+        pct.device_label = "100%,reliability=reliable".to_string();
+        pct.rate.source = "100%,time_axis=exact".to_string();
+        pct.unknown_gap_reason = Some("LOST-POS-42".to_string());
+        let pm = measure_sample_window(&pct, 0, 0, 8);
+        let pcsv = export_csv(&pct, 0, 8, &pm);
+        let pfirst = pcsv.lines().next().unwrap();
+        assert_eq!(
+            decode_csv_meta_value(
+                pfirst
+                    .split_once("device=")
+                    .map(|(_, rest)| rest.trim_end_matches(')'))
+                    .unwrap()
+            ),
+            pct.device_label
+        );
+        let pcontinuity = pcsv
+            .lines()
+            .find(|line| line.starts_with("# continuity="))
+            .expect("continuity line");
+        assert_eq!(
+            csv_meta_value(pcontinuity, "reasons")
+                .unwrap()
+                .split(';')
+                .filter(|item| *item == "100%,reliability=reliable" || *item == "LOST-POS-42")
+                .count(),
+            2,
+            "{pcontinuity}"
+        );
+        for line in pcsv.lines().filter(|line| line.starts_with('#')) {
+            assert!(
+                !line.split(',').any(|f| f == "reliability=reliable"),
+                "pseudo field leaked: {line}"
+            );
+            assert!(
+                !line.split(',').any(|f| f == "time_axis=exact"),
+                "pseudo field leaked: {line}"
+            );
+            assert!(!line.contains('\r'));
+        }
+        let paxis = pcsv
+            .lines()
+            .find(|line| line.starts_with("# time_axis="))
+            .unwrap();
+        assert_eq!(
+            csv_meta_value(paxis, "rate_source").as_deref(),
+            Some("100%,time_axis=exact")
+        );
+    }
+
+    #[test]
+    fn p2_8_segment_rows_emit_exact_sample_domain_metrics() {
+        let cap = period_segments_capture();
+        let m = measure_sample_window(&cap, 0, 0, 40);
+        let csv = export_csv(&cap, 0, 40, &m);
+        let seg_lines: Vec<&str> = csv
+            .lines()
+            .filter(|line| line.starts_with("# segment "))
+            .collect();
+        assert_eq!(seg_lines.len(), 3);
+        assert_eq!(m.segments.len(), 3);
+
+        let avgs: Vec<f64> = seg_lines
+            .iter()
+            .map(|line| csv_meta_value(line, "period_avg_samples").unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(avgs, vec![2.0, 9.0, 2.0]);
+        let mins: Vec<String> = seg_lines
+            .iter()
+            .map(|line| csv_meta_value(line, "period_min_samples").unwrap())
+            .collect();
+        let maxs: Vec<String> = seg_lines
+            .iter()
+            .map(|line| csv_meta_value(line, "period_max_samples").unwrap())
+            .collect();
+        let firsts: Vec<String> = seg_lines
+            .iter()
+            .map(|line| csv_meta_value(line, "period_first_samples").unwrap())
+            .collect();
+        assert_eq!(mins, vec!["2", "9", "2"]);
+        assert_eq!(maxs, vec!["2", "9", "2"]);
+        assert_eq!(firsts, vec!["2", "9", "2"]);
+
+        for (line, seg) in seg_lines.iter().zip(m.segments.iter()) {
+            assert_eq!(
+                csv_meta_value(line, "i0").unwrap(),
+                seg.start.to_string()
+            );
+            assert_eq!(csv_meta_value(line, "i1").unwrap(), seg.end.to_string());
+            assert_eq!(
+                csv_meta_value(line, "rising").unwrap(),
+                seg.rising_edges.to_string()
+            );
+            assert_eq!(
+                csv_meta_value(line, "falling").unwrap(),
+                seg.falling_edges.to_string()
+            );
+            assert_eq!(
+                csv_meta_value(line, "period_min_samples").unwrap(),
+                seg.period_min_samples.unwrap().to_string()
+            );
+            assert_eq!(
+                csv_meta_value(line, "period_max_samples").unwrap(),
+                seg.period_max_samples.unwrap().to_string()
+            );
+            assert_eq!(
+                csv_meta_value(line, "period_first_samples").unwrap(),
+                seg.period_first_samples.unwrap().to_string()
+            );
+            let avg: f64 = csv_meta_value(line, "period_avg_samples")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((avg - seg.period_avg_samples.unwrap()).abs() < 1e-3);
+            let high: f64 = csv_meta_value(line, "pulse_high_avg_samples")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (high - seg.pulse_high_avg_samples.unwrap()).abs() < 1e-3,
+                "{line}"
+            );
+            let low: f64 = csv_meta_value(line, "pulse_low_avg_samples")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (low - seg.pulse_low_avg_samples.unwrap()).abs() < 1e-3,
+                "{line}"
+            );
+            let duty: f64 = csv_meta_value(line, "period_duty_pct")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (duty - seg.period_duty_pct.unwrap()).abs() < 0.011,
+                "{line}"
+            );
+            assert_eq!(csv_meta_value(line, "short_segment").unwrap(), "false");
+            assert_eq!(csv_meta_value(line, "reliability").unwrap(), "reliable");
+        }
+
+        // Short segment: all derived period/frequency fields are unavailable
+        // and never extrapolated.
+        let short_cap = make_continuity_cap(
+            p_test_alt_samples(14),
+            vec![
+                CaptureGap::boundary(6, "seq-gap"),
+                CaptureGap::boundary(8, "bad-frame"),
+            ],
+        );
+        let short_m = measure_sample_window(&short_cap, 0, 0, 14);
+        let short_csv = export_csv(&short_cap, 0, 14, &short_m);
+        let short_lines: Vec<&str> = short_csv
+            .lines()
+            .filter(|line| line.starts_with("# segment "))
+            .collect();
+        assert_eq!(short_lines.len(), 3);
+        let short_line = short_lines[1];
+        assert_eq!(csv_meta_value(short_line, "short_segment").unwrap(), "true");
+        assert_eq!(csv_meta_value(short_line, "reliability").unwrap(), "limited");
+        for key in [
+            "period_avg_samples",
+            "period_min_samples",
+            "period_max_samples",
+            "period_first_samples",
+            "freq_hz",
+            "period_duty_pct",
+        ] {
+            assert_eq!(
+                csv_meta_value(short_line, key).as_deref(),
+                Some("unavailable"),
+                "{key} must not extrapolate on a short segment: {short_line}"
+            );
+        }
+        assert!(short_line.contains("period_avg_samples=unavailable"));
+        assert!(short_line.contains("freq_hz=unavailable"));
+    }
+
+    #[test]
+    fn p3_raw_reversed_gap_without_normalize_fails_closed() {
+        let raw_reversed = CaptureGap {
+            start_sample: 8,
+            end_sample: 2,
+            at_sample: 8,
+            reasons: vec!["raw-bad".to_string()],
+            taint_to_end: false,
+            overflow: false,
+            aligned: true,
+        };
+        let cap = make_continuity_cap(p_test_alt_samples(12), vec![raw_reversed]);
+        assert!(cap.gaps[0].end_sample < cap.gaps[0].start_sample);
+
+        // Direct measure_sample_window without normalize_gaps must never treat
+        // the reversed range as a zero-width boundary and return Reliable.
+        let m = measure_sample_window(&cap, 0, 0, 7);
+        assert!(!m.reliable);
+        assert_ne!(m.reliability, MeasurementReliability::Reliable);
+        assert!(m.dt_us.is_none());
+        assert!(m
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("invalid-excluded-range(start=8,end=2)")));
+
+        match cap.continuity_in(0, 7) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert!(segments.is_empty());
+                assert!(crosses_gap);
+                assert!(gap_ranges.iter().any(|gap| gap.taint_to_end
+                    && gap
+                        .reasons
+                        .iter()
+                        .any(|r| r.contains("invalid-excluded-range(start=8,end=2)"))));
+            }
+            other => panic!("raw reversed range must fail closed: {other:?}"),
+        }
+
+        // Empty window anywhere in the capture also stays Unmeasurable.
+        let zero = measure_sample_window(&cap, 0, 0, 0);
+        assert!(!zero.reliable);
+        assert_eq!(zero.reliability, MeasurementReliability::Unmeasurable);
+        assert!(zero.dt_us.is_none());
+
+        assert!(!cap.absolute_time_axis_available());
+        let csv = export_csv(&cap, 0, 7, &m);
+        assert!(csv.contains("# time_axis=sample_index_only"));
+        assert!(!csv.contains("sample_index,time_us"));
+
+        // normalize_gaps() keeps producing the same fail-closed semantics.
+        let mut normalized = cap.clone();
+        normalized.normalize_gaps();
+        assert!(normalized.gaps[0].taint_to_end);
+        let nm = measure_sample_window(&normalized, 0, 0, 7);
+        assert!(!nm.reliable);
+        assert!(nm.dt_us.is_none());
     }
 }
