@@ -1,289 +1,158 @@
 /**
  * 明窗目标板卡发现与四通道统一闭环 P1：L0 纯身份函数（无 I/O、无 Node 内建）。
  *
- * 在 `bench-contract.js` 的常量/schema 之上实现：
- * - 类型化 v1 稳定设备 ID（`bench-v1:<role>:<kind>:<canonical>`）生成与大小写规范化；
+ * 在 `bench-contract.js` 的常量/schema/Host 证据载体之上实现：
+ * - 类型化 v1 稳定设备 ID（`bench-v1:<role>:<kind>:<canonical>`）生成（只接受 Host 证据）；
+ * - 克隆 serial 一致性判定（稳定 ID + VID/PID + 实例上下文三维一致）；
  * - 物理等价组 `equivalenceKeys` 与主所有权键 `canonicalOwnershipKey`（跨项目冲突判定）；
- * - targetId/profileRef 解析（仅 esp32s3 / stm32u5a5，arm-cortex-m 等一律拒绝）；
- * - benchId 派生（域分隔 + 版本化规范输入 + 纯 JS SHA-256，取 128 bit 输出 `bench-<32-hex>`）；
- * - 身份证据一致性与 VID/PID 辅助证据判定（克隆 serial 检测）；
- * - SSH 主机归属范围隔离（远端主机外设不冒充本机外设）。
+ * - benchId / targetId 等契约函数从 bench-contract 重新导出，保持既有导入路径。
  *
- * 重要设计选择：stableDeviceId 只由 `role + kind + canonical` 组成；VID/PID 不进入 ID，
- * 仅作为辅助证据。所以 VID/PID 变化不会改变 stableDeviceId，但一致性判定会返回
- * `bench/identity-mismatch`（需要重新识别/拒绝绑定）。
+ * 重要设计选择：stableDeviceId 只由 `role + kind + canonical` 组成；VID/PID 与枚举实例上下文
+ * 不进入 ID，而是作为辅助证据；克隆判定要求三者同时匹配才确认同一物理设备。
  */
 
 import {
   BENCH_ERROR_CODES,
-  BENCH_ID_DOMAIN,
-  BENCH_ID_HEX_LENGTH,
-  BENCH_ID_INPUT_VERSION,
-  BENCH_ID_MIN_BITS,
   HOST_REF_PATTERN,
   IDENTITY_SOURCE,
   KIND_ALLOWED_IDENTITY_SOURCES,
-  PNP_SERIAL_CANONICAL_PATTERN,
   ROLE_ALLOWED_STABLE_ID_KINDS,
-  SSH_HOST_CANONICAL_PATTERN,
   STABLE_DEVICE_ID_PREFIX,
   STABLE_ID_CASE_RULES,
   STABLE_ID_KINDS,
   STABLE_ID_ROLES,
   TARGET_PROFILE_FORMATS,
-  USB_SERIAL_CANONICAL_PATTERN,
   benchFailure,
   benchProjectKeyFailure,
-  bindableRoleProblem,
+  canonicalIdentityForKind,
   forbiddenSecretFailure,
   identitySourceFailure,
-  isLocatorOrPathLike,
-  normalizeChipUid24,
-  normalizeMacAddress,
+  isHostEvidence,
+  normalizeContainerId,
+  normalizeHostInstanceContext,
   normalizeSshFingerprintToken,
-  normalizeTargetId,
+  normalizeVidPidPair,
   parseStableDeviceId,
+  sha256Hex,
   targetProfileFailure,
 } from './bench-contract.js';
 
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hasControlChars = (value) => /[\u0000-\u001f\u007f]/u.test(value);
+export {
+  checkBenchIdCollision,
+  compareExpectedRevision,
+  compareOptionalRevision,
+  createHostEvidence,
+  deriveBenchId,
+  deriveBenchIdWithSalt,
+  isHostEvidence,
+  nextRevision,
+  resolveBenchIdCollision,
+  resolveTargetId,
+  verifyBenchId,
+} from './bench-contract.js';
 
-/* ─────────────────────────── 纯 JS SHA-256 ─────────────────────────── */
+export { sha256Hex };
 
-const SHA256_K = Object.freeze([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-const SHA256_H0 = Object.freeze([
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-]);
-
-const rotr = (value, bits) => ((value >>> bits) | (value << (32 - bits))) >>> 0;
-
-/** 纯 JS UTF-8 编码，不依赖 Buffer / TextEncoder，保持 L0 无内建依赖。 */
-function utf8Bytes(text) {
-  const bytes = [];
-  for (let index = 0; index < text.length; index += 1) {
-    let codePoint = text.charCodeAt(index);
-    if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (next - 0xdc00);
-        index += 1;
-      } else {
-        codePoint = 0xfffd;
-      }
-    } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
-      codePoint = 0xfffd;
-    }
-    if (codePoint <= 0x7f) {
-      bytes.push(codePoint);
-    } else if (codePoint <= 0x7ff) {
-      bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
-    } else if (codePoint <= 0xffff) {
-      bytes.push(0xe0 | (codePoint >> 12), 0x80 | ((codePoint >> 6) & 0x3f), 0x80 | (codePoint & 0x3f));
-    } else {
-      bytes.push(
-        0xf0 | (codePoint >> 18),
-        0x80 | ((codePoint >> 12) & 0x3f),
-        0x80 | ((codePoint >> 6) & 0x3f),
-        0x80 | (codePoint & 0x3f),
-      );
-    }
+const isCleanPlainObject = (value) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
   }
-  return bytes;
-}
-
-/** 纯 JS SHA-256（返回 64 位小写十六进制）；L0 禁止 import node:crypto。 */
-export function sha256Hex(text) {
-  const bytes = utf8Bytes(String(text));
-  const bitLength = bytes.length * 8;
-  const padded = bytes.slice();
-  padded.push(0x80);
-  while (padded.length % 64 !== 56) padded.push(0);
-  const bitLengthHi = Math.floor(bitLength / 0x100000000) >>> 0;
-  const bitLengthLo = bitLength >>> 0;
-  padded.push(
-    (bitLengthHi >>> 24) & 0xff, (bitLengthHi >>> 16) & 0xff, (bitLengthHi >>> 8) & 0xff, bitLengthHi & 0xff,
-    (bitLengthLo >>> 24) & 0xff, (bitLengthLo >>> 16) & 0xff, (bitLengthLo >>> 8) & 0xff, bitLengthLo & 0xff,
-  );
-
-  const hash = SHA256_H0.slice();
-  const w = new Array(64).fill(0);
-  for (let offset = 0; offset < padded.length; offset += 64) {
-    for (let i = 0; i < 16; i += 1) {
-      const base = offset + i * 4;
-      w[i] = (
-        ((padded[base] << 24) >>> 0)
-        | ((padded[base + 1] << 16) >>> 0)
-        | ((padded[base + 2] << 8) >>> 0)
-        | (padded[base + 3] >>> 0)
-      ) >>> 0;
-    }
-    for (let i = 16; i < 64; i += 1) {
-      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
-      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = hash;
-    for (let i = 0; i < 64; i += 1) {
-      const s1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
-      const ch = ((e & f) ^ (~e & g)) >>> 0;
-      const temp1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const s0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
-      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
-      const temp2 = (s0 + maj) >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-    hash[0] = (hash[0] + a) >>> 0;
-    hash[1] = (hash[1] + b) >>> 0;
-    hash[2] = (hash[2] + c) >>> 0;
-    hash[3] = (hash[3] + d) >>> 0;
-    hash[4] = (hash[4] + e) >>> 0;
-    hash[5] = (hash[5] + f) >>> 0;
-    hash[6] = (hash[6] + g) >>> 0;
-    hash[7] = (hash[7] + h) >>> 0;
-  }
-  return hash.map((word) => word.toString(16).padStart(8, '0')).join('');
-}
-
-/* ─────────────────────────── 稳定设备 ID ─────────────────────────── */
-
-const SOURCE_TO_KIND = Object.freeze(
-  Object.entries(KIND_ALLOWED_IDENTITY_SOURCES).flatMap(([kind, sources]) => sources.map((source) => [source, kind])),
-);
+};
+const hasOwn = (value, key) => Object.hasOwn(value, key);
 
 function unstableIdentity(message, details = {}, reason = 'unstable-device-id') {
   return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, message, details, reason);
 }
 
-function auxiliaryEvidenceOf(input) {
-  const vendorValue = input.vendorId ?? input.vid;
-  const productValue = input.productId ?? input.pid;
-  if (vendorValue === undefined && productValue === undefined) return { ok: true, vidPid: null };
-  if (vendorValue === undefined || productValue === undefined) {
-    return { ok: false, reason: 'vid-pid-pair-required' };
-  }
-  if (typeof vendorValue !== 'string' || typeof productValue !== 'string') {
-    return { ok: false, reason: 'vid-pid-string-required' };
-  }
-  const vendor = vendorValue.trim().toUpperCase().replace(/^0X/u, '');
-  const product = productValue.trim().toUpperCase().replace(/^0X/u, '');
-  if (!/^[0-9A-F]{4}$/u.test(vendor) || !/^[0-9A-F]{4}$/u.test(product)) {
-    return { ok: false, reason: 'vid-pid-invalid' };
-  }
-  return { ok: true, vidPid: `${vendor}:${product}` };
+/* ─────────────────────────── 稳定设备 ID ─────────────────────────── */
+
+const SOURCE_TO_KIND = Object.freeze(
+  Object.fromEntries(
+    Object.entries(KIND_ALLOWED_IDENTITY_SOURCES).flatMap(([kind, sources]) => sources.map((source) => [source, kind])),
+  ),
+);
+
+function buildStableIdResult({ role, evidence, vidPid }) {
+  const stableDeviceId = `${STABLE_DEVICE_ID_PREFIX}:${role}:${evidence.kind}:${evidence.canonical}`;
+  const auxiliary = Object.freeze({
+    vidPid: vidPid ?? null,
+    instanceContext: evidence.instanceContext ?? null,
+    containerId: evidence.containerId ?? null,
+    instanceToken: evidence.instanceToken ?? null,
+    pnpInstance: evidence.pnpInstance ?? null,
+  });
+  return Object.freeze({
+    ok: true,
+    stableDeviceId,
+    role,
+    kind: evidence.kind,
+    canonical: evidence.canonical,
+    caseRule: STABLE_ID_CASE_RULES[evidence.kind],
+    caseSensitive: STABLE_ID_CASE_RULES[evidence.kind] === 'case-sensitive',
+    identitySource: evidence.identitySource,
+    auxiliary,
+    hostEvidence: evidence,
+  });
 }
 
-function normalizeIdentityForKind(kind, input, source) {
-  const sourceFailure = identitySourceFailure(kind, source);
-  if (sourceFailure !== null) return sourceFailure;
-  switch (kind) {
-    case 'usb-serial': {
-      const raw = input.serial ?? input.value;
-      if (typeof raw !== 'string' || isLocatorOrPathLike(raw)) {
-        return unstableIdentity('USB serial must be a stable descriptor serial, not a COM/path/PnP locator', {
-          kind,
-          value: raw ?? null,
-        }, 'locator-or-path');
-      }
-      if (!USB_SERIAL_CANONICAL_PATTERN.test(raw)) {
-        return unstableIdentity('USB serial contains characters outside the canonical alphabet', { kind, value: raw }, 'invalid-usb-serial');
-      }
-      return { ok: true, canonical: raw };
+/**
+ * 从 Host 证据派生稳定 ID 的显式入口。
+ * 证据必须由 `createHostEvidence` 签发（私有 Symbol 品牌 + 冻结）；普通 JSON 自报来源会被拒绝。
+ */
+export function createStableDeviceIdFromHostEvidence(roleOrEvidence, evidenceOrRole, maybeOptions = {}) {
+  let role;
+  let hostEvidence;
+  let options;
+  if (isHostEvidence(roleOrEvidence)) {
+    hostEvidence = roleOrEvidence;
+    if (typeof evidenceOrRole === 'string') {
+      role = evidenceOrRole;
+      options = maybeOptions;
+    } else {
+      options = evidenceOrRole === undefined || evidenceOrRole === null ? {} : evidenceOrRole;
+      if (isCleanPlainObject(options) && options.role !== undefined) role = options.role;
     }
-    case 'pnp-serial': {
-      const raw = input.serial ?? input.value;
-      if (typeof raw !== 'string' || isLocatorOrPathLike(raw)) {
-        return unstableIdentity('PnP serial must be a verified serial token, not a positional PnP instance or path', {
-          kind,
-          value: raw ?? null,
-        }, 'locator-or-path');
-      }
-      const canonical = raw.toUpperCase();
-      if (!PNP_SERIAL_CANONICAL_PATTERN.test(canonical)) {
-        return unstableIdentity('PnP serial contains characters outside the canonical alphabet', { kind, value: raw }, 'invalid-pnp-serial');
-      }
-      return { ok: true, canonical };
-    }
-    case 'usb-mac': {
-      const raw = input.mac ?? input.value;
-      const mac = normalizeMacAddress(raw);
-      if (mac === null) {
-        return unstableIdentity('usb-mac identity requires a full 6-byte MAC address', { kind, value: raw ?? null }, 'invalid-usb-mac');
-      }
-      return { ok: true, canonical: mac };
-    }
-    case 'chip-uid24': {
-      const raw = input.uid24 ?? input.uid ?? input.value;
-      const uid = normalizeChipUid24(raw);
-      if (uid === null) {
-        return unstableIdentity('chip-uid24 identity requires a 24-hex 96-bit UID', { kind, value: raw ?? null }, 'invalid-chip-uid24');
-      }
-      return { ok: true, canonical: uid };
-    }
-    case 'ssh-host': {
-      const hostRef = input.hostRef;
-      if (typeof hostRef !== 'string' || !HOST_REF_PATTERN.test(hostRef)) {
-        return unstableIdentity('ssh-host identity requires a configured hostRef identifier', {
-          kind,
-          hostRef: hostRef ?? null,
-        }, 'ssh-host-ref-required');
-      }
-      const rawFingerprint = input.hostKeyFingerprint ?? input.fingerprint;
-      if (rawFingerprint === undefined || rawFingerprint === null || rawFingerprint === '') {
-        return unstableIdentity('ssh-host identity requires a verified host key fingerprint', {
-          kind,
-          hostRef,
-        }, 'ssh-fingerprint-required');
-      }
-      const token = normalizeSshFingerprintToken(rawFingerprint);
-      if (token === null) {
-        return unstableIdentity('ssh host key fingerprint must be SHA256:<43 base64>', {
-          kind,
-          hostRef,
-        }, 'ssh-fingerprint-invalid');
-      }
-      const canonical = `${hostRef}:${token}`;
-      if (!SSH_HOST_CANONICAL_PATTERN.test(canonical)) {
-        return unstableIdentity('ssh-host canonical segment is malformed', { kind, canonical }, 'invalid-ssh-host');
-      }
-      return { ok: true, canonical };
-    }
-    default:
-      return unstableIdentity(`unsupported stable identity kind ${String(kind)}`, { kind }, 'stable-id-kind-unknown');
+  } else {
+    role = roleOrEvidence;
+    hostEvidence = evidenceOrRole;
+    options = maybeOptions;
   }
+  if (!isCleanPlainObject(options)) {
+    return unstableIdentity('stable identity options must be a plain object', {}, 'invalid-identity-input');
+  }
+  if ((role === undefined || role === null) && isHostEvidence(hostEvidence)) {
+    role = hostEvidence.role ?? undefined;
+  }
+  if (role === undefined || role === null) {
+    return benchFailure(
+      BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE,
+      'role is required to derive a stable device identity',
+      {},
+      'unsupported-binding-role',
+    );
+  }
+  return createStableDeviceId({ ...options, role, hostEvidence });
 }
 
 /**
  * 生成类型化 v1 稳定设备 ID：`bench-v1:<role>:<kind>:<canonical>`。
  *
- * 输入必须带 Host 写入的 identitySource；缺失、禁止来源、候选来源或与 kind 错配都会返回
- * `bench/unstable-device-id`。VID/PID 只作为辅助证据保留在 `auxiliary.vidPid`，不进入 ID。
+ * 身份来源必须来自 Host 签发的证据载体：`input.hostEvidence` 必须由 `createHostEvidence`
+ * 返回（冻结 + 私有 Symbol 品牌）。旧调用形态（直接把 `identitySource` 字符串放在请求里）
+ * 仅保留用于稳定失败码的校验：来源非法/禁止/候选/与 kind 错配仍返回原有原因；来源看似
+ * 可信但缺少 Host 证据时一律返回 bench/unstable-device-id（identity-source-not-host-evidence）。
  */
 export function createStableDeviceId(input = {}) {
-  if (!isPlainObject(input)) {
-    return unstableIdentity('stable identity input must be an object', {}, 'invalid-identity-input');
+  if (!isCleanPlainObject(input)) {
+    return unstableIdentity('stable identity input must be a plain object', {}, 'invalid-identity-input');
   }
   const secretFailure = forbiddenSecretFailure(input, 'identity');
   if (secretFailure !== null) return secretFailure;
-  const { role, kind } = input;
+  const role = input.role;
   if (role === 'rtt') {
     return benchFailure(
       BENCH_ERROR_CODES.RTT_NOT_BINDABLE,
@@ -300,6 +169,108 @@ export function createStableDeviceId(input = {}) {
       'unsupported-binding-role',
     );
   }
+
+  if (hasOwn(input, 'hostEvidence')) {
+    const evidence = input.hostEvidence;
+    if (!isHostEvidence(evidence)) {
+      return unstableIdentity(
+        'hostEvidence must be issued by createHostEvidence (Host enumeration layer; frozen + private brand)',
+        { role, reason: 'host-evidence-invalid' },
+        'identity-source-not-host-evidence',
+      );
+    }
+    if (hasOwn(input, 'kind') && input.kind !== undefined && input.kind !== evidence.kind) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'stable identity kind does not match Host evidence kind',
+        { role, kind: input.kind ?? null, evidenceKind: evidence.kind },
+        'kind-evidence-mismatch',
+      );
+    }
+    if (hasOwn(input, 'identitySource') && input.identitySource !== undefined && input.identitySource !== evidence.identitySource) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'identitySource does not match Host evidence source',
+        { role, identitySource: input.identitySource ?? null, evidenceSource: evidence.identitySource },
+        'source-evidence-mismatch',
+      );
+    }
+    if (evidence.role !== null && evidence.role !== role) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `requested role ${role} does not match Host evidence role ${evidence.role}`,
+        { role, evidenceRole: evidence.role },
+        'role-evidence-mismatch',
+      );
+    }
+    if (!ROLE_ALLOWED_STABLE_ID_KINDS[role].includes(evidence.kind)) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `role ${role} cannot use stable identity kind ${evidence.kind}`,
+        { role, kind: evidence.kind, allowed: ROLE_ALLOWED_STABLE_ID_KINDS[role] },
+        'role-kind-mismatch',
+      );
+    }
+    const rawFields = ['serial', 'value', 'mac', 'rawMac', 'uid', 'uid24', 'hostRef', 'hostKeyFingerprint', 'fingerprint'];
+    if (rawFields.some((field) => hasOwn(input, field) && input[field] !== undefined)) {
+      if (evidence.kind === 'ssh-host') {
+        if (hasOwn(input, 'hostRef') && input.hostRef !== undefined && input.hostRef !== evidence.hostRef) {
+          return benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'raw hostRef conflicts with Host evidence',
+            { role, evidenceCanonical: evidence.canonical },
+            'identity-evidence-mismatch',
+          );
+        }
+        for (const field of ['hostKeyFingerprint', 'fingerprint']) {
+          if (!hasOwn(input, field) || input[field] === undefined || input[field] === null) continue;
+          const token = normalizeSshFingerprintToken(input[field]);
+          if (token === null) {
+            return unstableIdentity('ssh host key fingerprint must be canonical SHA256:<43 base64>', { field }, 'ssh-fingerprint-invalid');
+          }
+          if (token !== evidence.fingerprintToken) {
+            return benchFailure(
+              BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+              'raw host key fingerprint conflicts with Host evidence',
+              { role, field, evidenceCanonical: evidence.canonical },
+              'identity-evidence-mismatch',
+            );
+          }
+        }
+      } else {
+        const canonical = canonicalIdentityForKind(evidence.kind, input);
+        if (!canonical.ok) return canonical;
+        if (canonical.canonical !== evidence.canonical) {
+          return benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'raw identity fields do not match Host evidence canonical identity',
+            { role, kind: evidence.kind, evidenceCanonical: evidence.canonical, inputCanonical: canonical.canonical },
+            'identity-evidence-mismatch',
+          );
+        }
+      }
+    }
+    let vidPid = evidence.vidPid ?? null;
+    if (hasOwn(input, 'vendorId') || hasOwn(input, 'productId') || hasOwn(input, 'vid') || hasOwn(input, 'pid')) {
+      const aux = normalizeVidPidPair(input.vendorId ?? input.vid, input.productId ?? input.pid);
+      if (!aux.ok) {
+        return unstableIdentity('vendorId/productId auxiliary evidence is malformed', { reason: aux.reason }, aux.reason);
+      }
+      if (vidPid !== null && aux.vidPid !== null && vidPid !== aux.vidPid) {
+        return benchFailure(
+          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+          'vendorId/productId conflicts with Host evidence VID/PID',
+          { evidenceVidPid: vidPid, inputVidPid: aux.vidPid },
+          'vid-pid-mismatch',
+        );
+      }
+      vidPid = vidPid ?? aux.vidPid;
+    }
+    return buildStableIdResult({ role, evidence, vidPid });
+  }
+
+  // 旧调用路径：保留原有失败原因（非法值/来源错误），可信自报来源一律视为未验证。
+  const kind = input.kind;
   if (!STABLE_ID_KINDS.includes(kind)) {
     return unstableIdentity(`stable identity kind ${String(kind)} is not supported`, { kind: kind ?? null }, 'stable-id-kind-unknown');
   }
@@ -311,73 +282,217 @@ export function createStableDeviceId(input = {}) {
       'role-kind-mismatch',
     );
   }
-  const normalized = normalizeIdentityForKind(kind, input, input.identitySource);
-  if (!normalized.ok) return normalized;
-  const auxiliary = auxiliaryEvidenceOf(input);
+  const source = input.identitySource;
+  const sourceFailure = identitySourceFailure(kind, source);
+  if (sourceFailure !== null) return sourceFailure;
+  const canonical = canonicalIdentityForKind(kind, input);
+  if (!canonical.ok) return canonical;
+  const auxiliary = normalizeVidPidPair(input.vendorId ?? input.vid, input.productId ?? input.pid);
   if (!auxiliary.ok) {
     return unstableIdentity('vendorId/productId auxiliary evidence is malformed', { reason: auxiliary.reason }, auxiliary.reason);
   }
-  const stableDeviceId = `${STABLE_DEVICE_ID_PREFIX}:${role}:${kind}:${normalized.canonical}`;
-  return {
-    ok: true,
-    stableDeviceId,
-    role,
-    kind,
-    canonical: normalized.canonical,
-    caseRule: STABLE_ID_CASE_RULES[kind],
-    caseSensitive: STABLE_ID_CASE_RULES[kind] === 'case-sensitive',
-    identitySource: input.identitySource,
-    auxiliary: Object.freeze({ vidPid: auxiliary.vidPid }),
-  };
+  return unstableIdentity(
+    'identitySource is caller-asserted; identity must come from a Host-issued evidence carrier (createHostEvidence)',
+    { role, kind, identitySource: source },
+    'identity-source-not-host-evidence',
+  );
 }
 
 /* ─────────────────────────── 身份证据一致性（克隆 serial） ─────────────────────────── */
 
-function vidPidOf(item) {
-  if (item === null || item === undefined) return null;
-  if (typeof item === 'object') {
-    if (typeof item.auxiliary?.vidPid === 'string') return item.auxiliary.vidPid;
-    if (typeof item.vidPid === 'string') return item.vidPid;
+function evidenceSideContext(item, label) {
+  if (typeof item === 'string') {
+    return { ok: true, stableDeviceId: item, vidPid: null, instanceContext: null };
   }
-  return null;
-}
+  if (!isCleanPlainObject(item)) {
+    return {
+      ok: false,
+      failure: unstableIdentity(`${label} identity evidence must be an object or stableDeviceId string`, { label }, 'invalid-evidence'),
+    };
+  }
+  const directEvidence = isHostEvidence(item);
+  let stableDeviceId = typeof item.stableDeviceId === 'string' ? item.stableDeviceId : null;
+  if (stableDeviceId === null && directEvidence && typeof item.role === 'string') {
+    stableDeviceId = `${STABLE_DEVICE_ID_PREFIX}:${item.role}:${item.kind}:${item.canonical}`;
+  }
+  if (stableDeviceId === null || stableDeviceId.length === 0) {
+    return {
+      ok: false,
+      failure: unstableIdentity(`${label} identity evidence requires stableDeviceId`, { label }, 'stable-id-missing'),
+    };
+  }
+  const parsed = parseStableDeviceId(stableDeviceId);
+  if (!parsed.ok) return { ok: false, failure: parsed };
+  const hostEvidence = isHostEvidence(item.hostEvidence) ? item.hostEvidence : (isHostEvidence(item) ? item : null);
+  const vidSources = [
+    item.auxiliary?.vidPid,
+    item.vidPid,
+    hostEvidence?.vidPid,
+  ].filter((value) => value !== undefined && value !== null);
+  for (const value of vidSources) {
+    if (typeof value !== 'string' || !/^[0-9A-F]{4}:[0-9A-F]{4}$/u.test(value)) {
+      return {
+        ok: false,
+        failure: unstableIdentity(`${label} VID/PID context is malformed`, { label }, 'invalid-vid-pid'),
+      };
+    }
+  }
+  const uniqueVidPids = [...new Set(vidSources)];
+  if (uniqueVidPids.length > 1) {
+    return {
+      ok: false,
+      failure: benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `${label} VID/PID context conflicts`,
+        { label, vidPids: uniqueVidPids },
+        'vid-pid-mismatch',
+      ),
+    };
+  }
+  const vidPid = uniqueVidPids.length === 1 ? uniqueVidPids[0] : null;
 
-/**
- * 同一 stableDeviceId 的辅助证据一致性判定。
- *
- * - stableDeviceId 不同 → bench/identity-mismatch；
- * - stableDeviceId 相同但 VID/PID 证据不同 → bench/identity-mismatch（克隆 serial 嫌疑）；
- * - 任一侧没有 VID/PID 辅助证据时无法判定不一致，按通过处理。
- */
-export function identityEvidenceVerdict(expected, observed) {
-  const expectedId = typeof expected === 'string' ? expected : expected?.stableDeviceId;
-  const observedId = typeof observed === 'string' ? observed : observed?.stableDeviceId;
-  if (typeof expectedId !== 'string' || typeof observedId !== 'string') {
-    return unstableIdentity('identity evidence requires stableDeviceId on both sides', {}, 'stable-id-missing');
+  const instanceKeys = [];
+  const collectInstance = (source, sourceLabel) => {
+    if (!isCleanPlainObject(source)) return null;
+    const aux = source.auxiliary;
+    if (isCleanPlainObject(aux) && typeof aux.instanceContext === 'string' && aux.instanceContext.length > 0) {
+      instanceKeys.push(aux.instanceContext);
+    }
+    const fields = ['containerId', 'container', 'instanceToken', 'instanceId', 'enumerationInstance', 'enumerationToken', 'pnpInstance', 'pnpInstanceId'];
+    if (fields.some((field) => hasOwn(source, field) && source[field] !== undefined && source[field] !== null)) {
+      const normalized = normalizeHostInstanceContext(source);
+      if (!normalized.ok) return normalized;
+      if (normalized.instanceContext !== null) instanceKeys.push(normalized.instanceContext);
+    }
+    void sourceLabel;
+    return null;
+  };
+  const itemInstanceFailure = collectInstance(item, `${label}.item`);
+  if (itemInstanceFailure !== null) return { ok: false, failure: itemInstanceFailure };
+  if (isCleanPlainObject(item.auxiliary)) {
+    const auxFields = ['containerId', 'container', 'instanceToken', 'instanceId', 'enumerationInstance', 'pnpInstance'];
+    if (auxFields.some((field) => hasOwn(item.auxiliary, field) && item.auxiliary[field] !== undefined && item.auxiliary[field] !== null)) {
+      const auxInstance = normalizeHostInstanceContext(item.auxiliary);
+      if (!auxInstance.ok) return { ok: false, failure: auxInstance };
+      if (auxInstance.instanceContext !== null) instanceKeys.push(auxInstance.instanceContext);
+    }
   }
-  if (expectedId !== observedId) {
-    return benchFailure(
-      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-      'observed stableDeviceId does not match the expected identity',
-      { expected: expectedId, observed: observedId },
-      'stable-id-mismatch',
-    );
+  if (hostEvidence !== null) {
+    const evidenceInstanceFailure = collectInstance(hostEvidence, `${label}.hostEvidence`);
+    if (evidenceInstanceFailure !== null) return { ok: false, failure: evidenceInstanceFailure };
   }
-  const expectedVidPid = vidPidOf(expected);
-  const observedVidPid = vidPidOf(observed);
-  if (expectedVidPid !== null && observedVidPid !== null && expectedVidPid !== observedVidPid) {
-    return benchFailure(
-      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-      'same serial appears under a different VID/PID context (possible cloned serial)',
-      { stableDeviceId: expectedId, expectedVidPid, observedVidPid },
-      'vid-pid-mismatch',
-    );
+  const uniqueInstances = [...new Set(instanceKeys)];
+  if (uniqueInstances.length > 1) {
+    return {
+      ok: false,
+      failure: benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `${label} instance context conflicts`,
+        { label, instances: uniqueInstances },
+        'instance-context-conflict',
+      ),
+    };
   }
   return {
     ok: true,
-    stableDeviceId: expectedId,
-    vidPidMatched: expectedVidPid !== null && observedVidPid !== null,
+    stableDeviceId,
+    parsed,
+    vidPid,
+    instanceContext: uniqueInstances.length === 1 ? uniqueInstances[0] : null,
   };
+}
+
+/**
+ * 同一 stableDeviceId 的身份证据一致性判定（克隆 serial 检测）。
+ *
+ * 只有稳定 ID、VID/PID 上下文、枚举实例上下文三者全部存在且一致时才确认同一物理设备：
+ * - stableDeviceId 不同 → bench/identity-mismatch（stable-id-mismatch）；
+ * - 任一方缺 VID/PID → bench/identity-mismatch（vid-pid-context-unverified，vidPidMatched:false）；
+ * - VID/PID 不同 → bench/identity-mismatch（vid-pid-mismatch）；
+ * - 任一方缺实例上下文 → bench/identity-mismatch（instance-context-unverified）；
+ * - 同 serial 同 VID/PID 但实例上下文不同 → bench/identity-mismatch（instance-mismatch）。
+ */
+export function identityEvidenceVerdict(expected, observed) {
+  const left = evidenceSideContext(expected, 'expected');
+  if (!left.ok) return left.failure;
+  const right = evidenceSideContext(observed, 'observed');
+  if (!right.ok) return right.failure;
+  if (left.stableDeviceId !== right.stableDeviceId) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'observed stableDeviceId does not match the expected identity',
+      { expected: left.stableDeviceId, observed: right.stableDeviceId },
+      'stable-id-mismatch',
+    );
+  }
+  if (left.vidPid === null || right.vidPid === null) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'VID/PID context is missing on one or both identity observations; cannot confirm the same physical device',
+      {
+        stableDeviceId: left.stableDeviceId,
+        expectedVidPid: left.vidPid,
+        observedVidPid: right.vidPid,
+        vidPidMatched: false,
+        contextVerified: false,
+      },
+      'vid-pid-context-unverified',
+    );
+  }
+  if (left.vidPid !== right.vidPid) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'same serial appears under a different VID/PID context (possible cloned serial)',
+      {
+        stableDeviceId: left.stableDeviceId,
+        expectedVidPid: left.vidPid,
+        observedVidPid: right.vidPid,
+        vidPidMatched: false,
+      },
+      'vid-pid-mismatch',
+    );
+  }
+  if (left.instanceContext === null || right.instanceContext === null) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'enumeration instance context is missing on one or both observations; cannot confirm the same physical device',
+      {
+        stableDeviceId: left.stableDeviceId,
+        vidPid: left.vidPid,
+        expectedInstance: left.instanceContext,
+        observedInstance: right.instanceContext,
+        vidPidMatched: true,
+        instanceMatched: false,
+        contextVerified: false,
+      },
+      'instance-context-unverified',
+    );
+  }
+  if (left.instanceContext !== right.instanceContext) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'same serial and VID/PID appear on different physical enumeration instances (possible cloned serial)',
+      {
+        stableDeviceId: left.stableDeviceId,
+        vidPid: left.vidPid,
+        expectedInstance: left.instanceContext,
+        observedInstance: right.instanceContext,
+        vidPidMatched: true,
+        instanceMatched: false,
+        contextVerified: true,
+      },
+      'instance-mismatch',
+    );
+  }
+  return Object.freeze({
+    ok: true,
+    stableDeviceId: left.stableDeviceId,
+    vidPid: left.vidPid,
+    vidPidMatched: true,
+    instanceMatched: true,
+    contextVerified: true,
+    instanceContext: left.instanceContext,
+  });
 }
 
 /* ─────────────────────────── targetId / profileRef 解析 ─────────────────────────── */
@@ -385,201 +500,11 @@ export function identityEvidenceVerdict(expected, observed) {
 export function resolveTargetProfile(profileRef) {
   const failure = targetProfileFailure(profileRef);
   if (failure !== null) return failure;
-  return {
+  return Object.freeze({
     ok: true,
     profileRef,
     format: TARGET_PROFILE_FORMATS[profileRef],
-  };
-}
-
-/**
- * 解析并规范化目标身份。
- *
- * 仅允许 esp32s3 / stm32u5a5；arm-cortex-m 等通用 profile 返回
- * `bench/target-profile-unsupported`。身份未确认/缺失返回 `bench/target-unverified`。
- */
-export function resolveTargetId(input = {}) {
-  const source = typeof input === 'string' ? { targetId: input } : input;
-  if (!isPlainObject(source)) {
-    return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'target identity input must be an object or targetId string', {}, 'target-id-required');
-  }
-  if (source.verified === false || source.identityVerified === false || source.confirmed === false) {
-    return benchFailure(
-      BENCH_ERROR_CODES.TARGET_UNVERIFIED,
-      'target identity is not confirmed',
-      { targetId: source.targetId ?? source.deviceRef ?? null },
-      'target-unverified',
-    );
-  }
-  let profileRef = source.profileRef;
-  if (profileRef !== undefined && profileRef !== null) {
-    const profile = resolveTargetProfile(profileRef);
-    if (!profile.ok) return profile;
-  } else {
-    profileRef = null;
-  }
-
-  const rawTarget = source.targetId ?? source.deviceRef;
-  if (rawTarget !== undefined && rawTarget !== null) {
-    if (typeof rawTarget !== 'string') {
-      return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'targetId/deviceRef must be a string', { targetId: rawTarget }, 'target-id-required');
-    }
-    const parsed = normalizeTargetId(rawTarget);
-    if (!parsed.ok) return parsed;
-    if (profileRef !== null && parsed.profileRef !== profileRef) {
-      return benchFailure(
-        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-        `targetId profile ${parsed.profileRef} does not match profileRef ${profileRef}`,
-        { profileRef, targetProfileRef: parsed.profileRef, targetId: parsed.targetId },
-        'target-profile-mismatch',
-      );
-    }
-    return {
-      ok: true,
-      profileRef: parsed.profileRef,
-      targetId: parsed.targetId,
-      idKind: parsed.idKind,
-      canonical: parsed.canonical,
-    };
-  }
-
-  const mac = source.mac ?? source.rawMac;
-  if (mac !== undefined && mac !== null) {
-    if (profileRef !== null && profileRef !== 'esp32s3') {
-      return benchFailure(
-        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-        'MAC target identity belongs to profile esp32s3',
-        { profileRef, targetId: `esp32s3:${mac}` },
-        'target-profile-mismatch',
-      );
-    }
-    const parsed = normalizeTargetId(`esp32s3:${mac}`);
-    if (!parsed.ok) return parsed;
-    return {
-      ok: true,
-      profileRef: 'esp32s3',
-      targetId: parsed.targetId,
-      idKind: parsed.idKind,
-      canonical: parsed.canonical,
-    };
-  }
-
-  const uid = source.uid24 ?? source.uid ?? source.value;
-  if (uid !== undefined && uid !== null) {
-    if (profileRef !== null && profileRef !== 'stm32u5a5') {
-      return benchFailure(
-        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-        'UID24 target identity belongs to profile stm32u5a5',
-        { profileRef, targetId: `stm32u5a5:${uid}` },
-        'target-profile-mismatch',
-      );
-    }
-    const parsed = normalizeTargetId(`stm32u5a5:${uid}`);
-    if (!parsed.ok) return parsed;
-    return {
-      ok: true,
-      profileRef: 'stm32u5a5',
-      targetId: parsed.targetId,
-      idKind: parsed.idKind,
-      canonical: parsed.canonical,
-    };
-  }
-
-  return benchFailure(
-    BENCH_ERROR_CODES.TARGET_UNVERIFIED,
-    'a verified targetId/mac/uid24 is required before generating a benchId',
-    { profileRef },
-    'target-unverified',
-  );
-}
-
-/* ─────────────────────────── benchId 派生与碰撞 ─────────────────────────── */
-
-/**
- * 派生 benchId：`bench-<32-hex>`（128 bit）。
- *
- * 域分隔 `skylight-bench-v1` + 输入版本 + 规范编码的 projectKey / targetId / 排序去重 role-set。
- * 同一输入永远得到同一 ID；角色顺序不影响结果。
- */
-export function deriveBenchId(input = {}) {
-  if (!isPlainObject(input)) {
-    return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
-  }
-  const secretFailure = forbiddenSecretFailure(input, 'benchIdInput');
-  if (secretFailure !== null) return secretFailure;
-  const projectFailure = benchProjectKeyFailure(input.projectKey);
-  if (projectFailure !== null) return projectFailure;
-  const target = resolveTargetId({
-    profileRef: input.profileRef,
-    targetId: input.targetId,
-    deviceRef: input.deviceRef,
-    mac: input.mac,
-    uid: input.uid,
-    uid24: input.uid24,
-    verified: input.verified,
-    identityVerified: input.identityVerified,
   });
-  if (!target.ok) return target;
-
-  let rolesInput = input.roles;
-  if (rolesInput === undefined && Array.isArray(input.bindings)) {
-    rolesInput = input.bindings.map((binding) => (isPlainObject(binding) ? binding.role : undefined));
-  }
-  if (rolesInput === undefined) rolesInput = [];
-  if (!Array.isArray(rolesInput)) {
-    return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'benchId roles must be an array', {}, 'roles-not-array');
-  }
-  const roleSet = new Set();
-  for (const role of rolesInput) {
-    const roleFailure = bindableRoleProblem(role);
-    if (roleFailure !== null) return roleFailure;
-    roleSet.add(role);
-  }
-  const roles = [...roleSet].sort();
-  const canonicalInput = JSON.stringify([
-    BENCH_ID_DOMAIN,
-    BENCH_ID_INPUT_VERSION,
-    input.projectKey,
-    target.targetId,
-    roles,
-  ]);
-  const digest = sha256Hex(`${BENCH_ID_DOMAIN}\n${canonicalInput}`);
-  const benchId = `bench-${digest.slice(0, BENCH_ID_HEX_LENGTH)}`;
-  return {
-    ok: true,
-    benchId,
-    domain: BENCH_ID_DOMAIN,
-    version: BENCH_ID_INPUT_VERSION,
-    projectKey: input.projectKey,
-    targetId: target.targetId,
-    profileRef: target.profileRef,
-    roles: Object.freeze(roles),
-    hashBits: BENCH_ID_HEX_LENGTH * 4,
-    minBits: BENCH_ID_MIN_BITS,
-  };
-}
-
-/** 校验记录里的 benchId 是否确实由 projectKey/targetId/role-set 派生（防止静默换身份）。 */
-export function verifyBenchId(record) {
-  if (!isPlainObject(record)) {
-    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be an object', {}, 'invalid-bench');
-  }
-  const derived = deriveBenchId({
-    projectKey: record.projectKey,
-    profileRef: record.profileRef,
-    targetId: record.targetId,
-    bindings: record.bindings,
-  });
-  if (!derived.ok) return derived;
-  if (record.benchId !== derived.benchId) {
-    return benchFailure(
-      BENCH_ERROR_CODES.ID_COLLISION,
-      'benchId does not match the canonical derivation from projectKey/targetId/role-set',
-      { recorded: record.benchId ?? null, expected: derived.benchId },
-      'bench-id-derivation-mismatch',
-    );
-  }
-  return { ok: true, benchId: derived.benchId };
 }
 
 /* ─────────────────────────── 物理等价组与所有权键 ─────────────────────────── */
@@ -588,84 +513,18 @@ export const EQUIVALENCE_KEY_PREFIX = 'bench-equiv-v1';
 export const OWNERSHIP_KEY_PREFIX = 'bench-owner-v1';
 export const OWNERSHIP_KEY_DOMAIN = 'skylight-bench-owner-v1';
 export const OWNERSHIP_KEY_HEX_LENGTH = 32;
-export const EQUIVALENCE_ALIAS_TYPES = Object.freeze(['serial', 'mac', 'uid', 'container', 'pnp-parent', 'ssh-host']);
-export const CONTAINER_ID_PATTERN = /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})$/u;
+export const REMOTE_SCOPE_DOMAIN = 'skylight-bench-remote-scope-v1';
+export const EQUIVALENCE_ALIAS_TYPES = Object.freeze(['serial', 'mac', 'uid', 'container', 'ssh-host']);
 
-function normalizeContainerId(raw) {
-  if (typeof raw !== 'string' || raw !== raw.trim() || hasControlChars(raw)) return null;
-  const bare = raw.startsWith('{') && raw.endsWith('}') ? raw.slice(1, -1) : raw;
-  if (!CONTAINER_ID_PATTERN.test(raw) || !/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u.test(bare)) {
-    return null;
-  }
-  return bare.toUpperCase();
-}
+const EQUIVALENCE_RESULT_BRAND = Symbol('skylight-bench-equivalence-result');
+const REMOTE_SCOPE_PATTERN = /^ssh:[a-z][a-z0-9-]{0,63}:[0-9a-f]{32}$/u;
 
-function normalizePnpParent(raw) {
-  if (typeof raw !== 'string' || raw.length === 0 || raw !== raw.trim() || raw.length > 512 || hasControlChars(raw)) {
-    return null;
-  }
-  return raw.toUpperCase();
-}
-
-function scopeOfHostRef(value, label) {
-  if (value === undefined || value === null || value === 'local') return { ok: true, scope: 'local' };
-  if (typeof value !== 'string' || !HOST_REF_PATTERN.test(value)) {
-    return benchFailure(
-      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-      `${label} must be "local" or a configured ssh hostRef`,
-      { [label]: value },
-      'invalid-host-scope',
-    );
-  }
-  return { ok: true, scope: `ssh:${value}` };
-}
-
-function resolveEquivalenceScope(clues, options) {
-  const optionExplicit = options?.executionHostRef !== undefined || options?.viaSshHostRef !== undefined;
-  const optionScope = scopeOfHostRef(options?.executionHostRef ?? options?.viaSshHostRef, 'executionHostRef');
-  if (!optionScope.ok) return optionScope;
-  if (optionExplicit) {
-    for (const clue of clues) {
-      if (!isPlainObject(clue)) continue;
-      const clueHost = clue.executionHostRef ?? clue.viaSshHostRef;
-      if (clueHost === undefined || clueHost === null) continue;
-      const clueScope = scopeOfHostRef(clueHost, 'executionHostRef');
-      if (!clueScope.ok) return clueScope;
-      if (clueScope.scope !== optionScope.scope) {
-        return benchFailure(
-          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-          'equivalent device clues must stay on one execution host scope',
-          { optionScope: optionScope.scope, clueScope: clueScope.scope },
-          'mixed-host-scope',
-        );
-      }
-    }
-    return { ok: true, scope: optionScope.scope };
-  }
-  const scopes = new Set();
-  for (const clue of clues) {
-    if (!isPlainObject(clue)) continue;
-    const clueHost = clue.executionHostRef ?? clue.viaSshHostRef;
-    const clueScope = scopeOfHostRef(clueHost, 'executionHostRef');
-    if (!clueScope.ok) return clueScope;
-    scopes.add(clueScope.scope);
-  }
-  if (scopes.size > 1) {
-    return benchFailure(
-      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-      'equivalent device clues mix local and remote host peripherals',
-      { scopes: [...scopes].sort() },
-      'mixed-host-scope',
-    );
-  }
-  return { ok: true, scope: scopes.size === 1 ? [...scopes][0] : 'local' };
-}
-
-function aliasForIdentity(kind, canonical) {
+function aliasForIdentity(kind, canonical, vidPid) {
   switch (kind) {
     case 'usb-serial':
     case 'pnp-serial':
-      return `serial:${canonical}`;
+      // VID/PID 命名空间：缺失 VID/PID 的线索（no-vidpid）不会与已知 VID/PID 的同 serial 线索合并。
+      return `serial:${vidPid ?? 'no-vidpid'}:${canonical}`;
     case 'usb-mac':
       return `mac:${canonical}`;
     case 'chip-uid24':
@@ -679,84 +538,456 @@ function aliasForIdentity(kind, canonical) {
 
 function inferClueKind(clue) {
   if (typeof clue.kind === 'string' && clue.kind.length > 0) return clue.kind;
-  if (typeof clue.identitySource === 'string' && SOURCE_TO_KIND[clue.identitySource] !== undefined) {
+  if (typeof clue.identitySource === 'string' && hasOwn(SOURCE_TO_KIND, clue.identitySource)) {
     return SOURCE_TO_KIND[clue.identitySource];
   }
-  if ('mac' in clue) return 'usb-mac';
-  if ('uid' in clue || 'uid24' in clue) return 'chip-uid24';
-  if ('hostRef' in clue || 'fingerprint' in clue || 'hostKeyFingerprint' in clue) return 'ssh-host';
+  if (hasOwn(clue, 'mac') || hasOwn(clue, 'rawMac')) return 'usb-mac';
+  if (hasOwn(clue, 'uid') || hasOwn(clue, 'uid24')) return 'chip-uid24';
+  if (hasOwn(clue, 'hostRef') || hasOwn(clue, 'fingerprint') || hasOwn(clue, 'hostKeyFingerprint')) return 'ssh-host';
   return null;
 }
 
+function normalizeScopeHost(value, label) {
+  if (value === undefined || value === null || value === 'local') {
+    return { ok: true, remote: false, hostRef: null };
+  }
+  if (typeof value !== 'string' || !HOST_REF_PATTERN.test(value)) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      `${label} must be "local" or a configured ssh hostRef`,
+      { [label]: value },
+      'invalid-host-scope',
+    );
+  }
+  return { ok: true, remote: true, hostRef: value };
+}
+
+function normalizeScopeFingerprint(value, label) {
+  if (value === undefined || value === null) return { ok: true, present: false, token: null };
+  const token = normalizeSshFingerprintToken(value);
+  if (token === null) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      `${label} must be a canonical SHA256:<43 base64> host key fingerprint`,
+      { [label]: value },
+      'invalid-host-key-fingerprint',
+    );
+  }
+  return { ok: true, present: true, token };
+}
+
+function remoteScopeString(hostRef, fingerprintToken) {
+  // 远端作用域同时绑定 hostRef 与规范化指纹摘要：同 hostRef 不同指纹不再共享所有权键。
+  const digest = sha256Hex(`${REMOTE_SCOPE_DOMAIN}\n${hostRef}\n${fingerprintToken}`).slice(0, 32);
+  return `ssh:${hostRef}:${digest}`;
+}
+
+function resolveEquivalenceScope(clues, options) {
+  const optionHostRaw = options.executionHostRef ?? options.viaSshHostRef;
+  const optionHost = normalizeScopeHost(optionHostRaw, 'executionHostRef');
+  if (!optionHost.ok) return optionHost;
+  const optionFingerprintRaw = options.hostKeyFingerprint ?? options.fingerprint;
+  const optionFingerprint = normalizeScopeFingerprint(optionFingerprintRaw, 'hostKeyFingerprint');
+  if (!optionFingerprint.ok) return optionFingerprint;
+
+  const pairs = [];
+  let sawLocal = false;
+  for (const clue of clues) {
+    if (!isCleanPlainObject(clue)) continue;
+    const clueHasHost = (hasOwn(clue, 'executionHostRef') && clue.executionHostRef !== undefined && clue.executionHostRef !== null)
+      || (hasOwn(clue, 'viaSshHostRef') && clue.viaSshHostRef !== undefined && clue.viaSshHostRef !== null);
+    let clueHost;
+    if (clueHasHost) {
+      clueHost = normalizeScopeHost(clue.executionHostRef ?? clue.viaSshHostRef, 'executionHostRef');
+    } else if (optionHost.remote) {
+      clueHost = { ok: true, remote: true, hostRef: optionHost.hostRef };
+    } else {
+      clueHost = { ok: true, remote: false, hostRef: null };
+    }
+    if (!clueHost.ok) return clueHost;
+    if (!clueHost.remote) {
+      if (clueHasHost) {
+        const clueFingerprintRaw = hasOwn(clue, 'hostKeyFingerprint') && clue.hostKeyFingerprint !== undefined && clue.hostKeyFingerprint !== null
+          ? clue.hostKeyFingerprint
+          : (hasOwn(clue, 'fingerprint') && clue.fingerprint !== undefined && clue.fingerprint !== null ? clue.fingerprint : undefined);
+        const localFingerprint = normalizeScopeFingerprint(clueFingerprintRaw, 'hostKeyFingerprint');
+        if (!localFingerprint.ok) return localFingerprint;
+      }
+      sawLocal = true;
+      pairs.push({ local: true });
+      continue;
+    }
+    const clueFingerprintRaw = hasOwn(clue, 'hostKeyFingerprint') && clue.hostKeyFingerprint !== undefined && clue.hostKeyFingerprint !== null
+      ? clue.hostKeyFingerprint
+      : (hasOwn(clue, 'fingerprint') && clue.fingerprint !== undefined && clue.fingerprint !== null ? clue.fingerprint : undefined);
+    const clueFingerprint = normalizeScopeFingerprint(clueFingerprintRaw, 'hostKeyFingerprint');
+    if (!clueFingerprint.ok) return clueFingerprint;
+    let token = clueFingerprint.token;
+    if (token === null && optionFingerprint.token !== null && optionHost.remote && optionHost.hostRef === clueHost.hostRef) {
+      token = optionFingerprint.token;
+    }
+    if (token === null) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'remote equivalence clues must carry the execution host key fingerprint',
+        { hostRef: clueHost.hostRef },
+        'remote-host-key-required',
+      );
+    }
+    pairs.push({ local: false, hostRef: clueHost.hostRef, token });
+  }
+  if (optionHost.remote) {
+    let token = optionFingerprint.token;
+    if (token === null) {
+      const tokens = [...new Set(
+        pairs
+          .filter((pair) => !pair.local && pair.hostRef === optionHost.hostRef)
+          .map((pair) => pair.token),
+      )];
+      if (tokens.length === 1) token = tokens[0];
+    }
+    if (token === null) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'remote execution host scope requires a host key fingerprint',
+        { hostRef: optionHost.hostRef },
+        'remote-host-key-required',
+      );
+    }
+    pairs.push({ local: false, hostRef: optionHost.hostRef, token });
+  }
+  if (pairs.length === 0) return { ok: true, scope: 'local' };
+  const remotePairs = pairs.filter((pair) => !pair.local);
+  if (sawLocal && remotePairs.length > 0) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'equivalent device clues mix local and remote host peripherals',
+      { scopes: ['local', ...new Set(remotePairs.map((pair) => `ssh:${pair.hostRef}`))].sort() },
+      'mixed-host-scope',
+    );
+  }
+  if (remotePairs.length === 0) return { ok: true, scope: 'local' };
+  const uniqueIdentities = [...new Set(remotePairs.map((pair) => `${pair.hostRef}|${pair.token}`))];
+  if (uniqueIdentities.length > 1) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'equivalent device clues mix execution host identities (hostRef + fingerprint must match)',
+      {
+        hostRefs: [...new Set(remotePairs.map((pair) => pair.hostRef))].sort(),
+        fingerprintTokens: [...new Set(remotePairs.map((pair) => pair.token))].sort(),
+      },
+      'mixed-host-scope',
+    );
+  }
+  const { hostRef, token } = remotePairs[0];
+  return { ok: true, scope: remoteScopeString(hostRef, token) };
+}
+
+function extractClueIdentity(clue, index) {
+  const identityFieldNames = ['stableDeviceId', 'serial', 'value', 'mac', 'rawMac', 'uid', 'uid24', 'hostRef', 'hostKeyFingerprint', 'fingerprint'];
+  const hasIdentityFields = identityFieldNames.some((field) => hasOwn(clue, field) && clue[field] !== undefined);
+  const directEvidence = isHostEvidence(clue);
+  const hasEvidenceField = hasOwn(clue, 'hostEvidence') || directEvidence;
+  if (!hasIdentityFields && !hasEvidenceField) {
+    return { ok: true, identity: null };
+  }
+  if (!hasEvidenceField) {
+    // 没有 Host 证据载体：保留既有具体失败原因，但可信自报来源一律 fail-closed。
+    const rawFieldNames = identityFieldNames.filter((field) => field !== 'stableDeviceId');
+    const hasRaw = rawFieldNames.some((field) => hasOwn(clue, field) && clue[field] !== undefined);
+    if (!hasRaw) {
+      return {
+        ok: false,
+        failure: unstableIdentity(
+          'clue identity must come from a Host-issued evidence carrier (clue.hostEvidence)',
+          { index },
+          'identity-source-not-host-evidence',
+        ),
+      };
+    }
+    let kind = inferClueKind(clue);
+    if (kind === null) {
+      if (hasOwn(clue, 'serial') || hasOwn(clue, 'value')) kind = 'usb-serial';
+      else {
+        return {
+          ok: false,
+          failure: unstableIdentity('serial clues require an explicit kind/identitySource', { index }, 'clue-kind-required'),
+        };
+      }
+    }
+    if (!STABLE_ID_KINDS.includes(kind)) {
+      return {
+        ok: false,
+        failure: unstableIdentity(`clue kind ${String(kind)} is not supported`, { index, kind }, 'stable-id-kind-unknown'),
+      };
+    }
+    let source = clue.identitySource;
+    if (source === undefined && kind === 'usb-mac') source = IDENTITY_SOURCE.USB_MAC;
+    else if (source === undefined && kind === 'chip-uid24') source = IDENTITY_SOURCE.CHIP_UID24;
+    else if (source === undefined && kind === 'ssh-host') source = IDENTITY_SOURCE.SSH_CONFIGURED_HOST_KEY;
+    const sourceFailure = identitySourceFailure(kind, source);
+    if (sourceFailure !== null) return { ok: false, failure: sourceFailure };
+    const normalized = canonicalIdentityForKind(kind, clue);
+    if (!normalized.ok) return { ok: false, failure: normalized };
+    return {
+      ok: false,
+      failure: unstableIdentity(
+        'clue identitySource is caller-asserted; clue identity must come from a Host-issued evidence carrier',
+        { index, kind, identitySource: source, canonical: normalized.canonical },
+        'identity-source-not-host-evidence',
+      ),
+    };
+  }
+  const evidence = directEvidence ? clue : clue.hostEvidence;
+  if (!isHostEvidence(evidence)) {
+    return {
+      ok: false,
+      failure: unstableIdentity(
+        'clue.hostEvidence must be issued by createHostEvidence (frozen + private brand)',
+        { index },
+        'identity-source-not-host-evidence',
+      ),
+    };
+  }
+  if (hasOwn(clue, 'kind') && clue.kind !== undefined && clue.kind !== evidence.kind) {
+    return {
+      ok: false,
+      failure: benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'clue kind conflicts with Host evidence kind',
+        { index, clueKind: clue.kind ?? null, evidenceKind: evidence.kind },
+        'conflicting-clue-identifiers',
+      ),
+    };
+  }
+  if (hasOwn(clue, 'identitySource') && clue.identitySource !== undefined) {
+    const sourceFailure = identitySourceFailure(evidence.kind, clue.identitySource);
+    if (sourceFailure !== null) return { ok: false, failure: sourceFailure };
+    if (clue.identitySource !== evidence.identitySource) {
+      return {
+        ok: false,
+        failure: benchFailure(
+          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+          'clue identitySource conflicts with Host evidence source',
+          { index, clueSource: clue.identitySource, evidenceSource: evidence.identitySource },
+          'conflicting-clue-identifiers',
+        ),
+      };
+    }
+  }
+  if (hasOwn(clue, 'stableDeviceId') && clue.stableDeviceId !== undefined && clue.stableDeviceId !== null) {
+    const parsed = parseStableDeviceId(clue.stableDeviceId);
+    if (!parsed.ok) return { ok: false, failure: parsed };
+    if (parsed.kind !== evidence.kind || parsed.canonical !== evidence.canonical) {
+      return {
+        ok: false,
+        failure: benchFailure(
+          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+          'clue stableDeviceId conflicts with Host evidence identity',
+          { index, stableDeviceId: clue.stableDeviceId, evidenceCanonical: evidence.canonical },
+          'conflicting-clue-identifiers',
+        ),
+      };
+    }
+  }
+  // 原始身份字段也必须与 Host 证据一致；同一线索里多个不同值视为冲突。
+  const rawCanonicals = [];
+  if (evidence.kind === 'usb-serial' || evidence.kind === 'pnp-serial') {
+    for (const field of ['serial', 'value']) {
+      if (!hasOwn(clue, field) || clue[field] === undefined) continue;
+      const raw = clue[field];
+      if (typeof raw !== 'string') {
+        return {
+          ok: false,
+          failure: unstableIdentity('clue serial must be a stable string identity', { index, field }, 'locator-or-path'),
+        };
+      }
+      const canonical = canonicalIdentityForKind(evidence.kind, { serial: raw });
+      if (!canonical.ok) return { ok: false, failure: canonical };
+      rawCanonicals.push(canonical.canonical);
+    }
+  } else if (evidence.kind === 'usb-mac') {
+    for (const field of ['mac', 'rawMac', 'value']) {
+      if (!hasOwn(clue, field) || clue[field] === undefined) continue;
+      const canonical = canonicalIdentityForKind(evidence.kind, { mac: clue[field] });
+      if (!canonical.ok) return { ok: false, failure: canonical };
+      rawCanonicals.push(canonical.canonical);
+    }
+  } else if (evidence.kind === 'chip-uid24') {
+    for (const field of ['uid24', 'uid', 'value']) {
+      if (!hasOwn(clue, field) || clue[field] === undefined) continue;
+      const canonical = canonicalIdentityForKind(evidence.kind, { uid24: clue[field] });
+      if (!canonical.ok) return { ok: false, failure: canonical };
+      rawCanonicals.push(canonical.canonical);
+    }
+  } else if (evidence.kind === 'ssh-host') {
+    if (hasOwn(clue, 'hostRef') && clue.hostRef !== undefined) {
+      if (typeof clue.hostRef !== 'string' || clue.hostRef !== evidence.hostRef) {
+        return {
+          ok: false,
+          failure: benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'clue hostRef conflicts with Host evidence',
+            { index, evidenceCanonical: evidence.canonical },
+            'conflicting-clue-identifiers',
+          ),
+        };
+      }
+    }
+    for (const field of ['hostKeyFingerprint', 'fingerprint']) {
+      if (!hasOwn(clue, field) || clue[field] === undefined || clue[field] === null) continue;
+      const token = normalizeSshFingerprintToken(clue[field]);
+      if (token === null) {
+        return {
+          ok: false,
+          failure: unstableIdentity('clue host key fingerprint must be canonical SHA256:<43 base64>', { index, field }, 'ssh-fingerprint-invalid'),
+        };
+      }
+      if (token !== evidence.fingerprintToken) {
+        return {
+          ok: false,
+          failure: benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'clue host key fingerprint conflicts with Host evidence',
+            { index, field, evidenceCanonical: evidence.canonical },
+            'conflicting-clue-identifiers',
+          ),
+        };
+      }
+    }
+  }
+  const uniqueRaw = [...new Set(rawCanonicals)];
+  if (uniqueRaw.length > 1) {
+    return {
+      ok: false,
+      failure: benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'clue carries conflicting raw identity identifiers',
+        { index, candidates: uniqueRaw },
+        'conflicting-clue-identifiers',
+      ),
+    };
+  }
+  if (uniqueRaw.length === 1 && uniqueRaw[0] !== evidence.canonical) {
+    return {
+      ok: false,
+      failure: benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        'clue raw identity conflicts with Host evidence identity',
+        { index, clueCanonical: uniqueRaw[0], evidenceCanonical: evidence.canonical },
+        'conflicting-clue-identifiers',
+      ),
+    };
+  }
+  // 线索上的 VID/PID 辅助证据（若提供）必须与 Host 证据一致；Host 证据缺失 VID/PID 时可补充。
+  let effectiveVidPid = evidence.vidPid ?? null;
+  if (hasOwn(clue, 'vendorId') || hasOwn(clue, 'productId') || hasOwn(clue, 'vid') || hasOwn(clue, 'pid')) {
+    const clueAux = normalizeVidPidPair(clue.vendorId ?? clue.vid, clue.productId ?? clue.pid);
+    if (!clueAux.ok) {
+      return {
+        ok: false,
+        failure: unstableIdentity('vendorId/productId auxiliary evidence is malformed', { index, reason: clueAux.reason }, clueAux.reason),
+      };
+    }
+    if (clueAux.vidPid !== null) {
+      if (effectiveVidPid !== null && effectiveVidPid !== clueAux.vidPid) {
+        return {
+          ok: false,
+          failure: benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'clue vendorId/productId conflicts with Host evidence VID/PID',
+            { index, evidenceVidPid: effectiveVidPid, clueVidPid: clueAux.vidPid },
+            'vid-pid-mismatch',
+          ),
+        };
+      }
+      effectiveVidPid = effectiveVidPid ?? clueAux.vidPid;
+    }
+  }
+  return {
+    ok: true,
+    identity: {
+      kind: evidence.kind,
+      canonical: evidence.canonical,
+      vidPid: effectiveVidPid,
+      containerId: evidence.containerId ?? null,
+    },
+  };
+}
+
 function extractClueAliases(clue, index) {
-  if (!isPlainObject(clue)) {
-    return unstableIdentity('equivalence clue must be an object', { index }, 'invalid-clue');
+  if (!isCleanPlainObject(clue)) {
+    return unstableIdentity('equivalence clue must be a plain object', { index }, 'invalid-clue');
   }
   const secretFailure = forbiddenSecretFailure(clue, `clues[${index}]`);
   if (secretFailure !== null) return secretFailure;
   const aliases = [];
-  if ('stableDeviceId' in clue) {
-    const parsed = parseStableDeviceId(clue.stableDeviceId);
-    if (!parsed.ok) return parsed;
-    aliases.push(aliasForIdentity(parsed.kind, parsed.canonical));
+  const identityResult = extractClueIdentity(clue, index);
+  if (!identityResult.ok) return identityResult.failure;
+  let evidenceContainerId = null;
+  if (identityResult.identity !== null) {
+    const { identity } = identityResult;
+    aliases.push(aliasForIdentity(identity.kind, identity.canonical, identity.vidPid));
+    evidenceContainerId = identity.containerId;
   }
-  const hasIdentityFields = ['serial', 'mac', 'uid', 'uid24', 'hostRef', 'fingerprint', 'hostKeyFingerprint']
-    .some((field) => field in clue);
-  if (hasIdentityFields) {
-    const kind = inferClueKind(clue);
-    if (kind === null) {
-      if ('serial' in clue) {
-        const sourceFailure = identitySourceFailure('usb-serial', clue.identitySource);
-        if (sourceFailure !== null) return sourceFailure;
-      }
-      return unstableIdentity('serial clues require an explicit kind/identitySource', { index }, 'clue-kind-required');
-    }
-    if (!STABLE_ID_KINDS.includes(kind)) {
-      return unstableIdentity(`clue kind ${String(kind)} is not supported`, { index, kind }, 'stable-id-kind-unknown');
-    }
-    let source = clue.identitySource;
-    if (source === undefined || source === null) {
-      if (kind === 'usb-mac') source = IDENTITY_SOURCE.USB_MAC;
-      else if (kind === 'chip-uid24') source = IDENTITY_SOURCE.CHIP_UID24;
-      else if (kind === 'ssh-host') source = IDENTITY_SOURCE.SSH_CONFIGURED_HOST_KEY;
-    }
-    const normalized = normalizeIdentityForKind(kind, clue, source);
-    if (!normalized.ok) return normalized;
-    const alias = aliasForIdentity(kind, normalized.canonical);
-    if (!aliases.includes(alias)) aliases.push(alias);
-  }
-  const containerRaw = clue.containerId ?? clue.container;
-  if (containerRaw !== undefined) {
-    const container = normalizeContainerId(containerRaw);
+
+  // containerId：线索字段或 Host 证据中的容器 GUID 均可作为等价别名，但必须一致。
+  const containerValues = [];
+  if (evidenceContainerId !== null) containerValues.push(evidenceContainerId);
+  for (const field of ['containerId', 'container']) {
+    if (!hasOwn(clue, field) || clue[field] === undefined || clue[field] === null) continue;
+    const container = normalizeContainerId(clue[field]);
     if (container === null) {
       return unstableIdentity('containerId must be a GUID (with or without braces)', { index }, 'invalid-container-id');
     }
-    aliases.push(`container:${container}`);
+    containerValues.push(container);
   }
-  const pnpParentRaw = clue.pnpParent ?? clue.parentInstance ?? clue.pnpParentInstance;
-  if (pnpParentRaw !== undefined) {
-    const parent = normalizePnpParent(pnpParentRaw);
-    if (parent === null) {
-      return unstableIdentity('pnpParent must be a non-empty parent instance segment', { index }, 'invalid-pnp-parent');
-    }
-    aliases.push(`pnp-parent:${parent}`);
+  const uniqueContainers = [...new Set(containerValues)];
+  if (uniqueContainers.length > 1) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'clue containerId conflicts with Host evidence container',
+      { index, containers: uniqueContainers },
+      'conflicting-clue-identifiers',
+    );
   }
+  if (uniqueContainers.length === 1) aliases.push(`container:${uniqueContainers[0]}`);
+
+  // pnpParent / 位置型父实例路径一律不得作为等价组共享键（忽略，不参与别名合并）。
   if (aliases.length === 0) {
-    return unstableIdentity('clue carries no equalizable alias (serial/mac/uid/containerId/pnpParent/ssh-host)', { index }, 'clue-has-no-alias');
+    return unstableIdentity(
+      'clue carries no equalizable Host alias (serial/mac/uid/containerId/ssh-host)',
+      { index },
+      'clue-has-no-alias',
+    );
   }
   return { ok: true, aliases };
+}
+
+function brandEquivalenceResult(result) {
+  Object.defineProperty(result, EQUIVALENCE_RESULT_BRAND, {
+    value: true,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return Object.freeze(result);
 }
 
 /**
  * 从一个物理单元的多个接口线索生成确定性等价键集合与主所有权键。
  *
- * 线索可包含：`stableDeviceId`、`serial/mac/uid24/hostRef+fingerprint`（带 identitySource）、
- * `containerId`、`pnpParent`，以及可选的 `executionHostRef`（远端 SSH 主机外设归属）。
- * 同一组线索与顺序无关；不同物理单元得到不同键。整个等价组作用域隔离在本机/指定远端主机。
+ * 线索必须携带 Host 证据（clue.hostEvidence）提供身份；同一线索内冲突标识一律拒绝。
+ * 等价键包含 VID/PID 命名空间；位置型 pnpParent 不参与共享键；远端作用域同时绑定
+ * executionHostRef 与规范化主机密钥指纹摘要。
  */
 export function equivalenceKeys(clues, options = {}) {
   if (!Array.isArray(clues) || clues.length === 0) {
     return unstableIdentity('equivalenceKeys requires at least one interface clue', {}, 'clues-required');
+  }
+  if (options === undefined || options === null) options = {};
+  if (!isCleanPlainObject(options)) {
+    return unstableIdentity('equivalenceKeys options must be a plain object', {}, 'invalid-options');
   }
   const scopeResult = resolveEquivalenceScope(clues, options);
   if (!scopeResult.ok) return scopeResult;
@@ -774,34 +1005,105 @@ export function equivalenceKeys(clues, options = {}) {
     .sort();
   const ownershipDigest = sha256Hex(`${OWNERSHIP_KEY_DOMAIN}\n${scopeResult.scope}\n${scopedKeys.join('\n')}`);
   const ownershipKey = `${OWNERSHIP_KEY_PREFIX}:${ownershipDigest.slice(0, OWNERSHIP_KEY_HEX_LENGTH)}`;
-  return {
+  return brandEquivalenceResult({
     ok: true,
     scope: scopeResult.scope,
     keys: Object.freeze(scopedKeys),
     canonicalKey: ownershipKey,
     ownershipKey,
-  };
+  });
 }
 
 /** 主所有权键（与 equivalenceKeys 同源、顺序无关）；失败返回结构化冲突。 */
 export function canonicalOwnershipKey(clues, options = {}) {
-  const result = equivalenceKeys(clues, options);
-  if (!result.ok) return result;
+  return equivalenceKeys(clues, options);
+}
+
+function validateGenuineEquivalenceResult(value) {
+  if (!isCleanPlainObject(value) || value[EQUIVALENCE_RESULT_BRAND] !== true || !Object.isFrozen(value)) {
+    return {
+      ok: false,
+      failure: unstableIdentity(
+        'precomputed equivalence results are not trusted; pass clues or a genuine host-computed result',
+        { reason: 'equivalence-result-unverified' },
+        'equivalence-result-invalid',
+      ),
+    };
+  }
+  const scope = value.scope;
+  const scopeValid = scope === 'local' || (typeof scope === 'string' && REMOTE_SCOPE_PATTERN.test(scope));
+  if (!scopeValid) {
+    return {
+      ok: false,
+      failure: unstableIdentity('equivalence result has an invalid scope', { scope: scope ?? null }, 'equivalence-result-invalid'),
+    };
+  }
+  if (!Array.isArray(value.keys) || value.keys.length === 0) {
+    return {
+      ok: false,
+      failure: unstableIdentity('equivalence result must contain at least one key', { reason: 'empty-keys' }, 'equivalence-result-invalid'),
+    };
+  }
+  const prefix = `${EQUIVALENCE_KEY_PREFIX}:${scope}:`;
+  const keys = [];
+  for (const key of value.keys) {
+    if (typeof key !== 'string' || !key.startsWith(prefix) || key.length <= prefix.length || key.includes('\n')) {
+      return {
+        ok: false,
+        failure: unstableIdentity('equivalence result contains a malformed key', { scope }, 'equivalence-result-invalid'),
+      };
+    }
+    keys.push(key);
+  }
+  const uniqueKeys = [...new Set(keys)];
+  if (uniqueKeys.length !== keys.length) {
+    return {
+      ok: false,
+      failure: unstableIdentity('equivalence result contains duplicate keys', { scope }, 'equivalence-result-invalid'),
+    };
+  }
+  const sorted = [...keys].sort();
+  if (sorted.some((key, index) => key !== keys[index])) {
+    return {
+      ok: false,
+      failure: unstableIdentity('equivalence result keys are not in canonical sorted order', { scope }, 'equivalence-result-invalid'),
+    };
+  }
+  const digest = sha256Hex(`${OWNERSHIP_KEY_DOMAIN}\n${scope}\n${keys.join('\n')}`);
+  const expectedOwnershipKey = `${OWNERSHIP_KEY_PREFIX}:${digest.slice(0, OWNERSHIP_KEY_HEX_LENGTH)}`;
+  if (value.ownershipKey !== expectedOwnershipKey || value.canonicalKey !== expectedOwnershipKey) {
+    return {
+      ok: false,
+      failure: unstableIdentity('equivalence result ownership key does not match its keys', { scope }, 'equivalence-result-invalid'),
+    };
+  }
   return {
     ok: true,
-    scope: result.scope,
-    keys: result.keys,
-    ownershipKey: result.ownershipKey,
-    canonicalKey: result.canonicalKey,
+    result: Object.freeze({
+      ok: true,
+      scope,
+      keys: Object.freeze([...keys]),
+      canonicalKey: expectedOwnershipKey,
+      ownershipKey: expectedOwnershipKey,
+    }),
   };
 }
 
 function asEquivalenceSide(value, options) {
   if (Array.isArray(value)) return equivalenceKeys(value, options);
-  if (isPlainObject(value)) {
-    if (value.ok === false && typeof value.code === 'string') return value;
-    if (Array.isArray(value.keys)) return value;
-    if (Array.isArray(value.clues)) return equivalenceKeys(value.clues, value.options ?? options);
+  if (isCleanPlainObject(value)) {
+    if (Array.isArray(value.clues)) {
+      return equivalenceKeys(value.clues, value.options !== undefined ? value.options : options);
+    }
+    if (value[EQUIVALENCE_RESULT_BRAND] === true) {
+      const validated = validateGenuineEquivalenceResult(value);
+      return validated.ok ? validated.result : validated.failure;
+    }
+    return unstableIdentity(
+      'precomputed equivalence keys are not accepted without Host validation; pass clues instead',
+      { reason: 'equivalence-result-unverified' },
+      'equivalence-result-invalid',
+    );
   }
   return unstableIdentity('equivalence side must be clues or an equivalenceKeys result', {}, 'equivalence-side-invalid');
 }
@@ -810,17 +1112,22 @@ function asEquivalenceSide(value, options) {
  * 跨项目等价组冲突判定：任一等价别名重叠且项目不同 → bench/device-already-bound；
  * 同项目不同 bench 重叠 → bench/binding-conflict；不同执行主机作用域永不混同。
  *
- * `existing` / `candidate` 接受 clues 数组、`{ clues }` 或 `equivalenceKeys` 结果。
+ * `existing` / `candidate` 接受 clues 数组、`{ clues, options? }` 或本模块真实签发的
+ * equivalenceKeys 结果（会重新校验键格式、scope、空键与所有权摘要，伪造对象一律拒绝）。
  */
-export function ownershipConflictVerdict({
-  existing = null,
-  candidate = null,
-  existingProjectKey,
-  candidateProjectKey,
-  existingBenchId = null,
-  candidateBenchId = null,
-  options = {},
-} = {}) {
+export function ownershipConflictVerdict(input = {}) {
+  if (!isCleanPlainObject(input)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'ownership conflict input must be a plain object', {}, 'invalid-input');
+  }
+  const {
+    existing = null,
+    candidate = null,
+    existingProjectKey,
+    candidateProjectKey,
+    existingBenchId = null,
+    candidateBenchId = null,
+    options = {},
+  } = input;
   const existingProjectFailure = benchProjectKeyFailure(existingProjectKey);
   if (existingProjectFailure !== null) return existingProjectFailure;
   const candidateProjectFailure = benchProjectKeyFailure(candidateProjectKey);
@@ -830,19 +1137,24 @@ export function ownershipConflictVerdict({
   const right = asEquivalenceSide(candidate, options);
   if (!right.ok) return right;
   if (left.scope !== right.scope) {
-    return {
+    return Object.freeze({
       ok: true,
       overlap: false,
       sameScope: false,
       sharedKeys: Object.freeze([]),
       existingScope: left.scope,
       candidateScope: right.scope,
-    };
+    });
   }
   const rightSet = new Set(right.keys);
   const sharedKeys = left.keys.filter((key) => rightSet.has(key));
   if (sharedKeys.length === 0) {
-    return { ok: true, overlap: false, sameScope: true, sharedKeys: Object.freeze([]) };
+    return Object.freeze({
+      ok: true,
+      overlap: false,
+      sameScope: true,
+      sharedKeys: Object.freeze([]),
+    });
   }
   if (existingProjectKey !== candidateProjectKey) {
     return benchFailure(
@@ -873,7 +1185,7 @@ export function ownershipConflictVerdict({
       'equivalent-device-bound-elsewhere',
     );
   }
-  return {
+  return Object.freeze({
     ok: true,
     overlap: true,
     sameScope: true,
@@ -882,5 +1194,5 @@ export function ownershipConflictVerdict({
     candidateProjectKey,
     existingBenchId,
     candidateBenchId,
-  };
+  });
 }

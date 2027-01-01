@@ -4,18 +4,42 @@
  * 这一份只定义可执行常量、封闭枚举、schema 校验与结构化冲突码：
  * - 可绑定通道角色（probe / serial / power / logic / ssh）与不可绑定通道（debug / rtt）；
  * - benchId / targetId / stableDeviceId 的形状规则与大小写语义；
- * - 身份来源枚举（可信 / 候选 / 禁止）与绑定记录、bench 记录校验；
+ * - Host 签发的身份证据载体（createHostEvidence）与绑定记录、bench 记录校验；
  * - 通道能力卡片纯模型、RTT 派生规则、SSH 在线状态派生规则；
  * - 自动发现清单项状态与「静态工具目录 / 动态设备清单」分离常量；
- * - revision 比较、benchId 碰撞、重复 target 与占用判定。
+ * - revision 比较、benchId 碰撞与重试、重复 target 与占用判定。
  *
- * 该模块只依赖自身；`bench-identity.js` 在其上实现稳定 ID 生成、等价组与 benchId 哈希。
+ * 该模块只依赖既有 L0 模块 `project-scope.js`；`bench-identity.js` 在其上实现
+ * 稳定 ID 生成、等价组与所有权键。
  */
 
 import { projectKeyProblem } from './project-scope.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** 原型干净的普通对象：只接受 Object.prototype 或 null 原型，拒绝类实例/继承链。 */
+const isCleanPlainObject = (value) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+};
+
+const hasOwn = (value, key) => Object.hasOwn(value, key);
 const hasControlChars = (value) => /[\u0000-\u001f\u007f]/u.test(value);
+/** C0/DEL + C1（U+0080–U+009F）+ 双向控制符（U+202A–U+202E、U+2066–U+2069）。 */
+const hasAliasUnsafeControlChars = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
+
+function safeString(value, fallback = '[unprintable]') {
+  try {
+    return typeof value === 'string' ? value : String(value);
+  } catch {
+    return fallback;
+  }
+}
 
 export const BENCH_CONTRACT_VERSION = 1;
 export const BENCH_STATE_VERSION = 1;
@@ -49,20 +73,295 @@ export const BENCH_ERROR_CODES = Object.freeze({
   INVALID_BINDING: 'bench/invalid-binding',
   INVALID_BENCH: 'bench/invalid-bench',
   INVALID_CREDENTIAL_REF: 'bench/invalid-credential-ref',
+  // 通道卡片一致性校验（结构化失败）。
+  INVALID_CARD: 'bench/invalid-card',
 });
 
 export const BENCH_CONFLICT_CODES = Object.freeze(Object.values(BENCH_ERROR_CODES));
 
-/** 结构化失败结果：所有校验/判定函数失败时返回同一形状。 */
+/* ─────────────────────────── 失败对象与 JSON 安全净化 ─────────────────────────── */
+
+const SANITIZE_MAX_DEPTH = 8;
+const SANITIZE_MAX_KEYS = 64;
+const SANITIZE_MAX_ARRAY = 64;
+const SANITIZE_MAX_STRING = 4096;
+const OMIT_DETAIL = Symbol('omit-detail');
+
+function sanitizeDetailValue(value, depth, seen) {
+  if (value === null) return null;
+  const type = typeof value;
+  if (type === 'string') {
+    return value.length > SANITIZE_MAX_STRING ? value.slice(0, SANITIZE_MAX_STRING) : value;
+  }
+  if (type === 'boolean') return value;
+  if (type === 'number') {
+    if (Number.isFinite(value)) return value;
+    return String(value);
+  }
+  if (type === 'bigint') return value.toString();
+  if (type === 'undefined' || type === 'function' || type === 'symbol') return OMIT_DETAIL;
+  if (type !== 'object') return OMIT_DETAIL;
+  if (depth >= SANITIZE_MAX_DEPTH) return '[MaxDepth]';
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out = [];
+      const limit = Math.min(value.length, SANITIZE_MAX_ARRAY);
+      for (let index = 0; index < limit; index += 1) {
+        let item;
+        try {
+          item = value[index];
+        } catch {
+          item = '[Unreadable]';
+        }
+        const sanitized = sanitizeDetailValue(item, depth + 1, seen);
+        out.push(sanitized === OMIT_DETAIL ? null : sanitized);
+      }
+      if (value.length > SANITIZE_MAX_ARRAY) out.push('[Truncated]');
+      return Object.freeze(out);
+    }
+    if (isCleanPlainObject(value)) {
+      const out = {};
+      let names;
+      try {
+        names = Object.getOwnPropertyNames(value);
+      } catch {
+        return Object.freeze({});
+      }
+      let count = 0;
+      for (const key of names) {
+        if (count >= SANITIZE_MAX_KEYS) break;
+        let item;
+        try {
+          item = value[key];
+        } catch {
+          item = '[Unreadable]';
+        }
+        const sanitized = sanitizeDetailValue(item, depth + 1, seen);
+        if (sanitized === OMIT_DETAIL) continue;
+        const safeKey = key.length > 128 ? key.slice(0, 128) : key;
+        out[safeKey] = sanitized;
+        count += 1;
+      }
+      return Object.freeze(out);
+    }
+    let text;
+    try {
+      text = String(value);
+    } catch {
+      text = '[Unserializable]';
+    }
+    return text.length > SANITIZE_MAX_STRING ? text.slice(0, SANITIZE_MAX_STRING) : text;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function sanitizeDetails(details) {
+  if (!isCleanPlainObject(details)) return Object.freeze({});
+  const sanitized = sanitizeDetailValue(details, 0, new WeakSet());
+  if (sanitized === OMIT_DETAIL || sanitized === null || typeof sanitized !== 'object' || Array.isArray(sanitized)) {
+    return Object.freeze({});
+  }
+  return sanitized;
+}
+
+function safeCodeText(code) {
+  const text = safeString(code, '[unprintable-code]');
+  return text.length > 128 ? text.slice(0, 128) : text;
+}
+
+/**
+ * 结构化失败结果：所有校验/判定函数失败时返回同一形状。
+ *
+ * 冲突码在构造器处封闭：枚举外码回退到 bench/invalid-binding，并把净化后的原码写入
+ * details.originalCode；details 递归净化为 JSON 安全、有界、可冻结的纯数据，保证
+ * `JSON.stringify(benchFailure(...))` 对任意输入都不抛错。
+ */
 export function benchFailure(code, message, details = {}, reason = null) {
-  const resolvedReason = reason ?? (typeof details?.reason === 'string' ? details.reason : null);
+  const closed = typeof code === 'string' && BENCH_CONFLICT_CODES.includes(code);
+  const resolvedCode = closed ? code : BENCH_ERROR_CODES.INVALID_BINDING;
+  const sanitized = sanitizeDetails(details);
+  const finalDetails = closed
+    ? sanitized
+    : Object.freeze({ ...sanitized, originalCode: safeCodeText(code) });
+  const detailsReason = hasOwn(sanitized, 'reason') && typeof sanitized.reason === 'string'
+    ? sanitized.reason
+    : null;
+  const resolvedReason = typeof reason === 'string' ? reason : detailsReason;
   return Object.freeze({
     ok: false,
-    code,
+    code: resolvedCode,
     reason: resolvedReason,
-    message,
-    details: Object.freeze({ ...details }),
+    message: safeString(message, 'bench failure'),
+    details: finalDetails,
   });
+}
+
+function unstableIdentity(message, details = {}, reason = 'unstable-device-id') {
+  return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, message, details, reason);
+}
+
+/* ─────────────────────────── 浅/深拷贝与冻结辅助 ─────────────────────────── */
+
+function clonePlainData(value, seen = new Map()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    seen.set(value, out);
+    for (const item of value) out.push(clonePlainData(item, seen));
+    return out;
+  }
+  if (isCleanPlainObject(value)) {
+    const out = {};
+    seen.set(value, out);
+    let names;
+    try {
+      names = Object.getOwnPropertyNames(value);
+    } catch {
+      names = Object.keys(value);
+    }
+    for (const key of names) {
+      let item;
+      try {
+        item = value[key];
+      } catch {
+        continue;
+      }
+      if (item === undefined) continue;
+      out[key] = clonePlainData(item, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
+function freezeDeep(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) freezeDeep(item, seen);
+  } else if (isCleanPlainObject(value)) {
+    for (const key of Object.keys(value)) freezeDeep(value[key], seen);
+  }
+  return Object.freeze(value);
+}
+
+/* ─────────────────────────── 纯 JS SHA-256 ─────────────────────────── */
+
+const SHA256_K = Object.freeze([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const SHA256_H0 = Object.freeze([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const rotr = (value, bits) => ((value >>> bits) | (value << (32 - bits))) >>> 0;
+
+/** 纯 JS UTF-8 编码，不依赖 Buffer / TextEncoder，保持 L0 无内建依赖。 */
+function utf8Bytes(text) {
+  const bytes = [];
+  for (let index = 0; index < text.length; index += 1) {
+    let codePoint = text.charCodeAt(index);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (next - 0xdc00);
+        index += 1;
+      } else {
+        codePoint = 0xfffd;
+      }
+    } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+      codePoint = 0xfffd;
+    }
+    if (codePoint <= 0x7f) {
+      bytes.push(codePoint);
+    } else if (codePoint <= 0x7ff) {
+      bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
+    } else if (codePoint <= 0xffff) {
+      bytes.push(0xe0 | (codePoint >> 12), 0x80 | ((codePoint >> 6) & 0x3f), 0x80 | (codePoint & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (codePoint >> 18),
+        0x80 | ((codePoint >> 12) & 0x3f),
+        0x80 | ((codePoint >> 6) & 0x3f),
+        0x80 | (codePoint & 0x3f),
+      );
+    }
+  }
+  return bytes;
+}
+
+/** 纯 JS SHA-256（返回 64 位小写十六进制）；L0 禁止 import node:crypto。 */
+export function sha256Hex(text) {
+  const bytes = utf8Bytes(String(text));
+  const bitLength = bytes.length * 8;
+  const padded = bytes.slice();
+  padded.push(0x80);
+  while (padded.length % 64 !== 56) padded.push(0);
+  const bitLengthHi = Math.floor(bitLength / 0x100000000) >>> 0;
+  const bitLengthLo = bitLength >>> 0;
+  padded.push(
+    (bitLengthHi >>> 24) & 0xff, (bitLengthHi >>> 16) & 0xff, (bitLengthHi >>> 8) & 0xff, bitLengthHi & 0xff,
+    (bitLengthLo >>> 24) & 0xff, (bitLengthLo >>> 16) & 0xff, (bitLengthLo >>> 8) & 0xff, bitLengthLo & 0xff,
+  );
+
+  const hash = SHA256_H0.slice();
+  const w = new Array(64).fill(0);
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      const base = offset + i * 4;
+      w[i] = (
+        ((padded[base] << 24) >>> 0)
+        | ((padded[base + 1] << 16) >>> 0)
+        | ((padded[base + 2] << 8) >>> 0)
+        | (padded[base + 3] >>> 0)
+      ) >>> 0;
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = hash;
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (s0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    hash[0] = (hash[0] + a) >>> 0;
+    hash[1] = (hash[1] + b) >>> 0;
+    hash[2] = (hash[2] + c) >>> 0;
+    hash[3] = (hash[3] + d) >>> 0;
+    hash[4] = (hash[4] + e) >>> 0;
+    hash[5] = (hash[5] + f) >>> 0;
+    hash[6] = (hash[6] + g) >>> 0;
+    hash[7] = (hash[7] + h) >>> 0;
+  }
+  return hash.map((word) => word.toString(16).padStart(8, '0')).join('');
 }
 
 /* ─────────────────────────── 通道与角色 ─────────────────────────── */
@@ -129,11 +428,11 @@ export function bindableRoleProblem(role) {
       'rtt-not-bindable',
     );
   }
-  if (!BINDABLE_CHANNEL_ROLES.includes(role)) {
+  if (typeof role !== 'string' || !BINDABLE_CHANNEL_ROLES.includes(role)) {
     return benchFailure(
       BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE,
-      `role ${String(role)} is not a bindable bench channel`,
-      { role, allowed: BINDABLE_CHANNEL_ROLES },
+      `role ${safeString(role)} is not a bindable bench channel`,
+      { role: role === undefined ? null : role, allowed: BINDABLE_CHANNEL_ROLES },
       'unsupported-binding-role',
     );
   }
@@ -188,7 +487,8 @@ export const isForbiddenIdentitySource = (source) => FORBIDDEN_IDENTITY_SOURCES.
 
 /**
  * 校验 identitySource 是否在允许集合内且与 kind 匹配。
- * 客户端自报的来源不受信任：不在封闭枚举内、属于禁止/候选来源、或与 kind 错配都拒绝。
+ * 这只是来源枚举校验；来源值本身由调用方给出，必须由 Host 证据载体（createHostEvidence）
+ * 背书才会被稳定 ID / 绑定 / 线索入口接受。
  */
 export function identitySourceFailure(kind, source) {
   if (source === null || source === undefined || source === '') {
@@ -234,8 +534,8 @@ export function identitySourceFailure(kind, source) {
   if (!STABLE_ID_KINDS.includes(kind)) {
     return benchFailure(
       BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
-      `stable device kind ${String(kind)} is not supported`,
-      { kind, source },
+      `stable device kind ${safeString(kind)} is not supported`,
+      { kind: kind === undefined ? null : kind, source },
       'stable-id-kind-unknown',
     );
   }
@@ -259,7 +559,7 @@ export const USB_MAC_CANONICAL_PATTERN = /^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$/;
 export const CHIP_UID24_CANONICAL_PATTERN = /^[0-9a-f]{24}$/;
 export const SSH_HOST_CANONICAL_PATTERN = /^[a-z][a-z0-9-]{0,63}:sha256-[A-Za-z0-9_-]{43}$/;
 export const HOST_REF_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-export const FINGERPRINT_INPUT_PATTERN = /^SHA256:([A-Za-z0-9+/]{43})={0,2}$/iu;
+export const FINGERPRINT_INPUT_PATTERN = /^SHA256:([A-Za-z0-9+/_-]{43})(?:={0,2})$/iu;
 
 const LOCATOR_OR_PATH_PATTERNS = Object.freeze([
   /^COM\d+$/i,
@@ -305,18 +605,73 @@ export function normalizeChipUid24(value) {
   return /^[0-9a-f]{24}$/u.test(token) ? token : null;
 }
 
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function base64CharValue(char) {
+  if (char === '+' || char === '-') return 62;
+  if (char === '/' || char === '_') return 63;
+  const index = B64_ALPHABET.indexOf(char);
+  return index;
+}
+
+function decodeBase64FingerprintToBytes(token) {
+  if (typeof token !== 'string' || token.length !== 43) return null;
+  const values = new Array(43);
+  for (let index = 0; index < 43; index += 1) {
+    const value = base64CharValue(token[index]);
+    if (value < 0) return null;
+    values[index] = value;
+  }
+  // 43 个字符携带 258 bit：32 字节 = 256 bit，最后一个字符的低 2 位必须为 0（规范编码）。
+  if ((values[42] & 0x03) !== 0) return null;
+  const bytes = [];
+  let accumulator = 0;
+  let bits = 0;
+  for (const value of values) {
+    accumulator = (accumulator << 6) | value;
+    bits += 6;
+    while (bits >= 8) {
+      bits -= 8;
+      bytes.push((accumulator >> bits) & 0xff);
+    }
+  }
+  if (bits !== 2 || bytes.length !== 32) return null;
+  return bytes;
+}
+
+function encodeBase64Url(bytes) {
+  let out = '';
+  for (let index = 0; index < bytes.length; index += 3) {
+    const b0 = bytes[index];
+    const b1 = index + 1 < bytes.length ? bytes[index + 1] : 0;
+    const b2 = index + 2 < bytes.length ? bytes[index + 2] : 0;
+    const chunk = (b0 << 16) | (b1 << 8) | b2;
+    out += B64URL_ALPHABET[(chunk >> 18) & 0x3f];
+    out += B64URL_ALPHABET[(chunk >> 12) & 0x3f];
+    const remaining = bytes.length - index;
+    if (remaining > 1) out += B64URL_ALPHABET[(chunk >> 6) & 0x3f];
+    if (remaining > 2) out += B64URL_ALPHABET[chunk & 0x3f];
+  }
+  return out;
+}
+
 /**
  * 归一化 SSH 主机密钥指纹为稳定 token：`sha256-<43 base64url>`。
- * 输入接受 `SHA256:<43 base64>`（前缀大小写不敏感）；载荷大小写敏感。
+ * 输入接受 `SHA256:<43 base64/base64url>`（前缀大小写不敏感）；载荷大小写敏感。
+ * 必须解码为 32 字节且最后一个字符的低 2 位为 0（规范编码），否则返回 null。
  */
 export function normalizeSshFingerprintToken(value) {
   if (typeof value !== 'string') return null;
   const match = FINGERPRINT_INPUT_PATTERN.exec(value);
   if (match === null) return null;
   const base64 = match[1];
-  // 只在真正解码长度上做纯文本校验：43 个 base64 字符表示 32 字节（去掉填充）。
-  const url = base64.replace(/\+/gu, '-').replace(/\//gu, '_');
-  return `sha256-${url}`;
+  const bytes = decodeBase64FingerprintToBytes(base64);
+  if (bytes === null) return null;
+  const canonical = encodeBase64Url(bytes);
+  const normalizedInput = base64.replace(/\+/gu, '-').replace(/\//gu, '_');
+  if (canonical !== normalizedInput) return null;
+  return `sha256-${canonical}`;
 }
 
 /** 校验已规范化的 stableDeviceId canonical 段；不合法返回原因字符串。 */
@@ -403,6 +758,346 @@ export function parseStableDeviceId(value) {
   };
 }
 
+/* ─────────────────────────── 身份规范值与 Host 证据载体 ─────────────────────────── */
+
+/** 归一化 vendorId/productId 辅助证据；只有一对都缺失时返回 null。 */
+export function normalizeVidPidPair(vendorValue, productValue) {
+  const vendorMissing = vendorValue === undefined || vendorValue === null;
+  const productMissing = productValue === undefined || productValue === null;
+  if (vendorMissing && productMissing) return { ok: true, vidPid: null };
+  if (vendorMissing || productMissing) return { ok: false, reason: 'vid-pid-pair-required' };
+  if (typeof vendorValue !== 'string' || typeof productValue !== 'string') {
+    return { ok: false, reason: 'vid-pid-string-required' };
+  }
+  const vendor = vendorValue.trim().toUpperCase().replace(/^0X/u, '');
+  const product = productValue.trim().toUpperCase().replace(/^0X/u, '');
+  if (!/^[0-9A-F]{4}$/u.test(vendor) || !/^[0-9A-F]{4}$/u.test(product)) {
+    return { ok: false, reason: 'vid-pid-invalid' };
+  }
+  return { ok: true, vidPid: `${vendor}:${product}` };
+}
+
+/** 按 kind 规范化身份值（不检查来源枚举；来源检查在 identitySourceFailure）。 */
+export function canonicalIdentityForKind(kind, input) {
+  if (!isCleanPlainObject(input)) {
+    return unstableIdentity('identity input must be a plain object', {}, 'invalid-identity-input');
+  }
+  if (!STABLE_ID_KINDS.includes(kind)) {
+    return unstableIdentity(`unsupported stable identity kind ${safeString(kind)}`, { kind: kind === undefined ? null : kind }, 'stable-id-kind-unknown');
+  }
+  switch (kind) {
+    case 'usb-serial': {
+      const raw = input.serial ?? input.value;
+      if (typeof raw !== 'string' || isLocatorOrPathLike(raw)) {
+        return unstableIdentity('USB serial must be a stable descriptor serial, not a COM/path/PnP locator', {
+          kind,
+          value: raw ?? null,
+        }, 'locator-or-path');
+      }
+      if (!USB_SERIAL_CANONICAL_PATTERN.test(raw)) {
+        return unstableIdentity('USB serial contains characters outside the canonical alphabet', { kind, value: raw }, 'invalid-usb-serial');
+      }
+      return { ok: true, canonical: raw };
+    }
+    case 'pnp-serial': {
+      const raw = input.serial ?? input.value;
+      if (typeof raw !== 'string' || isLocatorOrPathLike(raw)) {
+        return unstableIdentity('PnP serial must be a verified serial token, not a positional PnP instance or path', {
+          kind,
+          value: raw ?? null,
+        }, 'locator-or-path');
+      }
+      const canonical = raw.toUpperCase();
+      if (!PNP_SERIAL_CANONICAL_PATTERN.test(canonical)) {
+        return unstableIdentity('PnP serial contains characters outside the canonical alphabet', { kind, value: raw }, 'invalid-pnp-serial');
+      }
+      return { ok: true, canonical };
+    }
+    case 'usb-mac': {
+      const raw = input.mac ?? input.rawMac ?? input.value;
+      const mac = normalizeMacAddress(raw);
+      if (mac === null) {
+        return unstableIdentity('usb-mac identity requires a full 6-byte MAC address', { kind, value: raw ?? null }, 'invalid-usb-mac');
+      }
+      return { ok: true, canonical: mac };
+    }
+    case 'chip-uid24': {
+      const raw = input.uid24 ?? input.uid ?? input.value;
+      const uid = normalizeChipUid24(raw);
+      if (uid === null) {
+        return unstableIdentity('chip-uid24 identity requires a 24-hex 96-bit UID', { kind, value: raw ?? null }, 'invalid-chip-uid24');
+      }
+      return { ok: true, canonical: uid };
+    }
+    case 'ssh-host': {
+      const hostRef = input.hostRef;
+      if (typeof hostRef !== 'string' || !HOST_REF_PATTERN.test(hostRef)) {
+        return unstableIdentity('ssh-host identity requires a configured hostRef identifier', {
+          kind,
+          hostRef: hostRef ?? null,
+        }, 'ssh-host-ref-required');
+      }
+      const hasFirst = input.hostKeyFingerprint !== undefined && input.hostKeyFingerprint !== null && input.hostKeyFingerprint !== '';
+      const hasSecond = input.fingerprint !== undefined && input.fingerprint !== null && input.fingerprint !== '';
+      if (!hasFirst && !hasSecond) {
+        return unstableIdentity('ssh-host identity requires a verified host key fingerprint', {
+          kind,
+          hostRef,
+        }, 'ssh-fingerprint-required');
+      }
+      const tokenFirst = hasFirst ? normalizeSshFingerprintToken(input.hostKeyFingerprint) : null;
+      const tokenSecond = hasSecond ? normalizeSshFingerprintToken(input.fingerprint) : null;
+      if ((hasFirst && tokenFirst === null) || (hasSecond && tokenSecond === null)) {
+        return unstableIdentity('ssh host key fingerprint must be a canonical SHA256:<43 base64> fingerprint', {
+          kind,
+          hostRef,
+        }, 'ssh-fingerprint-invalid');
+      }
+      if (hasFirst && hasSecond && tokenFirst !== tokenSecond) {
+        return benchFailure(
+          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+          'hostKeyFingerprint and fingerprint disagree',
+          { kind, hostRef },
+          'ssh-fingerprint-mismatch',
+        );
+      }
+      const token = tokenFirst ?? tokenSecond;
+      const canonical = `${hostRef}:${token}`;
+      if (!SSH_HOST_CANONICAL_PATTERN.test(canonical)) {
+        return unstableIdentity('ssh-host canonical segment is malformed', { kind, canonical }, 'invalid-ssh-host');
+      }
+      return { ok: true, canonical, hostRef, fingerprintToken: token };
+    }
+    default:
+      return unstableIdentity(`unsupported stable identity kind ${safeString(kind)}`, { kind }, 'stable-id-kind-unknown');
+  }
+}
+
+/* ─────────────────────────── 实例上下文与容器标识 ─────────────────────────── */
+
+export const CONTAINER_ID_PATTERN = /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})$/u;
+const UUID_BARE_PATTERN = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/u;
+const POSITIONAL_INSTANCE_SEGMENT = /^\d+&[0-9A-Fa-f]+&\d+&\d+$/u;
+
+/** 归一化容器 GUID（可带花括号）为大写裸 GUID；非法返回 null。 */
+export function normalizeContainerId(raw) {
+  if (typeof raw !== 'string' || raw !== raw.trim() || hasControlChars(raw)) return null;
+  const bare = raw.startsWith('{') && raw.endsWith('}') ? raw.slice(1, -1) : raw;
+  if (!CONTAINER_ID_PATTERN.test(raw) || !UUID_BARE_PATTERN.test(bare)) return null;
+  return bare.toUpperCase();
+}
+
+/** 非位置型枚举实例 token；拒绝路径/根集线器/位置段。 */
+export function normalizeEnumerationToken(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 256 || raw !== raw.trim() || hasControlChars(raw)) {
+    return null;
+  }
+  if (/ROOT_HUB/iu.test(raw)) return null;
+  if (isLocatorOrPathLike(raw)) return null;
+  const upper = raw.toUpperCase();
+  if (POSITIONAL_INSTANCE_SEGMENT.test(upper)) return null;
+  return upper;
+}
+
+/** 非位置型 PnP 设备实例（如 USB\VID_303A&PID_1001\SERIAL123）；位置型/根集线器路径返回 null。 */
+export function normalizePnpInstance(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512 || raw !== raw.trim() || hasControlChars(raw)) {
+    return null;
+  }
+  if (/ROOT_HUB/iu.test(raw)) return null;
+  if (/^\\\\/u.test(raw) || /\/dev\//iu.test(raw)) return null;
+  if (/(?:^|[\\/])COM\d+(?:\.|$|[\\/])/iu.test(raw)) return null;
+  if (!/^[A-Za-z0-9._:#&\\/-]+$/u.test(raw)) return null;
+  const segments = raw.split('\\');
+  const last = segments[segments.length - 1];
+  if (last.length === 0 || POSITIONAL_INSTANCE_SEGMENT.test(last)) return null;
+  return raw.toUpperCase();
+}
+
+/**
+ * 归一化一组实例上下文（containerId / 非位置 PnP instance / 枚举实例 token）。
+ * 多个字段同时提供时必须指向同一个实例，否则返回 bench/identity-mismatch。
+ */
+export function normalizeHostInstanceContext(input) {
+  if (!isCleanPlainObject(input)) {
+    return unstableIdentity('instance context input must be a plain object', {}, 'invalid-instance-context');
+  }
+  const entries = [];
+  const containerRaw = hasOwn(input, 'containerId') && input.containerId !== undefined && input.containerId !== null
+    ? input.containerId
+    : hasOwn(input, 'container') && input.container !== undefined && input.container !== null
+      ? input.container
+      : undefined;
+  if (containerRaw !== undefined) {
+    const container = normalizeContainerId(containerRaw);
+    if (container === null) {
+      return unstableIdentity('containerId must be a GUID (with or without braces)', { containerId: containerRaw }, 'invalid-container-id');
+    }
+    entries.push({ type: 'container', key: `container:${container}`, value: container });
+  }
+  const tokenRaw = input.instanceToken
+    ?? input.instanceId
+    ?? input.enumerationInstance
+    ?? input.enumerationToken
+    ?? input.enumerationInstanceToken;
+  if (tokenRaw !== undefined && tokenRaw !== null) {
+    const token = normalizeEnumerationToken(tokenRaw);
+    if (token === null) {
+      return unstableIdentity('instanceToken must be a non-positional enumeration token', { instanceToken: tokenRaw }, 'invalid-instance-token');
+    }
+    entries.push({ type: 'instance', key: `instance:${token}`, value: token });
+  }
+  const pnpRaw = input.pnpInstance ?? input.pnpInstanceId;
+  if (pnpRaw !== undefined && pnpRaw !== null) {
+    const pnp = normalizePnpInstance(pnpRaw);
+    if (pnp === null) {
+      return unstableIdentity('pnpInstance must be a non-positional PnP device instance id', { pnpInstance: pnpRaw }, 'invalid-pnp-instance');
+    }
+    entries.push({ type: 'pnp', key: `pnp:${pnp}`, value: pnp });
+  }
+  const keys = [...new Set(entries.map((entry) => entry.key))];
+  if (keys.length > 1) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'instance context fields disagree',
+      { instanceKeys: keys },
+      'instance-context-conflict',
+    );
+  }
+  return {
+    ok: true,
+    count: entries.length,
+    instanceContext: keys[0] ?? null,
+    containerId: entries.find((entry) => entry.type === 'container')?.value ?? null,
+    instanceToken: entries.find((entry) => entry.type === 'instance')?.value ?? null,
+    pnpInstance: entries.find((entry) => entry.type === 'pnp')?.value ?? null,
+  };
+}
+
+/* ─────────────────────────── Host 签发证据载体 ─────────────────────────── */
+
+const HOST_EVIDENCE_BRAND = Symbol('skylight-bench-host-evidence');
+const HOST_EVIDENCE_ALLOWED_FIELDS = Object.freeze([
+  'kind',
+  'identitySource',
+  'role',
+  'serial',
+  'value',
+  'mac',
+  'rawMac',
+  'uid',
+  'uid24',
+  'hostRef',
+  'hostKeyFingerprint',
+  'fingerprint',
+  'vendorId',
+  'productId',
+  'vid',
+  'pid',
+  'containerId',
+  'container',
+  'instanceToken',
+  'instanceId',
+  'enumerationInstance',
+  'enumerationToken',
+  'enumerationInstanceToken',
+  'pnpInstance',
+  'pnpInstanceId',
+  'portPath',
+  'devicePath',
+]);
+
+/** 判定对象是否为 Host 证据工厂签发且冻结的不可伪造证据载体（Symbol 品牌私有）。 */
+export function isHostEvidence(value) {
+  if (!isCleanPlainObject(value)) return false;
+  if (!Object.isFrozen(value)) return false;
+  return value[HOST_EVIDENCE_BRAND] === true;
+}
+
+/**
+ * Host 枚举层专用的身份证据工厂。
+ *
+ * 返回冻结对象，带模块私有 Symbol 品牌（不可枚举、不可序列化）；客户端普通 JSON 对象
+ * 无法伪造品牌。只有本工厂（Host 枚举层）应调用它；对外请求仅接收这些证据对象。
+ */
+export function createHostEvidence(input) {
+  if (!isCleanPlainObject(input)) {
+    return unstableIdentity('host evidence input must be a plain object', {}, 'invalid-evidence-input');
+  }
+  const secretFailure = forbiddenSecretFailure(input, 'hostEvidence');
+  if (secretFailure !== null) return secretFailure;
+  for (const key of Object.getOwnPropertyNames(input)) {
+    if (!HOST_EVIDENCE_ALLOWED_FIELDS.includes(key)) {
+      return unstableIdentity(`host evidence has unknown field ${key}`, { field: key }, 'unknown-evidence-field');
+    }
+  }
+  const kind = input.kind;
+  if (!STABLE_ID_KINDS.includes(kind)) {
+    return unstableIdentity(`stable identity kind ${safeString(kind)} is not supported`, { kind: kind ?? null }, 'stable-id-kind-unknown');
+  }
+  const source = input.identitySource;
+  const sourceFailure = identitySourceFailure(kind, source);
+  if (sourceFailure !== null) return sourceFailure;
+  let role = null;
+  if (hasOwn(input, 'role') && input.role !== undefined && input.role !== null) {
+    role = input.role;
+    if (role === 'rtt') {
+      return benchFailure(
+        BENCH_ERROR_CODES.RTT_NOT_BINDABLE,
+        'RTT is derived from debug and never gets a stable device identity',
+        { role },
+        'rtt-not-bindable',
+      );
+    }
+    if (!STABLE_ID_ROLES.includes(role)) {
+      return benchFailure(
+        BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE,
+        `role ${safeString(role)} cannot own a bench stable device identity`,
+        { role, allowed: STABLE_ID_ROLES },
+        'unsupported-binding-role',
+      );
+    }
+    if (!ROLE_ALLOWED_STABLE_ID_KINDS[role].includes(kind)) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `role ${role} cannot use stable identity kind ${kind}`,
+        { role, kind, allowed: ROLE_ALLOWED_STABLE_ID_KINDS[role] },
+        'role-kind-mismatch',
+      );
+    }
+  }
+  const normalized = canonicalIdentityForKind(kind, input);
+  if (!normalized.ok) return normalized;
+  const auxiliary = normalizeVidPidPair(input.vendorId ?? input.vid, input.productId ?? input.pid);
+  if (!auxiliary.ok) {
+    return unstableIdentity('vendorId/productId auxiliary evidence is malformed', { reason: auxiliary.reason }, auxiliary.reason);
+  }
+  const instance = normalizeHostInstanceContext(input);
+  if (!instance.ok) return instance;
+
+  const evidence = {
+    ok: true,
+    kind,
+    identitySource: source,
+    canonical: normalized.canonical,
+    role,
+    hostRef: normalized.hostRef ?? null,
+    fingerprintToken: normalized.fingerprintToken ?? null,
+    vidPid: auxiliary.vidPid,
+    instanceContext: instance.instanceContext,
+    containerId: instance.containerId,
+    instanceToken: instance.instanceToken,
+    pnpInstance: instance.pnpInstance,
+  };
+  Object.defineProperty(evidence, HOST_EVIDENCE_BRAND, {
+    value: true,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return Object.freeze(evidence);
+}
+
 /* ─────────────────────────── targetId / profileRef ─────────────────────────── */
 
 /** P1 只允许两个具名目标 profile；arm-cortex-m 等通用 profile 禁止进入 bench 绑定/resolve。 */
@@ -428,7 +1123,7 @@ export function targetProfileFailure(profileRef) {
   if (typeof profileRef !== 'string' || !TARGET_PROFILES.includes(profileRef)) {
     return benchFailure(
       BENCH_ERROR_CODES.TARGET_PROFILE_UNSUPPORTED,
-      `target profile ${String(profileRef)} is not supported for bench binding`,
+      `target profile ${safeString(profileRef)} is not supported for bench binding`,
       { profileRef: profileRef ?? null, supported: TARGET_PROFILES },
       'target-profile-unsupported',
     );
@@ -488,13 +1183,13 @@ export function normalizeTargetId(value) {
         'invalid-target-mac',
       );
     }
-    return {
+    return Object.freeze({
       ok: true,
       profileRef: 'esp32s3',
       idKind: 'mac',
       targetId: `esp32s3:${mac}`,
       canonical: `esp32s3:${mac}`,
-    };
+    });
   }
   const uid = token.toLowerCase();
   if (!/^[0-9a-f]{24}$/u.test(uid)) {
@@ -505,22 +1200,194 @@ export function normalizeTargetId(value) {
       'invalid-target-uid24',
     );
   }
-  return {
+  return Object.freeze({
     ok: true,
     profileRef: 'stm32u5a5',
     idKind: 'uid24',
     targetId: `stm32u5a5:${uid}`,
     canonical: `stm32u5a5:${uid}`,
-  };
+  });
 }
 
-/* ─────────────────────────── benchId 输入常量 ─────────────────────────── */
+function confirmationFailure(details = {}) {
+  return benchFailure(
+    BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+    'target identity is not confirmed by the Host (verified/identityVerified/confirmed must be strictly true)',
+    details,
+    'target-unverified',
+  );
+}
+
+/**
+ * 解析并规范化目标身份。
+ *
+ * 必须由 Host 明确确认：`verified` / `identityVerified` / `confirmed` 任一存在时必须严格为
+ * 布尔 `true`（缺失、null、"false"、1 等一律拒绝 bench/target-unverified）；同时传入多个
+ * 标识（targetId/deviceRef/mac/uid24…）时必须规范化后完全一致，冲突返回
+ * bench/identity-mismatch。
+ */
+export function resolveTargetId(input = {}) {
+  let source;
+  if (typeof input === 'string') {
+    source = { targetId: input };
+  } else if (isCleanPlainObject(input)) {
+    source = input;
+  } else {
+    return benchmarkTargetInputFailure('target identity input must be an object or targetId string');
+  }
+
+  // 1) 显式 profileRef 与 targetId/deviceRef 的 profile 前缀先做支持性校验。
+  let profileRef = null;
+  if (hasOwn(source, 'profileRef') && source.profileRef !== undefined && source.profileRef !== null) {
+    const profileFailure = targetProfileFailure(source.profileRef);
+    if (profileFailure !== null) return profileFailure;
+    profileRef = source.profileRef;
+  }
+  for (const field of ['targetId', 'deviceRef']) {
+    if (!hasOwn(source, field) || source[field] === undefined || source[field] === null) continue;
+    if (typeof source[field] !== 'string') continue;
+    const colon = source[field].indexOf(':');
+    if (colon > 0) {
+      const prefix = source[field].slice(0, colon).toLowerCase();
+      if (!TARGET_PROFILES.includes(prefix)) {
+        const profileFailure = targetProfileFailure(prefix);
+        if (profileFailure !== null) return profileFailure;
+      }
+    }
+  }
+
+  // 2) 严格目标确认证据。
+  let confirmed = false;
+  for (const field of ['verified', 'identityVerified', 'confirmed']) {
+    if (!hasOwn(source, field) || source[field] === undefined) continue;
+    const value = source[field];
+    if (typeof value !== 'boolean') {
+      return benchFailure(
+        BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+        `target confirmation field ${field} must be strictly boolean`,
+        { field, value },
+        'target-confirmation-invalid',
+      );
+    }
+    if (value === false) {
+      return benchFailure(
+        BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+        'target identity is not confirmed',
+        { field, targetId: hasOwn(source, 'targetId') ? source.targetId ?? null : source.deviceRef ?? null },
+        'target-unverified',
+      );
+    }
+    confirmed = true;
+  }
+  if (!confirmed) {
+    return confirmationFailure({
+      targetId: hasOwn(source, 'targetId') ? source.targetId ?? null : hasOwn(source, 'deviceRef') ? source.deviceRef ?? null : null,
+    });
+  }
+
+  // 3) 收集全部标识选择器并规范化。
+  const selectors = [];
+  const pushParsed = (label, raw) => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') {
+      return benchFailure(
+        BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+        `${label} must be a string`,
+        { field: label, value: raw },
+        'target-id-required',
+      );
+    }
+    const parsed = normalizeTargetId(raw);
+    if (!parsed.ok) return parsed;
+    selectors.push({ label, parsed });
+    return null;
+  };
+  const pushPrefixed = (label, prefix, raw) => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') {
+      return benchFailure(
+        BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+        `${label} must be a string`,
+        { field: label, value: raw },
+        'target-id-required',
+      );
+    }
+    return pushParsed(label, `${prefix}:${raw}`);
+  };
+
+  for (const field of ['targetId', 'deviceRef']) {
+    if (!hasOwn(source, field) || source[field] === undefined || source[field] === null) continue;
+    const failure = pushParsed(field, source[field]);
+    if (failure !== null) return failure;
+  }
+  for (const field of ['mac', 'rawMac']) {
+    if (!hasOwn(source, field) || source[field] === undefined || source[field] === null) continue;
+    const failure = pushPrefixed(field, 'esp32s3', source[field]);
+    if (failure !== null) return failure;
+  }
+  for (const field of ['uid24', 'uid', 'value']) {
+    if (!hasOwn(source, field) || source[field] === undefined || source[field] === null) continue;
+    const failure = pushPrefixed(field, 'stm32u5a5', source[field]);
+    if (failure !== null) return failure;
+  }
+
+  if (selectors.length === 0) {
+    return benchFailure(
+      BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+      'a verified targetId/mac/uid24 is required before generating a benchId',
+      { profileRef },
+      'target-unverified',
+    );
+  }
+  for (const selector of selectors) {
+    if (profileRef !== null && selector.parsed.profileRef !== profileRef) {
+      return benchFailure(
+        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+        `target ${selector.label} profile ${selector.parsed.profileRef} does not match profileRef ${profileRef}`,
+        { profileRef, targetProfileRef: selector.parsed.profileRef, targetId: selector.parsed.targetId },
+        'target-profile-mismatch',
+      );
+    }
+  }
+  const unique = [...new Set(selectors.map((selector) => selector.parsed.canonical))];
+  if (unique.length > 1) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'conflicting target identity evidence was provided',
+      {
+        candidateTargetIds: unique,
+        selectors: selectors.map((selector) => ({ field: selector.label, targetId: selector.parsed.targetId })),
+      },
+      'conflicting-target-evidence',
+    );
+  }
+  const parsed = selectors[0].parsed;
+  return Object.freeze({
+    ok: true,
+    profileRef: parsed.profileRef,
+    targetId: parsed.targetId,
+    idKind: parsed.idKind,
+    canonical: parsed.canonical,
+  });
+}
+
+function benchmarkTargetInputFailure(message) {
+  return benchFailure(
+    BENCH_ERROR_CODES.TARGET_UNVERIFIED,
+    message,
+    {},
+    'target-id-required',
+  );
+}
+
+/* ─────────────────────────── benchId 常量与派生 ─────────────────────────── */
 
 export const BENCH_ID_DOMAIN = 'skylight-bench-v1';
 export const BENCH_ID_INPUT_VERSION = 1;
 export const BENCH_ID_PATTERN = /^bench-[0-9a-f]{32}$/;
 export const BENCH_ID_HEX_LENGTH = 32;
 export const BENCH_ID_MIN_BITS = 128;
+export const COLLISION_SALT_HEX_PATTERN = /^[0-9a-fA-F]{1,32}$/u;
 
 export const BENCH_ID_FIELDS = Object.freeze([
   'domain',
@@ -529,6 +1396,262 @@ export const BENCH_ID_FIELDS = Object.freeze([
   'targetId',
   'roleSet',
 ]);
+
+/** 归一化碰撞 salt：undefined/null → 0；非负安全整数 → 整数；短 hex → 去前导零小写。 */
+export function normalizeCollisionSalt(value) {
+  if (value === undefined || value === null) {
+    return { ok: true, kind: 'zero', salt: 0, canonical: 0, isZero: true };
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
+      return { ok: false, reason: 'collision-salt-invalid' };
+    }
+    if (value === 0) return { ok: true, kind: 'zero', salt: 0, canonical: 0, isZero: true };
+    return { ok: true, kind: 'int', salt: value, canonical: value, isZero: false };
+  }
+  if (typeof value === 'string') {
+    if (!COLLISION_SALT_HEX_PATTERN.test(value)) return { ok: false, reason: 'collision-salt-invalid' };
+    const lowered = value.toLowerCase().replace(/^0+/u, '');
+    if (lowered === '') return { ok: true, kind: 'zero', salt: 0, canonical: 0, isZero: true };
+    return { ok: true, kind: 'hex', salt: lowered, canonical: lowered, isZero: false };
+  }
+  return { ok: false, reason: 'collision-salt-invalid' };
+}
+
+/**
+ * 计算域分隔、版本化的 benchId 与完整输入指纹。
+ * salt 为零时 canonical 输入保持原始五项结构 `[domain, version, projectKey, targetId, roles]`，
+ * 因而默认向量（salt=0）与既有独立复算保持完全一致。
+ */
+export function canonicalBenchIdFromParts({ projectKey, targetId, profileRef, roles, saltResult }) {
+  const sortedRoles = [...new Set(roles)].sort();
+  const material = [BENCH_ID_DOMAIN, BENCH_ID_INPUT_VERSION, projectKey, targetId, sortedRoles];
+  if (!saltResult.isZero) material.push(saltResult.canonical);
+  const canonicalInput = JSON.stringify(material);
+  const digest = sha256Hex(`${BENCH_ID_DOMAIN}\n${canonicalInput}`);
+  const benchId = `bench-${digest.slice(0, BENCH_ID_HEX_LENGTH)}`;
+  const salt = saltResult.isZero ? 0 : saltResult.canonical;
+  const fingerprint = JSON.stringify([
+    BENCH_ID_INPUT_VERSION,
+    projectKey,
+    targetId,
+    profileRef,
+    sortedRoles,
+    salt,
+  ]);
+  return {
+    benchId,
+    canonicalInput,
+    fingerprint,
+    fingerprintSummary: {
+      version: BENCH_ID_INPUT_VERSION,
+      projectKey,
+      targetId,
+      profileRef,
+      roles: sortedRoles,
+      salt,
+    },
+    roles: sortedRoles,
+    salt,
+  };
+}
+
+function collectRecordRoles(record) {
+  let rolesInput;
+  if (Array.isArray(record.roles)) {
+    rolesInput = record.roles;
+  } else if (Array.isArray(record.bindings)) {
+    rolesInput = record.bindings.map((binding) => (isCleanPlainObject(binding) ? binding.role : undefined));
+  } else if (hasOwn(record, 'roles') || hasOwn(record, 'bindings')) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record binaries/roles must be arrays', {}, 'roles-not-array');
+  } else {
+    rolesInput = [];
+  }
+  return { ok: true, rolesInput };
+}
+
+function resolveRecordSalt(record) {
+  let saltResult = normalizeCollisionSalt(0);
+  let seen = false;
+  for (const field of ['collisionNonce', 'salt']) {
+    if (!hasOwn(record, field) || record[field] === undefined) continue;
+    const normalized = normalizeCollisionSalt(record[field]);
+    if (!normalized.ok) {
+      return { ok: false, failure: benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'collisionNonce/salt must be a non-negative safe integer or short hex string', { field, reason: normalized.reason }, 'collision-salt-invalid') };
+    }
+    if (seen && normalized.canonical !== saltResult.canonical) {
+      return { ok: false, failure: benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'collisionNonce and salt disagree', { field }, 'collision-salt-conflict') };
+    }
+    saltResult = normalized;
+    seen = true;
+  }
+  return { ok: true, saltResult };
+}
+
+/**
+ * 从持久记录 / 候选记录字段重新派生 benchId（不要求 live 目标确认证据）。
+ * 用于 verifyBenchId / checkBenchIdCollision 对存储 benchId 的反向校验。
+ */
+export function deriveBenchIdFromRecordFields(record, options = {}) {
+  if (!isCleanPlainObject(record)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
+  }
+  const allowProfileMismatch = isCleanPlainObject(options) && options.allowProfileMismatch === true;
+  const secretFailure = forbiddenSecretFailure(record, 'benchRecord');
+  if (secretFailure !== null) return secretFailure;
+  const projectFailure = benchProjectKeyFailure(record.projectKey);
+  if (projectFailure !== null) return projectFailure;
+  if (typeof record.targetId !== 'string') {
+    return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'bench targetId must be a confirmed string identity', { targetId: record.targetId ?? null }, 'target-unverified');
+  }
+  const target = normalizeTargetId(record.targetId);
+  if (!target.ok) return target;
+  let profileRef = record.profileRef;
+  if (profileRef === undefined || profileRef === null) {
+    profileRef = target.profileRef;
+  } else {
+    const profileFailure = targetProfileFailure(profileRef);
+    if (profileFailure !== null) return profileFailure;
+  }
+  if (profileRef !== target.profileRef && !allowProfileMismatch) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      `targetId profile ${target.profileRef} does not match bench profileRef ${profileRef}`,
+      { profileRef, targetProfileRef: target.profileRef },
+      'target-profile-mismatch',
+    );
+  }
+  const rolesCollected = collectRecordRoles(record);
+  if (!rolesCollected.ok) return rolesCollected;
+  const roleSet = new Set();
+  for (const role of rolesCollected.rolesInput) {
+    const roleFailure = bindableRoleProblem(role);
+    if (roleFailure !== null) return roleFailure;
+    roleSet.add(role);
+  }
+  const roles = [...roleSet].sort();
+  const saltResolved = resolveRecordSalt(record);
+  if (!saltResolved.ok) return saltResolved.failure;
+  const material = canonicalBenchIdFromParts({
+    projectKey: record.projectKey,
+    targetId: target.targetId,
+    profileRef,
+    roles,
+    saltResult: saltResolved.saltResult,
+  });
+  return Object.freeze({
+    ok: true,
+    benchId: material.benchId,
+    domain: BENCH_ID_DOMAIN,
+    version: BENCH_ID_INPUT_VERSION,
+    projectKey: record.projectKey,
+    targetId: target.targetId,
+    profileRef,
+    roles: Object.freeze(material.roles),
+    salt: material.salt,
+    fingerprint: material.fingerprint,
+    fingerprintSummary: Object.freeze(material.fingerprintSummary),
+    hashBits: BENCH_ID_HEX_LENGTH * 4,
+    minBits: BENCH_ID_MIN_BITS,
+  });
+}
+
+/**
+ * 派生 benchId：`bench-<32-hex>`（128 bit）。
+ *
+ * 域分隔 `skylight-bench-v1` + 输入版本 + 规范编码的 projectKey / targetId / 排序去重 role-set。
+ * 目标确认证据必须严格为 true；可选 salt/collisionNonce 纳入 canonical 输入（默认 0）。
+ */
+export function deriveBenchId(input = {}) {
+  if (!isCleanPlainObject(input)) {
+    return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
+  }
+  const secretFailure = forbiddenSecretFailure(input, 'benchIdInput');
+  if (secretFailure !== null) return secretFailure;
+  const projectFailure = benchProjectKeyFailure(input.projectKey);
+  if (projectFailure !== null) return projectFailure;
+  const target = resolveTargetId({
+    profileRef: input.profileRef,
+    targetId: input.targetId,
+    deviceRef: input.deviceRef,
+    mac: input.mac,
+    rawMac: input.rawMac,
+    uid: input.uid,
+    uid24: input.uid24,
+    value: input.value,
+    verified: input.verified,
+    identityVerified: input.identityVerified,
+    confirmed: input.confirmed,
+  });
+  if (!target.ok) return target;
+
+  let rolesInput = input.roles;
+  if (rolesInput === undefined && Array.isArray(input.bindings)) {
+    rolesInput = input.bindings.map((binding) => (isCleanPlainObject(binding) ? binding.role : undefined));
+  }
+  if (rolesInput === undefined) rolesInput = [];
+  if (!Array.isArray(rolesInput)) {
+    return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'benchId roles must be an array', {}, 'roles-not-array');
+  }
+  const roleSet = new Set();
+  for (const role of rolesInput) {
+    const roleFailure = bindableRoleProblem(role);
+    if (roleFailure !== null) return roleFailure;
+    roleSet.add(role);
+  }
+  const roles = [...roleSet].sort();
+  const saltResolved = resolveRecordSalt(input);
+  if (!saltResolved.ok) return saltResolved.failure;
+  const material = canonicalBenchIdFromParts({
+    projectKey: input.projectKey,
+    targetId: target.targetId,
+    profileRef: target.profileRef,
+    roles,
+    saltResult: saltResolved.saltResult,
+  });
+  return Object.freeze({
+    ok: true,
+    benchId: material.benchId,
+    domain: BENCH_ID_DOMAIN,
+    version: BENCH_ID_INPUT_VERSION,
+    projectKey: input.projectKey,
+    targetId: target.targetId,
+    profileRef: target.profileRef,
+    roles: Object.freeze(material.roles),
+    salt: material.salt,
+    hashBits: BENCH_ID_HEX_LENGTH * 4,
+    minBits: BENCH_ID_MIN_BITS,
+  });
+}
+
+/** 显式带 salt 的 benchId 派生入口；salt 覆盖输入中的 collisionNonce/salt。 */
+export function deriveBenchIdWithSalt(input, salt) {
+  if (!isCleanPlainObject(input)) {
+    return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
+  }
+  const copy = { ...input };
+  delete copy.collisionNonce;
+  copy.salt = salt;
+  return deriveBenchId(copy);
+}
+
+/** 校验记录里的 benchId 是否确实由记录内容派生（防止静默换身份或伪造存储 ID）。 */
+export function verifyBenchId(record) {
+  if (!isCleanPlainObject(record)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
+  }
+  const derived = deriveBenchIdFromRecordFields(record);
+  if (!derived.ok) return derived;
+  if (record.benchId !== derived.benchId) {
+    return benchFailure(
+      BENCH_ERROR_CODES.ID_COLLISION,
+      'benchId does not match the canonical derivation from projectKey/targetId/profileRef/role-set/salt',
+      { recorded: record.benchId ?? null, expected: derived.benchId },
+      'bench-id-derivation-mismatch',
+    );
+  }
+  return Object.freeze({ ok: true, benchId: derived.benchId, salt: derived.salt });
+}
 
 /* ─────────────────────────── 绑定记录 schema ─────────────────────────── */
 
@@ -553,7 +1676,7 @@ export const FORBIDDEN_SECRET_FIELDS = Object.freeze([
   'password',
   'passphrase',
 ]);
-export const CREDENTIAL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const CREDENTIAL_REF_PATTERN = /^credref:v1:[A-Za-z0-9_-]{8,128}$/;
 export const OPAQUE_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const FORBIDDEN_SECRET_KEYS = new Set(
@@ -562,7 +1685,7 @@ const FORBIDDEN_SECRET_KEYS = new Set(
 
 /**
  * 递归拒绝私钥/口令字段与私钥块值；SSH 绑定只允许 credentialRef 字符串引用。
- * 返回 bench/secret-field-forbidden 或 null。
+ * 递归检查所有自有键（含非可枚举属性与嵌套数组/对象）。
  */
 export function forbiddenSecretFailure(value, path = 'record', seen = new Set()) {
   if (value === null || value === undefined) return null;
@@ -581,18 +1704,57 @@ export function forbiddenSecretFailure(value, path = 'record', seen = new Set())
   if (seen.has(value)) return null;
   seen.add(value);
   if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      const nested = forbiddenSecretFailure(value[index], `${path}[${index}]`, seen);
+    let length;
+    try {
+      length = value.length;
+    } catch {
+      return null;
+    }
+    for (let index = 0; index < length; index += 1) {
+      let item;
+      try {
+        item = value[index];
+      } catch {
+        return benchFailure(
+          BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
+          `array item at ${path}[${index}] cannot be read`,
+          { path: `${path}[${index}]` },
+          'secret-field-forbidden',
+        );
+      }
+      const nested = forbiddenSecretFailure(item, `${path}[${index}]`, seen);
       if (nested !== null) return nested;
     }
     return null;
   }
-  for (const [key, item] of Object.entries(value)) {
+  let names;
+  try {
+    names = Object.getOwnPropertyNames(value);
+  } catch {
+    return benchFailure(
+      BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
+      'record properties cannot be inspected',
+      { path },
+      'secret-field-forbidden',
+    );
+  }
+  for (const key of names) {
     const normalizedKey = key.toLowerCase().replace(/[-_]/gu, '');
     if (FORBIDDEN_SECRET_KEYS.has(normalizedKey)) {
       return benchFailure(
         BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
         `field ${key} is forbidden; persist only credentialRef string references`,
+        { path: `${path}.${key}`, field: key },
+        'secret-field-forbidden',
+      );
+    }
+    let item;
+    try {
+      item = value[key];
+    } catch {
+      return benchFailure(
+        BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
+        `field ${key} cannot be read`,
         { path: `${path}.${key}`, field: key },
         'secret-field-forbidden',
       );
@@ -603,48 +1765,96 @@ export function forbiddenSecretFailure(value, path = 'record', seen = new Set())
   return null;
 }
 
-function normalizeVidPid(vendorValue, productValue, label) {
-  const values = [vendorValue, productValue];
-  if (values.every((item) => item === undefined || item === null)) return { ok: true, vidPid: null };
-  const tokens = [];
-  for (const item of values) {
-    if (item === undefined || item === null) return { ok: false, label, reason: 'vid-pid-pair-required' };
-    if (typeof item !== 'string') return { ok: false, label, reason: 'vid-pid-string-required' };
-    const text = item.trim().toUpperCase().replace(/^0X/u, '');
-    if (!/^[0-9A-F]{4}$/u.test(text)) return { ok: false, label, reason: 'vid-pid-invalid' };
-    tokens.push(text);
-  }
-  return { ok: true, vidPid: `${tokens[0]}:${tokens[1]}` };
-}
-
 function parseSshCanonical(canonical) {
   const colon = canonical.indexOf(':');
   if (colon <= 0) return null;
   return { hostRef: canonical.slice(0, colon), fingerprintToken: canonical.slice(colon + 1) };
 }
 
+function collectHostEvidenceList(hostEvidence) {
+  if (hostEvidence === undefined || hostEvidence === null) {
+    return { ok: true, list: [] };
+  }
+  if (Array.isArray(hostEvidence)) {
+    if (hostEvidence.some((entry) => !isHostEvidence(entry))) {
+      return {
+        ok: false,
+        failure: unstableIdentity(
+          'hostEvidence entries must be issued by createHostEvidence and frozen',
+          { reason: 'host-evidence-invalid' },
+          'identity-source-not-host-evidence',
+        ),
+      };
+    }
+    return { ok: true, list: hostEvidence };
+  }
+  if (isHostEvidence(hostEvidence)) return { ok: true, list: [hostEvidence] };
+  return {
+    ok: false,
+    failure: unstableIdentity(
+      'hostEvidence must be issued by createHostEvidence (Host enumeration layer); caller-asserted sources are not accepted',
+      { reason: 'host-evidence-invalid' },
+      'identity-source-not-host-evidence',
+    ),
+  };
+}
+
+function bindingEvidenceFailure(record, parsed, hostEvidence) {
+  const collected = collectHostEvidenceList(hostEvidence);
+  if (!collected.ok) return collected.failure;
+  if (collected.list.length === 0) {
+    return unstableIdentity(
+      'binding identitySource is caller-asserted; binding validation requires Host-issued evidence',
+      { role: record.role, stableDeviceId: record.stableDeviceId, kind: parsed.kind },
+      'identity-source-not-host-evidence',
+    );
+  }
+  const match = collected.list.find((evidence) => (
+    evidence.kind === parsed.kind
+    && evidence.canonical === parsed.canonical
+    && evidence.identitySource === record.identitySource
+    && (evidence.role === null || evidence.role === record.role)
+  ));
+  if (match === undefined) {
+    return benchFailure(
+      BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+      'Host evidence does not match the binding identity (kind/canonical/source/role)',
+      {
+        role: record.role,
+        stableDeviceId: record.stableDeviceId,
+        kind: parsed.kind,
+        canonical: parsed.canonical,
+        identitySource: record.identitySource,
+      },
+      'host-evidence-mismatch',
+    );
+  }
+  return null;
+}
+
 /**
- * 校验一条 Binding 记录。
+ * 校验一条 Binding 记录（持久记录字段冻结规范化；需要 Host 证据背书）。
  *
  * 角色/字段一致性：
  * - rtt 角色一律 bench/rtt-not-bindable；debug/未知角色 bench/unsupported-binding-role；
  * - serial 等非 probe 角色带 probeRef → bench/binding-conflict；
  * - role 与 stableDeviceId 内嵌角色/kind 不匹配 → bench/identity-mismatch；
- * - SSH 角色要求 hostRef 与主机密钥指纹证据且与 stableDeviceId 一致，禁止私钥/口令字段；
- * - credentialRef 只能是受限字符串引用。
+ * - SSH 角色要求 hostRef 与主机密钥指纹证据且与 stableDeviceId 一致，禁止私钥/口令字段，
+ *   并要求命名空间格式的 credentialRef；
+ * - 输入必须是原型干净的普通对象；继承属性不参与字段检查；返回深拷贝冻结快照。
  */
-export function validateBinding(record) {
-  if (!isPlainObject(record)) {
-    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding must be an object', {}, 'invalid-binding');
+export function validateBinding(record, hostEvidence = undefined) {
+  if (!isCleanPlainObject(record)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding must be a plain object', {}, 'invalid-binding');
   }
   const secretFailure = forbiddenSecretFailure(record, 'binding');
   if (secretFailure !== null) return secretFailure;
-  if (!('role' in record)) {
+  if (!hasOwn(record, 'role')) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding.role is required', {}, 'role-required');
   }
   const roleFailure = bindableRoleProblem(record.role);
   if (roleFailure !== null) return roleFailure;
-  for (const key of Object.keys(record)) {
+  for (const key of Object.getOwnPropertyNames(record)) {
     if (!BINDING_FIELDS.includes(key)) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_BINDING,
@@ -656,7 +1866,7 @@ export function validateBinding(record) {
   }
   for (const field of BINDING_REQUIRED_FIELDS) {
     if (field === 'identitySource') continue; // 缺失由 identitySourceFailure 统一返回 bench/unstable-device-id
-    if (!(field in record)) {
+    if (!hasOwn(record, field)) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_BINDING,
         `binding is missing ${field}`,
@@ -696,7 +1906,7 @@ export function validateBinding(record) {
     return sourceFailure;
   }
 
-  if ('probeRef' in record) {
+  if (hasOwn(record, 'probeRef')) {
     if (record.role !== 'probe') {
       return benchFailure(
         BENCH_ERROR_CODES.BINDING_CONFLICT,
@@ -715,35 +1925,44 @@ export function validateBinding(record) {
     }
   }
 
-  if ('deviceRef' in record) {
+  if (hasOwn(record, 'deviceRef')) {
     const target = normalizeTargetId(record.deviceRef);
     if (!target.ok) return target;
   }
 
-  if ('vendorId' in record || 'productId' in record) {
-    const aux = normalizeVidPid(record.vendorId, record.productId, 'binding');
+  if (hasOwn(record, 'vendorId') || hasOwn(record, 'productId')) {
+    const aux = normalizeVidPidPair(record.vendorId, record.productId);
     if (!aux.ok) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_BINDING,
         'vendorId/productId must be 4-hex strings in pairs (auxiliary evidence only)',
-        { field: aux.label, reason: aux.reason },
+        { field: 'vendorId/productId', reason: aux.reason },
         aux.reason,
       );
     }
   }
 
-  if ('credentialRef' in record) {
-    if (typeof record.credentialRef !== 'string' || !CREDENTIAL_REF_PATTERN.test(record.credentialRef)) {
+  if (hasOwn(record, 'credentialRef')) {
+    const credentialProblem = credentialRefProblem(record.credentialRef);
+    if (credentialProblem !== null) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_CREDENTIAL_REF,
-        'credentialRef must be an opaque string reference, never key/password material',
-        { field: 'credentialRef' },
-        'credential-ref-invalid',
+        'credentialRef must use the Host credential reference namespace (credref:v1:...)',
+        { field: 'credentialRef', reason: credentialProblem },
+        credentialProblem,
       );
     }
   }
 
   if (record.role === 'ssh') {
+    if (!hasOwn(record, 'credentialRef')) {
+      return benchFailure(
+        BENCH_ERROR_CODES.INVALID_CREDENTIAL_REF,
+        'ssh binding requires a credentialRef in the Host credential reference namespace',
+        { field: 'credentialRef' },
+        'credential-ref-required',
+      );
+    }
     if (parsed.kind !== 'ssh-host') {
       return benchFailure(
         BENCH_ERROR_CODES.IDENTITY_MISMATCH,
@@ -777,9 +1996,9 @@ export function validateBinding(record) {
         'ssh-host-ref-mismatch',
       );
     }
-    const hasHostKeyFingerprint = 'hostKeyFingerprint' in record
+    const hasHostKeyFingerprint = hasOwn(record, 'hostKeyFingerprint')
       && record.hostKeyFingerprint !== null && record.hostKeyFingerprint !== undefined;
-    const hasFingerprint = 'fingerprint' in record
+    const hasFingerprint = hasOwn(record, 'fingerprint')
       && record.fingerprint !== null && record.fingerprint !== undefined;
     if (!hasHostKeyFingerprint && !hasFingerprint) {
       return benchFailure(
@@ -791,12 +2010,12 @@ export function validateBinding(record) {
     }
     const tokens = [];
     for (const field of ['hostKeyFingerprint', 'fingerprint']) {
-      if (!(field in record) || record[field] === undefined || record[field] === null) continue;
+      if (!hasOwn(record, field) || record[field] === undefined || record[field] === null) continue;
       const token = normalizeSshFingerprintToken(record[field]);
       if (token === null) {
         return benchFailure(
           BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
-          'ssh host key fingerprint must be a SHA256:<43 base64> fingerprint',
+          'ssh host key fingerprint must be a canonical SHA256:<43 base64> fingerprint',
           { field },
           'ssh-fingerprint-invalid',
         );
@@ -821,7 +2040,7 @@ export function validateBinding(record) {
     }
   } else {
     for (const field of ['hostRef', 'hostKeyFingerprint', 'fingerprint']) {
-      if (field in record) {
+      if (hasOwn(record, field)) {
         return benchFailure(
           BENCH_ERROR_CODES.BINDING_CONFLICT,
           `role ${record.role} must not carry ${field}`,
@@ -832,39 +2051,80 @@ export function validateBinding(record) {
     }
   }
 
-  return { ok: true, binding: record, parsedStableId: parsed };
+  const evidenceFailure = bindingEvidenceFailure(record, parsed, hostEvidence);
+  if (evidenceFailure !== null) return evidenceFailure;
+
+  // 冻结规范化快照（深拷贝，不保留输入别名）。
+  const clone = clonePlainData(record);
+  if (hasOwn(clone, 'deviceRef')) {
+    const target = normalizeTargetId(clone.deviceRef);
+    if (target.ok) clone.deviceRef = target.targetId;
+  }
+  if (hasOwn(clone, 'vendorId') || hasOwn(clone, 'productId')) {
+    const aux = normalizeVidPidPair(clone.vendorId, clone.productId);
+    if (aux.ok && aux.vidPid !== null) {
+      const [vendor, product] = aux.vidPid.split(':');
+      clone.vendorId = vendor;
+      clone.productId = product;
+    }
+  }
+  if (clone.role === 'ssh') {
+    for (const field of ['hostKeyFingerprint', 'fingerprint']) {
+      if (hasOwn(clone, field) && typeof clone[field] === 'string') {
+        const token = normalizeSshFingerprintToken(clone[field]);
+        if (token !== null) clone[field] = token;
+      }
+    }
+  }
+  const frozenBinding = freezeDeep(clone);
+  const frozenParsed = freezeDeep({ ...parsed });
+  return Object.freeze({ ok: true, binding: frozenBinding, parsedStableId: frozenParsed });
 }
 
 /** 校验 bindings 数组：每项合法，且 role 唯一、stableDeviceId 不重复。 */
-export function validateBindings(bindings) {
+export function validateBindings(bindings, hostEvidence = undefined) {
   if (!Array.isArray(bindings)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'bindings must be an array', {}, 'bindings-not-array');
   }
-  const roles = new Set();
-  const ids = new Set();
-  for (const binding of bindings) {
-    const result = validateBinding(binding);
-    if (!result.ok) return result;
-    if (roles.has(binding.role)) {
-      return benchFailure(
-        BENCH_ERROR_CODES.DUPLICATE_BINDING,
-        `binding role ${binding.role} appears more than once`,
-        { role: binding.role },
-        'duplicate-binding-role',
-      );
-    }
-    if (ids.has(binding.stableDeviceId)) {
-      return benchFailure(
-        BENCH_ERROR_CODES.DUPLICATE_BINDING,
-        `stableDeviceId ${binding.stableDeviceId} appears more than once`,
-        { stableDeviceId: binding.stableDeviceId },
-        'duplicate-stable-device-id',
-      );
-    }
-    roles.add(binding.role);
-    ids.add(binding.stableDeviceId);
+  if (hostEvidence !== undefined && hostEvidence !== null) {
+    const collected = collectHostEvidenceList(hostEvidence);
+    if (!collected.ok) return collected.failure;
   }
-  return { ok: true, bindings };
+  // 重复 role / stableDeviceId 先做结构检查，保持与逐项 schema 校验一致的稳定冲突码。
+  const rawRoles = new Set();
+  const rawIds = new Set();
+  for (const binding of bindings) {
+    if (!isCleanPlainObject(binding)) continue;
+    if (hasOwn(binding, 'role') && typeof binding.role === 'string') {
+      if (rawRoles.has(binding.role)) {
+        return benchFailure(
+          BENCH_ERROR_CODES.DUPLICATE_BINDING,
+          `binding role ${binding.role} appears more than once`,
+          { role: binding.role },
+          'duplicate-binding-role',
+        );
+      }
+      rawRoles.add(binding.role);
+    }
+    if (hasOwn(binding, 'stableDeviceId') && typeof binding.stableDeviceId === 'string') {
+      if (rawIds.has(binding.stableDeviceId)) {
+        return benchFailure(
+          BENCH_ERROR_CODES.DUPLICATE_BINDING,
+          `stableDeviceId ${binding.stableDeviceId} appears more than once`,
+          { stableDeviceId: binding.stableDeviceId },
+          'duplicate-stable-device-id',
+        );
+      }
+      rawIds.add(binding.stableDeviceId);
+    }
+  }
+  const cloned = [];
+  for (const binding of bindings) {
+    const result = validateBinding(binding, hostEvidence);
+    if (!result.ok) return result;
+    cloned.push(result.binding);
+  }
+  return Object.freeze({ ok: true, bindings: Object.freeze(cloned) });
 }
 
 /* ─────────────────────────── bench 记录 schema ─────────────────────────── */
@@ -878,6 +2138,8 @@ export const BENCH_RECORD_FIELDS = Object.freeze([
   'bindings',
   'bindingRevision',
 ]);
+
+export const BENCH_RECORD_OPTIONAL_FIELDS = Object.freeze(['collisionNonce', 'salt']);
 
 export function benchProjectKeyFailure(projectKey) {
   if (typeof projectKey !== 'string') {
@@ -906,22 +2168,28 @@ export function benchProjectKeyFailure(projectKey) {
 
 export function benchAliasProblem(alias) {
   if (typeof alias !== 'string' || alias.trim().length === 0 || alias !== alias.trim()) return 'alias-invalid';
-  if (alias.length > 128 || hasControlChars(alias)) return 'alias-invalid';
+  if (alias.length > 128 || hasAliasUnsafeControlChars.test(alias)) return 'alias-invalid';
   return null;
+}
+
+function isSafeNonNegativeInteger(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
 }
 
 /**
  * 校验 bench 记录 schema。
- * 注意 bindings 每个 role 唯一、stableDeviceId 不重复；bindingRevision 必须为非负整数。
+ * 注意 bindings 每个 role 唯一、stableDeviceId 不重复；bindingRevision 必须为非负安全整数
+ * （拒绝 -0）；返回深拷贝冻结快照。
  */
-export function validateBenchRecord(record) {
-  if (!isPlainObject(record)) {
-    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be an object', {}, 'invalid-bench');
+export function validateBenchRecord(record, hostEvidence = undefined) {
+  if (!isCleanPlainObject(record)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
   const secretFailure = forbiddenSecretFailure(record, 'bench');
   if (secretFailure !== null) return secretFailure;
-  for (const key of Object.keys(record)) {
-    if (!BENCH_RECORD_FIELDS.includes(key)) {
+  const allowedFields = [...BENCH_RECORD_FIELDS, ...BENCH_RECORD_OPTIONAL_FIELDS];
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (!allowedFields.includes(key)) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_BENCH,
         `bench record has unknown field ${key}`,
@@ -931,7 +2199,7 @@ export function validateBenchRecord(record) {
     }
   }
   for (const field of BENCH_RECORD_FIELDS) {
-    if (!(field in record)) {
+    if (!hasOwn(record, field)) {
       return benchFailure(
         BENCH_ERROR_CODES.INVALID_BENCH,
         `bench record is missing ${field}`,
@@ -974,41 +2242,57 @@ export function validateBenchRecord(record) {
   if (aliasProblem !== null) {
     return benchFailure(
       BENCH_ERROR_CODES.INVALID_BENCH,
-      'bench alias must be a trimmed non-empty string of at most 128 chars',
+      'bench alias must be a trimmed non-empty string of at most 128 chars without control/bidi characters',
       { field: 'alias' },
       aliasProblem,
     );
   }
-  const bindingsResult = validateBindings(record.bindings);
+  const saltResolved = resolveRecordSalt(record);
+  if (!saltResolved.ok) return saltResolved.failure;
+  const bindingsResult = validateBindings(record.bindings, hostEvidence);
   if (!bindingsResult.ok) return bindingsResult;
-  if (!Number.isInteger(record.bindingRevision) || record.bindingRevision < 0) {
+  if (!isSafeNonNegativeInteger(record.bindingRevision)) {
     return benchFailure(
       BENCH_ERROR_CODES.INVALID_BENCH,
-      'bindingRevision must be a non-negative integer',
+      'bindingRevision must be a non-negative safe integer (not -0)',
       { field: 'bindingRevision' },
       'binding-revision-invalid',
     );
   }
-  return { ok: true, bench: record, target };
+  const clone = clonePlainData(record);
+  clone.bindings = bindingsResult.bindings;
+  return Object.freeze({ ok: true, bench: freezeDeep(clone), target: freezeDeep({ ...target }) });
 }
 
-/* ─────────────────────────── 修订、碰撞、重复 target、占用 ─────────────────────────── */
+/* ─────────────────────────── 修订比较与递增 ─────────────────────────── */
+
+function revisionFieldFailure(details, reason) {
+  return benchFailure(
+    BENCH_ERROR_CODES.REVISION_CONFLICT,
+    'revision must be a non-negative safe integer and must not be -0',
+    details,
+    reason,
+  );
+}
 
 /**
- * expectedRevision 比较模型：不匹配返回 bench/revision-conflict；未提供时视为不强制。
+ * 写事务 / 门禁使用的强制 revision 比较：expectedRevision 必须存在且为安全非负整数；
+ * 缺失、undefined、null 一律返回 bench/revision-conflict，绝不关闭保护。
  */
 export function compareExpectedRevision(expectedRevision, actualRevision) {
-  if (expectedRevision === undefined || expectedRevision === null) {
-    return { ok: true, enforced: false };
+  if (!isSafeNonNegativeInteger(actualRevision)) {
+    return revisionFieldFailure({ expectedRevision, actualRevision, field: 'actualRevision' }, 'invalid-revision');
   }
-  if (!Number.isInteger(actualRevision) || actualRevision < 0
-    || !Number.isInteger(expectedRevision) || expectedRevision < 0) {
+  if (expectedRevision === undefined || expectedRevision === null) {
     return benchFailure(
       BENCH_ERROR_CODES.REVISION_CONFLICT,
-      'expectedRevision and actualRevision must be non-negative integers',
-      { expectedRevision, actualRevision },
-      'invalid-revision',
+      'expectedRevision is required for write transactions',
+      { expectedRevision: expectedRevision ?? null, actualRevision },
+      'revision-required',
     );
+  }
+  if (!isSafeNonNegativeInteger(expectedRevision)) {
+    return revisionFieldFailure({ expectedRevision, actualRevision, field: 'expectedRevision' }, 'invalid-revision');
   }
   if (expectedRevision !== actualRevision) {
     return benchFailure(
@@ -1018,38 +2302,212 @@ export function compareExpectedRevision(expectedRevision, actualRevision) {
       'revision-mismatch',
     );
   }
-  return { ok: true, enforced: true, revision: actualRevision };
+  return Object.freeze({ ok: true, enforced: true, revision: actualRevision });
 }
 
 /**
- * benchId 碰撞检测：同 benchId 但 projectKey 或 targetId 不一致 → bench/id-collision，拒绝覆盖。
- * 完全相同的 projectKey + targetId 视为同一记录的幂等读取/更新。
+ * 读路径可选比较：expectedRevision 为 undefined/null 时显式返回 enforced:false，
+ * 但仍严格校验 actualRevision 为安全非负整数（拒绝 -0）。
+ */
+export function compareOptionalRevision(expectedRevision, actualRevision) {
+  if (!isSafeNonNegativeInteger(actualRevision)) {
+    return revisionFieldFailure({ expectedRevision, actualRevision, field: 'actualRevision' }, 'invalid-actual-revision');
+  }
+  if (expectedRevision === undefined || expectedRevision === null) {
+    return Object.freeze({ ok: true, enforced: false });
+  }
+  if (!isSafeNonNegativeInteger(expectedRevision)) {
+    return revisionFieldFailure({ expectedRevision, actualRevision, field: 'expectedRevision' }, 'invalid-revision');
+  }
+  if (expectedRevision !== actualRevision) {
+    return benchFailure(
+      BENCH_ERROR_CODES.REVISION_CONFLICT,
+      `revision conflict: expected ${expectedRevision}, actual ${actualRevision}`,
+      { expectedRevision, actualRevision },
+      'revision-mismatch',
+    );
+  }
+  return Object.freeze({ ok: true, enforced: true, revision: actualRevision });
+}
+
+/** 安全递增 revision；超过 MAX_SAFE_INTEGER 返回溢出错误。 */
+export function nextRevision(actualRevision) {
+  if (!isSafeNonNegativeInteger(actualRevision)) {
+    return revisionFieldFailure({ actualRevision }, 'invalid-revision');
+  }
+  if (actualRevision >= Number.MAX_SAFE_INTEGER) {
+    return benchFailure(
+      BENCH_ERROR_CODES.REVISION_CONFLICT,
+      'revision overflow: cannot increment beyond MAX_SAFE_INTEGER',
+      { actualRevision, max: Number.MAX_SAFE_INTEGER },
+      'revision-overflow',
+    );
+  }
+  return Object.freeze({ ok: true, revision: actualRevision + 1 });
+}
+
+/* ─────────────────────────── benchId 碰撞与重试 ─────────────────────────── */
+
+/**
+ * benchId 碰撞检测：
+ * - 候选 benchId 必须严格匹配 `^bench-[0-9a-f]{32}$` 且由其记录内容重新派生一致；
+ * - 现有记录的 benchId 必须能由记录内容重新派生一致（拒绝未验证的存储 ID）；
+ * - 同 benchId 但 projectKey / targetId / profileRef / 排序 role-set / 版本 / salt 任一不同
+ *   都视为截断碰撞 → bench/id-collision，绝不静默覆盖。
  */
 export function checkBenchIdCollision(existingRecords, candidate) {
-  if (!isPlainObject(candidate) || typeof candidate.benchId !== 'string') {
+  if (!isCleanPlainObject(candidate)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'candidate bench record is required', {}, 'invalid-candidate');
+  }
+  if (typeof candidate.benchId !== 'string' || !BENCH_ID_PATTERN.test(candidate.benchId)) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BENCH,
+      'candidate benchId must match bench-<32 lowercase hex>',
+      { benchId: candidate.benchId ?? null },
+      'bench-id-invalid',
+    );
+  }
+  const candidateDerived = deriveBenchIdFromRecordFields(candidate, { allowProfileMismatch: true });
+  if (!candidateDerived.ok) return candidateDerived;
+  if (candidateDerived.benchId !== candidate.benchId) {
+    return benchFailure(
+      BENCH_ERROR_CODES.ID_COLLISION,
+      'candidate benchId does not match the canonical derivation from its record content',
+      {
+        recorded: candidate.benchId,
+        expected: candidateDerived.benchId,
+        candidate: candidateDerived.fingerprintSummary,
+      },
+      'candidate-bench-id-derivation-mismatch',
+    );
   }
   const existingList = Array.isArray(existingRecords)
     ? existingRecords
     : existingRecords === null || existingRecords === undefined
       ? []
       : [existingRecords];
-  for (const existing of existingList) {
-    if (!isPlainObject(existing) || existing.benchId !== candidate.benchId) continue;
-    if (existing.projectKey !== candidate.projectKey || existing.targetId !== candidate.targetId) {
+  for (let index = 0; index < existingList.length; index += 1) {
+    const existing = existingList[index];
+    if (!isCleanPlainObject(existing)
+      || typeof existing.benchId !== 'string'
+      || !BENCH_ID_PATTERN.test(existing.benchId)) {
       return benchFailure(
         BENCH_ERROR_CODES.ID_COLLISION,
-        `benchId ${candidate.benchId} collides with a different projectKey/targetId`,
+        'existing bench record must carry a valid benchId that can be re-derived',
+        { index, benchId: isPlainObject(existing) && typeof existing.benchId === 'string' ? existing.benchId : null },
+        'existing-bench-id-unverified',
+      );
+    }
+    const existingDerived = deriveBenchIdFromRecordFields(existing);
+    if (!existingDerived.ok) {
+      return benchFailure(
+        BENCH_ERROR_CODES.ID_COLLISION,
+        'existing benchId cannot be re-derived from its record content',
+        { index, benchId: existing.benchId, cause: existingDerived.reason ?? existingDerived.code ?? null },
+        'existing-bench-id-unverified',
+      );
+    }
+    if (existingDerived.benchId !== existing.benchId) {
+      return benchFailure(
+        BENCH_ERROR_CODES.ID_COLLISION,
+        'existing benchId does not match its record content',
+        { index, benchId: existing.benchId, expected: existingDerived.benchId },
+        'existing-bench-id-unverified',
+      );
+    }
+    if (existing.benchId === candidate.benchId && existingDerived.fingerprint !== candidateDerived.fingerprint) {
+      return benchFailure(
+        BENCH_ERROR_CODES.ID_COLLISION,
+        `benchId ${candidate.benchId} collides with a different logical bench input`,
         {
           benchId: candidate.benchId,
-          existing: { projectKey: existing.projectKey ?? null, targetId: existing.targetId ?? null },
-          candidate: { projectKey: candidate.projectKey ?? null, targetId: candidate.targetId ?? null },
+          existing: existingDerived.fingerprintSummary,
+          candidate: candidateDerived.fingerprintSummary,
         },
         'bench-id-collision',
       );
     }
   }
-  return { ok: true };
+  return Object.freeze({ ok: true });
+}
+
+/**
+ * 解决 benchId 截断碰撞：从 salt=0 开始，若与现有不同逻辑条目撞 benchId 则递增 salt 重试；
+ * 若同一 salt 仍撞不同身份（或现有记录不可验证）在 maxAttempts 后/立即 fail-closed。
+ */
+export function resolveBenchIdCollision(deriveInput, existingRecords, maxAttempts = 32) {
+  if (!isCleanPlainObject(deriveInput)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'derive input must be a plain object', {}, 'invalid-candidate');
+  }
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1024) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BENCH,
+      'maxAttempts must be a positive safe integer up to 1024',
+      { maxAttempts },
+      'invalid-max-attempts',
+    );
+  }
+  const initialResolved = resolveRecordSalt(deriveInput);
+  if (!initialResolved.ok) return initialResolved.failure;
+  const initial = initialResolved.saltResult;
+  const existingList = Array.isArray(existingRecords)
+    ? existingRecords
+    : existingRecords === null || existingRecords === undefined
+      ? []
+      : [existingRecords];
+  let lastFailure = null;
+  let lastBenchId = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let saltValue;
+    if (attempt === 0) {
+      saltValue = initial.isZero ? 0 : initial.canonical;
+    } else if (initial.kind === 'hex') {
+      saltValue = attempt - 1;
+    } else {
+      saltValue = initial.salt + attempt;
+    }
+    if (typeof saltValue === 'number' && (!Number.isSafeInteger(saltValue) || saltValue < 0 || Object.is(saltValue, -0))) {
+      return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'collision salt overflowed safe integer range', { attempt }, 'collision-salt-invalid');
+    }
+    const copy = { ...deriveInput };
+    delete copy.collisionNonce;
+    delete copy.salt;
+    if (saltValue !== 0) copy.salt = saltValue;
+    const derived = deriveBenchId(copy);
+    if (!derived.ok) return derived;
+    lastBenchId = derived.benchId;
+    const candidateRecord = {
+      benchId: derived.benchId,
+      projectKey: derived.projectKey,
+      targetId: derived.targetId,
+      profileRef: derived.profileRef,
+      bindings: derived.roles.map((role) => ({ role })),
+    };
+    if (derived.salt !== 0) candidateRecord.collisionNonce = derived.salt;
+    const collision = checkBenchIdCollision(existingList, candidateRecord);
+    if (collision.ok) {
+      return Object.freeze({
+        ...derived,
+        salt: derived.salt,
+        attempts: attempt + 1,
+        retries: attempt,
+      });
+    }
+    lastFailure = collision;
+    if (collision.code !== BENCH_ERROR_CODES.ID_COLLISION || collision.reason !== 'bench-id-collision') {
+      return collision;
+    }
+  }
+  return benchFailure(
+    BENCH_ERROR_CODES.ID_COLLISION,
+    `could not resolve benchId collision within ${maxAttempts} attempts`,
+    {
+      maxAttempts,
+      lastBenchId,
+      lastReason: lastFailure === null ? null : lastFailure.reason,
+    },
+    'bench-id-collision-exhausted',
+  );
 }
 
 /**
@@ -1057,7 +2515,7 @@ export function checkBenchIdCollision(existingRecords, candidate) {
  * 同一 benchId 的更新不算重复；不同项目的物理冲突由等价组准入（device-already-bound）判定。
  */
 export function checkDuplicateTarget(existingRecords, candidate) {
-  if (!isPlainObject(candidate) || typeof candidate.targetId !== 'string' || typeof candidate.projectKey !== 'string') {
+  if (!isCleanPlainObject(candidate) || typeof candidate.targetId !== 'string' || typeof candidate.projectKey !== 'string') {
     return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'candidate bench target is required', {}, 'invalid-candidate');
   }
   const existingList = Array.isArray(existingRecords)
@@ -1078,16 +2536,21 @@ export function checkDuplicateTarget(existingRecords, candidate) {
       );
     }
   }
-  return { ok: true };
+  return Object.freeze({ ok: true });
 }
 
-/** 占用判定：被其他占用者持有 → bench/device-in-use。 */
-export function deviceUseVerdict({ occupant = null, requester = null } = {}) {
+/** 占用判定：被其他占用者持有 → bench/device-in-use；非法输入返回结构化失败（不抛错）。 */
+export function deviceUseVerdict(input = {}) {
+  if (!isCleanPlainObject(input)) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'device use input must be a plain object', {}, 'invalid-input');
+  }
+  const occupant = hasOwn(input, 'occupant') ? input.occupant : null;
+  const requester = hasOwn(input, 'requester') ? input.requester : null;
   if (occupant === null || occupant === undefined) {
-    return { ok: true, available: true, occupant: null };
+    return Object.freeze({ ok: true, available: true, occupant: null });
   }
   if (requester !== null && requester !== undefined && occupant === requester) {
-    return { ok: true, available: true, occupant, sameRequester: true };
+    return Object.freeze({ ok: true, available: true, occupant, sameRequester: true });
   }
   return benchFailure(
     BENCH_ERROR_CODES.DEVICE_IN_USE,
@@ -1097,21 +2560,119 @@ export function deviceUseVerdict({ occupant = null, requester = null } = {}) {
   );
 }
 
-/** 候选歧义判定：多个不同候选 → bench/device-ambiguous。 */
+/**
+ * 候选歧义判定：多个不同候选 / 多个未证明同一实例的对象候选 → bench/device-ambiguous。
+ * 任何损坏候选都会使整次判定失败关闭（绝不丢弃坏项后宣称唯一）。
+ * 支持字符串候选与 `{ candidateId, instanceToken/containerId/pnpInstance }` 对象候选。
+ */
 export function candidateAmbiguityVerdict(candidates) {
   if (!Array.isArray(candidates)) {
-    return { ok: false, code: BENCH_ERROR_CODES.INVALID_BINDING, reason: 'candidates-not-array', message: 'candidates must be an array' };
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BINDING,
+      'candidates must be an array',
+      { reason: 'candidates-not-array' },
+      'candidates-not-array',
+    );
   }
-  const unique = [...new Set(candidates.filter((item) => typeof item === 'string' && item.length > 0))];
-  if (unique.length > 1) {
+  const normalized = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const item = candidates[index];
+    if (typeof item === 'string') {
+      if (item.length === 0 || item !== item.trim() || hasControlChars(item)) {
+        return benchFailure(
+          BENCH_ERROR_CODES.INVALID_BINDING,
+          `candidate at index ${index} must be a non-empty trimmed string without control characters`,
+          { index },
+          'candidate-invalid',
+        );
+      }
+      normalized.push({ kind: 'string', candidateId: item, instanceContext: null, index });
+      continue;
+    }
+    if (!isCleanPlainObject(item)) {
+      return benchFailure(
+        BENCH_ERROR_CODES.INVALID_BINDING,
+        `candidate at index ${index} is not a valid candidate descriptor`,
+        { index },
+        'candidate-invalid',
+      );
+    }
+    const candidateId = typeof item.candidateId === 'string'
+      ? item.candidateId
+      : typeof item.stableDeviceId === 'string'
+        ? item.stableDeviceId
+        : null;
+    if (candidateId === null || candidateId.length === 0 || candidateId !== candidateId.trim() || hasControlChars(candidateId)) {
+      return benchFailure(
+        BENCH_ERROR_CODES.INVALID_BINDING,
+        `candidate at index ${index} requires a non-empty candidateId`,
+        { index },
+        'candidate-invalid',
+      );
+    }
+    const instance = normalizeHostInstanceContext(item);
+    if (!instance.ok) {
+      return benchFailure(
+        BENCH_ERROR_CODES.INVALID_BINDING,
+        `candidate at index ${index} has an invalid instance context`,
+        { index, cause: instance.reason ?? instance.code ?? null },
+        'candidate-invalid',
+      );
+    }
+    normalized.push({ kind: 'object', candidateId, instanceContext: instance.instanceContext, index });
+  }
+  if (normalized.length === 0) {
+    return Object.freeze({ ok: true, ambiguous: false, candidate: null });
+  }
+  const usesObjects = normalized.some((entry) => entry.kind === 'object');
+  if (!usesObjects) {
+    const unique = [...new Set(normalized.map((entry) => entry.candidateId))];
+    if (unique.length > 1) {
+      return benchFailure(
+        BENCH_ERROR_CODES.DEVICE_AMBIGUOUS,
+        'more than one physical device matches the alias clues',
+        { candidates: unique, distinctCount: unique.length },
+        'device-ambiguous',
+      );
+    }
+    return Object.freeze({ ok: true, ambiguous: false, candidate: unique[0] });
+  }
+  const groups = new Map();
+  for (const entry of normalized) {
+    let key;
+    if (entry.kind === 'string') {
+      key = `string:${entry.candidateId}`;
+    } else if (entry.instanceContext !== null) {
+      key = `object:${entry.candidateId}:${entry.instanceContext}`;
+    } else {
+      key = `object-anon:${entry.index}`;
+    }
+    if (!groups.has(key)) groups.set(key, entry);
+  }
+  if (groups.size > 1) {
+    const descriptors = [...groups.values()].map((entry) => ({
+      candidateId: entry.candidateId,
+      instanceContext: entry.instanceContext,
+    }));
     return benchFailure(
       BENCH_ERROR_CODES.DEVICE_AMBIGUOUS,
-      'more than one physical device matches the alias clues',
-      { candidates: unique },
+      'more than one physical device/candidate instance matches the alias clues',
+      { candidates: descriptors, distinctCount: groups.size },
       'device-ambiguous',
     );
   }
-  return { ok: true, ambiguous: false, candidate: unique.length === 1 ? unique[0] : null };
+  const winner = [...groups.values()][0];
+  if (winner.kind === 'string') {
+    return Object.freeze({ ok: true, ambiguous: false, candidate: winner.candidateId });
+  }
+  return Object.freeze({
+    ok: true,
+    ambiguous: false,
+    candidate: Object.freeze({
+      candidateId: winner.candidateId,
+      instanceContext: winner.instanceContext,
+    }),
+  });
 }
 
 /* ─────────────────────────── 通道卡片纯模型 ─────────────────────────── */
@@ -1138,6 +2699,8 @@ export const CHANNEL_LIVE_STATES = Object.freeze([
   'unverified',
 ]);
 
+export const CHANNEL_CARD_STATUSES = Object.freeze(['online', 'offline', 'unverified']);
+
 export const CHANNEL_CARD_FIELDS = Object.freeze([
   'channel',
   'bound',
@@ -1157,6 +2720,18 @@ export const CHANNEL_CARD_OPTIONAL_FIELDS = Object.freeze([
   'bindable',
   'status',
   'available',
+  'configured',
+  'controllable',
+  'occupied',
+]);
+
+export const CHANNEL_CARD_OPTIONAL_BOOLEANS = Object.freeze([
+  'bindable',
+  'derived',
+  'available',
+  'configured',
+  'controllable',
+  'occupied',
 ]);
 
 /** 自动发现清单项状态枚举（供 P3 bench_list / 发现卡片复用）。 */
@@ -1201,22 +2776,121 @@ export const INVENTORY_MODEL = Object.freeze({
   separationFields: Object.freeze(['kind', 'mutable', 'enumeratesDevices', 'itemStatuses']),
 });
 
-/** 卡片字段校验（返回问题描述或 null；供 P3 卡片构造后自检）。 */
+function cardFailure(message, reason, extra = {}) {
+  return benchFailure(
+    BENCH_ERROR_CODES.INVALID_CARD,
+    message,
+    { reason, ...extra },
+    reason,
+  );
+}
+
+/**
+ * 卡片字段与一致性校验：通过返回 null；失败返回结构化 bench/invalid-card 失败对象。
+ * 校验 available/status/liveState/verifiedCapabilities/availableActions/preconditions 互相一致，
+ * 并检查可选布尔字段与 dependsOn 形态。
+ */
 export function channelCardProblem(card) {
-  if (!isPlainObject(card)) return 'channel card must be an object';
-  for (const field of CHANNEL_CARD_FIELDS) {
-    if (!(field in card)) return `channel card is missing ${field}`;
+  if (!isCleanPlainObject(card)) {
+    return cardFailure('channel card must be a plain object', 'invalid-card');
   }
-  if (!CHANNEL_KEYS.includes(card.channel)) return 'channel card has unknown channel';
-  if (typeof card.bound !== 'boolean') return 'channel card bound must be boolean';
-  if (!IDENTITY_STATUSES.includes(card.identityStatus)) return 'channel card has invalid identityStatus';
-  if (!CHANNEL_LIVE_STATES.includes(card.liveState)) return 'channel card has invalid liveState';
-  for (const field of ['verifiedCapabilities', 'unverifiedCapabilities', 'availableActions', 'preconditions']) {
-    if (!Array.isArray(card[field]) || card[field].some((item) => typeof item !== 'string')) {
-      return `channel card ${field} must be a string array`;
+  for (const field of CHANNEL_CARD_FIELDS) {
+    if (!hasOwn(card, field)) {
+      return cardFailure(`channel card is missing ${field}`, 'missing-field', { field });
     }
   }
-  if (card.reason !== null && typeof card.reason !== 'string') return 'channel card reason must be a string or null';
+  if (!CHANNEL_KEYS.includes(card.channel)) {
+    return cardFailure('channel card has unknown channel', 'invalid-channel', { field: 'channel' });
+  }
+  if (typeof card.bound !== 'boolean') {
+    return cardFailure('channel card bound must be boolean', 'invalid-bound', { field: 'bound' });
+  }
+  if (!IDENTITY_STATUSES.includes(card.identityStatus)) {
+    return cardFailure('channel card has invalid identityStatus', 'invalid-identity-status', { field: 'identityStatus' });
+  }
+  if (!CHANNEL_LIVE_STATES.includes(card.liveState)) {
+    return cardFailure('channel card has invalid liveState', 'invalid-live-state', { field: 'liveState' });
+  }
+  for (const field of ['verifiedCapabilities', 'unverifiedCapabilities', 'availableActions', 'preconditions']) {
+    if (!Array.isArray(card[field]) || card[field].some((item) => typeof item !== 'string')) {
+      return cardFailure(`channel card ${field} must be a string array`, `${field}-invalid`, { field });
+    }
+  }
+  if (card.reason !== null && typeof card.reason !== 'string') {
+    return cardFailure('channel card reason must be a string or null', 'invalid-reason', { field: 'reason' });
+  }
+  for (const field of CHANNEL_CARD_OPTIONAL_BOOLEANS) {
+    if (hasOwn(card, field) && typeof card[field] !== 'boolean') {
+      return cardFailure(`channel card ${field} must be boolean`, 'invalid-optional-boolean', { field });
+    }
+  }
+  if (hasOwn(card, 'status') && (typeof card.status !== 'string' || !CHANNEL_CARD_STATUSES.includes(card.status))) {
+    return cardFailure('channel card status must be one of online/offline/unverified', 'invalid-status', { field: 'status' });
+  }
+  if (hasOwn(card, 'occupiedReason') && card.occupiedReason !== null && typeof card.occupiedReason !== 'string') {
+    return cardFailure('channel card occupiedReason must be a string or null', 'invalid-occupied-reason', { field: 'occupiedReason' });
+  }
+  if (hasOwn(card, 'dependsOn')) {
+    if (!isCleanPlainObject(card.dependsOn)) {
+      return cardFailure('channel card dependsOn must be a plain object', 'invalid-depends-on', { field: 'dependsOn' });
+    }
+    for (const key of ['debugSessionRef', 'targetRef']) {
+      if (hasOwn(card.dependsOn, key) && card.dependsOn[key] !== null && typeof card.dependsOn[key] !== 'string') {
+        return cardFailure(`channel card dependsOn.${key} must be a string or null`, 'invalid-depends-on', { field: `dependsOn.${key}` });
+      }
+    }
+  }
+
+  const hasAvailable = hasOwn(card, 'available');
+  const available = hasAvailable ? card.available : undefined;
+  const status = hasOwn(card, 'status') ? card.status : null;
+  if (available === true) {
+    if (status !== 'online') {
+      return cardFailure('channel card available=true requires status=online', 'inconsistent-availability', { status });
+    }
+    if (card.liveState !== 'verified-online') {
+      return cardFailure('channel card available=true requires liveState=verified-online', 'inconsistent-availability', { liveState: card.liveState });
+    }
+    if (card.verifiedCapabilities.length === 0) {
+      return cardFailure('channel card available=true requires verified capabilities', 'inconsistent-capabilities');
+    }
+    if (card.preconditions.length > 0) {
+      return cardFailure('channel card available=true must not have unmet preconditions', 'inconsistent-preconditions');
+    }
+    if (card.channel === 'rtt') {
+      if (!card.verifiedCapabilities.includes('rtt')) {
+        return cardFailure('rtt channel card available=true requires verified capability rtt', 'inconsistent-capabilities');
+      }
+      const deps = card.dependsOn;
+      const nonEmptyRef = (value) => typeof value === 'string' && value.trim().length > 0;
+      if (!isCleanPlainObject(deps) || !nonEmptyRef(deps.debugSessionRef) || !nonEmptyRef(deps.targetRef)) {
+        return cardFailure(
+          'rtt channel card available=true requires non-empty debugSessionRef and targetRef',
+          'inconsistent-dependencies',
+        );
+      }
+    }
+  } else if (available === false) {
+    if (status === 'online') {
+      return cardFailure('channel card available=false must not report status=online', 'contradictory-card', { status });
+    }
+    if (card.liveState === 'verified-online') {
+      return cardFailure('channel card available=false must not report liveState=verified-online', 'contradictory-card', { liveState: card.liveState });
+    }
+    if (card.verifiedCapabilities.length > 0) {
+      return cardFailure('channel card available=false must not claim verified capabilities', 'contradictory-card');
+    }
+    if (card.availableActions.length > 0) {
+      return cardFailure('channel card available=false must not expose available actions', 'contradictory-card');
+    }
+  } else if (available === undefined) {
+    if (status === 'online') {
+      return cardFailure('channel card claiming online must set available=true', 'inconsistent-availability');
+    }
+    if (card.liveState === 'verified-online') {
+      return cardFailure('channel card claiming verified-online must set available=true', 'inconsistent-availability');
+    }
+  }
   return null;
 }
 
@@ -1228,26 +2902,83 @@ const RTT_DERIVE_DEFAULT_DEPENDS_ON = Object.freeze({
 /**
  * RTT 派生规则：RTT 是 debug 通道的派生能力，不是可绑定物理通道。
  * 仅当 probeProtocolSupportsRtt && debugSessionActive && targetVerified && controlBlockFound
- * 全为真时 online/available；任一输入变化（会话断开、目标复位、控制块失效）立即回落到 offline/unverified。
+ * 全为严格 true，debugSessionRef/targetRef 为非空字符串，且没有 targetReset/控制块冲突/
+ * 调试会话冲突时才 online/available；其余一律 fail-closed 回落。
  */
-export function deriveRttChannel({
-  probeProtocolSupportsRtt = false,
-  debugSessionActive = false,
-  targetVerified = false,
-  controlBlockFound = false,
-  debugSessionRef = null,
-  targetRef = null,
-} = {}) {
-  const available = probeProtocolSupportsRtt === true
-    && debugSessionActive === true
-    && targetVerified === true
-    && controlBlockFound === true;
+export function deriveRttChannel(input = {}) {
+  const preconditionsAll = Object.freeze([
+    'probe-protocol-rtt',
+    'debug-session-active',
+    'target-verified',
+    'control-block-found',
+    'debug-session-ref',
+    'target-ref',
+  ]);
+  const invalidCard = (reason) => Object.freeze({
+    channel: 'rtt',
+    bound: false,
+    bindable: false,
+    derived: true,
+    identityStatus: 'unbound',
+    liveState: 'offline',
+    status: 'offline',
+    available: false,
+    verifiedCapabilities: Object.freeze([]),
+    unverifiedCapabilities: Object.freeze(['rtt']),
+    availableActions: Object.freeze([]),
+    preconditions: preconditionsAll,
+    reason,
+    dependsOn: RTT_DERIVE_DEFAULT_DEPENDS_ON,
+  });
+  if (!isCleanPlainObject(input)) return invalidCard('invalid-input');
+  for (const field of [
+    'probeProtocolSupportsRtt',
+    'debugSessionActive',
+    'targetVerified',
+    'controlBlockFound',
+    'targetReset',
+    'controlBlockConflict',
+    'debugSessionConflict',
+  ]) {
+    if (hasOwn(input, field) && input[field] !== undefined && typeof input[field] !== 'boolean') {
+      return invalidCard('invalid-boolean-input');
+    }
+  }
+  const probeProtocolSupportsRtt = hasOwn(input, 'probeProtocolSupportsRtt') && input.probeProtocolSupportsRtt === true;
+  const debugSessionActive = hasOwn(input, 'debugSessionActive') && input.debugSessionActive === true;
+  const targetVerified = hasOwn(input, 'targetVerified') && input.targetVerified === true;
+  const controlBlockFound = hasOwn(input, 'controlBlockFound') && input.controlBlockFound === true;
+  const targetReset = hasOwn(input, 'targetReset') && input.targetReset === true;
+  const controlBlockConflict = hasOwn(input, 'controlBlockConflict') && input.controlBlockConflict === true;
+  const debugSessionConflict = hasOwn(input, 'debugSessionConflict') && input.debugSessionConflict === true;
+
+  const debugSessionRefRaw = hasOwn(input, 'debugSessionRef') ? input.debugSessionRef : null;
+  const targetRefRaw = hasOwn(input, 'targetRef') ? input.targetRef : null;
+  const debugSessionRef = typeof debugSessionRefRaw === 'string' ? debugSessionRefRaw : RTT_DERIVE_DEFAULT_DEPENDS_ON.debugSessionRef;
+  const targetRef = typeof targetRefRaw === 'string' ? targetRefRaw : RTT_DERIVE_DEFAULT_DEPENDS_ON.targetRef;
+  const dependsOn = Object.freeze({ debugSessionRef, targetRef });
+  const nonEmptyRef = (value) => typeof value === 'string' && value.trim().length > 0;
 
   let status;
   let liveState;
   let reason;
   let preconditions;
-  if (!probeProtocolSupportsRtt) {
+  if (targetReset) {
+    status = 'unverified';
+    liveState = 'unverified';
+    reason = 'target-reset';
+    preconditions = ['target-reset-cleared', 'debug-session-active', 'target-verified', 'control-block-found', 'debug-session-ref', 'target-ref'];
+  } else if (debugSessionConflict) {
+    status = 'unverified';
+    liveState = 'unverified';
+    reason = 'debug-session-conflict';
+    preconditions = ['debug-session-conflict-cleared', 'debug-session-active', 'target-verified', 'control-block-found', 'debug-session-ref', 'target-ref'];
+  } else if (controlBlockConflict) {
+    status = 'unverified';
+    liveState = 'unverified';
+    reason = 'control-block-conflict';
+    preconditions = ['control-block-conflict-cleared', 'debug-session-active', 'target-verified', 'control-block-found', 'debug-session-ref', 'target-ref'];
+  } else if (!probeProtocolSupportsRtt) {
     status = 'offline';
     liveState = 'offline';
     reason = 'probe-capability-missing';
@@ -1267,6 +2998,16 @@ export function deriveRttChannel({
     liveState = 'unverified';
     reason = 'control-block-not-found';
     preconditions = ['control-block-found'];
+  } else if (!nonEmptyRef(debugSessionRef)) {
+    status = 'unverified';
+    liveState = 'unverified';
+    reason = 'debug-session-ref-required';
+    preconditions = ['debug-session-ref', 'target-ref'];
+  } else if (!nonEmptyRef(targetRef)) {
+    status = 'unverified';
+    liveState = 'unverified';
+    reason = 'target-ref-required';
+    preconditions = ['target-ref'];
   } else {
     status = 'online';
     liveState = 'verified-online';
@@ -1274,11 +3015,7 @@ export function deriveRttChannel({
     preconditions = [];
   }
 
-  const dependsOn = Object.freeze({
-    debugSessionRef: debugSessionRef ?? RTT_DERIVE_DEFAULT_DEPENDS_ON.debugSessionRef,
-    targetRef: targetRef ?? RTT_DERIVE_DEFAULT_DEPENDS_ON.targetRef,
-  });
-
+  const available = status === 'online' && liveState === 'verified-online';
   return Object.freeze({
     channel: 'rtt',
     bound: false,
@@ -1300,122 +3037,286 @@ export function deriveRttChannel({
 /**
  * SSH 在线状态纯函数。
  *
- * - 未配置且 discovery 未受信任 → identityStatus candidate-unverified、liveState candidate，不可控；
- * - 只有 configured && reachable && hostKeyVerified && authReady 且未被占用才 controllable；
- * - occupied 时返回 occupied 并附 occupiedReason。
+ * - 全部布尔入参必须严格布尔（非布尔按 false/不可信处理，绝不真值通过）；
+ * - 必须带完整 Host 身份（hostRef + 规范化主机密钥指纹 + credentialRef，可选 stableDeviceId
+ *   必须与 hostRef+指纹 派生一致）才可能 bound/controllable；
+ * - controllable 仅当 身份完整 + configured===true + trustedDiscovery===true + reachable===true
+ *   + hostKeyVerified===true + authReady===true + 未占用；
+ * - reachable===false 优先于残留占用标记（返回不可达离线状态并提示清理残留占用）。
  */
-export function deriveSshStatus({
-  configured = false,
-  reachable = false,
-  hostKeyVerified = false,
-  authReady = false,
-  sessionOccupied = false,
-  occupiedReason = null,
-  trustedDiscovery = null,
-} = {}) {
-  const configuredFlag = configured === true;
-  const occupied = sessionOccupied === true;
-  const occupiedReasonText = occupied
-    ? (typeof occupiedReason === 'string' && occupiedReason.length > 0 ? occupiedReason : 'session-occupied')
-    : null;
-
-  let identityStatus;
-  let bound;
-  let liveState;
-  let controllable;
-  let reason;
-  let verifiedCapabilities;
-  let unverifiedCapabilities;
-  let availableActions;
-  let preconditions;
-
-  if (!configuredFlag) {
-    bound = false;
-    controllable = false;
-    verifiedCapabilities = [];
-    unverifiedCapabilities = ['control'];
-    availableActions = [];
-    if (trustedDiscovery === false) {
-      identityStatus = 'candidate-unverified';
-      liveState = 'candidate';
-      reason = 'ssh-discovery-untrusted';
-      preconditions = ['configured', 'trusted-identity', 'host-key-verified', 'auth-ready'];
-    } else if (trustedDiscovery === true) {
-      identityStatus = 'candidate-unverified';
-      liveState = 'candidate';
-      reason = 'ssh-discovery-not-configured';
-      preconditions = ['configured', 'host-key-verified', 'auth-ready'];
-    } else {
-      identityStatus = 'unbound';
-      liveState = 'offline';
-      reason = 'ssh-unconfigured';
-      preconditions = ['configured', 'host-key-verified', 'auth-ready'];
-    }
-  } else {
-    identityStatus = 'bound';
-    bound = true;
-    if (occupied) {
-      controllable = false;
-      liveState = 'occupied';
-      reason = 'ssh-session-occupied';
-      verifiedCapabilities = [];
-      unverifiedCapabilities = ['control'];
-      availableActions = [];
-      preconditions = ['session-release'];
-    } else if (!reachable) {
-      controllable = false;
-      liveState = 'offline';
-      reason = 'ssh-unreachable';
-      verifiedCapabilities = [];
-      unverifiedCapabilities = ['control'];
-      availableActions = [];
-      preconditions = ['reachable', 'host-key-verified', 'auth-ready'];
-    } else if (!hostKeyVerified) {
-      controllable = false;
-      liveState = 'reachable';
-      reason = 'ssh-host-key-unverified';
-      verifiedCapabilities = [];
-      unverifiedCapabilities = ['control'];
-      availableActions = [];
-      preconditions = ['host-key-verified', 'auth-ready'];
-    } else if (!authReady) {
-      controllable = false;
-      liveState = 'host-key-verified';
-      reason = 'ssh-auth-not-ready';
-      verifiedCapabilities = [];
-      unverifiedCapabilities = ['control'];
-      availableActions = [];
-      preconditions = ['auth-ready'];
-    } else {
-      controllable = true;
-      liveState = 'verified-online';
-      reason = 'ssh-controllable';
-      verifiedCapabilities = ['ssh', 'shell', 'control'];
-      unverifiedCapabilities = [];
-      availableActions = ['ssh-open', 'ssh-control'];
-      preconditions = [];
-    }
-  }
-
-  return Object.freeze({
+export function deriveSshStatus(input = {}) {
+  const defaultIdentity = Object.freeze({
+    hostRef: null,
+    hostKeyFingerprint: null,
+    stableDeviceId: null,
+    credentialRef: null,
+    complete: false,
+  });
+  const safeCard = ({
+    reason,
+    identityStatus = 'unbound',
+    bound = false,
+    configured = false,
+    liveState = 'offline',
+    status = 'offline',
+    controllable = false,
+    occupied = false,
+    occupiedReason = null,
+    verifiedCapabilities = [],
+    unverifiedCapabilities = ['control'],
+    availableActions = [],
+    preconditions = ['valid-input'],
+    identity = defaultIdentity,
+    trustedDiscovery = false,
+  }) => Object.freeze({
     channel: 'ssh',
     bound,
-    configured: configuredFlag,
+    configured,
     identityStatus,
     liveState,
+    status,
+    available: controllable,
     controllable,
     occupied,
-    occupiedReason: occupiedReasonText,
+    occupiedReason,
     verifiedCapabilities: Object.freeze(verifiedCapabilities),
     unverifiedCapabilities: Object.freeze(unverifiedCapabilities),
     availableActions: Object.freeze(availableActions),
     preconditions: Object.freeze(preconditions),
     reason,
+    trustedDiscovery,
+    identity: Object.freeze(identity),
+    hostRef: identity.hostRef ?? null,
+    hostKeyFingerprint: identity.hostKeyFingerprint ?? null,
+    stableDeviceId: identity.stableDeviceId ?? null,
+    credentialRef: identity.credentialRef ?? null,
+  });
+  if (!isCleanPlainObject(input)) {
+    return safeCard({
+      reason: 'invalid-input',
+      preconditions: ['valid-input', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+    });
+  }
+  for (const field of ['configured', 'reachable', 'hostKeyVerified', 'authReady', 'sessionOccupied', 'trustedDiscovery']) {
+    if (hasOwn(input, field) && input[field] !== undefined && typeof input[field] !== 'boolean') {
+      return safeCard({
+        reason: 'invalid-boolean-input',
+        preconditions: ['valid-boolean-inputs', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+      });
+    }
+  }
+  const configured = hasOwn(input, 'configured') && input.configured === true;
+  const reachable = hasOwn(input, 'reachable') && input.reachable === true;
+  const hostKeyVerified = hasOwn(input, 'hostKeyVerified') && input.hostKeyVerified === true;
+  const authReady = hasOwn(input, 'authReady') && input.authReady === true;
+  const sessionOccupied = hasOwn(input, 'sessionOccupied') && input.sessionOccupied === true;
+  const trustedDiscovery = hasOwn(input, 'trustedDiscovery') && input.trustedDiscovery === true;
+
+  // 身份字段校验
+  const hostRefRaw = hasOwn(input, 'hostRef') ? input.hostRef : undefined;
+  const hostRef = typeof hostRefRaw === 'string' && HOST_REF_PATTERN.test(hostRefRaw) ? hostRefRaw : null;
+
+  const processFingerprint = (raw) => {
+    if (raw === undefined || raw === null || raw === '') return { present: false, token: null, invalid: false };
+    const token = normalizeSshFingerprintToken(raw);
+    return { present: true, token, invalid: token === null };
+  };
+  const fpFirst = processFingerprint(hasOwn(input, 'hostKeyFingerprint') ? input.hostKeyFingerprint : undefined);
+  const fpSecond = processFingerprint(hasOwn(input, 'fingerprint') ? input.fingerprint : undefined);
+  let fingerprintProblem = null;
+  let fingerprintToken = fpFirst.token ?? fpSecond.token ?? null;
+  if (fpFirst.invalid || fpSecond.invalid) {
+    fingerprintProblem = 'ssh-fingerprint-invalid';
+    fingerprintToken = null;
+  } else if (fpFirst.present && fpSecond.present && fpFirst.token !== fpSecond.token) {
+    fingerprintProblem = 'ssh-fingerprint-mismatch';
+    fingerprintToken = null;
+  }
+
+  const credentialRaw = hasOwn(input, 'credentialRef') ? input.credentialRef : undefined;
+  const credentialValid = typeof credentialRaw === 'string' && CREDENTIAL_REF_PATTERN.test(credentialRaw);
+  const derivedStableId = hostRef !== null && fingerprintToken !== null
+    ? `${STABLE_DEVICE_ID_PREFIX}:ssh:ssh-host:${hostRef}:${fingerprintToken}`
+    : null;
+  let stableProblem = null;
+  let providedStable = undefined;
+  if (hasOwn(input, 'stableDeviceId') && input.stableDeviceId !== undefined && input.stableDeviceId !== null) {
+    providedStable = input.stableDeviceId;
+    if (typeof providedStable !== 'string') {
+      stableProblem = 'ssh-stable-id-invalid';
+    } else {
+      const parsed = parseStableDeviceId(providedStable);
+      if (!parsed.ok || parsed.role !== 'ssh' || parsed.kind !== 'ssh-host') {
+        stableProblem = 'ssh-stable-id-invalid';
+      } else if (derivedStableId === null || providedStable !== derivedStableId) {
+        stableProblem = 'ssh-stable-id-mismatch';
+      }
+    }
+  }
+
+  let identityReason = null;
+  if (hostRef === null) identityReason = 'ssh-host-ref-required';
+  else if (fingerprintProblem !== null) identityReason = fingerprintProblem;
+  else if (fingerprintToken === null) identityReason = 'ssh-fingerprint-required';
+  else if (!credentialValid) {
+    identityReason = typeof credentialRaw === 'string' && credentialRaw.length > 0
+      ? 'ssh-credential-ref-invalid'
+      : 'ssh-credential-ref-required';
+  } else if (stableProblem !== null) identityReason = stableProblem;
+  const identityComplete = identityReason === null;
+  const identitySummary = {
+    hostRef,
+    hostKeyFingerprint: fingerprintToken,
+    stableDeviceId: identityComplete ? (providedStable ?? derivedStableId) : null,
+    credentialRef: credentialValid ? credentialRaw : null,
+    complete: identityComplete,
+  };
+
+  const occupied = sessionOccupied;
+  const occupiedReason = occupied
+    ? (typeof input.occupiedReason === 'string' && input.occupiedReason.length > 0 ? input.occupiedReason : 'session-occupied')
+    : null;
+
+  if (!configured) {
+    if (trustedDiscovery) {
+      return safeCard({
+        reason: 'ssh-discovery-not-configured',
+        identityStatus: 'candidate-unverified',
+        configured: false,
+        liveState: 'candidate',
+        status: 'unverified',
+        occupied,
+        occupiedReason,
+        identity: identitySummary,
+        trustedDiscovery: true,
+        preconditions: ['configured', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+      });
+    }
+    return safeCard({
+      reason: 'ssh-discovery-untrusted',
+      identityStatus: 'candidate-unverified',
+      configured: false,
+      liveState: 'candidate',
+      status: 'unverified',
+      occupied,
+      occupiedReason,
+      identity: identitySummary,
+      trustedDiscovery: false,
+      preconditions: ['trusted-discovery', 'configured', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+    });
+  }
+  if (!trustedDiscovery) {
+    return safeCard({
+      reason: 'ssh-discovery-untrusted',
+      identityStatus: 'candidate-unverified',
+      configured: true,
+      liveState: 'candidate',
+      status: 'unverified',
+      occupied,
+      occupiedReason,
+      identity: identitySummary,
+      trustedDiscovery: false,
+      preconditions: ['trusted-discovery', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+    });
+  }
+  if (!identityComplete) {
+    return safeCard({
+      reason: identityReason,
+      identityStatus: 'candidate-unverified',
+      configured: true,
+      liveState: 'unverified',
+      status: 'unverified',
+      occupied,
+      occupiedReason,
+      identity: identitySummary,
+      trustedDiscovery: true,
+      preconditions: ['trusted-identity', 'host-key-verified', 'auth-ready'],
+    });
+  }
+
+  const boundArgs = {
+    identityStatus: 'bound',
+    bound: true,
+    configured: true,
+    identity: identitySummary,
+    trustedDiscovery: true,
+    occupied,
+    occupiedReason,
+  };
+  if (!reachable) {
+    if (occupied) {
+      return safeCard({
+        ...boundArgs,
+        reason: 'ssh-unreachable-session-occupied',
+        liveState: 'offline',
+        status: 'offline',
+        controllable: false,
+        occupied: true,
+        occupiedReason,
+        preconditions: ['reachable', 'session-release', 'host-key-verified', 'auth-ready'],
+      });
+    }
+    return safeCard({
+      ...boundArgs,
+      reason: 'ssh-unreachable',
+      liveState: 'offline',
+      status: 'offline',
+      controllable: false,
+      occupied: false,
+      occupiedReason: null,
+      preconditions: ['reachable', 'host-key-verified', 'auth-ready'],
+    });
+  }
+  if (!hostKeyVerified) {
+    return safeCard({
+      ...boundArgs,
+      reason: 'ssh-host-key-unverified',
+      liveState: 'reachable',
+      status: 'unverified',
+      controllable: false,
+      preconditions: ['host-key-verified', 'auth-ready'],
+    });
+  }
+  if (!authReady) {
+    return safeCard({
+      ...boundArgs,
+      reason: 'ssh-auth-not-ready',
+      liveState: 'host-key-verified',
+      status: 'unverified',
+      controllable: false,
+      preconditions: ['auth-ready'],
+    });
+  }
+  if (occupied) {
+    return safeCard({
+      ...boundArgs,
+      reason: 'ssh-session-occupied',
+      liveState: 'occupied',
+      status: 'unverified',
+      controllable: false,
+      occupied: true,
+      occupiedReason,
+      preconditions: ['session-release'],
+    });
+  }
+  return safeCard({
+    ...boundArgs,
+    reason: 'ssh-controllable',
+    liveState: 'verified-online',
+    status: 'online',
+    controllable: true,
+    occupied: false,
+    occupiedReason: null,
+    verifiedCapabilities: ['ssh', 'shell', 'control'],
+    unverifiedCapabilities: [],
+    availableActions: ['ssh-open', 'ssh-control'],
+    preconditions: [],
   });
 }
 
-/** 绑定输入里允许的 credentialRef 形态；仅引用，不承载密钥/口令。 */
+/** 绑定输入里允许的 credentialRef 形态；专用 Host 引用命名空间，仅引用不承载密钥/口令。 */
 export function credentialRefProblem(value) {
+  if (value === undefined || value === null || value === '') return 'credential-ref-required';
   if (typeof value !== 'string' || !CREDENTIAL_REF_PATTERN.test(value)) return 'credential-ref-invalid';
   return null;
 }
@@ -1441,3 +3342,6 @@ export const REQUIRED_CONFLICT_CODES = Object.freeze([
 export function hasRequiredConflictCodes() {
   return REQUIRED_CONFLICT_CODES.every((code) => BENCH_CONFLICT_CODES.includes(code));
 }
+
+/** 供 bench-identity 的 deriveBenchId/stabilize 使用；避免重复导入内部常量。 */
+export const BENCH_INTERNAL_TARGET_CONFIRMATION_FIELDS = Object.freeze(['verified', 'identityVerified', 'confirmed']);
