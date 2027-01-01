@@ -80,16 +80,20 @@ const BOTTOM_BAR_NARROW_STACK_W: f32 = 520.0;
 /// keeps a margin above that). Below this the bar stacks a range + disclosure line
 /// above the action row and drops edge stats.
 const BOTTOM_BAR_WIDE_STACK_W: f32 = 1080.0;
-/// In wide non-lossy bars a status message shares the single line with the range, the
-/// secondary edge stats and the four wide actions. The 5000-row non-lossy export status
-/// `CSV 就绪 (5000 行，内存)` is ~128px (~138px with a wider CJK/fallback font), the edge
-/// stats ~73px (~86px in a wider mono fallback) and the four wide actions ~220px (~225px),
-/// so keeping the 180px range minimum needs 20 + 180 + 8 + 86 + 8 + 138 + 5 + 225 ≈ 670px
-/// (measured: 20 + 180 + 8 + 72.578 + 8 + 127.281 + 5 + 219.31 ≈ 640px). Below this
-/// threshold the bar stacks range + edge stats + status on the first line and the actions
-/// on the second, so edge stats and status never overlap the range or each other; above it
-/// the single line fits with ~30px of margin. Lossy bars keep their own wider thresholds.
+/// Baseline stacking threshold for wide non-lossy bars. A status message shares the single
+/// line with the range, the secondary edge stats and the four wide actions; the 5000-row
+/// non-lossy export status `CSV 就绪 (5000 行，内存)` is ~127px, the edge stats ~73px and
+/// the four wide actions ~219px, so keeping the 180px range minimum needs
+/// 20 + 180 + 8 + 72.578 + 8 + 127.281 + 5 + 219.31 ≈ 640px. Below 700px the bar always
+/// stacks range + edge stats + status on the first line and the actions on the second.
+/// Status strings from `LogicDataSource::reconnect()` / capture errors are arbitrary and
+/// unbounded, so at or above this floor the bar does NOT assume the short CSV text: it
+/// measures the actual status, edge stats and action widths and also stacks whenever the
+/// single line would not fit them. Lossy bars keep their own wider thresholds.
 const BOTTOM_BAR_STATUS_STACK_W: f32 = 700.0;
+/// Sub-pixel guard added to the measured single-line requirement so floating-point rounding
+/// can never put the flex row at exact zero slack with a sub-pixel overlap.
+const BOTTOM_BAR_STATUS_FIT_MARGIN: f32 = 0.5;
 /// Below this reported width inside the stacked narrow bar the compact marker (~141.5px)
 /// and standard compact actions (~142.9px) leave too little room in the actions row:
 /// 12 + 141.5 + 6 + 142.9 ≈ 302px against a 285.5px pane. The display layer clamps the
@@ -4002,6 +4006,55 @@ fn chip_button_px(
         .child(text(label_str).font(tokens::UI_10_5).color(fg).max_lines(1).truncate())
 }
 
+/// Visible labels of the four bottom-bar measurement actions, shared by the rendered chips
+/// and the measured width used for bottom-bar fit decisions so the two can never drift.
+fn bottom_action_labels(channel: usize, narrow: bool) -> [String; 4] {
+    [
+        format!("D{channel}"),
+        if narrow { "书签" } else { "记入操作流" }.to_string(),
+        if narrow { "CSV" } else { "生成 CSV" }.to_string(),
+        if narrow { "摘要" } else { "生成摘要" }.to_string(),
+    ]
+}
+
+/// Width of `text` on one unwrapped line in `style`, as the runtime lays it out (measured
+/// against the active window text system while the view runs).
+fn measured_text_width(text: &str, style: rune::TextStyle) -> f32 {
+    rune::text::measure(text, &[], style, None).0
+}
+
+/// Exact laid-out width of the four wide action chips in the bottom bar: measured label
+/// widths plus each chip's horizontal padding (6px, 7px for the accent summary chip) and
+/// the 5px gaps between the four chips.
+fn bottom_wide_actions_width(channel: usize) -> f32 {
+    let labels = bottom_action_labels(channel, false);
+    let chip = |label: &str, pad_x: f32| measured_text_width(label, tokens::UI_10_5) + pad_x * 2.0;
+    chip(&labels[0], 6.0)
+        + chip(&labels[1], 6.0)
+        + chip(&labels[2], 6.0)
+        + chip(&labels[3], 7.0)
+        + 5.0 * 3.0
+}
+
+/// Minimum pane width at which a wide non-lossy bottom bar can keep its single line: 10px
+/// bar padding on each side, the 180px range minimum, the 8px gap and measured edge stats
+/// on the left group, the 8px group gap, the measured status width, the 5px gap and the
+/// measured four wide actions on the right group. Stacking when `avail_w` is below this
+/// keeps every item inside the bar and pairwise non-overlapping regardless of status length.
+fn bottom_status_single_line_need(status: &str, edge_text: &str, channel: usize) -> f32 {
+    let status_w = measured_text_width(status, tokens::UI_10_5);
+    let edge_w = measured_text_width(edge_text, tokens::MONO_11);
+    let actions_w = bottom_wide_actions_width(channel);
+    20.0 + BOTTOM_BAR_RANGE_MIN_W
+        + 8.0
+        + edge_w
+        + 8.0
+        + status_w
+        + 5.0
+        + actions_w
+        + BOTTOM_BAR_STATUS_FIT_MARGIN
+}
+
 /// The four bottom-bar measurement actions in one row. `pad_x: Some(px)` shrinks the
 /// chip horizontal padding for the ultra-narrow stacked bar; `None` keeps the
 /// standard 6px chip padding used everywhere else.
@@ -4012,6 +4065,7 @@ fn bottom_actions(
     pad_x: Option<f32>,
     gap: f32,
 ) -> El {
+    let [cycle_label, pin_label, csv_label, summary_label] = bottom_action_labels(channel, narrow);
     let chip = |key: &'static str,
                 label: String,
                 on_press: Box<dyn Fn(&mut State, &mut rune::Tx)>|
@@ -4023,7 +4077,7 @@ fn bottom_actions(
     };
     let cycle_btn = chip(
         "la-ch-cycle",
-        format!("D{channel}"),
+        cycle_label,
         Box::new(|s, _| {
             if let Some(la) = s.logic_analyzer.as_mut() {
                 la.cycle_measure_channel();
@@ -4032,7 +4086,7 @@ fn bottom_actions(
     );
     let pin_btn = chip(
         "la-pin-meas",
-        if narrow { "书签" } else { "记入操作流" }.to_string(),
+        pin_label,
         Box::new(|s, _| {
             if let Some(la) = s.logic_analyzer.as_mut() {
                 la.pin_measurement();
@@ -4041,7 +4095,7 @@ fn bottom_actions(
     );
     let csv_btn = chip(
         "la-export-csv",
-        if narrow { "CSV" } else { "生成 CSV" }.to_string(),
+        csv_label,
         Box::new(|s, _| {
             if let Some(la) = s.logic_analyzer.as_mut() {
                 let _ = la.export_current_csv();
@@ -4067,7 +4121,7 @@ fn bottom_actions(
             }
         })
         .child(
-            text(if narrow { "摘要" } else { "生成摘要" })
+            text(summary_label)
                 .font(tokens::UI_10_5)
                 .color(Color::srgb(0x0B1120))
                 .max_lines(1),
@@ -4851,9 +4905,16 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
     // Any wide status (lossy disclosure or the plain CSV/error/operation status) must make
     // the bar fit-aware: below the stacking threshold the single line would overflow and
     // push the status over the edge stats. Non-lossy bars stack at the narrower
-    // BOTTOM_BAR_STATUS_STACK_W and keep the edge stats on the first line.
-    let status_stacked =
-        !narrow && !lossy && la.last_status.is_some() && avail_w < BOTTOM_BAR_STATUS_STACK_W;
+    // BOTTOM_BAR_STATUS_STACK_W floor and keep the edge stats on the first line; at or above
+    // the floor the decision also uses the status's actual measured width (status strings
+    // from source reconnect/capture errors are arbitrary), so a longer status stacks instead
+    // of overlapping the edge stats or clipping the actions.
+    let status_stacked = !narrow
+        && !lossy
+        && la.last_status.as_deref().is_some_and(|status| {
+            avail_w < BOTTOM_BAR_STATUS_STACK_W
+                || avail_w < bottom_status_single_line_need(status, &edge_text, la.measure_channel)
+        });
     let wide_stacked =
         !narrow && ((lossy && avail_w < BOTTOM_BAR_WIDE_STACK_W) || status_stacked);
     // Edge stats are secondary: the roomy single-line bars keep them, while the stacked
@@ -4904,7 +4965,10 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                         .color(t.success_ink)
                         .min_w(0.0)
                         .max_lines(1)
-                        .truncate(),
+                        .truncate()
+                        // A truncated status (long source error) still exposes its full text
+                        // as tooltip/accessible help; untruncated status carries no tooltip.
+                        .help_when_truncated(status.to_string()),
                 );
             }
             if wide_marker {
@@ -4976,8 +5040,9 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
             right = right.child(compact_marker(status, tokens::UI_10_5));
         }
     } else {
-        // Wide single-line bars only reach here above the wide stack threshold, where
-        // the full status fits untruncated beside the range and actions.
+        // Wide single-line bars only reach here when the measured status fits beside the
+        // range, edge stats and actions; the tooltip gate still exposes the full text if a
+        // wider runtime font ever cuts it.
         if let Some(status) = la.last_status.as_deref() {
             right = right.child(
                 text(status)
@@ -4985,7 +5050,8 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                     .font(tokens::UI_10_5)
                     .color(t.success_ink)
                     .max_lines(1)
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(status.to_string()),
             );
         }
     }
@@ -6229,11 +6295,12 @@ mod tests {
             assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
         }
 
-        // Single-pane pane widths across both thresholds (559/560 narrow, 799/800 marker,
-        // 939.5/940 status stacking) and the minimum 285.5 pane all keep the range readable.
+        // Single-pane pane widths across both thresholds (519.5/520 narrow stacking, 559/560
+        // narrow/wide, 799/800 marker, 939.5/940 status stacking) and the minimum 285.5 pane
+        // all keep the range readable.
         for width in [
-            285.5f32, 329.5, 330.0, 330.5, 350.0, 400.0, 429.5, 430.0, 500.0, 559.0, 560.0, 600.0,
-            700.0, 799.0, 800.0, 820.0, 900.0, 939.5, 940.0, 1280.0,
+            285.5f32, 329.5, 330.0, 330.5, 350.0, 400.0, 429.5, 430.0, 500.0, 519.5, 520.0,
+            559.0, 560.0, 600.0, 700.0, 799.0, 800.0, 820.0, 900.0, 939.5, 940.0, 1280.0,
         ] {
             let rt = render_la_rt(lossy_state(), width, 640.0);
             let els = rt.elements();
@@ -6576,7 +6643,7 @@ mod tests {
             "la-export-csv",
             "la-copy-summary",
         ];
-        for width in [559.0f32, 560.0, 600.0, 631.0, 632.0, 633.0, 700.0, 800.0] {
+        for width in [559.0f32, 560.0, 600.0, 631.0, 632.0, 633.0, 699.5, 700.0, 700.5, 800.0] {
             let rt = render_la_rt(nonlossy_state(), width, 640.0);
             let els = rt.elements();
             let ctx = format!("non-lossy width={width}");
@@ -6693,6 +6760,309 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Test double for the public `LogicDataSource` boundary: `reconnect()` returns the
+    /// configured error, and `capture()` fails once `fail_capture` is set, so the real
+    /// `LogicAnalyzerState::reconnect()` / `trigger_capture()` error paths can be exercised
+    /// without hand-assigning `last_status`.
+    struct ErrorPathLogicDataSource {
+        inner: MockLogicDataSource,
+        reconnect_error: Option<String>,
+        capture_error: Option<String>,
+        fail_capture: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl LogicDataSource for ErrorPathLogicDataSource {
+        fn source_label(&self) -> &str {
+            "ErrorPath 探针数据源"
+        }
+
+        fn is_mock(&self) -> bool {
+            false
+        }
+
+        fn reconnect(&mut self) -> Result<(), String> {
+            match &self.reconnect_error {
+                Some(err) => Err(err.clone()),
+                None => self.inner.reconnect(),
+            }
+        }
+
+        fn capture(&mut self, req: &LogicCaptureRequest) -> Result<LogicCapture, String> {
+            if self.fail_capture.get() {
+                if let Some(err) = &self.capture_error {
+                    return Err(err.clone());
+                }
+            }
+            self.inner.capture(req)
+        }
+    }
+
+    #[test]
+    fn nonlossy_source_error_status_fits_without_overlap_and_exposes_help() {
+        // Status strings from the replaceable data source boundary are arbitrary and
+        // unbounded: `reconnect()` and a failed `trigger_capture()` copy the source's error
+        // String into `last_status`. The wide non-lossy bar must measure the real status
+        // width and stack instead of overlapping the edge stats or clipping the actions.
+        let normal_error = "capture 失败: 无法打开 COM23，端口被占用";
+        let long_error = format!("capture 失败: {}", "详细诊断信息".repeat(12));
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let reconnect_state = |error: &str| -> State {
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: Some(error.to_string()),
+                capture_error: None,
+                fail_capture: std::rc::Rc::new(std::cell::Cell::new(false)),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            assert!(la.reconnect().is_err(), "reconnect error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let trigger_capture_state = |error: &str| -> State {
+            let fail_capture = std::rc::Rc::new(std::cell::Cell::new(false));
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: None,
+                capture_error: Some(error.to_string()),
+                fail_capture: fail_capture.clone(),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            fail_capture.set(true);
+            assert!(la.trigger_capture().is_err(), "capture error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let assert_bar = |state: State,
+                          width: f32,
+                          expected_status: &str,
+                          expect_cut: bool,
+                          ctx: &str| {
+            let rt = render_la_rt(state, width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit {width}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+            assert_fully_visible(edge, &format!("{ctx}: edge"));
+            assert!(
+                rect_inside(edge, bar, 0.5),
+                "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                edge.rect,
+                bar.rect
+            );
+            assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+            let drawn_edge = displayed(&rt, "la-bottom-edge", ctx);
+            assert!(!drawn_edge.is_empty(), "{ctx}: edge drawn text is empty");
+            items.push(("edge", edge.clone()));
+
+            let status = find_el(&els, "la-bottom-status").expect("wide status");
+            assert_eq!(status.text.as_deref(), Some(expected_status));
+            assert_fully_visible(status, &format!("{ctx}: status"));
+            assert!(
+                rect_inside(status, bar, 0.5),
+                "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                status.rect,
+                bar.rect
+            );
+            assert!(
+                status.rect[2] > 0.0 && status.visible[2] > 0.0,
+                "{ctx}: status not visible: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            let drawn_status = displayed(&rt, "la-bottom-status", ctx);
+            assert_eq!(
+                status.text_cut, expect_cut,
+                "{ctx}: status text_cut={} expected {expect_cut}: rect={:?}",
+                status.text_cut, status.rect
+            );
+            if expect_cut {
+                let prefix = drawn_status.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut status must draw an elided prefix ending in …: {drawn_status:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut status drew only an ellipsis");
+                assert!(
+                    expected_status.starts_with(prefix),
+                    "{ctx}: drawn status {drawn_status:?} is not a prefix of {expected_status:?}"
+                );
+                assert_eq!(
+                    status.help.as_deref(),
+                    Some(expected_status),
+                    "{ctx}: truncated non-lossy status must expose its full text in help"
+                );
+            } else {
+                assert_eq!(
+                    drawn_status, expected_status,
+                    "{ctx}: uncut status must draw its whole source"
+                );
+            }
+            items.push(("status", status.clone()));
+
+            let mut action_rects = Vec::new();
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                action_rects.push((key, button.rect));
+                items.push((key, button.clone()));
+            }
+            for i in 0..action_rects.len() {
+                for j in (i + 1)..action_rects.len() {
+                    let (ak, ar) = &action_rects[i];
+                    let (bk, br) = &action_rects[j];
+                    assert!(
+                        ar[0] + ar[2] <= br[0] + 0.5 || br[0] + br[2] <= ar[0] + 0.5,
+                        "{ctx}: actions overlap: {ak} {ar:?} vs {bk} {br:?}"
+                    );
+                }
+            }
+            // The measured action width used for fit decisions must equal the laid-out span
+            // of the four wide action chips (the first chip starts at the group's left edge).
+            let cycle = find_el(&els, "la-ch-cycle").expect("cycle action");
+            let summary = find_el(&els, "la-copy-summary").expect("summary action");
+            let action_span = summary.rect[0] + summary.rect[2] - cycle.rect[0];
+            assert!(
+                (action_span - bottom_wide_actions_width(0)).abs() <= 0.5,
+                "{ctx}: measured action width {} does not match laid-out span {action_span}",
+                bottom_wide_actions_width(0)
+            );
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        };
+
+        // 700px with a common error and 800px/700px with a long diagnostic error, all via
+        // the real LogicDataSource::reconnect() error path.
+        assert_bar(
+            reconnect_state(normal_error),
+            700.0,
+            normal_error,
+            false,
+            "reconnect normal error width=700",
+        );
+        assert_bar(
+            reconnect_state(&long_error),
+            800.0,
+            &long_error,
+            true,
+            "reconnect long error width=800",
+        );
+        assert_bar(
+            reconnect_state(&long_error),
+            700.0,
+            &long_error,
+            true,
+            "reconnect long error width=700",
+        );
+        // Stacked-range long errors truncate the status but must expose the full text via
+        // help (same accessibility fallback as the lossy compact marker).
+        for width in [560.0f32, 699.5] {
+            assert_bar(
+                reconnect_state(&long_error),
+                width,
+                &long_error,
+                true,
+                &format!("reconnect long error width={width}"),
+            );
+        }
+        // The failed capture path (`trigger_capture()`) writes the same last_status.
+        assert_bar(
+            trigger_capture_state(normal_error),
+            700.0,
+            normal_error,
+            false,
+            "trigger_capture normal error width=700",
+        );
+        assert_bar(
+            trigger_capture_state(&long_error),
+            800.0,
+            &long_error,
+            true,
+            "trigger_capture long error width=800",
+        );
     }
 
     #[test]
