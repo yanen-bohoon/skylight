@@ -794,7 +794,7 @@ export function layerViolations(source, importerFile) {
 }
 
 /** G2：代理只认识工具面与两张纯数据表，绕过它就没有第二条去服务层的路。 */
-export const MCP_HOST_IMPORTS = Object.freeze(['host/mcp-face.js', 'host/protocol.js', 'host/operation-result.js']);
+export const MCP_HOST_IMPORTS = Object.freeze(['host/mcp-face.js', 'host/protocol.js', 'host/operation-result.js', 'host/mcp-catalog.js']);
 
 export function mcpHostImportViolations(source, importerFile = 'mcp/proxy.mjs') {
   const offenders = [];

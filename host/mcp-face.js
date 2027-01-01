@@ -633,7 +633,9 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'available only through the five independent tools debug_session, debug_inspect, debug_control, debug_trace and '
   + 'debug_experiment; it is off by default, and open returns unsupported without starting a process until the '
   + 'isolated debug gate is enabled; Host authorizes from the project token. No human approval; debug.* is not a public /rpc action. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
-  + 'returns host-launch-failed, tell the owner and wait for their decision.';
+  + 'returns host-launch-failed, tell the owner and wait for their decision. tools/list is a static '
+  + 'non-project catalog: follow nextCursor pages in order, send cursor unchanged, and expect -32602 for invalid, '
+  + 'expired or cross-version cursors.';
 
 /**
  * `initialize` 的应答体：`protocolVersion` 仍是日期串（N2），不认识的版本回落到最新一个。

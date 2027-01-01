@@ -34,6 +34,14 @@ import {
   rpcRequest,
   toolArgumentFailure,
 } from '../host/mcp-face.js';
+import {
+  EXTENSION_UNSUPPORTED_CODE,
+  JSONRPC_INVALID_PARAMS,
+  extensionToolEntry,
+  normalizeDeploymentPolicy,
+  deploymentPolicyFromEnv,
+  toolsListPage,
+} from '../host/mcp-catalog.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths, resolveUserHome } from '../app/announce.mjs';
 import { findDiscoveryForPid, readDiscovery, waitForHost } from '../app/launch.mjs';
 import { acquireInstance, buildHostSpawn, helloOnPipe, probeInstance } from '../app/lock.mjs';
@@ -1048,7 +1056,8 @@ export function createHostLink({
     // 租约从取得令牌（含注册返回前的等待者计数）一直占用到调用收尾，LRU/关闭不得提前注销。
     const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
     try {
-      const outcome = toolName.startsWith('debug_')
+      const hostMcpTool = toolName.startsWith('debug_') || extensionToolEntry(toolName) !== null;
+      const outcome = hostMcpTool
         ? await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options)
         : await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
       return { ...outcome, usedHost, usedToken: pass.token };
@@ -1149,10 +1158,13 @@ export function createHostLink({
           return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
         }
         const debugTool = toolName.startsWith('debug_');
-        // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
-        const request = debugTool
-          ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
-          : rpcRequest(toolName, withoutIdentity(source));
+        const extension = extensionToolEntry(toolName);
+        // debug 与扩展模块工具走 /mcp：/rpc 只保留既有公开动作面。参数仍做同样的身份剥离。
+        const request = extension !== null
+          ? { action: null, params: withoutIdentity(source) }
+          : debugTool
+            ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
+            : rpcRequest(toolName, withoutIdentity(source));
         const deadlineMs = operationDeadlineMs(source);
         const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
         if (toolName !== 'serial_status' || result.ok !== true) return result;
@@ -1261,17 +1273,79 @@ const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, me
  *
  * @param {{ host: { callTool: Function } }} options
  */
-export function createMcpServer({ host } = {}) {
+export function createMcpServer({ host, policy = undefined, env = undefined, now = Date.now } = {}) {
   if (host === null || typeof host !== 'object' || typeof host.callTool !== 'function') {
     throw new TypeError('the MCP proxy needs a host link with callTool()');
   }
+  const resolvedPolicy = policy !== null && policy !== undefined
+    ? normalizeDeploymentPolicy(policy)
+    : deploymentPolicyFromEnv(env ?? process.env);
   /** JSON-RPC 请求号 → 这次工具调用的 AbortController（F2：notifications/cancelled 传播）。 */
   const inflight = new Map();
+
+  const extensionResult = (id, result) => {
+    if (result?.ok === true) {
+      const value = result.value !== null && typeof result.value === 'object' && !Array.isArray(result.value)
+        ? result.value
+        : { value: result.value };
+      return reply(id, {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, ...value }) }],
+      });
+    }
+    if (result?.jsonRpcErrorCode === -32602) {
+      return reply(id, {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            error: {
+              code: EXTENSION_UNSUPPORTED_CODE,
+              message: 'Host does not support extension tools (older Host)',
+              details: { reason: 'extension-unsupported', hostCode: -32602 },
+            },
+          }),
+        }],
+        isError: true,
+      });
+    }
+    const { ok: _ok, jsonRpcErrorCode: _code, ...rest } = result !== null && typeof result === 'object' ? result : {};
+    return reply(id, {
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, ...rest }) }],
+      isError: true,
+    });
+  };
+
+  async function callExtensionTool(id, extension, args) {
+    const controller = new AbortController();
+    const trackable = id !== undefined && id !== null;
+    if (trackable) inflight.set(id, controller);
+    try {
+      // No local schema validation: the Host is the single authoritative validator
+      // for extension-family calls even when the client never listed tools first.
+      return extensionResult(id, await host.callTool(extension.name, args, { signal: controller.signal }));
+    } finally {
+      if (trackable && inflight.get(id) === controller) inflight.delete(id);
+    }
+  }
 
   async function callTool(id, params) {
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
-    if (tool === undefined) return rpcError(id, -32602, `unknown tool ${String(params?.name)}`);
+    if (tool === undefined) {
+      const extension = extensionToolEntry(params?.name);
+      if (extension === null) return rpcError(id, -32602, `unknown tool ${String(params?.name)}`);
+      if (resolvedPolicy[extension.policyKey] !== true) {
+        return extensionResult(id, {
+          ok: false,
+          error: {
+            code: 'mcp/module-disabled',
+            message: `MCP module ${extension.moduleId} is disabled in the deployment policy`,
+            details: { reason: 'module-disabled', module: extension.moduleId, tool: extension.name },
+          },
+        });
+      }
+      return callExtensionTool(id, extension, args);
+    }
     const argFailure = toolArgumentFailure(tool, args);
     if (argFailure !== null) {
       // 参数错在工具层直接拒，不落主机（§4.7 错误表最后一行），并保留 debug 五工具结构化字段。
@@ -1301,8 +1375,11 @@ export function createMcpServer({ host } = {}) {
         return reply(id, initializeResult(params));
       case 'ping':
         return isRequest ? reply(id, {}) : null;
-      case 'tools/list':
-        return reply(id, { tools: TOOLS });
+      case 'tools/list': {
+        const page = toolsListPage({ cursor: params?.cursor, policy: resolvedPolicy, now: now() });
+        if (!page.ok) return rpcError(id, JSONRPC_INVALID_PARAMS, page.error.message);
+        return reply(id, page.result);
+      }
       case 'tools/call':
         return callTool(id, params);
       case 'notifications/cancelled': {
@@ -1330,8 +1407,11 @@ export function createStdioServer({
   input = process.stdin,
   output = process.stdout,
   stderr = process.stderr,
+  policy = undefined,
+  env = undefined,
+  now = Date.now,
 } = {}) {
-  const handle = createMcpServer({ host });
+  const handle = createMcpServer({ host, policy, env, now });
   const diagnose = (message) => {
     try {
       stderr.write(`${message}\n`);
@@ -1410,7 +1490,7 @@ export async function runStdioProxyProcess({
   if (url && rootToken && typeof host.primeLink === 'function') {
     host.primeLink({ url, token: rootToken, pid });
   }
-  const server = createStdioServer({ host, input, output, stderr });
+  const server = createStdioServer({ host, input, output, stderr, env });
   // stdin 结束且响应写完后退出：先释放连接池与本进程持有的主机管道，再让事件循环自然清空。
   const finish = async (code) => {
     process.exitCode = code;

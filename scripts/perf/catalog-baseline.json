@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "recordedAt": "2027-01-01",
+  "environment": "local-wsl-linux-node-24.15.0",
+  "notes": "Catalog page tools bytes and full result bytes including nextCursor under fixed clock 1760000000000; page order core,bench-list,bench-resolve,bench-bind,power,logic; each page tools cap 18432.",
+  "toleranceBytes": 0,
+  "maxPageToolsBytes": 18432,
+  "pages": [
+    { "moduleId": "core", "toolCount": 17, "toolsBytes": 18418, "fullResultBytes": 18581 },
+    { "moduleId": "bench-list", "toolCount": 1, "toolsBytes": 482, "fullResultBytes": 645 },
+    { "moduleId": "bench-resolve", "toolCount": 2, "toolsBytes": 1317, "fullResultBytes": 1480 },
+    { "moduleId": "bench-bind", "toolCount": 2, "toolsBytes": 2484, "fullResultBytes": 2647 },
+    { "moduleId": "power", "toolCount": 4, "toolsBytes": 4812, "fullResultBytes": 4975 },
+    { "moduleId": "logic", "toolCount": 4, "toolsBytes": 4436, "fullResultBytes": 4446 }
+  ]
+}
