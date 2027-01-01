@@ -39,6 +39,22 @@ const DEFAULT_LATE_WINDOW_SLOTS = 2;
 const MAX_LATE_WINDOW_SLOTS = 4096;
 
 const RESERVED_BUCKET_ID_SET = new Set(POWER_BUCKET_RESERVED_IDS);
+const NEXT_DOWN_VIEW = new DataView(new ArrayBuffer(8));
+
+/**
+ * Exact IEEE-754 double predecessor: the largest representable number strictly
+ * below `value`. Non-finite inputs are handled per IEEE-754 (nextDown(+Inf) is
+ * Number.MAX_VALUE, NaN and -Infinity are returned unchanged).
+ */
+export function nextDown(value) {
+  if (Number.isNaN(value) || value === -Infinity) return value;
+  if (value === Infinity) return Number.MAX_VALUE;
+  if (value === 0) return -Number.MIN_VALUE;
+  NEXT_DOWN_VIEW.setFloat64(0, value, false);
+  const bits = NEXT_DOWN_VIEW.getBigUint64(0, false);
+  NEXT_DOWN_VIEW.setBigUint64(0, value > 0 ? bits - 1n : bits + 1n, false);
+  return NEXT_DOWN_VIEW.getFloat64(0, false);
+}
 
 /** Reject profile channel ids that would overwrite reserved bucket fields. */
 export function validatePowerProfileChannels(profile) {
@@ -639,10 +655,37 @@ export function createPowerAnalyzerStream({
     // Original batch length and original indices define the slot span; a
     // filtered value only leaves a hole at its own original slot.
     const batchLength = list.length;
-    // Small relative epsilon so an exact fractional-rate canonical boundary
-    // (e.g. 1000/18 ms base + 9 periods) does not floor one slot early; a
-    // 1e-9 slot offset is far smaller than any real early/late sample phase.
-    const currentSlot = Math.max(0, Math.floor(((elapsed - epochElapsedBase) / periodMs) + 1e-9));
+    // Slot assignment compares the arrival time against canonical absolute
+    // epoch boundaries (epochAnchorAt + k * periodMs) instead of adding a fixed
+    // slot epsilon, which would lift samples genuinely just below a boundary
+    // into the next slot. Plain floor gives a candidate; a bounded constant-step
+    // correction absorbs floor rounding in either direction (e.g. an exact
+    // fractional-rate boundary computing as 8.999999999999998, or subtraction
+    // rounding at a large session anchor).
+    let currentSlot = 0;
+    if (Number.isFinite(atActual) && Number.isFinite(epochAnchorAt)) {
+      const offsetSlots = (atActual - epochAnchorAt) / periodMs;
+      if (Number.isFinite(offsetSlots)) {
+        currentSlot = Math.max(0, Math.floor(offsetSlots));
+        if (Number.isFinite(currentSlot)) {
+          for (let step = 0; step < 4; step += 1) {
+            const nextBoundary = epochAnchorAt + (currentSlot + 1) * periodMs;
+            if (Number.isFinite(nextBoundary) && atActual >= nextBoundary) {
+              currentSlot += 1;
+              continue;
+            }
+            if (currentSlot > 0) {
+              const boundary = epochAnchorAt + currentSlot * periodMs;
+              if (Number.isFinite(boundary) && atActual < boundary) {
+                currentSlot -= 1;
+                continue;
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
     const desiredStartSlot = Math.max(0, currentSlot - (batchLength - 1));
     const nominalEndSlot = desiredStartSlot + batchLength - 1;
     const previousBatchSlot = lastSlotByChannel.has(channel) ? lastSlotByChannel.get(channel) : -1;
@@ -1218,6 +1261,15 @@ export function createPowerAnalyzerStream({
   }
 
   function stats() {
+    // Bounded-memory diagnostics for the retained occupied-slot index: the Map
+    // and the sorted order list must expire the same stale prefix on prune, so
+    // their live sizes stay equal and bounded across long sessions.
+    let retainedOccupiedCount = 0;
+    let retainedOccupiedOrderCount = 0;
+    for (const state of occupiedStateByChannel.values()) {
+      retainedOccupiedCount += state.map.size;
+      retainedOccupiedOrderCount += state.order.length - state.head;
+    }
     return {
       rateHz: rate,
       periodMs,
@@ -1234,6 +1286,8 @@ export function createPowerAnalyzerStream({
       filteredEventsDropped: filteredEventsDropped.count,
       unverifiedReplaySuspects,
       scanVisits: { occupied: scanVisits.occupied, gap: scanVisits.gap },
+      retainedOccupiedCount,
+      retainedOccupiedOrderCount,
       nextSeq,
       lastTMs: Number.isFinite(lastGlobalTMs) ? lastGlobalTMs : null,
     };

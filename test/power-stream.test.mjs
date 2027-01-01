@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { EMK850_PROFILE, createEmk850Adapter, normalizePowerDevice } from '../host/power-emk850-adapter.js';
-import { createPowerAnalyzerStream } from '../host/power-analyzer-stream.js';
+import { createPowerAnalyzerStream, nextDown } from '../host/power-analyzer-stream.js';
 import { createPowerEventRing } from '../host/power-event-ring.js';
 import { PowerSession } from '../host/power-session.js';
 import {
@@ -2137,7 +2137,7 @@ test('session: identical, shorter and advancing-boundary frames keep every legal
   await advancing.session.close();
 });
 
-test('stream: fractional epoch base exact slot boundary uses a tiny relative epsilon', () => {
+test('stream: fractional epoch base exact slot boundary uses canonical absolute comparison', () => {
   const base = 123.456789;
   const rate = 18;
   const period = 1000 / rate;
@@ -2151,6 +2151,27 @@ test('stream: fractional epoch base exact slot boundary uses a tiny relative eps
   assert.equal(exact.accepted.length, 1);
   assert.equal(exact.accepted[0].slot, 9);
   assert.equal(exact.accepted[0].tMs, base + 9 * period);
+
+  // A sample genuinely half a 1e-9 slot before the canonical boundary must
+  // stay in the previous slot; the removed fixed epsilon lifted it to 9.
+  const justBefore = makeStream({ lateWindowSlots: 4 });
+  assert.equal(justBefore.stream.setRate(rate, 0).ok, true);
+  justBefore.stream.markDiscontinuity('pause', base);
+  const subEpsilon = justBefore.stream.ingestSamples(
+    'current', [250000], base + (9 - 0.5e-9) * period,
+  );
+  assert.equal(subEpsilon.accepted.length, 1);
+  assert.equal(subEpsilon.accepted[0].slot, 8);
+  assert.ok(subEpsilon.accepted[0].tMs < base + 9 * period);
+
+  const phaseCounterexample = makeStream({ lateWindowSlots: 4 });
+  assert.equal(phaseCounterexample.stream.setRate(rate, 0).ok, true);
+  phaseCounterexample.stream.markDiscontinuity('pause', base);
+  const phase = phaseCounterexample.stream.ingestSamples(
+    'current', [260000], base + 8.999999999499998 * period,
+  );
+  assert.equal(phase.accepted.length, 1);
+  assert.equal(phase.accepted[0].slot, 8);
 
   const early = makeStream({ lateWindowSlots: 4 });
   assert.equal(early.stream.setRate(rate, 0).ok, true);
@@ -2290,4 +2311,282 @@ test('stream: sequential legal ingestion has O(1) scan visits independent of win
     largeFrames.medianMsPerSample <= smallFrames.medianMsPerSample * 10,
     `frame ns/sample must not scale with window/ring: small=${smallFrames.medianMsPerSample} large=${largeFrames.medianMsPerSample}`,
   );
+});
+
+test('stream: 30000 canonical fractional-rate boundaries land on their exact slot and canonical time', () => {
+  const rates = [1, 3, 7, 18, 30, 100, 300, 1000, 3000, 10000];
+  const bases = [0, 1 / 3, 1 / 7, 123.456789, 0.1, 0.3, 10.000000001, 999.999999];
+  let checked = 0;
+  const failures = [];
+  for (const rate of rates) {
+    const period = 1000 / rate;
+    const stream = createPowerAnalyzerStream({
+      profile: EMK850_PROFILE,
+      now: () => 0,
+      sessionStartAt: 0,
+      rateHz: rate,
+      rawCapacity: 64,
+      maxEvents: 64,
+      classifySample: (input) => adapter.classifySample(input),
+    });
+    for (const base of bases) {
+      for (let local = 0; local < Math.ceil(30000 / (rates.length * bases.length)); local += 1) {
+        const k = (local * 37 + checked * 13) % 30003;
+        stream.markDiscontinuity('pause', base);
+        const t = base + k * period;
+        const result = stream.ingestSamples('current', [100000], t);
+        checked += 1;
+        if (result.accepted.length !== 1
+          || result.accepted[0].slot !== k
+          || result.accepted[0].tMs !== t) {
+          failures.push({
+            rate,
+            base,
+            k,
+            t,
+            slot: result.accepted[0]?.slot,
+            rejected: result.rejected[0],
+          });
+          if (failures.length >= 10) break;
+        }
+      }
+      if (failures.length >= 10) break;
+    }
+    if (failures.length >= 10) break;
+  }
+  assert.equal(checked, 30000);
+  assert.deepEqual(failures, []);
+});
+
+test('stream: canonical boundaries and nextDown stay exact across rates and session origins', () => {
+  assert.equal(nextDown(0), -Number.MIN_VALUE);
+  assert.equal(nextDown(1), 1 - Number.EPSILON / 2);
+  assert.equal(nextDown(1 + Number.EPSILON), 1);
+  assert.equal(nextDown(Infinity), Number.MAX_VALUE);
+  assert.equal(nextDown(-Infinity), -Infinity);
+  assert.equal(Number.isNaN(nextDown(Number.NaN)), true);
+
+  const rates = [1, 18, 300, 1000, 10000];
+  const origins = [0, 123.456789, 1.7e12];
+  const slots = [1, 9, 37, 137];
+  const ingestAtBoundary = ({ startAt, rate, base, t }) => {
+    const stream = createPowerAnalyzerStream({
+      profile: EMK850_PROFILE,
+      now: () => base,
+      sessionStartAt: startAt,
+      rateHz: rate,
+      rawCapacity: 64,
+      maxEvents: 64,
+      classifySample: (input) => adapter.classifySample(input),
+    });
+    stream.markDiscontinuity('pause', base);
+    return stream.ingestSamples('current', [100000], t);
+  };
+
+  for (const startAt of origins) {
+    const base = startAt + 123.456789;
+    for (const rate of rates) {
+      const period = 1000 / rate;
+      for (const k of slots) {
+        const boundary = base + k * period;
+        const onBoundary = ingestAtBoundary({ startAt, rate, base, t: boundary });
+        assert.equal(onBoundary.accepted.length, 1, `boundary accepted startAt=${startAt} rate=${rate} k=${k}`);
+        assert.equal(onBoundary.accepted[0].slot, k, `boundary slot startAt=${startAt} rate=${rate} k=${k}`);
+        assert.ok(Number.isFinite(onBoundary.accepted[0].tMs));
+        if (startAt === 0) assert.equal(onBoundary.accepted[0].tMs, boundary);
+
+        const beforeBoundary = nextDown(boundary);
+        assert.ok(beforeBoundary < boundary);
+        const justBefore = ingestAtBoundary({ startAt, rate, base, t: beforeBoundary });
+        assert.equal(justBefore.accepted.length, 1, `nextDown accepted startAt=${startAt} rate=${rate} k=${k}`);
+        assert.equal(justBefore.accepted[0].slot, k - 1, `nextDown slot startAt=${startAt} rate=${rate} k=${k}`);
+        assert.ok(Number.isFinite(justBefore.accepted[0].tMs));
+      }
+    }
+  }
+
+  // Sub-fixed-epsilon samples must stay in the previous slot. At startAt=1.7e12
+  // the ULP (~2.44e-4 ms) is larger than half a 1e-9 slot even at 1 Hz, so that
+  // sub-epsilon distance is not representable there; nextDown above covers that
+  // origin while the representable counterexamples use the small origins.
+  const counterexampleRates = [1, 18, 30, 100, 300, 1000, 10000];
+  for (const startAt of [0, 123.456789]) {
+    const base = startAt + 123.456789;
+    for (const rate of counterexampleRates) {
+      const period = 1000 / rate;
+      const cases = [
+        ['half-fixed-epsilon', base + (9 - 0.5e-9) * period],
+        ['phase-8.999999999499998', base + 8.999999999499998 * period],
+      ];
+      for (const [label, t] of cases) {
+        const result = ingestAtBoundary({ startAt, rate, base, t });
+        assert.equal(result.accepted.length, 1, `${label} accepted startAt=${startAt} rate=${rate}`);
+        assert.equal(result.accepted[0].slot, 8, `${label} slot startAt=${startAt} rate=${rate}`);
+      }
+    }
+  }
+});
+
+test('stream: adjacent batches on exact and nextDown boundaries pair cleanly without duplicate gaps', () => {
+  const rate = 18;
+  const period = 1000 / rate;
+  const base = 123.456789;
+  const pairs = 24;
+  const stream = createPowerAnalyzerStream({
+    profile: EMK850_PROFILE,
+    now: () => base,
+    sessionStartAt: 0,
+    rateHz: rate,
+    rawCapacity: 128,
+    maxEvents: 128,
+    lateWindowSlots: 4,
+    classifySample: (input) => adapter.classifySample(input),
+  });
+  stream.markDiscontinuity('pause', base);
+  let expectedPowerSum = 0;
+  for (let slot = 0; slot < pairs; slot += 1) {
+    const voltageRaw = 960 + slot;
+    const currentRaw = 100000 + slot * 100;
+    // Voltage arrives exactly on this slot's canonical boundary; current
+    // arrives one ULP before the next boundary and still belongs to this slot.
+    const voltageResult = stream.ingestSamples('voltage', [voltageRaw], base + slot * period);
+    const currentResult = stream.ingestSamples(
+      'current', [currentRaw], nextDown(base + (slot + 1) * period),
+    );
+    assert.equal(voltageResult.accepted.length, 1, `voltage accepted slot ${slot}`);
+    assert.equal(voltageResult.accepted[0].slot, slot, `voltage slot ${slot}`);
+    assert.equal(currentResult.accepted.length, 1, `current accepted slot ${slot}`);
+    assert.equal(currentResult.accepted[0].slot, slot, `current slot ${slot}`);
+    expectedPowerSum += (voltageRaw * currentRaw) / (100 * 100000);
+  }
+
+  const gaps = stream.gaps();
+  const missingGaps = gaps.filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+  assert.equal(missingGaps.length, 0);
+  const gapEvents = gaps.filter((gap) => gap.kind === 'gap');
+  for (const gap of gapEvents) {
+    assert.ok(gap.endMs > gap.startMs, `gap must not be a fragment: ${gap.startMs}..${gap.endMs}`);
+    assert.ok(gap.durationMs > 0, `gap duration must be positive: ${gap.durationMs}`);
+  }
+  const gapKeys = gapEvents.map((gap) => `${gap.channel}:${gap.startMs}:${gap.endMs}`);
+  assert.equal(new Set(gapKeys).size, gapKeys.length, 'gap ranges must not be duplicated');
+
+  const toMs = Math.ceil((pairs * period) / 1000) * 1000;
+  const bucketsResult = stream.readBuckets({ fromMs: 0, toMs, bucketMs: 1000 });
+  assert.equal(bucketsResult.ok, true);
+  const buckets = bucketsResult.value.buckets;
+  const totalPaired = buckets.reduce((sum, bucket) => sum + bucket.pairedCount, 0);
+  assert.equal(totalPaired, pairs);
+  const totalPower = buckets.reduce((sum, bucket) => sum + (bucket.power?.sum ?? 0), 0);
+  assert.ok(Math.abs(totalPower - expectedPowerSum) < 1e-9);
+  for (const bucket of buckets) {
+    if (bucket.pairedCount > 0) {
+      assert.equal(bucket.power.count, bucket.pairedCount);
+    }
+    for (const gap of bucket.gaps.filter((entry) => entry.kind === 'gap')) {
+      assert.ok(gap.endMs > gap.startMs, `bucket gap must not be a fragment: ${gap.startMs}..${gap.endMs}`);
+    }
+  }
+  const bucketGapKeys = buckets.flatMap((bucket) => bucket.gaps
+    .filter((entry) => entry.kind === 'gap')
+    .map((entry) => `${bucket.index}:${entry.channel}:${entry.startMs}:${entry.endMs}`));
+  assert.equal(new Set(bucketGapKeys).size, bucketGapKeys.length);
+});
+
+test('stream: samples with negative elapsed clamp to non-negative slots with finite canonical times', () => {
+  const rate = 18;
+  const period = 1000 / rate;
+  const sessionStartAt = 1000;
+  const anchor = 876.543211;
+  const makeNegativeStream = () => {
+    const stream = createPowerAnalyzerStream({
+      profile: EMK850_PROFILE,
+      now: () => anchor,
+      sessionStartAt,
+      rateHz: rate,
+      rawCapacity: 64,
+      maxEvents: 64,
+      lateWindowSlots: 4,
+      classifySample: (input) => adapter.classifySample(input),
+    });
+    stream.markDiscontinuity('pause', anchor);
+    return stream;
+  };
+  const stream = makeNegativeStream();
+  assert.ok(stream.elapsedOf(anchor) < 0);
+  for (const at of [anchor, nextDown(anchor), anchor - 10 * period]) {
+    const fresh = makeNegativeStream();
+    const result = fresh.ingestSamples('current', [100000], at);
+    assert.equal(result.accepted.length, 1, `negative elapsed accepted at ${at}`);
+    assert.equal(result.accepted[0].slot, 0);
+    assert.ok(result.accepted[0].slot >= 0);
+    assert.ok(Number.isFinite(result.accepted[0].tMs));
+    assert.equal(result.accepted[0].tMs, anchor - sessionStartAt);
+  }
+  const first = stream.ingestSamples('current', [100000], anchor);
+  const next = stream.ingestSamples('current', [110000], anchor + 1.5 * period);
+  assert.equal(first.accepted.length, 1);
+  assert.equal(first.accepted[0].slot, 0);
+  assert.equal(next.accepted.length, 1);
+  assert.equal(next.accepted[0].slot, 1);
+  assert.ok(Number.isFinite(next.accepted[0].tMs));
+  assert.equal(next.accepted[0].tMs, anchor - sessionStartAt + period);
+});
+
+test('stream: retained occupied index stays bounded and consistent with its order list across prune cycles', () => {
+  const profile = {
+    ...EMK850_PROFILE,
+    limits: { ...EMK850_PROFILE.limits, maxPendingFrames: 1 },
+  };
+  const maxPendingSamples = 1 * EMK850_PROFILE.framing.maxSamplesPerFrame;
+  const lateWindowSlots = 2;
+  const batchLength = 4;
+  const period = 1000 / 1000;
+  let mono = 0;
+  const stream = createPowerAnalyzerStream({
+    profile,
+    now: () => mono,
+    sessionStartAt: 0,
+    rateHz: 1000,
+    lateWindowSlots,
+    rawCapacity: 65536,
+    maxEvents: 64,
+    classifySample: (input) => adapter.classifySample(input),
+  });
+  const batchCount = 300;
+  const samplesTotal = batchCount * batchLength;
+  const bound = maxPendingSamples + lateWindowSlots + 2 * batchLength;
+  const checkpoints = [];
+  for (let batch = 0; batch < batchCount; batch += 1) {
+    const startSlot = batch * batchLength;
+    const at = (startSlot + batchLength - 1 + 0.25) * period;
+    mono = at;
+    const raws = Array.from({ length: batchLength }, (_, index) => 100000 + index);
+    const result = stream.ingestSamples('current', raws, at);
+    assert.equal(result.accepted.length, batchLength, `batch ${batch}`);
+    if ((batch + 1) % 50 === 0) {
+      const stats = stream.stats();
+      checkpoints.push({
+        batch: batch + 1,
+        retained: stats.retainedOccupiedCount,
+        retainedOrder: stats.retainedOccupiedOrderCount,
+      });
+      assert.ok(
+        stats.retainedOccupiedCount <= bound,
+        `retained occupied slots must stay bounded: ${stats.retainedOccupiedCount} > ${bound} at batch ${batch + 1}`,
+      );
+      assert.equal(
+        stats.retainedOccupiedCount,
+        stats.retainedOccupiedOrderCount,
+        `occupied map and order must expire together at batch ${batch + 1}`,
+      );
+    }
+  }
+  assert.ok(samplesTotal > bound * 10);
+  assert.equal(checkpoints.length, 6);
+  for (const checkpoint of checkpoints.slice(1)) {
+    assert.ok(checkpoint.retained <= bound);
+    assert.ok(checkpoint.retained >= maxPendingSamples);
+  }
+  assert.equal(checkpoints[checkpoints.length - 1].retained, checkpoints[checkpoints.length - 2].retained);
 });
