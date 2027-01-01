@@ -49,7 +49,9 @@ const MAX_RULER_TICKS: usize = 24;
 const MAX_TRACE_POINTS: usize = 4096;
 /// Maximum rows emitted by CSV export (strict ceiling including envelope rows).
 pub const MAX_CSV_ROWS: usize = 5000;
-/// Maximum characters for free-text CSV metadata fields.
+/// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
+/// encoder itself is lossless and never truncates.
+#[cfg_attr(not(test), allow(dead_code))]
 const MAX_CSV_LABEL_LEN: usize = 128;
 /// Pixel threshold for grabbing T1/T2 cursor handles.
 const CURSOR_GRAB_PX: f32 = 10.0;
@@ -556,6 +558,36 @@ pub enum CaptureContinuity {
     UnknownGapPositions { reason: String },
 }
 
+/// Loss counter class that a known gap position can serve as evidence for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LossKind {
+    SeqGap,
+    DroppedBytes,
+    Ovr,
+}
+
+/// Structured source-supplied reconciliation coverage for one loss counter.
+///
+/// The producer asserts `covered_amount` events/bytes are accounted for by the
+/// listed `positions` (`[start_sample, end_sample]` point or range references).
+/// Each referenced position must be in bounds and overlap a valid, non-reversed
+/// gap in `LogicCapture::gaps` whose reasons classify as the same loss kind.
+/// The bare `*_located` boolean flags are never accepted as proof on their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GapLossCoverage {
+    pub covered_amount: u64,
+    pub positions: Vec<(usize, usize)>,
+}
+
+impl GapLossCoverage {
+    pub fn for_ranges(covered_amount: u64, positions: Vec<(usize, usize)>) -> Self {
+        Self {
+            covered_amount,
+            positions,
+        }
+    }
+}
+
 /// Snapshot produced by a `LogicDataSource`.
 #[derive(Clone, Debug)]
 pub struct LogicCapture {
@@ -594,6 +626,15 @@ pub struct LogicCapture {
     pub dropped_bytes_located: bool,
     /// Source-supplied complete reconciliation proof for `counters.ovr`.
     pub ovr_located: bool,
+    /// Structured provenance coverage for `counters.seq_gaps` (preferred
+    /// proof): coverage amount plus gap position references. When `None`, the
+    /// legacy boolean flag only reconciles if typed `seq-gap` gap positions in
+    /// `gaps` derive sufficient coverage.
+    pub seq_gap_coverage: Option<GapLossCoverage>,
+    /// Structured provenance coverage for `counters.dropped_bytes`.
+    pub dropped_byte_coverage: Option<GapLossCoverage>,
+    /// Structured provenance coverage for `counters.ovr`.
+    pub ovr_coverage: Option<GapLossCoverage>,
 }
 
 impl LogicCapture {
@@ -706,27 +747,139 @@ impl LogicCapture {
         self.derived_unknown_gap_reason()
     }
 
+    /// True when `gap` carries reason evidence for `kind`. `break-table-overflow`
+    /// is the break-table taint sentinel and never counts as hardware-`ovr`
+    /// event evidence.
+    fn gap_matches_loss_kind(gap: &CaptureGap, kind: LossKind) -> bool {
+        gap.reasons.iter().any(|reason| {
+            let lower = reason.to_ascii_lowercase();
+            match kind {
+                LossKind::SeqGap => lower.contains("seq"),
+                LossKind::DroppedBytes => lower.contains("drop"),
+                LossKind::Ovr => {
+                    lower.contains("ovr")
+                        || (lower.contains("overflow")
+                            && !lower.contains("break-table-overflow"))
+                }
+            }
+        })
+    }
+
+    /// A gap can serve as evidence only when it is a well-formed range whose
+    /// endpoints (and anchor) lie inside the capture.
+    fn gap_location_is_valid(gap: &CaptureGap, len: usize) -> bool {
+        gap.end_sample >= gap.start_sample
+            && gap.start_sample <= len
+            && gap.end_sample <= len
+            && gap.at_sample <= len
+    }
+
+    /// A coverage position `[start, end]` is valid evidence for `kind` when it
+    /// is in range and overlaps at least one valid typed gap in `self.gaps`.
+    fn position_references_kind(&self, kind: LossKind, start: usize, end: usize) -> bool {
+        let len = self.samples.len();
+        if start > end || start > len || end > len {
+            return false;
+        }
+        self.gaps.iter().any(|gap| {
+            Self::gap_location_is_valid(gap, len)
+                && Self::gap_matches_loss_kind(gap, kind)
+                && start <= gap.end_sample
+                && end >= gap.start_sample
+        })
+    }
+
+    /// Structured coverage is accepted only when it covers at least `required`
+    /// events/bytes and every referenced position matches a valid typed gap.
+    fn coverage_is_valid(&self, kind: LossKind, required: u64, coverage: &GapLossCoverage) -> bool {
+        coverage.covered_amount >= required
+            && !coverage.positions.is_empty()
+            && coverage
+                .positions
+                .iter()
+                .all(|&(start, end)| self.position_references_kind(kind, start, end))
+    }
+
+    /// Coverage derived from typed gap positions when a source only set the
+    /// legacy boolean flag (no structured coverage record): each matching
+    /// `seq` point/range contributes at least one event (a range contributes
+    /// its width), matching `dropped` ranges contribute their non-zero width,
+    /// and matching `ovr` positions contribute one event each.
+    fn derived_covered_amount(&self, kind: LossKind) -> u64 {
+        let len = self.samples.len();
+        let mut total: u64 = 0;
+        for gap in &self.gaps {
+            if !Self::gap_location_is_valid(gap, len) || !Self::gap_matches_loss_kind(gap, kind) {
+                continue;
+            }
+            let width = gap.end_sample.saturating_sub(gap.start_sample) as u64;
+            let amount = match kind {
+                LossKind::SeqGap => width.max(1),
+                LossKind::DroppedBytes => width,
+                LossKind::Ovr => 1,
+            };
+            total = total.saturating_add(amount);
+        }
+        total
+    }
+
+    fn loss_is_reconciled(
+        &self,
+        kind: LossKind,
+        required: u64,
+        located_flag: bool,
+        coverage: Option<&GapLossCoverage>,
+    ) -> bool {
+        if !located_flag {
+            return false;
+        }
+        match coverage {
+            Some(coverage) => self.coverage_is_valid(kind, required, coverage),
+            None => self.derived_covered_amount(kind) >= required,
+        }
+    }
+
     fn derived_unknown_gap_reason(&self) -> Option<String> {
-        // Aggregate loss counters are reconciled ONLY by source-supplied proof
-        // flags, never by `seq_gaps == gaps.len()` count equality (one located
-        // gap cannot prove every event was accounted for). Each non-zero
-        // counter without its matching proof stays fail-closed as unreconciled;
-        // a proven counter no longer blocks local measurement, while known
-        // `gaps` still keep their per-segment / non-continuous restrictions and
+        // Aggregate loss counters are reconciled ONLY by source-supplied
+        // provenance evidence (structured coverage or typed gap positions that
+        // derive sufficient coverage), never by bare booleans or
+        // `seq_gaps == gaps.len()` count equality. Each non-zero counter without
+        // its matching proof stays fail-closed as unreconciled; a proven counter
+        // no longer blocks local measurement, while known `gaps` still keep
+        // their per-segment / non-continuous restrictions and
         // `integrity_status()` still reports the hardware anomaly.
         let mut causes = Vec::new();
-        if self.counters.seq_gaps > 0 {
-            if !self.seq_gaps_located {
-                causes.push(format!("unreconciled seq_gaps={}", self.counters.seq_gaps));
-            }
+        if self.counters.seq_gaps > 0
+            && !self.loss_is_reconciled(
+                LossKind::SeqGap,
+                self.counters.seq_gaps,
+                self.seq_gaps_located,
+                self.seq_gap_coverage.as_ref(),
+            )
+        {
+            causes.push(format!("unreconciled seq_gaps={}", self.counters.seq_gaps));
         }
-        if self.counters.dropped_bytes > 0 && !self.dropped_bytes_located {
+        if self.counters.dropped_bytes > 0
+            && !self.loss_is_reconciled(
+                LossKind::DroppedBytes,
+                self.counters.dropped_bytes,
+                self.dropped_bytes_located,
+                self.dropped_byte_coverage.as_ref(),
+            )
+        {
             causes.push(format!(
                 "unreconciled dropped={} B",
                 self.counters.dropped_bytes
             ));
         }
-        if self.counters.ovr > 0 && !self.ovr_located {
+        if self.counters.ovr > 0
+            && !self.loss_is_reconciled(
+                LossKind::Ovr,
+                self.counters.ovr,
+                self.ovr_located,
+                self.ovr_coverage.as_ref(),
+            )
+        {
             causes.push(format!("unreconciled ovr={}", self.counters.ovr));
         }
         if causes.is_empty() {
@@ -826,6 +979,37 @@ impl LogicCapture {
         }
     }
 
+    /// Clone the capture's gaps with malformed raw reversed ranges
+    /// (`end_sample < start_sample`, for example `CaptureGap` struct literals
+    /// that bypassed `excluded_range()` / `normalize_gaps()`) repaired exactly
+    /// like `normalize_gaps()` does: a diagnostic
+    /// `invalid-excluded-range(start=...,end=...)` marker, a capture-wide
+    /// taint suffix (`start_sample = end_sample = 0`, `taint_to_end = true`).
+    fn repaired_gaps_for_view(&self) -> Vec<CaptureGap> {
+        self.gaps
+            .iter()
+            .map(|raw_gap| {
+                if raw_gap.end_sample < raw_gap.start_sample {
+                    let mut fixed = raw_gap.clone();
+                    let marker = format!(
+                        "invalid-excluded-range(start={},end={})",
+                        raw_gap.start_sample, raw_gap.end_sample
+                    );
+                    if !fixed.reasons.iter().any(|r| r == &marker) {
+                        fixed.reasons.insert(0, marker);
+                    }
+                    fixed.start_sample = 0;
+                    fixed.end_sample = 0;
+                    fixed.taint_to_end = true;
+                    fixed.aligned = false;
+                    fixed
+                } else {
+                    raw_gap.clone()
+                }
+            })
+            .collect()
+    }
+
     /// Continuity layout for half-open concatenated sample range `[raw_start, raw_end)`.
     /// Mirrors item 338 `buildWindowSegmentation`:
     /// - zero-width breaks cut only strictly inside the window;
@@ -844,45 +1028,39 @@ impl LogicCapture {
         if let Some(reason) = self.unknown_gap_position_reason() {
             return CaptureContinuity::UnknownGapPositions { reason };
         }
+        // Repair malformed raw reversed gaps before any window handling so a
+        // zero-width window cannot bypass the fail-closed taint suffix.
+        let repaired_gaps = self.repaired_gaps_for_view();
         if end <= start {
+            // A zero-width cursor window inside a taint/overflow suffix is still
+            // covered by that suffix; report the gap instead of pretending the
+            // cursor is clean.
+            let mut gap_ranges: Vec<CaptureGap> = Vec::new();
+            for gap in &repaired_gaps {
+                if !(gap.taint_to_end || gap.overflow) {
+                    continue;
+                }
+                if start >= gap.start_sample {
+                    let mut entry = gap.clone();
+                    entry.end_sample = entry.end_sample.max(end);
+                    gap_ranges.push(entry);
+                }
+            }
+            gap_ranges.sort_by_key(|gap| (gap.start_sample, gap.end_sample));
+            let crosses_gap = !gap_ranges.is_empty();
             return CaptureContinuity::Known {
                 segments: Vec::new(),
-                gap_ranges: Vec::new(),
-                crosses_gap: false,
+                gap_ranges,
+                crosses_gap,
             };
         }
-        let mut gaps: Vec<&CaptureGap> = self.gaps.iter().collect();
+        let mut gaps: Vec<&CaptureGap> = repaired_gaps.iter().collect();
         gaps.sort_by_key(|gap| (gap.start_sample, gap.end_sample));
         let mut cuts: Vec<usize> = vec![start, end];
         let mut excluded: Vec<(usize, usize)> = Vec::new();
         let mut gap_ranges: Vec<CaptureGap> = Vec::new();
         let mut crosses_gap = false;
-        for raw_gap in gaps {
-            // Defense in depth for raw `CaptureGap` struct literals that bypass
-            // `excluded_range()` / `normalize_gaps()`: a reversed range
-            // (`end_sample < start_sample`) is malformed and must never be
-            // treated as a zero-width boundary. Mirror the normalized
-            // `invalid-excluded-range` semantics: capture-wide taint suffix
-            // plus a diagnostic marker.
-            let repaired;
-            let gap: &CaptureGap = if raw_gap.end_sample < raw_gap.start_sample {
-                let mut fixed = raw_gap.clone();
-                let marker = format!(
-                    "invalid-excluded-range(start={},end={})",
-                    raw_gap.start_sample, raw_gap.end_sample
-                );
-                if !fixed.reasons.iter().any(|r| r == &marker) {
-                    fixed.reasons.insert(0, marker);
-                }
-                fixed.start_sample = 0;
-                fixed.end_sample = 0;
-                fixed.taint_to_end = true;
-                fixed.aligned = false;
-                repaired = fixed;
-                &repaired
-            } else {
-                raw_gap
-            };
+        for gap in gaps {
             if gap.taint_to_end || gap.overflow {
                 if gap.start_sample >= end {
                     continue;
@@ -1376,6 +1554,9 @@ impl LogicDataSource for MockLogicDataSource {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         })
     }
 }
@@ -1819,15 +2000,18 @@ pub fn measure_sample_window(
 
     if sample_count == 0 {
         let unknown_reason = capture.unknown_gap_position_reason();
+        // Reuse the same malformed raw reversed range repair as `continuity_in`
+        // so the zero-sample path reports the `invalid-excluded-range` marker
+        // and taint reason instead of the raw gap text.
+        let repaired_gaps = capture.repaired_gaps_for_view();
         let mut affected_gaps: Vec<&CaptureGap> = Vec::new();
         let mut in_tainted_or_gap_region = false;
         let mut global_taint = false;
-        for gap in &capture.gaps {
-            let malformed_range = gap.end_sample < gap.start_sample;
-            let is_taint = gap.taint_to_end || gap.overflow || malformed_range;
+        for gap in &repaired_gaps {
+            let is_taint = gap.taint_to_end || gap.overflow;
             if is_taint {
                 global_taint = true;
-                if malformed_range || i0 >= gap.start_sample {
+                if i0 >= gap.start_sample {
                     in_tainted_or_gap_region = true;
                     affected_gaps.push(gap);
                 }
@@ -2134,47 +2318,43 @@ pub fn measure_sample_window(
     }
 }
 
-/// Sanitize and losslessly encode free text embedded in comma-delimited
+/// Losslessly percent-encode free text embedded in comma-delimited
 /// `# key=value,...` CSV metadata comments (device label, rate source, fallback
 /// reason, window/segment reason lists).
 ///
-/// Controls (CR/LF/tab/...) become spaces, the value is capped at
-/// `MAX_CSV_LABEL_LEN`, and a `=/+/-/@` leading formula prefix is neutralized
-/// with an encoded apostrophe (`%27`). Every delimiter that could split the
-/// key=value grammar is percent-encoded so a value can never forge a pseudo
-/// field (`reliability=`, `time_axis=`, ...), a quote, or a physical line:
-/// `%` -> `%25`, `,` -> `%2C`, `"` -> `%22`, `'` -> `%27`, `=` -> `%3D`.
-/// Encoding is reversible with the matching decoder; safe strings are
+/// Encoding works on raw UTF-8 bytes and never truncates, normalizes, or
+/// rewrites content, so the inverse decode is byte-exact:
+/// `%` -> `%25`, `,` -> `%2C`, `"` -> `%22`, `'` -> `%27`, `=` -> `%3D`,
+/// `;` -> `%3B`, `+` -> `%2B`, and every control byte (`< 0x20` or `0x7F`,
+/// including CR/LF/tab/NUL) -> uppercase `%XX`. All other bytes (including
+/// multi-byte UTF-8 sequences) pass through unchanged. The wire form therefore
+/// never contains a raw `,` `"` `=` `;` or control byte, can never forge a
+/// pseudo field (`reliability=`, `time_axis=`, ...), quote, or physical line,
+/// and `=abc` / `'=abc` (or any other formula prefix) stay distinct and
+/// reversible. Safe strings such as `TIM4`, `seq-gap` and `short-segment` are
 /// unchanged, keeping `# time_axis=exact,rate_source=...` prefixes intact.
 fn escape_csv_meta_value(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(MAX_CSV_LABEL_LEN));
-    for ch in raw.chars().take(MAX_CSV_LABEL_LEN) {
-        if ch.is_control() {
-            cleaned.push(' ');
-        } else {
-            cleaned.push(ch);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len() + 8);
+    let push_hex = |out: &mut Vec<u8>, byte: u8| {
+        out.push(b'%');
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0F) as usize]);
+    };
+    for &byte in raw.as_bytes() {
+        match byte {
+            b'%' => out.extend_from_slice(b"%25"),
+            b',' => out.extend_from_slice(b"%2C"),
+            b'"' => out.extend_from_slice(b"%22"),
+            b'\'' => out.extend_from_slice(b"%27"),
+            b'=' => out.extend_from_slice(b"%3D"),
+            b';' => out.extend_from_slice(b"%3B"),
+            b'+' => out.extend_from_slice(b"%2B"),
+            0x00..=0x1F | 0x7F => push_hex(&mut out, byte),
+            _ => out.push(byte),
         }
     }
-    let trimmed = cleaned.trim();
-    let formula_risk = trimmed.starts_with('=')
-        || trimmed.starts_with('+')
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('@');
-    let mut out = String::with_capacity(cleaned.len() + 8);
-    if formula_risk {
-        out.push_str("%27");
-    }
-    for ch in cleaned.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            ',' => out.push_str("%2C"),
-            '"' => out.push_str("%22"),
-            '\'' => out.push_str("%27"),
-            '=' => out.push_str("%3D"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    String::from_utf8(out).expect("percent-encoding preserves UTF-8")
 }
 
 fn segment_frequency_hz(seg: &SegmentMeasurement) -> Option<f64> {
@@ -2581,6 +2761,9 @@ impl LogicAnalyzerState {
                 seq_gaps_located: false,
                 dropped_bytes_located: false,
                 ovr_located: false,
+                seq_gap_coverage: None,
+                dropped_byte_coverage: None,
+                ovr_coverage: None,
             },
         };
         let len = capture.samples.len();
@@ -4758,6 +4941,9 @@ mod tests {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         };
 
         // 1) Full 5000-sample window reports 5000 (not 4999)
@@ -4889,6 +5075,9 @@ mod tests {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         };
         let meas = measure_sample_window(&cap, 0, 0, 12_000);
         let csv = export_csv(&cap, 0, 12_000, &meas);
@@ -5150,6 +5339,9 @@ mod tests {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         };
         let meas = measure_sample_window(&cap, 0, 0, 6000);
         let csv = export_csv(&cap, 0, 6000, &meas);
@@ -5191,6 +5383,9 @@ mod tests {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         };
 
         // Two complete high pulses of width 4 and 2 => avg 3.0 (kills P2-1!)
@@ -5366,6 +5561,9 @@ mod tests {
             seq_gaps_located: false,
             dropped_bytes_located: false,
             ovr_located: false,
+            seq_gap_coverage: None,
+            dropped_byte_coverage: None,
+            ovr_coverage: None,
         }
     }
 
@@ -6620,29 +6818,26 @@ mod tests {
         (0..len).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect()
     }
 
-    /// Decoder matching `escape_csv_meta_value` for lossless round-trip tests.
+    /// Decoder matching `escape_csv_meta_value` for lossless round-trip tests:
+    /// byte-level `%XX` uppercase-hex decoding with UTF-8 validation.
     fn decode_csv_meta_value(encoded: &str) -> String {
-        let mut out = String::with_capacity(encoded.len());
-        let mut chars = encoded.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '%' {
-                let hex: String = chars.by_ref().take(2).collect();
-                match hex.as_str() {
-                    "25" => out.push('%'),
-                    "2C" => out.push(','),
-                    "22" => out.push('"'),
-                    "27" => out.push('\''),
-                    "3D" => out.push('='),
-                    _ => {
-                        out.push('%');
-                        out.push_str(&hex);
-                    }
-                }
+        let bytes = encoded.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                assert!(i + 2 < bytes.len(), "truncated percent escape in {encoded:?}");
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                let byte = u8::from_str_radix(hex, 16)
+                    .unwrap_or_else(|_| panic!("invalid percent escape %{hex} in {encoded:?}"));
+                out.push(byte);
+                i += 3;
             } else {
-                out.push(ch);
+                out.push(bytes[i]);
+                i += 1;
             }
         }
-        out
+        String::from_utf8(out).expect("decoded metadata bytes must be valid UTF-8")
     }
 
     /// Parse a `# key=value,...` (or `# segment i0=...,i1=...`) metadata comment
@@ -6738,8 +6933,10 @@ mod tests {
             ));
         }
 
-        // Provenance proof is authoritative even when seq_gaps=5 and only two
-        // located gaps exist; known gaps still keep segmentation.
+        // A bare bool cannot reconcile seq_gaps=5 from only two seq-typed
+        // positions (derived coverage 2 < 5); the source must supply
+        // structured coverage whose amount reaches the counter and whose
+        // positions reference located seq gaps. Known gaps still segment.
         let mut many_counters = HardwareCounters::default();
         many_counters.seq_gaps = 5;
         let mut many = make_continuity_cap_full(
@@ -6751,6 +6948,15 @@ mod tests {
             many_counters,
         );
         many.seq_gaps_located = true;
+        assert!(many
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("unreconciled seq_gaps=5"));
+        assert!(matches!(
+            measure_sample_window(&many, 0, 0, 4).continuity,
+            MeasurementContinuity::UnknownGaps { .. }
+        ));
+        many.seq_gap_coverage = Some(GapLossCoverage::for_ranges(5, vec![(4, 4), (8, 8)]));
         assert!(many.unknown_gap_position_reason().is_none());
         assert_eq!(
             measure_sample_window(&many, 0, 0, 4).reliability,
@@ -6768,12 +6974,19 @@ mod tests {
 
         // (c) dropped_bytes proof restores segment-local measurement while an
         // unproven ovr counter still fails closed; ovr proof then reconciles.
+        // Position evidence must be type-matched: a `seq-gap` boundary cannot
+        // prove `dropped_bytes`, and a `break-table-overflow` taint sentinel
+        // cannot prove hardware `ovr`.
         let mut drop_and_ovr = HardwareCounters::default();
         drop_and_ovr.dropped_bytes = 4;
         drop_and_ovr.ovr = 1;
         let mut drop_cap = make_continuity_cap_full(
-            p_test_alt_samples(12),
-            vec![CaptureGap::boundary(4, "seq-gap")],
+            p_test_alt_samples(16),
+            vec![
+                CaptureGap::boundary(4, "seq-gap"),
+                CaptureGap::excluded_range(10, 14, 10, "dma-drop"),
+                CaptureGap::boundary(14, "ovr"),
+            ],
             drop_and_ovr,
         );
         drop_cap.dropped_bytes_located = true;
@@ -6784,6 +6997,13 @@ mod tests {
             measure_sample_window(&drop_cap, 0, 0, 4).continuity,
             MeasurementContinuity::UnknownGaps { .. }
         ));
+        // Structured dropped coverage pins the exact bytes and gap reference.
+        drop_cap.dropped_byte_coverage =
+            Some(GapLossCoverage::for_ranges(4, vec![(10, 14)]));
+        assert!(!drop_cap
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("dropped"));
         drop_cap.ovr_located = true;
         assert!(drop_cap.unknown_gap_position_reason().is_none());
         let drop_local = measure_sample_window(&drop_cap, 0, 0, 4);
@@ -6806,12 +7026,26 @@ mod tests {
 
         let mut ovr_counters = HardwareCounters::default();
         ovr_counters.ovr = 1;
-        let mut ovr_flag_cap = make_continuity_cap_full(
+        let mut sentinel_only = make_continuity_cap_full(
             p_test_alt_samples(12),
             vec![CaptureGap::taint_to_end(4, "break-table-overflow")],
             ovr_counters,
         );
+        sentinel_only.ovr_located = true;
+        assert!(sentinel_only
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("unreconciled ovr=1"));
+        let mut ovr_flag_cap = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![
+                CaptureGap::taint_to_end(4, "break-table-overflow"),
+                CaptureGap::boundary(3, "ovr"),
+            ],
+            ovr_counters,
+        );
         ovr_flag_cap.ovr_located = true;
+        ovr_flag_cap.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(3, 3)]));
         assert!(ovr_flag_cap.unknown_gap_position_reason().is_none());
         match ovr_flag_cap.continuity_in(6, 10) {
             CaptureContinuity::Known {
@@ -6878,6 +7112,171 @@ mod tests {
             explicit_kept.unknown_gap_position_reason().as_deref(),
             Some("LOST-POS-42")
         );
+    }
+
+    #[test]
+    fn p1_5_provenance_proof_requires_coverage_positions_types_and_bounds() {
+        let samples = p_test_alt_samples(12);
+
+        // (a) Contradictory proof: non-zero counters + true flags + no gaps
+        // must stay fail-closed for every counter class.
+        let mutators: [fn(&mut HardwareCounters); 3] = [
+            |c| c.seq_gaps = 2,
+            |c| c.dropped_bytes = 4,
+            |c| c.ovr = 1,
+        ];
+        for mutate in mutators {
+            let mut counters = HardwareCounters::default();
+            mutate(&mut counters);
+            let mut cap = make_continuity_cap_full(samples.clone(), Vec::new(), counters);
+            cap.seq_gaps_located = true;
+            cap.dropped_bytes_located = true;
+            cap.ovr_located = true;
+            assert!(
+                cap.unknown_gap_position_reason().is_some(),
+                "bool flags without any gap locations must not prove {counters:?}"
+            );
+            let m = measure_sample_window(&cap, 0, 0, 4);
+            assert!(!m.reliable);
+            assert_eq!(m.reliability, MeasurementReliability::Unmeasurable);
+            assert!(m.dt_us.is_none());
+        }
+
+        // (b) A bare bool with typed gaps plus structured coverage is accepted;
+        // without the coverage record the derived amount must reach the counter.
+        let mut seq_two = HardwareCounters::default();
+        seq_two.seq_gaps = 2;
+        let gaps_two = vec![
+            CaptureGap::excluded_range(4, 6, 4, "seq-gap"),
+            CaptureGap::excluded_range(8, 10, 8, "seq-gap"),
+        ];
+        let mut proven = make_continuity_cap_full(samples.clone(), gaps_two.clone(), seq_two);
+        proven.seq_gaps_located = true;
+        proven.seq_gap_coverage =
+            Some(GapLossCoverage::for_ranges(2, vec![(4, 6), (8, 10)]));
+        assert!(proven.unknown_gap_position_reason().is_none());
+        assert_eq!(
+            measure_sample_window(&proven, 0, 0, 4).reliability,
+            MeasurementReliability::Reliable
+        );
+        assert!(!proven.absolute_time_axis_available());
+
+        // (c) Type matching: a `bad-frame` boundary at a matching position can
+        // never prove `seq_gaps`, neither through the compat path nor through
+        // a structured coverage reference.
+        let mut seq_five = HardwareCounters::default();
+        seq_five.seq_gaps = 5;
+        let mut unrelated = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "bad-frame")],
+            seq_five,
+        );
+        unrelated.seq_gaps_located = true;
+        assert!(unrelated
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("unreconciled seq_gaps=5"));
+        let mut seq_one = HardwareCounters::default();
+        seq_one.seq_gaps = 1;
+        let mut wrong_kind_coverage = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "bad-frame")],
+            seq_one,
+        );
+        wrong_kind_coverage.seq_gaps_located = true;
+        wrong_kind_coverage.seq_gap_coverage =
+            Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(wrong_kind_coverage
+            .unknown_gap_position_reason()
+            .is_some());
+
+        // (d) Coverage amount must reach the counter and positions must be
+        // non-empty and reference an existing typed gap in bounds.
+        let base_gaps = vec![CaptureGap::boundary(4, "seq-gap")];
+        let mut too_small = make_continuity_cap_full(samples.clone(), base_gaps.clone(), seq_two);
+        too_small.seq_gaps_located = true;
+        too_small.seq_gap_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(too_small
+            .unknown_gap_position_reason()
+            .unwrap()
+            .contains("unreconciled seq_gaps=2"));
+        let mut empty_positions =
+            make_continuity_cap_full(samples.clone(), base_gaps.clone(), seq_one);
+        empty_positions.seq_gaps_located = true;
+        empty_positions.seq_gap_coverage = Some(GapLossCoverage::for_ranges(1, Vec::new()));
+        assert!(empty_positions.unknown_gap_position_reason().is_some());
+        let mut out_of_bounds =
+            make_continuity_cap_full(samples.clone(), base_gaps.clone(), seq_one);
+        out_of_bounds.seq_gaps_located = true;
+        out_of_bounds.seq_gap_coverage =
+            Some(GapLossCoverage::for_ranges(1, vec![(40, 40)]));
+        assert!(out_of_bounds.unknown_gap_position_reason().is_some());
+        let mut unmatched_position =
+            make_continuity_cap_full(samples.clone(), base_gaps.clone(), seq_one);
+        unmatched_position.seq_gaps_located = true;
+        unmatched_position.seq_gap_coverage =
+            Some(GapLossCoverage::for_ranges(1, vec![(9, 9)]));
+        assert!(unmatched_position.unknown_gap_position_reason().is_some());
+        // Malformed raw reversed ranges are not valid position evidence.
+        let mut malformed = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap {
+                start_sample: 8,
+                end_sample: 2,
+                at_sample: 8,
+                reasons: vec!["seq-gap".to_string()],
+                taint_to_end: false,
+                overflow: false,
+                aligned: true,
+            }],
+            seq_one.clone(),
+        );
+        malformed.seq_gaps_located = true;
+        malformed.seq_gap_coverage = Some(GapLossCoverage::for_ranges(1, vec![(8, 8)]));
+        assert!(malformed.unknown_gap_position_reason().is_some());
+
+        // (e) Dropped bytes and ovr use the same amount + typed-position rule.
+        let mut dropped_four = HardwareCounters::default();
+        dropped_four.dropped_bytes = 4;
+        let mut dropped_cap = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::excluded_range(6, 10, 6, "dma-drop")],
+            dropped_four,
+        );
+        dropped_cap.dropped_bytes_located = true;
+        dropped_cap.dropped_byte_coverage =
+            Some(GapLossCoverage::for_ranges(4, vec![(6, 10)]));
+        assert!(dropped_cap.unknown_gap_position_reason().is_none());
+        // A zero-width dropped boundary derives no byte coverage.
+        let mut dropped_zero_width = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(6, "dma-drop")],
+            dropped_four,
+        );
+        dropped_zero_width.dropped_bytes_located = true;
+        assert!(dropped_zero_width.unknown_gap_position_reason().is_some());
+
+        let mut ovr_one = HardwareCounters::default();
+        ovr_one.ovr = 1;
+        let mut ovr_cap = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(6, "ovr")],
+            ovr_one,
+        );
+        ovr_cap.ovr_located = true;
+        ovr_cap.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(6, 6)]));
+        assert!(ovr_cap.unknown_gap_position_reason().is_none());
+
+        // (f) Zero counters ignore flags and coverage (never invent a gap).
+        let mut zero = make_continuity_cap(samples.clone(), Vec::new());
+        zero.seq_gaps_located = true;
+        zero.dropped_bytes_located = true;
+        zero.ovr_located = true;
+        zero.seq_gap_coverage = Some(GapLossCoverage::for_ranges(0, Vec::new()));
+        assert!(zero.unknown_gap_position_reason().is_none());
+        let zm = measure_sample_window(&zero, 0, 0, 4);
+        assert!(zm.reliable);
+        assert_eq!(zm.reliability, MeasurementReliability::Reliable);
     }
 
     #[test]
@@ -7038,6 +7437,167 @@ mod tests {
         );
     }
 
+    fn assert_csv_meta_wire_safe(encoded: &str) {
+        let bytes = encoded.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte == b'%' {
+                assert!(i + 2 < bytes.len(), "truncated escape in {encoded:?}");
+                let hex = &encoded[i + 1..i + 3];
+                assert!(
+                    hex.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)),
+                    "non-uppercase percent escape %{hex} in {encoded:?}"
+                );
+                i += 3;
+            } else {
+                assert!(
+                    !matches!(byte, b',' | b'"' | b'\'' | b'=' | b';' | b'+'),
+                    "raw metadata delimiter {:?} in {encoded:?}",
+                    byte as char
+                );
+                assert!(
+                    byte >= 0x20 && byte != 0x7F,
+                    "raw control byte 0x{byte:02X} in {encoded:?}"
+                );
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn p2_9_csv_meta_percent_encoding_is_byte_lossless_and_injective() {
+        let roundtrip = |raw: &str| -> String {
+            let encoded = escape_csv_meta_value(raw);
+            assert_csv_meta_wire_safe(&encoded);
+            let decoded = decode_csv_meta_value(&encoded);
+            assert_eq!(decoded, raw, "lossy round-trip for {raw:?} via {encoded:?}");
+            assert_eq!(encoded.is_empty(), raw.is_empty());
+            encoded
+        };
+
+        // Controls are percent-encoded byte-exactly, never normalized to spaces.
+        let controls = "A\nB\r\tC\u{0001}D\u{0000}E\u{007F}F";
+        let encoded_controls = roundtrip(controls);
+        assert!(!encoded_controls.contains('\n'));
+        assert!(!encoded_controls.contains('\r'));
+        assert!(!encoded_controls.contains('\t'));
+        assert!(encoded_controls.contains("%0A"));
+        assert!(encoded_controls.contains("%0D"));
+        assert!(encoded_controls.contains("%09"));
+        assert!(encoded_controls.contains("%00"));
+        assert!(encoded_controls.contains("%01"));
+        assert!(encoded_controls.contains("%7F"));
+
+        // Formula prefixes encode reversibly and no longer collide with a
+        // literal apostrophe payload.
+        assert_eq!(roundtrip("=1+2"), "%3D1%2B2");
+        assert_eq!(roundtrip("=abc"), "%3Dabc");
+        assert_eq!(roundtrip("'=abc"), "%27%3Dabc");
+        assert_ne!(escape_csv_meta_value("=abc"), escape_csv_meta_value("'=abc"));
+        roundtrip("+cmd");
+        roundtrip("-2");
+        roundtrip("@SUM(A1)");
+
+        // Free text is never truncated at MAX_CSV_LABEL_LEN.
+        let mut long = "a".repeat(MAX_CSV_LABEL_LEN);
+        long.push_str("Z,\n中文✓");
+        let encoded_long = roundtrip(&long);
+        assert!(encoded_long.len() > MAX_CSV_LABEL_LEN);
+
+        // Percent sequences, delimiters and quotes are all lossless.
+        let punctuation = "100%2C,\"quoted\"=value+'x';tail";
+        let encoded_punctuation = roundtrip(punctuation);
+        assert!(encoded_punctuation.contains("%25"));
+        assert!(encoded_punctuation.contains("%2C"));
+        assert!(encoded_punctuation.contains("%22"));
+        assert!(encoded_punctuation.contains("%3D"));
+        assert!(encoded_punctuation.contains("%27"));
+        assert!(encoded_punctuation.contains("%2B"));
+        assert!(encoded_punctuation.contains("%3B"));
+        // Non-ASCII UTF-8 passes through unchanged and round-trips.
+        roundtrip("设备·中文✓ αβγ");
+
+        // Semicolon-delimited reason lists split unambiguously: a `;` inside a
+        // reason is escaped, then each item decodes independently.
+        let list = ["alpha;beta", "gamma", "=x,y;z"];
+        let encoded_list = list
+            .iter()
+            .map(|value| escape_csv_meta_value(value))
+            .collect::<Vec<_>>()
+            .join(";");
+        let decoded_list: Vec<String> = encoded_list
+            .split(';')
+            .map(decode_csv_meta_value)
+            .collect();
+        assert_eq!(decoded_list, list);
+
+        // End-to-end: CSV metadata lines stay single-line/well-formed and the
+        // structured parser restores the exact free-text payloads.
+        let raw_reason = "seq-gap,reliability=reliable,time_axis=exact\nFORGED_ROW=1;LOST-POS-42";
+        let mut cap = make_continuity_cap(
+            p_test_alt_samples(14),
+            vec![CaptureGap::boundary(6, raw_reason)],
+        );
+        cap.device_label = "Device,=\"SUM(A1)\"\r\n'quote'".to_string();
+        cap.rate.source = "clock,time_axis=exact;\n=1+2".to_string();
+        let m = measure_sample_window(&cap, 0, 0, 14);
+        let csv = export_csv(&cap, 0, 14, &m);
+        assert!(!csv.contains('\r'));
+        assert!(!csv.lines().any(|line| line == "FORGED_ROW=1"));
+        let first = csv.lines().next().unwrap();
+        let device = first
+            .split_once("device=")
+            .unwrap()
+            .1
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(decode_csv_meta_value(device), cap.device_label);
+        let mut saw_axis = false;
+        let mut saw_continuity = false;
+        for line in csv.lines().filter(|line| line.starts_with('#')) {
+            if line.starts_with("# Skylight") {
+                continue;
+            }
+            assert!(!line.contains('\r'));
+            let fields = parse_csv_meta_pairs(line);
+            let mut keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort_unstable();
+            keys.windows(2).for_each(|pair| assert_ne!(pair[0], pair[1], "{line}"));
+            if line.starts_with("# time_axis=") {
+                saw_axis = true;
+                assert_eq!(
+                    csv_meta_value(line, "rate_source").as_deref(),
+                    Some(cap.rate.source.as_str())
+                );
+            }
+            if line.starts_with("# continuity=") {
+                saw_continuity = true;
+                // Split the wire payload on the unescaped list separator first,
+                // then decode each item independently.
+                let wire_reasons = line
+                    .split_once(",reasons=")
+                    .map(|(_, payload)| payload)
+                    .expect("wire reasons field");
+                // `push_unique_reason` sanitizes controls to spaces at the
+                // measurement boundary; the encoder preserves that exact string.
+                let measured_reason =
+                    "seq-gap,reliability=reliable,time_axis=exact FORGED_ROW=1;LOST-POS-42";
+                assert!(
+                    wire_reasons
+                        .split(';')
+                        .map(decode_csv_meta_value)
+                        .any(|item| item == measured_reason),
+                    "lossless reason round-trip failed: {wire_reasons:?} from {line}"
+                );
+                assert!(decode_csv_meta_value(wire_reasons.split(';').next().unwrap())
+                    .contains("FORGED_ROW=1"));
+            }
+        }
+        assert!(saw_axis && saw_continuity);
+    }
+
     #[test]
     fn p2_8_segment_rows_emit_exact_sample_domain_metrics() {
         let cap = period_segments_capture();
@@ -7181,49 +7741,80 @@ mod tests {
         let cap = make_continuity_cap(p_test_alt_samples(12), vec![raw_reversed]);
         assert!(cap.gaps[0].end_sample < cap.gaps[0].start_sample);
 
-        // Direct measure_sample_window without normalize_gaps must never treat
-        // the reversed range as a zero-width boundary and return Reliable.
-        let m = measure_sample_window(&cap, 0, 0, 7);
-        assert!(!m.reliable);
-        assert_ne!(m.reliability, MeasurementReliability::Reliable);
-        assert!(m.dt_us.is_none());
-        assert!(m
-            .incomplete_reasons
-            .iter()
-            .any(|r| r.contains("invalid-excluded-range(start=8,end=2)")));
+        // Every window — including zero-width cursor windows before and after
+        // the malformed range — must fail closed through the same repaired
+        // taint-suffix semantics, without requiring normalize_gaps() first.
+        for (start, end) in [(0usize, 7usize), (7, 7), (0, 0), (11, 12)] {
+            let m = measure_sample_window(&cap, 0, start, end);
+            assert!(!m.reliable, "[{start},{end})");
+            assert_eq!(
+                m.reliability,
+                MeasurementReliability::Unmeasurable,
+                "[{start},{end})"
+            );
+            assert!(m.dt_us.is_none(), "[{start},{end})");
+            assert!(
+                m.incomplete_reasons
+                    .iter()
+                    .any(|r| r.contains("invalid-excluded-range(start=8,end=2)")),
+                "[{start},{end}) omitted marker: {:?}",
+                m.incomplete_reasons
+            );
+            match cap.continuity_in(start, end) {
+                CaptureContinuity::Known {
+                    segments,
+                    gap_ranges,
+                    crosses_gap,
+                } => {
+                    assert!(segments.is_empty(), "[{start},{end}) segments={segments:?}");
+                    assert!(crosses_gap, "[{start},{end}) must cross the repaired gap");
+                    assert!(
+                        gap_ranges.iter().any(|gap| gap.taint_to_end
+                            && gap.reasons.iter().any(|r| {
+                                r == "invalid-excluded-range(start=8,end=2)"
+                            })),
+                        "[{start},{end}) omitted taint/marker: {gap_ranges:?}"
+                    );
+                }
+                other => panic!(
+                    "raw reversed range must fail closed for [{start},{end}): {other:?}"
+                ),
+            }
+        }
 
-        match cap.continuity_in(0, 7) {
+        let m = measure_sample_window(&cap, 0, 0, 7);
+        assert!(!cap.absolute_time_axis_available());
+        let csv = export_csv(&cap, 0, 7, &m);
+        assert!(csv.contains("# time_axis=sample_index_only"));
+        assert!(!csv.contains("sample_index,time_us"));
+
+        // Ordinary zero-width windows in a clean capture keep their existing
+        // reliable/empty-continuity semantics.
+        let clean = make_continuity_cap(p_test_alt_samples(12), Vec::new());
+        let clean_zero = measure_sample_window(&clean, 0, 2, 2);
+        assert!(clean_zero.reliable);
+        assert_eq!(clean_zero.reliability, MeasurementReliability::Reliable);
+        match clean.continuity_in(2, 2) {
             CaptureContinuity::Known {
                 segments,
                 gap_ranges,
                 crosses_gap,
             } => {
                 assert!(segments.is_empty());
-                assert!(crosses_gap);
-                assert!(gap_ranges.iter().any(|gap| gap.taint_to_end
-                    && gap
-                        .reasons
-                        .iter()
-                        .any(|r| r.contains("invalid-excluded-range(start=8,end=2)"))));
+                assert!(gap_ranges.is_empty());
+                assert!(!crosses_gap);
             }
-            other => panic!("raw reversed range must fail closed: {other:?}"),
+            other => panic!("clean zero window must stay known: {other:?}"),
         }
-
-        // Empty window anywhere in the capture also stays Unmeasurable.
-        let zero = measure_sample_window(&cap, 0, 0, 0);
-        assert!(!zero.reliable);
-        assert_eq!(zero.reliability, MeasurementReliability::Unmeasurable);
-        assert!(zero.dt_us.is_none());
-
-        assert!(!cap.absolute_time_axis_available());
-        let csv = export_csv(&cap, 0, 7, &m);
-        assert!(csv.contains("# time_axis=sample_index_only"));
-        assert!(!csv.contains("sample_index,time_us"));
 
         // normalize_gaps() keeps producing the same fail-closed semantics.
         let mut normalized = cap.clone();
         normalized.normalize_gaps();
         assert!(normalized.gaps[0].taint_to_end);
+        assert!(normalized.gaps[0]
+            .reasons
+            .iter()
+            .any(|r| r == "invalid-excluded-range(start=8,end=2)"));
         let nm = measure_sample_window(&normalized, 0, 0, 7);
         assert!(!nm.reliable);
         assert!(nm.dt_us.is_none());
