@@ -739,28 +739,43 @@ impl LogicCapture {
     /// wins (fail-closed), even if some known gaps are also present.
     pub fn unknown_gap_position_reason(&self) -> Option<String> {
         if let Some(reason) = self.unknown_gap_reason.as_deref() {
-            let trimmed = reason.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            // Blankness detection is deliberately separate from the value:
+            // the explicit marker is returned verbatim so leading/trailing
+            // whitespace and control bytes survive into structured summaries
+            // and lossless CSV export. Only the derived counters below carry
+            // normalized numbering text.
+            if !reason.trim().is_empty() {
+                return Some(reason.to_string());
             }
         }
         self.derived_unknown_gap_reason()
     }
 
-    /// True when `gap` carries reason evidence for `kind`. `break-table-overflow`
-    /// is the break-table taint sentinel and never counts as hardware-`ovr`
-    /// event evidence.
+    /// True when any reason on `gap` marks the break-table taint sentinel.
+    /// This is a gap-level classification, so a merged/co-located reason such
+    /// as `break-table-overflow-ovr` or a companion `"ovr"` entry still makes
+    /// the whole gap a sentinel.
+    fn gap_is_break_table_sentinel(gap: &CaptureGap) -> bool {
+        gap.reasons
+            .iter()
+            .any(|reason| reason.to_ascii_lowercase().contains("break-table-overflow"))
+    }
+
+    /// True when `gap` carries reason evidence for `kind`. A break-table
+    /// overflow sentinel gap (any reason containing `break-table-overflow`)
+    /// NEVER counts as hardware-`ovr` evidence, even when another reason on
+    /// the same gap mentions `ovr`/`overflow`. Real hardware OVR and a
+    /// break-table overflow can coexist only as separate gaps.
     fn gap_matches_loss_kind(gap: &CaptureGap, kind: LossKind) -> bool {
+        if kind == LossKind::Ovr && Self::gap_is_break_table_sentinel(gap) {
+            return false;
+        }
         gap.reasons.iter().any(|reason| {
             let lower = reason.to_ascii_lowercase();
             match kind {
                 LossKind::SeqGap => lower.contains("seq"),
                 LossKind::DroppedBytes => lower.contains("drop"),
-                LossKind::Ovr => {
-                    lower.contains("ovr")
-                        || (lower.contains("overflow")
-                            && !lower.contains("break-table-overflow"))
-                }
+                LossKind::Ovr => lower.contains("ovr") || lower.contains("overflow"),
             }
         })
     }
@@ -774,8 +789,42 @@ impl LogicCapture {
             && gap.at_sample <= len
     }
 
+    /// Whether a coverage reference intersects `gap` with real sample
+    /// semantics.
+    ///
+    /// Non-zero-width gaps are half-open sample ranges
+    /// `[gap.start_sample, gap.end_sample)` (for example `excluded_range(6, 10)`
+    /// excludes samples 6..=9; sample 10 belongs to the next continuous
+    /// segment), so a position that only touches the exclusive end or starts
+    /// after it carries no intersection evidence:
+    /// - a point position `(p, p)` references sample `p` and matches only when
+    ///   `gap.start_sample <= p < gap.end_sample`;
+    /// - a range position `(start, end)` (`start < end`) is the half-open range
+    ///   `[start, end)` and must strictly intersect:
+    ///   `start < gap.end_sample && end > gap.start_sample`.
+    ///
+    /// A truly zero-width gap is a boundary at a single sample point and is
+    /// matched only by a position that contains that point (a point
+    /// `(p, p)` with `p == gap.start_sample`, or a half-open range with
+    /// `start <= gap.start_sample < end`).
+    fn position_intersects_gap(gap: &CaptureGap, start: usize, end: usize) -> bool {
+        let sample = gap.start_sample;
+        if gap.is_zero_width() {
+            if start == end {
+                start == sample
+            } else {
+                start <= sample && sample < end
+            }
+        } else if start == end {
+            gap.start_sample <= start && start < gap.end_sample
+        } else {
+            start < gap.end_sample && end > gap.start_sample
+        }
+    }
+
     /// A coverage position `[start, end]` is valid evidence for `kind` when it
-    /// is in range and overlaps at least one valid typed gap in `self.gaps`.
+    /// is in range and genuinely intersects at least one valid typed gap in
+    /// `self.gaps`.
     fn position_references_kind(&self, kind: LossKind, start: usize, end: usize) -> bool {
         let len = self.samples.len();
         if start > end || start > len || end > len {
@@ -784,8 +833,7 @@ impl LogicCapture {
         self.gaps.iter().any(|gap| {
             Self::gap_location_is_valid(gap, len)
                 && Self::gap_matches_loss_kind(gap, kind)
-                && start <= gap.end_sample
-                && end >= gap.start_sample
+                && Self::position_intersects_gap(gap, start, end)
         })
     }
 
@@ -1754,20 +1802,23 @@ pub fn sanitize_sample_window(start: usize, end: usize, len: usize) -> (usize, u
 }
 
 fn push_unique_reason(list: &mut Vec<String>, reason: &str) {
-    // Enforce a single-line invariant at the collection boundary so no reason
-    // can ever forge rows/lines in summaries, bookmarks, bottom bar or CSV.
-    let cleaned = sanitize_single_line(reason);
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
+    // Structured collection keeps the RAW reason bytes (including control
+    // characters and surrounding whitespace) so summaries and CSV export can
+    // round-trip them byte-exactly. Single-line sanitization happens only at
+    // rendering boundaries (`display_reason`, `single_line_reason_list`,
+    // bookmarks, bottom bar, observation drawer).
+    if reason.is_empty() {
         return;
     }
-    if !list.iter().any(|existing| existing == cleaned) {
-        list.push(cleaned.to_string());
+    if !list.iter().any(|existing| existing == reason) {
+        list.push(reason.to_string());
     }
 }
 
 /// Replace control characters (including CR/LF/tabs) with spaces so a reason
-/// always renders on exactly one physical line in UI text, summaries and CSV.
+/// always renders on exactly one physical line in UI text, summaries and
+/// bookmarks. This is a DISPLAY-only transform: it must never be applied to
+/// structured summaries or CSV metadata, which encode raw bytes losslessly.
 fn sanitize_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1780,9 +1831,17 @@ fn sanitize_single_line(raw: &str) -> String {
     out
 }
 
+/// Single-line display rendering for one raw reason: controls become spaces
+/// and surrounding whitespace is dropped. Display-only boundary helper.
+fn display_reason(raw: &str) -> String {
+    sanitize_single_line(raw).trim().to_string()
+}
+
 /// Unified limitation reasons for summary / bookmark / bottom bar / CSV:
 /// merge window gap/global reasons (`incomplete_reasons`) with reliability
-/// codes (`unreliable_reasons`), de-duplicated, preserving order.
+/// codes (`unreliable_reasons`), de-duplicated, preserving order. Raw reason
+/// bytes are preserved; display callers pass the result through
+/// `single_line_reason_list`, while CSV callers percent-encode it directly.
 fn combined_measurement_reasons(m: &MeasurementSummary) -> Vec<String> {
     let mut reasons = Vec::new();
     for reason in m.incomplete_reasons.iter().chain(m.unreliable_reasons.iter()) {
@@ -1794,13 +1853,14 @@ fn combined_measurement_reasons(m: &MeasurementSummary) -> Vec<String> {
 fn single_line_reason_list(reasons: &[String]) -> String {
     reasons
         .iter()
-        .map(|reason| sanitize_single_line(reason).trim().to_string())
+        .map(|reason| display_reason(reason))
         .filter(|reason| !reason.is_empty())
         .collect::<Vec<_>>()
         .join(";")
 }
 
-/// Global anomaly/incomplete reasons for a capture, preserved unfiltered.
+/// Global anomaly/incomplete reasons for a capture, preserved unfiltered and
+/// raw (single-line sanitization belongs to display boundaries only).
 fn capture_global_reasons(capture: &LogicCapture) -> Vec<String> {
     let status = capture.integrity_status();
     let mut reasons = status.reasons().to_vec();
@@ -3330,7 +3390,7 @@ impl LogicAnalyzerState {
                 m.channel,
                 m.i0,
                 m.i1,
-                sanitize_single_line(reason)
+                display_reason(reason)
             ),
             MeasurementContinuity::Segmented { segment_count, .. } => {
                 if m.segments.is_empty() {
@@ -3396,7 +3456,7 @@ impl LogicAnalyzerState {
             MeasurementContinuity::UnknownGaps { reason } => {
                 format!(
                     "dt=unavailable(unknown_gap_positions; {})",
-                    sanitize_single_line(reason)
+                    display_reason(reason)
                 )
             }
             MeasurementContinuity::Segmented {
@@ -4130,10 +4190,16 @@ fn observation_drawer(la: &LogicAnalyzerState, t: &tokens::Tokens, obs_h: f32) -
         IntegrityStatus::Disconnected => (t.danger_ink, t.danger),
         _ => (t.warn_ink, t.warn),
     };
-    let reasons = if status.reasons().is_empty() {
+    let display_reasons: Vec<String> = status
+        .reasons()
+        .iter()
+        .map(|reason| display_reason(reason))
+        .filter(|reason| !reason.is_empty())
+        .collect();
+    let reasons = if display_reasons.is_empty() {
         la.capture.rate.note.clone()
     } else {
-        status.reasons().join("；")
+        display_reasons.join("；")
     };
     let compact_obs = obs_h <= 38.0;
     let line_h = if compact_obs { 15.0 } else { 16.0 };
@@ -6505,7 +6571,14 @@ mod tests {
             .incomplete_reasons
             .iter()
             .any(|r| r.contains("FORGED_ROW")));
-        assert!(!m.incomplete_reasons.iter().any(|r| r.contains('\n')));
+        // Structured MeasurementSummary keeps the raw reason bytes (including
+        // CR/LF) for lossless CSV export; single-line sanitization happens only
+        // at display boundaries (render/summary/bookmark) and CSV percent-encodes
+        // raw bytes so no physical line can be forged.
+        assert!(m
+            .incomplete_reasons
+            .iter()
+            .any(|r| r == "foo,\nFORGED_ROW"));
 
         let state = la_with_capture(cap.clone(), 0, 10);
         let els = render_la(state, 1280.0, 820.0);
@@ -7036,6 +7109,44 @@ mod tests {
             .unknown_gap_position_reason()
             .unwrap()
             .contains("unreconciled ovr=1"));
+        // Gap-level sentinel precedence: ANY reason containing
+        // `break-table-overflow` (including a merged string) makes the whole
+        // gap a break-table sentinel that can never stand in for hardware OVR,
+        // even when other reasons on the same gap mention ovr/overflow. This
+        // applies to the legacy boolean derivation path.
+        for reasons in [
+            vec!["break-table-overflow".to_string(), "ovr".to_string()],
+            vec!["ovr".to_string(), "break-table-overflow".to_string()],
+            vec!["break-table-overflow-ovr".to_string()],
+        ] {
+            let mut sentinel_gap = CaptureGap::taint_to_end(4, "break-table-overflow");
+            sentinel_gap.reasons = reasons.clone();
+            let mut legacy = make_continuity_cap_full(
+                p_test_alt_samples(12),
+                vec![sentinel_gap],
+                ovr_counters,
+            );
+            legacy.ovr_located = true;
+            assert!(
+                legacy
+                    .unknown_gap_position_reason()
+                    .unwrap()
+                    .contains("unreconciled ovr=1"),
+                "legacy OVR proof accepted break-table sentinel reasons={reasons:?}"
+            );
+            assert!(matches!(
+                measure_sample_window(&legacy, 0, 0, 4).continuity,
+                MeasurementContinuity::UnknownGaps { .. }
+            ));
+        }
+        // Hardware overflow wording on a non-sentinel gap still proves OVR.
+        let mut hardware_legacy = make_continuity_cap_full(
+            p_test_alt_samples(12),
+            vec![CaptureGap::boundary(4, "hardware-overflow")],
+            ovr_counters,
+        );
+        hardware_legacy.ovr_located = true;
+        assert!(hardware_legacy.unknown_gap_position_reason().is_none());
         let mut ovr_flag_cap = make_continuity_cap_full(
             p_test_alt_samples(12),
             vec![
@@ -7266,6 +7377,121 @@ mod tests {
         ovr_cap.ovr_located = true;
         ovr_cap.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(6, 6)]));
         assert!(ovr_cap.unknown_gap_position_reason().is_none());
+
+        // (e2) Half-open intersection semantics for non-zero-width gaps.
+        // [6,10) excludes samples 6..=9; positions that only touch the
+        // exclusive end (10,10)/(10,11) or start after it (11,12) are not
+        // intersection evidence. A true intersection range [6,10) and a point
+        // on an excluded sample are valid.
+        let mut dropped_six = HardwareCounters::default();
+        dropped_six.dropped_bytes = 4;
+        let mut half_open = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::excluded_range(6, 10, 6, "dma-drop")],
+            dropped_six,
+        );
+        half_open.dropped_bytes_located = true;
+        for position in [(10usize, 10usize), (10, 11), (11, 12), (6, 6)] {
+            half_open.dropped_byte_coverage =
+                Some(GapLossCoverage::for_ranges(4, vec![position]));
+            if position == (6, 6) {
+                // Sample 6 is excluded by [6,10), so the point intersects it.
+                assert!(half_open.unknown_gap_position_reason().is_none());
+            } else {
+                assert!(
+                    half_open.unknown_gap_position_reason().is_some(),
+                    "position {position:?} touches/starts after exclusive end of [6,10)"
+                );
+            }
+        }
+        half_open.dropped_byte_coverage = Some(GapLossCoverage::for_ranges(4, vec![(6, 10)]));
+        assert!(half_open.unknown_gap_position_reason().is_none());
+
+        // Non-zero-width seq range [4,6): point (6,6) touches the exclusive
+        // end and is rejected; range (4,6) is a real intersection.
+        let mut seq_range = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::excluded_range(4, 6, 4, "seq-gap")],
+            seq_two,
+        );
+        seq_range.seq_gaps_located = true;
+        seq_range.seq_gap_coverage = Some(GapLossCoverage::for_ranges(2, vec![(6, 6)]));
+        assert!(seq_range.unknown_gap_position_reason().is_some());
+        seq_range.seq_gap_coverage = Some(GapLossCoverage::for_ranges(2, vec![(4, 6)]));
+        assert!(seq_range.unknown_gap_position_reason().is_none());
+        // A true zero-width boundary is still addressable by its point and by
+        // a half-open range containing it, but not by an adjacent point.
+        let mut zero_boundary = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            seq_one.clone(),
+        );
+        zero_boundary.seq_gaps_located = true;
+        zero_boundary.seq_gap_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(zero_boundary.unknown_gap_position_reason().is_none());
+        for position in [(3usize, 3usize), (5, 5), (3, 4), (5, 6)] {
+            zero_boundary.seq_gap_coverage =
+                Some(GapLossCoverage::for_ranges(1, vec![position]));
+            assert!(
+                zero_boundary.unknown_gap_position_reason().is_some(),
+                "position {position:?} does not contain zero-width boundary at 4"
+            );
+        }
+        for position in [(4usize, 4usize), (4, 5), (4, 6), (0, 5)] {
+            zero_boundary.seq_gap_coverage =
+                Some(GapLossCoverage::for_ranges(1, vec![position]));
+            assert!(
+                zero_boundary.unknown_gap_position_reason().is_none(),
+                "position {position:?} contains zero-width boundary at 4"
+            );
+        }
+
+        // (e3) Structured OVR coverage uses the same gap-level sentinel
+        // exclusion: mixed sentinel reasons never prove OVR even at a matching
+        // position; a separate hardware-overflow gap does.
+        for reasons in [
+            vec!["break-table-overflow".to_string(), "ovr".to_string()],
+            vec!["ovr".to_string(), "break-table-overflow".to_string()],
+            vec!["break-table-overflow-ovr".to_string()],
+        ] {
+            let mut sentinel_gap = CaptureGap::taint_to_end(4, "break-table-overflow");
+            sentinel_gap.reasons = reasons.clone();
+            let mut structured = make_continuity_cap_full(
+                samples.clone(),
+                vec![sentinel_gap],
+                ovr_one.clone(),
+            );
+            structured.ovr_located = true;
+            structured.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+            assert!(
+                structured.unknown_gap_position_reason().is_some(),
+                "structured OVR coverage accepted sentinel reasons={reasons:?}"
+            );
+        }
+        let mut hardware_structured = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "hardware-overflow")],
+            ovr_one.clone(),
+        );
+        hardware_structured.ovr_located = true;
+        hardware_structured.ovr_coverage =
+            Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(hardware_structured.unknown_gap_position_reason().is_none());
+        // Real hardware OVR and a break-table sentinel coexist as SEPARATE
+        // gaps; only the independent OVR gap covers the counter.
+        let mut separate = make_continuity_cap_full(
+            samples.clone(),
+            vec![
+                CaptureGap::taint_to_end(8, "break-table-overflow"),
+                CaptureGap::boundary(4, "ovr"),
+            ],
+            ovr_one.clone(),
+        );
+        separate.ovr_located = true;
+        separate.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(separate.unknown_gap_position_reason().is_none());
+        separate.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(8, 8)]));
+        assert!(separate.unknown_gap_position_reason().is_some());
 
         // (f) Zero counters ignore flags and coverage (never invent a gap).
         let mut zero = make_continuity_cap(samples.clone(), Vec::new());
@@ -7580,22 +7806,128 @@ mod tests {
                     .split_once(",reasons=")
                     .map(|(_, payload)| payload)
                     .expect("wire reasons field");
-                // `push_unique_reason` sanitizes controls to spaces at the
-                // measurement boundary; the encoder preserves that exact string.
-                let measured_reason =
-                    "seq-gap,reliability=reliable,time_axis=exact FORGED_ROW=1;LOST-POS-42";
+                // Structured reasons keep their raw bytes (including CR/LF and
+                // any control characters); CSV encodes them losslessly and the
+                // wire splits on the raw semicolon list separator only.
+                let decoded_items: Vec<String> = wire_reasons
+                    .split(';')
+                    .map(decode_csv_meta_value)
+                    .collect();
                 assert!(
-                    wire_reasons
-                        .split(';')
-                        .map(decode_csv_meta_value)
-                        .any(|item| item == measured_reason),
-                    "lossless reason round-trip failed: {wire_reasons:?} from {line}"
+                    decoded_items.iter().any(|item| item == raw_reason),
+                    "lossless reason round-trip failed: {decoded_items:?} from {line}"
                 );
-                assert!(decode_csv_meta_value(wire_reasons.split(';').next().unwrap())
-                    .contains("FORGED_ROW=1"));
+                assert!(decoded_items
+                    .iter()
+                    .any(|item| item.contains("FORGED_ROW=1") && item.contains('\n')));
             }
         }
         assert!(saw_axis && saw_continuity);
+
+        // End-to-end raw control bytes: window reason and explicit unknown
+        // marker with C0/DEL/CR/LF/TAB plus a semicolon list all round-trip
+        // byte-exactly from the original source text through the CSV encoder.
+        let raw_controls = "reason-start\u{1}\r\n\t\u{7F}reason-end;tail";
+        let mut controls_cap = make_continuity_cap(
+            p_test_alt_samples(14),
+            vec![CaptureGap::boundary(6, raw_controls)],
+        );
+        controls_cap.device_label = raw_controls.to_string();
+        controls_cap.rate.source = raw_controls.to_string();
+        let controls_m = measure_sample_window(&controls_cap, 0, 0, 14);
+        assert!(
+            controls_m.incomplete_reasons.iter().any(|r| r == raw_controls),
+            "structured summary must retain raw window reason bytes: {:?}",
+            controls_m.incomplete_reasons
+        );
+        assert!(
+            controls_m.global_reasons.iter().any(|r| r == raw_controls),
+            "structured summary must retain raw global reason bytes: {:?}",
+            controls_m.global_reasons
+        );
+        let controls_csv = export_csv(&controls_cap, 0, 14, &controls_m);
+        assert!(!controls_csv.contains('\r'));
+        let controls_first = controls_csv.lines().next().unwrap();
+        let controls_device = controls_first
+            .split_once("device=")
+            .unwrap()
+            .1
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(decode_csv_meta_value(controls_device), raw_controls);
+        let controls_line = controls_csv
+            .lines()
+            .find(|line| line.starts_with("# continuity="))
+            .unwrap();
+        let controls_wire = controls_line
+            .split_once(",reasons=")
+            .map(|(_, payload)| payload)
+            .expect("wire reasons field");
+        let controls_items: Vec<String> = controls_wire
+            .split(';')
+            .map(decode_csv_meta_value)
+            .collect();
+        assert!(
+            controls_items.iter().any(|item| item == raw_controls),
+            "raw control bytes lost before CSV encoding: {controls_items:?}"
+        );
+        assert!(controls_items.iter().any(|item| item == "known-gap"));
+
+        // Explicit unknown marker: leading/trailing whitespace and control
+        // bytes are preserved verbatim through time-axis reason= and the
+        // continuity reason list.
+        let marker = " \r\n\t\u{1}  marker-start\u{1}\r\n\t\u{7F}marker-end;tail  \t\u{2}\r\n ";
+        let mut explicit_cap = make_continuity_cap(p_test_alt_samples(8), Vec::new());
+        explicit_cap.unknown_gap_reason = Some(marker.to_string());
+        assert_eq!(
+            explicit_cap.unknown_gap_position_reason().as_deref(),
+            Some(marker),
+            "explicit unknown_gap_reason must not be trimmed or rewritten"
+        );
+        let explicit_m = measure_sample_window(&explicit_cap, 0, 0, 8);
+        assert!(explicit_m
+            .incomplete_reasons
+            .iter()
+            .any(|r| r == marker));
+        let explicit_csv = export_csv(&explicit_cap, 0, 8, &explicit_m);
+        assert!(!explicit_csv.contains('\r'));
+        let explicit_axis = explicit_csv
+            .lines()
+            .find(|line| line.starts_with("# time_axis="))
+            .unwrap();
+        let axis_reason = explicit_axis
+            .split_once(",reason=")
+            .map(|(_, payload)| payload)
+            .expect("time-axis reason field");
+        assert_eq!(decode_csv_meta_value(axis_reason), marker);
+        let explicit_line = explicit_csv
+            .lines()
+            .find(|line| line.starts_with("# continuity="))
+            .unwrap();
+        let explicit_wire = explicit_line
+            .split_once(",reasons=")
+            .map(|(_, payload)| payload)
+            .expect("wire reasons field");
+        let explicit_items: Vec<String> = explicit_wire
+            .split(';')
+            .map(decode_csv_meta_value)
+            .collect();
+        assert!(
+            explicit_items.iter().any(|item| item == marker),
+            "explicit unknown reason lost bytes in continuity line: {explicit_items:?}"
+        );
+
+        // Display boundaries still sanitize to a single physical line.
+        let mut state = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        state.capture = controls_cap.clone();
+        state.cursor_a_idx = 0;
+        state.cursor_b_idx = 14;
+        *state.meas_cache.borrow_mut() = None;
+        let summary = state.summary_text();
+        assert!(!summary.contains('\n') && !summary.contains('\r'));
+        assert!(summary.contains("reason-start"));
+        state.pin_measurement();
+        assert!(!state.op_logs.last().unwrap().fact.contains('\n'));
     }
 
     #[test]
@@ -7818,5 +8150,187 @@ mod tests {
         let nm = measure_sample_window(&normalized, 0, 0, 7);
         assert!(!nm.reliable);
         assert!(nm.dt_us.is_none());
+    }
+
+    #[test]
+    fn p1_6_half_open_coverage_and_gap_level_ovr_sentinel_regressions() {
+        let samples = p_test_alt_samples(16);
+
+        // P1 (a): half-open excluded range [6,10) — only positions with a real
+        // sample intersection may reconcile dropped_bytes. (10,10)/(10,11)
+        // touch or start at the exclusive end; (11,12) starts after it.
+        let mut dropped = HardwareCounters::default();
+        dropped.dropped_bytes = 4;
+        let mut drop_cap = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::excluded_range(6, 10, 6, "dma-drop")],
+            dropped,
+        );
+        drop_cap.dropped_bytes_located = true;
+        for position in [(10usize, 10usize), (10, 11), (11, 12)] {
+            drop_cap.dropped_byte_coverage =
+                Some(GapLossCoverage::for_ranges(4, vec![position]));
+            assert!(
+                drop_cap.unknown_gap_position_reason().is_some(),
+                "position {position:?} must not prove [6,10)"
+            );
+            let m = measure_sample_window(&drop_cap, 0, 0, 4);
+            assert!(matches!(
+                m.continuity,
+                MeasurementContinuity::UnknownGaps { .. }
+            ));
+            assert!(!m.reliable);
+            assert!(m.dt_us.is_none());
+        }
+        drop_cap.dropped_byte_coverage = Some(GapLossCoverage::for_ranges(4, vec![(6, 10)]));
+        assert!(drop_cap.unknown_gap_position_reason().is_none());
+        let local = measure_sample_window(&drop_cap, 0, 0, 4);
+        assert!(local.reliable);
+        assert_eq!(local.dt_us, Some(4.0));
+
+        // Start-adjacent/no-overlap negative control: position (0,6) ends at
+        // the exclusive start of a nonzero range [6,10) and is rejected.
+        drop_cap.dropped_byte_coverage = Some(GapLossCoverage::for_ranges(4, vec![(0, 6)]));
+        assert!(drop_cap.unknown_gap_position_reason().is_some());
+
+        // Half-open seq range [4,6): (6,6) only touches the exclusive end.
+        let mut seq_counters = HardwareCounters::default();
+        seq_counters.seq_gaps = 2;
+        let mut seq_range = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::excluded_range(4, 6, 4, "seq-gap")],
+            seq_counters.clone(),
+        );
+        seq_range.seq_gaps_located = true;
+        for position in [(6usize, 6usize), (6, 7), (7, 8)] {
+            seq_range.seq_gap_coverage = Some(GapLossCoverage::for_ranges(2, vec![position]));
+            assert!(
+                seq_range.unknown_gap_position_reason().is_some(),
+                "position {position:?} must not prove [4,6)"
+            );
+        }
+        seq_range.seq_gap_coverage = Some(GapLossCoverage::for_ranges(2, vec![(4, 6)]));
+        assert!(seq_range.unknown_gap_position_reason().is_none());
+
+        // True zero-width seq boundary at 4 stays addressable by (4,4).
+        let mut seq_point = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "seq-gap")],
+            seq_counters,
+        );
+        seq_point.seq_gaps_located = true;
+        seq_point.seq_gap_coverage = Some(GapLossCoverage::for_ranges(2, vec![(4, 4)]));
+        assert!(seq_point.unknown_gap_position_reason().is_none());
+        assert!(measure_sample_window(&seq_point, 0, 0, 4).reliable);
+
+        // P1 (b): gap-level break-table-overflow sentinel exclusion for mixed
+        // reasons on BOTH the legacy boolean and structured coverage paths.
+        for reasons in [
+            vec!["break-table-overflow".to_string(), "ovr".to_string()],
+            vec!["ovr".to_string(), "break-table-overflow".to_string()],
+            vec!["break-table-overflow-ovr".to_string()],
+        ] {
+            let mut counters = HardwareCounters::default();
+            counters.ovr = 1;
+            let mut sentinel_gap = CaptureGap::taint_to_end(4, "break-table-overflow");
+            sentinel_gap.reasons = reasons.clone();
+            let mut legacy = make_continuity_cap_full(
+                samples.clone(),
+                vec![sentinel_gap.clone()],
+                counters,
+            );
+            legacy.ovr_located = true;
+            assert!(
+                legacy
+                    .unknown_gap_position_reason()
+                    .unwrap()
+                    .contains("unreconciled ovr=1"),
+                "legacy OVR proof accepted sentinel reasons={reasons:?}"
+            );
+            let mut structured = legacy.clone();
+            structured.ovr_coverage =
+                Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+            assert!(
+                structured
+                    .unknown_gap_position_reason()
+                    .unwrap()
+                    .contains("unreconciled ovr=1"),
+                "structured OVR coverage accepted sentinel reasons={reasons:?}"
+            );
+        }
+
+        // Hardware overflow positive control (legacy and structured).
+        let mut ovr_counters = HardwareCounters::default();
+        ovr_counters.ovr = 1;
+        let mut hardware = make_continuity_cap_full(
+            samples.clone(),
+            vec![CaptureGap::boundary(4, "hardware-overflow")],
+            ovr_counters.clone(),
+        );
+        hardware.ovr_located = true;
+        assert!(hardware.unknown_gap_position_reason().is_none());
+        hardware.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(hardware.unknown_gap_position_reason().is_none());
+
+        // Real OVR and the sentinel must be submitted as separate gaps.
+        let mut separate = make_continuity_cap_full(
+            samples,
+            vec![
+                CaptureGap::taint_to_end(8, "break-table-overflow"),
+                CaptureGap::boundary(4, "ovr"),
+            ],
+            ovr_counters,
+        );
+        separate.ovr_located = true;
+        separate.ovr_coverage = Some(GapLossCoverage::for_ranges(1, vec![(4, 4)]));
+        assert!(separate.unknown_gap_position_reason().is_none());
+    }
+
+    #[test]
+    fn p2_10_window_reason_raw_control_bytes_survive_to_csv_end_to_end() {
+        let raw_reason = "reason-start\u{1}\r\n\t\u{7F}reason-end;tail";
+        let mut cap = make_continuity_cap(
+            p_test_alt_samples(14),
+            vec![CaptureGap::boundary(6, raw_reason)],
+        );
+        let m = measure_sample_window(&cap, 0, 0, 14);
+        assert!(m.incomplete_reasons.iter().any(|r| r == raw_reason));
+        assert!(m.global_reasons.iter().any(|r| r == raw_reason));
+        let csv = export_csv(&cap, 0, 14, &m);
+        assert!(!csv.contains('\r'));
+        let line = csv
+            .lines()
+            .find(|line| line.starts_with("# continuity="))
+            .unwrap();
+        let wire = line
+            .split_once(",reasons=")
+            .map(|(_, payload)| payload)
+            .unwrap();
+        let decoded: Vec<String> = wire.split(';').map(decode_csv_meta_value).collect();
+        assert!(decoded.iter().any(|item| item == raw_reason), "{decoded:?}");
+        assert!(decoded.iter().any(|item| item == "known-gap"));
+        // The wire payload itself never carries raw control bytes or raw
+        // semicolon list separators from the reason text.
+        assert!(wire
+            .bytes()
+            .all(|b| b != b'\r' && b != b'\n' && b != b'\t' && b != 0x01 && b != 0x7F));
+
+        // Bottom bar / summary / bookmark stay single-line and sanitized.
+        let state = la_with_capture(cap.clone(), 0, 14);
+        let els = render_la(state, 1280.0, 820.0);
+        for el in &els {
+            if let Some(txt) = el.text.as_deref() {
+                assert!(!txt.contains('\n') && !txt.contains('\r'), "{txt:?}");
+            }
+        }
+        let mut la = LogicAnalyzerState::mock(LogicWidth::Bits8);
+        la.capture = cap;
+        la.cursor_a_idx = 0;
+        la.cursor_b_idx = 14;
+        *la.meas_cache.borrow_mut() = None;
+        let summary = la.summary_text();
+        assert!(!summary.contains('\n') && !summary.contains('\r'));
+        la.pin_measurement();
+        assert!(!la.op_logs.last().unwrap().fact.contains('\n'));
     }
 }
