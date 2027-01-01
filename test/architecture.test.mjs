@@ -83,6 +83,9 @@ const L0_MODULES = Object.freeze([
   'host/device-read-actions.js',
   // item 178 P1/G1：统一 DevSession 七对象冻结契约（纯数据/校验，只 import protocol.js）。
   'host/devsession-contract.js',
+  // 目标板卡发现与四通道统一闭环 P1：L0 契约（零依赖）与纯身份函数（只 import 本契约）。
+  'host/bench-contract.js',
+  'host/bench-identity.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
