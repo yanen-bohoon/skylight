@@ -36,6 +36,8 @@ import {
   openOcdScriptsDirFor,
 } from '../host/debug-openocd-adapter.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createLogicAnalyzerService } from '../host/logic-service.js';
+import { SKY_ADAPTER } from '../host/logic-sky-adapter.js';
 import { createCmsisDapV2Provider } from '../host/probe-cmsis-dap-v2.js';
 import { createDefaultCmsisDapV2Provider } from '../host/cmsis-dap-winusb-reader.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
@@ -267,6 +269,15 @@ export function createHostServices({
   flashToolOptions = null,
   sshTransportFactory = undefined,
   presenceScheduler = null,
+  // item 326 optional logic analyzer module. Default off (env SKYLIGHT_LOGIC_MCP=1
+  // or explicit logicMcpEnabled=true). Tests inject fake transport/enumerator.
+  logicMcpEnabled = undefined,
+  logicEnumerateDevices = null,
+  logicTransportFactory = null,
+  logicAdapter = null,
+  logicSessionOptions = null,
+  logicCalibratedExternalHz = null,
+  logicMaxSessions = undefined,
   powerAdapter = null,
   powerEnumerateDevices = null,
   powerTransportFactory = null,
@@ -531,6 +542,46 @@ export function createHostServices({
   // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
   if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);
 
+  // ⑨ item 326 optional logic analyzer (independent module, default off). The
+  //    production WinUSB/koffi module is imported lazily only when a call needs
+  //    enumeration or transport; tests always inject fake devices/transports.
+  const logicEnabled = logicMcpEnabled !== undefined && logicMcpEnabled !== null
+    ? logicMcpEnabled === true
+    : env?.SKYLIGHT_LOGIC_MCP === '1';
+  let logic = null;
+  if (logicEnabled) {
+    const resolvedEnumerate = typeof logicEnumerateDevices === 'function'
+      ? logicEnumerateDevices
+      : async () => {
+        const transportModule = await import('../host/logic-winusb-transport.js');
+        return transportModule.enumerateLogicDevices();
+      };
+    const resolvedTransportFactory = typeof logicTransportFactory === 'function'
+      ? logicTransportFactory
+      : async ({ device }) => {
+        const transportModule = await import('../host/logic-winusb-transport.js');
+        return transportModule.createWinUsbLogicTransport({ device });
+      };
+    const baseSessionOptions = logicSessionOptions !== null && typeof logicSessionOptions === 'object'
+      ? { ...logicSessionOptions }
+      : {};
+    const calibrated = logicCalibratedExternalHz !== null && logicCalibratedExternalHz !== undefined
+      ? { calibratedExternalHz: logicCalibratedExternalHz }
+      : {};
+    logic = createLogicAnalyzerService({
+      adapter: logicAdapter ?? SKY_ADAPTER,
+      physicalPortLock,
+      sessions: serial,
+      enumerateDevices: resolvedEnumerate,
+      transportFactory: resolvedTransportFactory,
+      audit: hostAudit,
+      controlAuthorizer,
+      now,
+      ...(Number.isInteger(logicMaxSessions) && logicMaxSessions > 0 ? { maxSessions: logicMaxSessions } : {}),
+      sessionOptions: { ...baseSessionOptions, ...calibrated },
+    });
+  }
+
   // ⑨ item 321：可选低功耗分析仪模块。共享同一物理端口互斥实例与主机审计；
   //    枚举/传输均延迟到真正使用时，未插设备不加载原生串口模块。默认不挂 MCP 命名空间。
   const stableIds = Array.isArray(powerStableInstanceIds)
@@ -571,12 +622,15 @@ export function createHostServices({
     projects,
     deviceClaims,
     debugTools,
+    logic,
+    logicMcpEnabled: logicEnabled,
     power,
     powerMcpEnabled: resolvedPowerMcp,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await logic?.dispose?.();
       await power.dispose?.();
       await debugTools.dispose?.();
       devices.dispose?.();

@@ -1,0 +1,351 @@
+/**
+ * Bounded capture stores and event ring for the optional logic analyzer module.
+ *
+ * - Burst captures are linear up to 1 MiB (never unbounded).
+ * - Stream captures use a bounded byte ring; overwritten bytes are counted, not
+ *   silently replaced, and eviction stays sample-aligned for 16-bit captures.
+ * - Event ring capacity is capped at 4096 with monotonic integer cursors.
+ */
+
+import { LOGIC_ERROR_CODES, LOGIC_LIMITS } from './logic-contract.js';
+
+function copyBytes(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return Uint8Array.from(bytes ?? []);
+}
+
+/** Linear capture store used for Mode A bursts (max 1 MiB). */
+export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {}) {
+  const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : LOGIC_LIMITS.maxCaptureBytes;
+  let capacity = Math.min(limit, 65536);
+  let buffer = new Uint8Array(capacity);
+  let length = 0;
+  let overflowBytes = 0;
+  let totalReceived = 0;
+
+  function ensure(needed) {
+    if (needed <= capacity) return;
+    while (capacity < needed) capacity = Math.min(limit, capacity * 2);
+    const next = new Uint8Array(capacity);
+    next.set(buffer.subarray(0, length), 0);
+    buffer = next;
+  }
+
+  return {
+    mode: 'burst',
+    append(bytes) {
+      const incoming = copyBytes(bytes);
+      totalReceived += incoming.length;
+      const room = limit - length;
+      const accept = Math.min(room, incoming.length);
+      if (accept > 0) {
+        ensure(length + accept);
+        buffer.set(incoming.subarray(0, accept), length);
+        length += accept;
+      }
+      if (incoming.length > accept) overflowBytes += incoming.length - accept;
+      return accept;
+    },
+    read(offsetBytes, limitBytes) {
+      if (!Number.isInteger(offsetBytes) || offsetBytes < 0) {
+        return { ok: false, reason: 'invalid-offset' };
+      }
+      if (offsetBytes > length) {
+        return { ok: true, bytes: new Uint8Array(0), nextOffset: offsetBytes, eof: true };
+      }
+      const take = Math.min(limitBytes, length - offsetBytes);
+      return {
+        ok: true,
+        bytes: buffer.slice(offsetBytes, offsetBytes + take),
+        nextOffset: offsetBytes + take,
+        eof: offsetBytes + take >= length,
+      };
+    },
+    stats() {
+      return {
+        totalBytes: length,
+        totalReceived,
+        bufferedBytes: length,
+        oldestOffset: 0,
+        newestOffset: length,
+        overwrittenBytes: 0,
+        overflowBytes,
+        capacityBytes: limit,
+      };
+    },
+    allBytes() {
+      return buffer.slice(0, length);
+    },
+  };
+}
+
+/** Bounded circular byte ring used for Mode B streaming captures. */
+export function createStreamRing({
+  capacityBytes = LOGIC_LIMITS.defaultHostRingBytes,
+  sampleBytes = 1,
+} = {}) {
+  const alignment = Number.isInteger(sampleBytes) && sampleBytes > 1 ? sampleBytes : 1;
+  let capacity = Number.isInteger(capacityBytes) && capacityBytes > 0
+    ? Math.min(capacityBytes, LOGIC_LIMITS.maxHostRingBytes)
+    : LOGIC_LIMITS.defaultHostRingBytes;
+  if (capacity % alignment !== 0) capacity -= capacity % alignment;
+  if (capacity < alignment) capacity = alignment;
+  let buffer = new Uint8Array(capacity);
+  let start = 0;
+  let size = 0;
+  let totalReceived = 0;
+  let overwrittenBytes = 0;
+
+  function dropFront(count) {
+    const drop = Math.min(size, count);
+    const aligned = alignment > 1 ? Math.ceil(drop / alignment) * alignment : drop;
+    const actual = Math.min(size, aligned);
+    if (actual <= 0) return 0;
+    start = (start + actual) % capacity;
+    size -= actual;
+    overwrittenBytes += actual;
+    return actual;
+  }
+
+  function writeRaw(bytes) {
+    if (bytes.length === 0) return;
+    const end = (start + size) % capacity;
+    const first = Math.min(bytes.length, capacity - end);
+    buffer.set(bytes.subarray(0, first), end);
+    if (first < bytes.length) buffer.set(bytes.subarray(first), 0);
+    size += bytes.length;
+  }
+
+  return {
+    mode: 'stream',
+    append(bytes) {
+      const incoming = copyBytes(bytes);
+      if (incoming.length === 0) return 0;
+      totalReceived += incoming.length;
+      if (incoming.length >= capacity) {
+        // Everything currently buffered is evicted plus the head of this chunk.
+        const keepLength = alignment > 1 ? capacity - (capacity % alignment) : capacity;
+        const keep = incoming.subarray(incoming.length - keepLength);
+        const droppedExisting = size;
+        const droppedIncoming = incoming.length - keep.length;
+        overwrittenBytes += droppedExisting + droppedIncoming;
+        buffer = new Uint8Array(capacity);
+        start = 0;
+        size = 0;
+        writeRaw(keep);
+        return incoming.length;
+      }
+      if (size + incoming.length > capacity) {
+        const need = size + incoming.length - capacity;
+        dropFront(need);
+      }
+      writeRaw(incoming);
+      return incoming.length;
+    },
+    read(offsetBytes, limitBytes) {
+      if (!Number.isInteger(offsetBytes) || offsetBytes < 0) {
+        return { ok: false, reason: 'invalid-offset' };
+      }
+      const oldest = totalReceived - size;
+      const newest = totalReceived;
+      if (offsetBytes < oldest) {
+        return {
+          ok: false,
+          reason: 'overwritten',
+          code: LOGIC_ERROR_CODES.CURSOR_EXPIRED,
+          oldestOffset: oldest,
+          newestOffset: newest,
+          overwrittenBytes,
+        };
+      }
+      if (offsetBytes >= newest) {
+        return { ok: true, bytes: new Uint8Array(0), nextOffset: offsetBytes, eof: true, oldestOffset: oldest, newestOffset: newest };
+      }
+      const take = Math.min(limitBytes, newest - offsetBytes);
+      const relative = offsetBytes - oldest;
+      const begin = (start + relative) % capacity;
+      const out = new Uint8Array(take);
+      const first = Math.min(take, capacity - begin);
+      out.set(buffer.subarray(begin, begin + first), 0);
+      if (first < take) out.set(buffer.subarray(0, take - first), first);
+      return {
+        ok: true,
+        bytes: out,
+        nextOffset: offsetBytes + take,
+        eof: offsetBytes + take >= newest,
+        oldestOffset: oldest,
+        newestOffset: newest,
+      };
+    },
+    stats() {
+      return {
+        totalBytes: totalReceived,
+        bufferedBytes: size,
+        oldestOffset: totalReceived - size,
+        newestOffset: totalReceived,
+        overwrittenBytes,
+        overflowBytes: 0,
+        capacityBytes: capacity,
+      };
+    },
+    allBytes() {
+      const oldest = totalReceived - size;
+      if (size === 0) return new Uint8Array(0);
+      return this.read(oldest, size).bytes;
+    },
+  };
+}
+
+/** Event ring with integer cursor semantics and generation/capture binding. */
+export function createLogicEventRing({ capacity = LOGIC_LIMITS.maxEventsRing, now = Date.now } = {}) {
+  const limit = Number.isInteger(capacity) && capacity > 0
+    ? Math.min(capacity, LOGIC_LIMITS.maxEventsRing)
+    : LOGIC_LIMITS.maxEventsRing;
+  const entries = [];
+  let nextSeq = 1;
+  let dropped = 0;
+
+  function oldestSeq() {
+    return entries.length === 0 ? nextSeq : entries[0].seq;
+  }
+  function newestSeq() {
+    return entries.length === 0 ? nextSeq - 1 : entries[entries.length - 1].seq;
+  }
+
+  return {
+    capacity: limit,
+    append(type, data = {}, { captureId = null, generation = 0 } = {}) {
+      const entry = Object.freeze({
+        seq: nextSeq,
+        cursor: nextSeq,
+        at: now(),
+        type,
+        data,
+        captureId,
+        generation,
+      });
+      nextSeq += 1;
+      entries.push(entry);
+      while (entries.length > limit) {
+        entries.shift();
+        dropped += 1;
+      }
+      return entry;
+    },
+    stats() {
+      return {
+        capacity: limit,
+        oldestSeq: oldestSeq(),
+        newestSeq: newestSeq(),
+        dropped,
+        count: entries.length,
+      };
+    },
+    read({
+      afterCursor = undefined,
+      limit: pageLimit = undefined,
+      captureId = undefined,
+      generation = undefined,
+      fromMs = undefined,
+      toMs = undefined,
+    } = {}) {
+      const maxLimit = LOGIC_LIMITS.maxEventsLimit;
+      const defaultLimit = LOGIC_LIMITS.defaultEventsLimit;
+      if (pageLimit !== undefined && (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > maxLimit)) {
+        return { ok: false, reason: 'invalid-limit', code: LOGIC_ERROR_CODES.INVALID_ARGUMENT };
+      }
+      if (fromMs !== undefined && (!Number.isFinite(fromMs) || fromMs < 0)) {
+        return { ok: false, reason: 'invalid-from-ms', code: LOGIC_ERROR_CODES.INVALID_ARGUMENT };
+      }
+      if (toMs !== undefined && (!Number.isFinite(toMs) || toMs < 0)) {
+        return { ok: false, reason: 'invalid-to-ms', code: LOGIC_ERROR_CODES.INVALID_ARGUMENT };
+      }
+      if (fromMs !== undefined && toMs !== undefined && toMs < fromMs) {
+        return { ok: false, reason: 'invalid-range', code: LOGIC_ERROR_CODES.INVALID_ARGUMENT };
+      }
+      if (afterCursor !== undefined && (!Number.isInteger(afterCursor) || afterCursor < 0)) {
+        return { ok: false, reason: 'invalid-cursor', code: LOGIC_ERROR_CODES.INVALID_ARGUMENT };
+      }
+      const visible = entries.filter((entry) => (
+        (generation === undefined || entry.generation === generation)
+        && (captureId === undefined || entry.captureId === captureId)
+      ));
+      const oldestVisible = visible.length === 0 ? null : visible[0].seq;
+      const newestVisible = visible.length === 0 ? null : visible[visible.length - 1].seq;
+      if (afterCursor !== undefined) {
+        if (newestVisible !== null && afterCursor > newestVisible) {
+          return {
+            ok: false,
+            code: LOGIC_ERROR_CODES.CURSOR_EXPIRED,
+            reason: 'cursor-ahead',
+            oldestSeq: oldestSeq(),
+            newestSeq: newestSeq(),
+            capacity: limit,
+            dropped,
+          };
+        }
+        const boundary = entries.find((entry) => entry.seq === afterCursor);
+        if (boundary !== undefined && generation !== undefined && boundary.generation !== generation) {
+          return {
+            ok: false,
+            code: LOGIC_ERROR_CODES.CURSOR_EXPIRED,
+            reason: 'generation-changed',
+            oldestSeq: oldestSeq(),
+            newestSeq: newestSeq(),
+            capacity: limit,
+            dropped,
+          };
+        }
+        if (newestVisible !== null && afterCursor !== 0 && afterCursor < oldestVisible - 1) {
+          return {
+            ok: false,
+            code: LOGIC_ERROR_CODES.CURSOR_EXPIRED,
+            reason: 'cursor-too-old',
+            oldestSeq: oldestSeq(),
+            newestSeq: newestSeq(),
+            capacity: limit,
+            dropped,
+          };
+        }
+        if (newestVisible === null && afterCursor > 0 && entries.length === 0) {
+          return {
+            ok: false,
+            code: LOGIC_ERROR_CODES.CURSOR_EXPIRED,
+            reason: 'ring-empty',
+            oldestSeq: oldestSeq(),
+            newestSeq: newestSeq(),
+            capacity: limit,
+            dropped,
+          };
+        }
+      }
+      const pageSize = pageLimit ?? defaultLimit;
+      const startAfter = afterCursor === undefined ? -Infinity : afterCursor;
+      const filtered = visible.filter((entry) => (
+        entry.seq > startAfter
+        && (fromMs === undefined || entry.at >= fromMs)
+        && (toMs === undefined || entry.at < toMs)
+      ));
+      const page = filtered.slice(0, pageSize);
+      return {
+        ok: true,
+        events: page.map((entry) => ({
+          seq: entry.seq,
+          cursor: entry.cursor,
+          at: entry.at,
+          type: entry.type,
+          data: entry.data,
+          captureId: entry.captureId,
+          generation: entry.generation,
+        })),
+        nextCursor: page.length > 0 ? page[page.length - 1].seq : (afterCursor ?? 0),
+        oldestSeq: oldestSeq(),
+        newestSeq: newestSeq(),
+        capacity: limit,
+        dropped,
+        hasMore: filtered.length > page.length,
+      };
+    },
+  };
+}

@@ -96,6 +96,9 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 // v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+// item 326: optional logic analyzer tools share the same dispatch pipeline.
+import { LOGIC_ROWS } from './logic-tool-actions.js';
+import { LOGIC_ACTION_LIST, LOGIC_TOOL_ACTIONS } from './logic-contract.js';
 // item 321: optional independent power tools share the same dispatch pipeline.
 import { POWER_ROWS } from './power-tool-actions.js';
 import { POWER_ACTION_LIST, POWER_CONTROL_ACTION } from './power-contract.js';
@@ -141,6 +144,7 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
 const FINISH_OPERATION_ACTIONS = Object.freeze([
   ACTION_NAMES.HOST[1],
   ...DEBUG_ACTION_LIST,
+  ...LOGIC_ACTION_LIST,
 ]);
 
 const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
@@ -165,6 +169,11 @@ function operationImpactsOf(action, params) {
     return safe.action === 'open' || safe.action === 'close' ? ['control'] : ['read'];
   }
   if (action === 'debug.experiment') return safe.action === 'plan' ? ['read'] : ['control'];
+  if (action === LOGIC_TOOL_ACTIONS.logic_session) {
+    return safe.action === 'open' || safe.action === 'close' ? ['control'] : ['read'];
+  }
+  if (action === LOGIC_TOOL_ACTIONS.logic_capture) return ['control'];
+  if (action === LOGIC_TOOL_ACTIONS.logic_read || action === LOGIC_TOOL_ACTIONS.logic_edges) return ['read'];
   if (action === ACTION_NAMES.SERIAL[1] || action === ACTION_NAMES.SSH[2]) return ['write'];
   if (action === ACTION_NAMES.SERIAL[0] || action === ACTION_NAMES.SSH[0]
     || action === ACTION_NAMES.SESSIONS[4] || action === ACTION_NAMES.HOST[1]) return ['control'];
@@ -981,6 +990,17 @@ export const POWER_ACTION_PARAMS = Object.freeze(Object.fromEntries(POWER_ROWS.m
 /** 五工具动作的冻结参数表（仅供阅读/测试；不在 30 个公开动作表里）。 */
 export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
+/** item 326: optional logic analyzer action rows (four tools, not public actions). */
+const LOGIC_BOUND = new Map(LOGIC_ROWS.map((row) => [row.action, Object.freeze(row)]));
+for (const action of LOGIC_BOUND.keys()) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action) || DEBUG_BOUND.has(action) || POWER_BOUND.has(action)) {
+    throw new TypeError(`logic action ${action} conflicts with another action row`);
+  }
+}
+if (LOGIC_BOUND.size !== LOGIC_ACTION_LIST.length) {
+  throw new TypeError('logic action rows are duplicated or incomplete');
+}
+
 /**
  * 自动更新租约期间必须拒绝/延后的新硬件操作：串口打开/写/配置、烧录、重试、
  * 人工调试接管以及五工具调试验证/控制/采集。只读状态查询与关闭旧会话保持可用。
@@ -993,12 +1013,15 @@ const UPDATE_BLOCKED_ACTIONS = new Set([
   SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
   DEBUG_TAKEOVER_ACTION,
   ...DEBUG_ROWS.map((row) => row.action),
+  LOGIC_TOOL_ACTIONS.logic_session,
+  LOGIC_TOOL_ACTIONS.logic_capture,
   ...POWER_ROWS.map((row) => row.action),
 ]);
 
-/** Fail-safe stop_output stays executable during an update/rollback lease. */
+/** Fail-safe stop stays executable during an update/rollback lease (logic stop / power stop_output). */
 export function isUpdateBlockedAction(action, params) {
   if (!UPDATE_BLOCKED_ACTIONS.has(action)) return false;
+  if (action === LOGIC_TOOL_ACTIONS.logic_capture && params?.action === 'stop') return false;
   if (action === POWER_CONTROL_ACTION && params?.action === 'stop_output') return false;
   return true;
 }
@@ -3722,6 +3745,11 @@ export function createActionDispatcher({
     return runRequest(body, options, DEBUG_BOUND, { internal: true });
   }
 
+  /** Optional logic analyzer action surface; same runRequest authorization pipeline. */
+  function dispatchLogic(body, options = {}) {
+    return runRequest(body, options, LOGIC_BOUND, { internal: true });
+  }
+
   /**
    * Optional power module action surface (power_session / power_control /
    * power_read / power_events). Same pipeline and authorization as debug.
@@ -3737,6 +3765,10 @@ export function createActionDispatcher({
     dispatchInternal,
     dispatchShell,
     dispatchDebug,
+    dispatchLogic,
+    /** 名字是否属于可选 logic 动作面（`/rpc` 与 `/mcp/logic` 用它选路；不是授权判据）。 */
+    handlesLogic: (action) => typeof action === 'string' && LOGIC_BOUND.has(action),
+    logicActions: () => [...LOGIC_BOUND.keys()],
     dispatchPower,
     /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
     handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
