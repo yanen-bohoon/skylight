@@ -158,9 +158,24 @@ export function createPowerAnalyzerStream({
   // Per-channel canonical slot timeline (independent across channels).
   const lastSlotByChannel = new Map();
   const lastAcceptedSlotByChannel = new Map();
-  const occupiedSlotsByChannel = new Map();
+  // Per-channel occupied-slot state: a Map for O(1) slot lookup plus a sorted
+  // slot list for O(1) amortized expiry of stale slots and O(log W) neighbor
+  // lookup on the (rare) backdated fill path. Sequential accepts never scan it.
+  const occupiedStateByChannel = new Map();
   const lastArrivalElapsedByChannel = new Map();
-  const lastBatchByChannel = new Map();
+  // Missing-samples gaps indexed by channel+epoch (sorted, disjoint slot
+  // intervals) so accepts never scan the whole bounded fact ring.
+  const missingGapIndexByChannel = new Map();
+  // Non-destructive ambiguity telemetry: the protocol has no frame/sequence
+  // identity, so raw ADC equality cannot prove a transport replay. Non-backdated
+  // batches are always accepted as new continuation slots; samples whose
+  // arrival-derived nominal slot already fell inside the consumed span are
+  // counted here as unverified replay suspects instead of being dropped.
+  let unverifiedReplaySuspects = 0;
+  // Deterministic work counters for the ingest path: entries visited in the
+  // occupied index and missing-gap index/ring. Sequential legal ingestion must
+  // stay O(1) per sample regardless of retained window or ring size.
+  const scanVisits = { occupied: 0, gap: 0 };
 
   // Raw ring: fixed-size circular buffer of validated pre-bucket samples.
   const rawRing = new Array(capacityBound);
@@ -193,6 +208,11 @@ export function createPowerAnalyzerStream({
       gapRing[(gapHead + gapSize) % eventsBound] = item;
       gapSize += 1;
     } else {
+      const evicted = gapRing[gapHead];
+      if (evicted !== undefined && evicted !== null) {
+        const evictedMeta = missingGapMeta.get(evicted);
+        if (evictedMeta !== undefined) unindexMissingGap(evictedMeta);
+      }
       gapRing[gapHead] = item;
       gapHead = (gapHead + 1) % eventsBound;
       gapDropped += 1;
@@ -235,9 +255,8 @@ export function createPowerAnalyzerStream({
       epochElapsedBase = atMs;
       lastSlotByChannel.clear();
       lastAcceptedSlotByChannel.clear();
-      occupiedSlotsByChannel.clear();
+      occupiedStateByChannel.clear();
       lastArrivalElapsedByChannel.clear();
-      lastBatchByChannel.clear();
       lastGlobalTMs = atMs;
     }
     return event;
@@ -247,18 +266,81 @@ export function createPowerAnalyzerStream({
     return epochElapsedBase + slot * periodMs;
   }
 
-  function occupiedSlotsFor(channel) {
-    let map = occupiedSlotsByChannel.get(channel);
-    if (map === undefined) {
-      map = new Map();
-      occupiedSlotsByChannel.set(channel, map);
+  function occupiedStateFor(channel) {
+    let state = occupiedStateByChannel.get(channel);
+    if (state === undefined) {
+      state = { map: new Map(), order: [], head: 0, keepFromSlot: 0 };
+      occupiedStateByChannel.set(channel, state);
     }
-    return map;
+    return state;
+  }
+
+  function insertOccupiedSlot(state, slot, raw) {
+    state.map.set(slot, raw);
+    const { order } = state;
+    if (order.length === state.head) {
+      if (state.head > 0) {
+        order.length = 0;
+        state.head = 0;
+      }
+      order.push(slot);
+      return;
+    }
+    scanVisits.occupied += 1;
+    if (order[order.length - 1] < slot) {
+      order.push(slot);
+      return;
+    }
+    let lo = state.head;
+    let hi = order.length;
+    while (lo < hi) {
+      scanVisits.occupied += 1;
+      const mid = (lo + hi) >>> 1;
+      if (order[mid] < slot) lo = mid + 1;
+      else hi = mid;
+    }
+    order.splice(lo, 0, slot);
+  }
+
+  function pruneOccupiedState(state, keepFromSlot) {
+    if (!(keepFromSlot > state.keepFromSlot)) return;
+    state.keepFromSlot = keepFromSlot;
+    const { order } = state;
+    while (state.head < order.length) {
+      scanVisits.occupied += 1;
+      if (order[state.head] >= keepFromSlot) break;
+      state.map.delete(order[state.head]);
+      state.head += 1;
+    }
+    if (state.head > 1024 && state.head * 2 > order.length) {
+      order.splice(0, state.head);
+      state.head = 0;
+    }
+  }
+
+  function nearestOccupiedNeighbors(state, slot, lastAccepted) {
+    const { order, head } = state;
+    let lo = head;
+    let hi = order.length;
+    while (lo < hi) {
+      scanVisits.occupied += 1;
+      const mid = (lo + hi) >>> 1;
+      if (order[mid] < slot) lo = mid + 1;
+      else hi = mid;
+    }
+    let lower = lo > head ? order[lo - 1] : null;
+    let upper = lo < order.length ? order[lo] : null;
+    if (lastAccepted >= 0) {
+      if (lastAccepted < slot && (lower === null || lastAccepted > lower)) lower = lastAccepted;
+      if (lastAccepted > slot && (upper === null || lastAccepted < upper)) upper = lastAccepted;
+    }
+    return { lower, upper };
   }
 
   function rewriteGapRing(transform) {
     const list = [];
     for (let index = 0; index < gapSize; index += 1) {
+      scanVisits.gap += 1;
       list.push(gapRing[(gapHead + index) % eventsBound]);
     }
     const next = transform(list);
@@ -266,6 +348,12 @@ export function createPowerAnalyzerStream({
     let bounded = next;
     if (bounded.length > eventsBound) {
       const overflow = bounded.length - eventsBound;
+      for (let index = 0; index < overflow; index += 1) {
+        const dropped = bounded[index];
+        if (dropped === null || dropped === undefined) continue;
+        const meta = missingGapMeta.get(dropped);
+        if (meta !== undefined) unindexMissingGap(meta);
+      }
       bounded = bounded.slice(overflow);
       gapDropped += overflow;
     }
@@ -277,15 +365,112 @@ export function createPowerAnalyzerStream({
     return true;
   }
 
-  function hasMissingGap(channel, gapEpoch, startSlot, endSlot) {
+  function missingGapIndexFor(channel, gapEpoch, create) {
+    let byEpoch = missingGapIndexByChannel.get(channel);
+    if (byEpoch === undefined) {
+      if (!create) return null;
+      byEpoch = new Map();
+      missingGapIndexByChannel.set(channel, byEpoch);
+    }
+    let list = byEpoch.get(gapEpoch);
+    if (list === undefined) {
+      if (!create) return null;
+      list = [];
+      byEpoch.set(gapEpoch, list);
+    }
+    return list;
+  }
+
+  function indexMissingGap(meta) {
+    const list = missingGapIndexFor(meta.channel, meta.epoch, true);
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      scanVisits.gap += 1;
+      const mid = (lo + hi) >>> 1;
+      if (list[mid].startSlot < meta.startSlot) lo = mid + 1;
+      else hi = mid;
+    }
+    list.splice(lo, 0, meta);
+  }
+
+  function unindexMissingGap(meta) {
+    const list = missingGapIndexFor(meta.channel, meta.epoch, false);
+    if (list === null) return;
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      scanVisits.gap += 1;
+      const mid = (lo + hi) >>> 1;
+      if (list[mid].startSlot < meta.startSlot) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < list.length && list[lo] === meta) {
+      list.splice(lo, 1);
+    } else {
+      const fallback = list.indexOf(meta);
+      if (fallback >= 0) list.splice(fallback, 1);
+    }
+    if (list.length === 0) {
+      const byEpoch = missingGapIndexByChannel.get(meta.channel);
+      if (byEpoch !== undefined) {
+        byEpoch.delete(meta.epoch);
+        if (byEpoch.size === 0) missingGapIndexByChannel.delete(meta.channel);
+      }
+    }
+  }
+
+  function rebuildMissingGapIndex(channel, gapEpoch) {
+    const existing = missingGapIndexByChannel.get(channel);
+    if (existing !== undefined) {
+      existing.delete(gapEpoch);
+      if (existing.size === 0) missingGapIndexByChannel.delete(channel);
+    }
+    const list = [];
     for (let index = 0; index < gapSize; index += 1) {
+      scanVisits.gap += 1;
       const event = gapRing[(gapHead + index) % eventsBound];
       if (event === null || event === undefined) continue;
       const meta = missingGapMeta.get(event);
       if (meta === undefined || meta.channel !== channel || meta.epoch !== gapEpoch) continue;
-      if (meta.startSlot === startSlot && meta.endSlot === endSlot) return true;
+      list.push(meta);
     }
-    return false;
+    if (list.length === 0) return;
+    list.sort((left, right) => left.startSlot - right.startSlot);
+    const byEpoch = missingGapIndexByChannel.get(channel) ?? new Map();
+    byEpoch.set(gapEpoch, list);
+    missingGapIndexByChannel.set(channel, byEpoch);
+  }
+
+  function findCoveringMissingGap(channel, gapEpoch, slot) {
+    const list = missingGapIndexFor(channel, gapEpoch, false);
+    if (list === null) return null;
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      scanVisits.gap += 1;
+      const mid = (lo + hi) >>> 1;
+      if (list[mid].startSlot <= slot) lo = mid + 1;
+      else hi = mid;
+    }
+    const candidate = lo > 0 ? list[lo - 1] : null;
+    return candidate !== null && slot < candidate.endSlot ? candidate : null;
+  }
+
+  function hasMissingGapRange(channel, gapEpoch, startSlot, endSlot) {
+    const list = missingGapIndexFor(channel, gapEpoch, false);
+    if (list === null) return false;
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      scanVisits.gap += 1;
+      const mid = (lo + hi) >>> 1;
+      if (list[mid].startSlot < startSlot) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < list.length
+      && list[lo].startSlot === startSlot
+      && list[lo].endSlot === endSlot;
   }
 
   function addMissingGap(channel, gapEpoch, startSlot, endSlot) {
@@ -302,27 +487,36 @@ export function createPowerAnalyzerStream({
       durationMs: endMs - startMs,
       channel,
     });
-    missingGapMeta.set(item, { channel, epoch: gapEpoch, startSlot, endSlot });
+    const meta = { channel, epoch: gapEpoch, startSlot, endSlot };
+    missingGapMeta.set(item, meta);
+    indexMissingGap(meta);
     return item;
   }
 
-  function hasMissingGapCovering(channel, gapEpoch, slot) {
-    for (let index = 0; index < gapSize; index += 1) {
-      const event = gapRing[(gapHead + index) % eventsBound];
-      if (event === null || event === undefined) continue;
-      const meta = missingGapMeta.get(event);
-      if (meta === undefined || meta.channel !== channel || meta.epoch !== gapEpoch) continue;
-      if (slot >= meta.startSlot && slot < meta.endSlot) return true;
+  function reconcileSequentialAccept(channel, gapEpoch, slot) {
+    // Fast O(1) path for a slot strictly above every previously accepted slot
+    // in this epoch (the normal monotonic continuation). It cannot fall inside
+    // a retained gap and has no upper accepted neighbor; the only possible
+    // missing interval is (lastAccepted, slot), reached after a jump/filter gap.
+    const lastAccepted = lastAcceptedSlotByChannel.has(channel)
+      ? lastAcceptedSlotByChannel.get(channel)
+      : -1;
+    if (lastAccepted >= 0 && slot > lastAccepted + 1) {
+      addMissingGap(channel, gapEpoch, lastAccepted + 1, slot);
     }
-    return false;
   }
 
-  function reconcileMissingGapsOnAccept(channel, gapEpoch, slot, occupied) {
+  function reconcileBackdatedAccept(channel, gapEpoch, slot, state) {
     // Retract or split any retained missing-samples gap that covered this
     // canonical slot; the filled slot is no longer missing. Splitting is done
     // on integer slot ranges so fractional periods and epoch bases never drift
-    // into duplicate or ghost gaps.
-    if (hasMissingGapCovering(channel, gapEpoch, slot)) {
+    // into duplicate or ghost gaps. The split path emits both segments in
+    // deterministic audit order (left keeps the original seq; right takes the
+    // next seq only when a left segment was emitted); the adjacency recompute
+    // below is a deduplicated safety net (for gaps previously evicted from the
+    // bounded ring), so a right segment is normally derived here only.
+    const covering = findCoveringMissingGap(channel, gapEpoch, slot);
+    if (covering !== null) {
       rewriteGapRing((list) => {
         let changed = false;
         const next = [];
@@ -370,32 +564,22 @@ export function createPowerAnalyzerStream({
         }
         return changed ? next : null;
       });
+      rebuildMissingGapIndex(channel, gapEpoch);
     }
 
     // Recompute the missing intervals adjacent to the newly accepted slot from
     // the final accepted neighbors (including out-of-order late fills).
-    let lower = null;
-    let upper = null;
-    for (const acceptedSlot of occupied.keys()) {
-      if (acceptedSlot < slot && (lower === null || acceptedSlot > lower)) lower = acceptedSlot;
-      if (acceptedSlot > slot && (upper === null || acceptedSlot < upper)) upper = acceptedSlot;
-    }
     const lastAccepted = lastAcceptedSlotByChannel.has(channel)
       ? lastAcceptedSlotByChannel.get(channel)
       : -1;
-    if (lastAccepted >= 0 && lastAccepted < slot && (lower === null || lastAccepted > lower)) {
-      lower = lastAccepted;
-    }
-    if (lastAccepted >= 0 && lastAccepted > slot && (upper === null || lastAccepted < upper)) {
-      upper = lastAccepted;
-    }
+    const { lower, upper } = nearestOccupiedNeighbors(state, slot, lastAccepted);
     if (lower !== null && slot > lower + 1) {
-      if (!hasMissingGap(channel, gapEpoch, lower + 1, slot)) {
+      if (!hasMissingGapRange(channel, gapEpoch, lower + 1, slot)) {
         addMissingGap(channel, gapEpoch, lower + 1, slot);
       }
     }
     if (upper !== null && upper > slot + 1) {
-      if (!hasMissingGap(channel, gapEpoch, slot + 1, upper)) {
+      if (!hasMissingGapRange(channel, gapEpoch, slot + 1, upper)) {
         addMissingGap(channel, gapEpoch, slot + 1, upper);
       }
     }
@@ -455,7 +639,10 @@ export function createPowerAnalyzerStream({
     // Original batch length and original indices define the slot span; a
     // filtered value only leaves a hole at its own original slot.
     const batchLength = list.length;
-    const currentSlot = Math.max(0, Math.floor((elapsed - epochElapsedBase) / periodMs));
+    // Small relative epsilon so an exact fractional-rate canonical boundary
+    // (e.g. 1000/18 ms base + 9 periods) does not floor one slot early; a
+    // 1e-9 slot offset is far smaller than any real early/late sample phase.
+    const currentSlot = Math.max(0, Math.floor(((elapsed - epochElapsedBase) / periodMs) + 1e-9));
     const desiredStartSlot = Math.max(0, currentSlot - (batchLength - 1));
     const nominalEndSlot = desiredStartSlot + batchLength - 1;
     const previousBatchSlot = lastSlotByChannel.has(channel) ? lastSlotByChannel.get(channel) : -1;
@@ -499,94 +686,22 @@ export function createPowerAnalyzerStream({
       }
       batchStartSlot = desiredStartSlot;
     } else {
-      // Non-backdated batch policy: default to the base continuation slot
-      // (never behind consumed slots). When the nominal span overlaps consumed
-      // slots, only reject a batch that is demonstrably a replay of already
-      // consumed data (prefix/complete repeat of the previous batch, or a
-      // contiguous match against occupied raw slots); advancing-clock suffix
-      // overlaps align to their repeated prefix so the repeated part is
-      // rejected and only the new tail continues. Same-arrival consecutive
-      // frames (same chunk, frozen monotonic clock) are legal new frames and
-      // keep the base next-free-slot continuation, except for complete replay
-      // of a non-constant previous batch or a strictly shorter prefix replay.
+      // Non-backdated batches always continue at the next unconsumed slot, the
+      // same continuation as the pre-heuristic base behavior. Raw ADC value
+      // equality is not replay evidence: periodic readings, repeated values and
+      // shared boundary samples across advancing clock edges are all legal.
+      // Potential replays are recorded as non-destructive uncertainty instead.
       batchStartSlot = Math.max(desiredStartSlot, previousBatchSlot + 1);
-      if (desiredStartSlot <= previousBatchSlot) {
-        const lastBatch = lastBatchByChannel.get(channel);
-        const lastBatchAvailable = lastBatch !== undefined
-          && lastBatch.endSlot === previousBatchSlot
-          && lastBatch.raws.length > 0
-          && lastBatch.raws.length === lastBatch.endSlot - lastBatch.startSlot + 1;
-        const sameArrival = previousArrivalElapsed !== null && elapsed === previousArrivalElapsed;
-        const allConstant = list.every((raw) => raw === list[0]);
-        let alignedStart = null;
-        let legalConstantContinuation = false;
-
-        // Complete or shorter-prefix replay of the immediately previous batch.
-        if (lastBatchAvailable && batchLength <= lastBatch.raws.length) {
-          let prefixMatches = true;
-          for (let index = 0; index < batchLength; index += 1) {
-            if (list[index] !== lastBatch.raws[index]) {
-              prefixMatches = false;
-              break;
-            }
-          }
-          if (prefixMatches) {
-            const complete = batchLength === lastBatch.raws.length;
-            if (complete && allConstant) {
-              // A constant frame may repeat identically as the next legal
-              // consecutive frame; rejecting it would drop real samples.
-              legalConstantContinuation = true;
-            } else {
-              alignedStart = lastBatch.startSlot;
-            }
-          }
-        }
-
-        // Advancing-clock suffix/prefix overlap: align to the repeated prefix
-        // so it is rejected on its original slots and a new tail continues.
-        if (alignedStart === null && !legalConstantContinuation && lastBatchAvailable && !sameArrival) {
-          const maxOverlap = Math.min(lastBatch.raws.length, batchLength);
-          for (let overlap = maxOverlap; overlap >= 1; overlap -= 1) {
-            let matches = true;
-            for (let index = 0; index < overlap; index += 1) {
-              if (list[index] !== lastBatch.raws[lastBatch.raws.length - overlap + index]) {
-                matches = false;
-                break;
-              }
-            }
-            if (matches) {
-              alignedStart = lastBatch.endSlot - overlap + 1;
-              break;
-            }
-          }
-        }
-
-        // Old-batch replay or prefix repeat against any retained occupied
-        // contiguous slot run (raw values must match, not just slot presence).
-        if (alignedStart === null && !legalConstantContinuation) {
-          const occupiedNow = occupiedSlotsFor(channel);
-          for (const [startSlot, rawValue] of occupiedNow) {
-            if (rawValue !== list[0]) continue;
-            let matches = true;
-            for (let index = 0; index < batchLength; index += 1) {
-              const candidateSlot = startSlot + index;
-              if (!occupiedNow.has(candidateSlot) || occupiedNow.get(candidateSlot) !== list[index]) {
-                matches = false;
-                break;
-              }
-            }
-            if (matches) {
-              alignedStart = startSlot;
-              break;
-            }
-          }
-        }
-
-        if (alignedStart !== null) batchStartSlot = alignedStart;
-      }
     }
     const batchEndSlot = batchStartSlot + batchLength - 1;
-    const occupied = occupiedSlotsFor(channel);
+    const state = occupiedStateFor(channel);
+    const occupied = state.map;
+    if (!backdated) {
+      const overlapEnd = Math.min(nominalEndSlot, previousBatchSlot);
+      if (overlapEnd >= desiredStartSlot) {
+        unverifiedReplaySuspects += overlapEnd - desiredStartSlot + 1;
+      }
+    }
     for (let index = 0; index < batchLength; index += 1) {
       const slot = batchStartSlot + index;
       const tMs = canonicalTMsForSlot(slot);
@@ -611,7 +726,11 @@ export function createPowerAnalyzerStream({
       const previousAcceptedSlot = lastAcceptedSlotByChannel.has(channel)
         ? lastAcceptedSlotByChannel.get(channel)
         : -1;
-      reconcileMissingGapsOnAccept(channel, epoch, slot, occupied);
+      if (backdated) {
+        reconcileBackdatedAccept(channel, epoch, slot, state);
+      } else {
+        reconcileSequentialAccept(channel, epoch, slot);
+      }
       const seq = ++nextSeq;
       const sample = Object.freeze({
         seq,
@@ -629,7 +748,7 @@ export function createPowerAnalyzerStream({
       });
       appendRaw(sample);
       accepted.push(sample);
-      occupied.set(slot, list[index]);
+      insertOccupiedSlot(state, slot, list[index]);
       if (slot > previousAcceptedSlot) {
         lastAcceptedSlotByChannel.set(channel, slot);
       }
@@ -638,24 +757,17 @@ export function createPowerAnalyzerStream({
       }
     }
     const consumedEndSlot = Math.max(previousBatchSlot, batchEndSlot);
-    if (!backdated && (accepted.length > 0 || batchEndSlot > previousBatchSlot)) {
-      lastBatchByChannel.set(channel, {
-        startSlot: batchStartSlot,
-        endSlot: batchEndSlot,
-        raws: list.slice(0, maxPendingSamples),
-      });
-    }
     lastSlotByChannel.set(channel, consumedEndSlot);
     lastArrivalElapsedByChannel.set(
       channel,
       previousArrivalElapsed === null ? elapsed : Math.max(previousArrivalElapsed, elapsed),
     );
     // Keep only recently occupied slots (bounded by processable batch span and
-    // the late window) so long sessions never grow memory without bound.
+    // the late window) so long sessions never grow memory without bound. The
+    // sorted slot index expires the stale prefix incrementally in O(1) amortized
+    // work instead of copying every retained occupied key per batch.
     const keepFromSlot = Math.max(0, consumedEndSlot - maxPendingSamples - lateWindowSlotsBound - 1);
-    for (const staleSlot of [...occupied.keys()]) {
-      if (staleSlot < keepFromSlot) occupied.delete(staleSlot);
-    }
+    pruneOccupiedState(state, keepFromSlot);
     return { accepted, rejected };
   }
 
@@ -1120,6 +1232,8 @@ export function createPowerAnalyzerStream({
       gapCount: gapSize,
       gapDropped,
       filteredEventsDropped: filteredEventsDropped.count,
+      unverifiedReplaySuspects,
+      scanVisits: { occupied: scanVisits.occupied, gap: scanVisits.gap },
       nextSeq,
       lastTMs: Number.isFinite(lastGlobalTMs) ? lastGlobalTMs : null,
     };

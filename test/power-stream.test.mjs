@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import { EMK850_PROFILE, createEmk850Adapter, normalizePowerDevice } from '../host/power-emk850-adapter.js';
 import { createPowerAnalyzerStream } from '../host/power-analyzer-stream.js';
 import { createPowerEventRing } from '../host/power-event-ring.js';
@@ -947,57 +948,71 @@ test('stream: late fills split and retract multi-slot missing gaps per final acc
   assert.deepEqual(missing(), []);
 });
 
-test('stream: non-backdated same-time duplicate batch is rejected without forward slot shift', () => {
+test('stream: non-backdated same-time repeated frame is accepted as new continuation slots', () => {
   const { stream } = makeStream();
   const first = stream.ingestSamples('current', [100000, 200000], 10);
   assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 1]);
 
-  const duplicate = stream.ingestSamples('current', [100000, 200000], 10);
-  assert.equal(duplicate.accepted.length, 0);
+  // The protocol carries no frame sequence or retransmit identity, so equal raw
+  // ADC values cannot prove a replay. This repeated frame is therefore kept as
+  // the next legal consecutive frame (slots 2, 3) instead of being dropped or
+  // rewinding onto occupied slots. The raw ambiguity is only recorded as an
+  // uncertainty counter and never discards legal samples.
+  const repeated = stream.ingestSamples('current', [100000, 200000], 10);
+  assert.equal(repeated.rejected.length, 0);
   assert.deepEqual(
-    duplicate.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'late-sample', 0, 0], [1, 'late-sample', 1, 10]],
+    repeated.accepted.map((sample) => [sample.slot, sample.tMs, sample.raw]),
+    [[2, 20, 100000], [3, 30, 200000]],
   );
-  assert.equal(stream.stats().rawSize, 2);
-  assert.equal(stream.stats().filtered['late-sample'], 2);
-  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1]);
+  assert.equal(stream.stats().rawSize, 4);
+  assert.equal(stream.stats().filtered['late-sample'], 0);
+  assert.equal(stream.stats().unverifiedReplaySuspects, 2);
+  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2, 3]);
 
   const buckets = stream.readBuckets({ fromMs: 0, toMs: 50, bucketMs: 10 });
   assert.equal(buckets.ok, true);
   const occupied = buckets.value.buckets.filter((bucket) => bucket.sampleCount > 0);
-  assert.deepEqual(occupied.map((bucket) => bucket.index), [0, 1]);
-  assert.deepEqual(occupied.map((bucket) => bucket.current.count), [1, 1]);
+  assert.deepEqual(occupied.map((bucket) => bucket.index), [0, 1, 2, 3]);
+  assert.deepEqual(occupied.map((bucket) => bucket.current.count), [1, 1, 1, 1]);
 
   const next = stream.ingestSamples('current', [300000], 20);
   assert.equal(next.accepted.length, 1);
-  assert.equal(next.accepted[0].slot, 2);
-  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2]);
+  assert.equal(next.accepted[0].slot, 4);
+  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2, 3, 4]);
 });
 
-test('stream: non-backdated overlapping batch rejects occupied prefix and continues only new tail slots', () => {
+test('stream: non-backdated overlapping frame continues at next unconsumed slots without raw alignment', () => {
   const { stream } = makeStream();
   const first = stream.ingestSamples('current', [100000, 200000], 10);
   assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 1]);
 
-  // Repeated tail sample 200000 stays on slot 1 and is rejected; only the new
-  // sample 300000 continues at slot 2.
+  // Shared boundary value 200000 is a legal repeated reading, not replay
+  // evidence: both samples continue at slots 2, 3.
   const overlap = stream.ingestSamples('current', [200000, 300000], 20);
-  assert.deepEqual(overlap.accepted.map((sample) => [sample.slot, sample.tMs, sample.raw]), [[2, 20, 300000]]);
-  assert.equal(overlap.accepted[0].sourceIndex, 1);
+  assert.equal(overlap.rejected.length, 0);
   assert.deepEqual(
-    overlap.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'late-sample', 1, 10]],
+    overlap.accepted.map((sample) => [sample.slot, sample.tMs, sample.raw, sample.sourceIndex]),
+    [[2, 20, 200000, 0], [3, 30, 300000, 1]],
   );
+  // Nominal slots 1..2 overlap the consumed span (slot 0..1): one sample of
+  // the arrival-derived span falls on an already consumed slot.
+  assert.equal(stream.stats().unverifiedReplaySuspects, 1);
 
   const repeat = stream.ingestSamples('current', [200000, 300000], 20);
-  assert.equal(repeat.accepted.length, 0);
-  assert.deepEqual(repeat.rejected.map((entry) => [entry.index, entry.slot]), [[0, 1], [1, 2]]);
-  assert.equal(repeat.rejected.every((entry) => entry.reason === 'late-sample'), true);
-  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2]);
+  assert.equal(repeat.rejected.length, 0);
+  assert.deepEqual(
+    repeat.accepted.map((sample) => [sample.slot, sample.raw]),
+    [[4, 200000], [5, 300000]],
+  );
+  assert.equal(stream.stats().unverifiedReplaySuspects, 3);
+  assert.deepEqual(
+    stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot),
+    [0, 1, 2, 3, 4, 5],
+  );
 
   const next = stream.ingestSamples('current', [400000], 30);
   assert.equal(next.accepted.length, 1);
-  assert.equal(next.accepted[0].slot, 3);
+  assert.equal(next.accepted[0].slot, 6);
 });
 
 test('stream: non-backdated fresh frame at same frozen clock continues at next free slot', () => {
@@ -1154,7 +1169,7 @@ test('stream: epoch switch reuses slot numbers without cross-epoch pairing or ga
   assert.deepEqual(bucketMissing, [['voltage', 10, 20], ['voltage', 40, 50]]);
 });
 
-test('stream: deterministic random differential maintains missing-samples gap model across fills and duplicates', () => {
+test('stream: deterministic random differential maintains missing-samples gap model across fills and repeated frames', () => {
   let seed = 339;
   const nextRandom = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -1174,14 +1189,90 @@ test('stream: deterministic random differential maintains missing-samples gap mo
     return { raw: kind === 'current' ? validCurrent() : validVoltage(), reason: null, valid: true };
   };
   const periodMs = 10;
+  const lateWindowSlots = 4;
   const scale = { current: 100000, voltage: 100 };
 
   for (let iteration = 0; iteration < 20; iteration += 1) {
-    const { stream } = makeStream({ rawCapacity: 512, maxEvents: 512, lateWindowSlots: 4 });
+    const { stream } = makeStream({ rawCapacity: 512, maxEvents: 512, lateWindowSlots });
     const expectedRaw = [];
     const slotValues = { current: new Map(), voltage: new Map() };
+    const occupiedByChannel = { current: new Map(), voltage: new Map() };
+    const consumedEndByChannel = { current: -1, voltage: -1 };
+    const lastArrivalByChannel = { current: null, voltage: null };
     const expectedFiltered = { 'negative-value': 0, nan: 0, 'out-of-range': 0, 'late-sample': 0 };
     let slotCursor = 0;
+    let maxSlotSeen = -1;
+
+    // Independent oracle for slot assignment: non-backdated batches continue at
+    // max(desiredStart, previousConsumed + 1); backdated batches keep their
+    // nominal slots inside the late window and are rejected outside it.
+    const ingestModeled = (channel, entries, at) => {
+      const result = stream.ingestSamples(channel, entries.map((entry) => entry.raw), at);
+      const length = entries.length;
+      const currentSlot = Math.max(0, Math.floor((at / periodMs) + 1e-9));
+      const desiredStart = Math.max(0, currentSlot - (length - 1));
+      const nominalEnd = desiredStart + length - 1;
+      const previousConsumed = consumedEndByChannel[channel];
+      const previousArrival = lastArrivalByChannel[channel];
+      const backdated = previousArrival !== null && at < previousArrival;
+      const acceptedDetails = [];
+      const rejectedDetails = [];
+      let start = desiredStart;
+      if (backdated && previousConsumed - nominalEnd > lateWindowSlots) {
+        for (let index = 0; index < length; index += 1) {
+          const slot = desiredStart + index;
+          expectedFiltered['late-sample'] += 1;
+          rejectedDetails.push([index, 'late-sample', slot, slot * periodMs]);
+        }
+      } else {
+        start = backdated ? desiredStart : Math.max(desiredStart, previousConsumed + 1);
+        const occupied = occupiedByChannel[channel];
+        for (let index = 0; index < length; index += 1) {
+          const slot = start + index;
+          const tMs = slot * periodMs;
+          const entry = entries[index];
+          if (entry.reason !== null) {
+            expectedFiltered[entry.reason] += 1;
+            rejectedDetails.push([index, entry.reason, slot, tMs]);
+            continue;
+          }
+          if (occupied.has(slot)) {
+            expectedFiltered['late-sample'] += 1;
+            rejectedDetails.push([index, 'late-sample', slot, tMs]);
+            continue;
+          }
+          occupied.set(slot, entry.raw);
+          slotValues[channel].set(slot, entry.raw);
+          expectedRaw.push({ channel, raw: entry.raw, slot, tMs, sourceIndex: index });
+          acceptedDetails.push({
+            slot,
+            tMs,
+            raw: entry.raw,
+            sourceIndex: index,
+            batchLength: length,
+          });
+          if (slot > maxSlotSeen) maxSlotSeen = slot;
+        }
+        consumedEndByChannel[channel] = Math.max(previousConsumed, start + length - 1);
+        lastArrivalByChannel[channel] = previousArrival === null ? at : Math.max(previousArrival, at);
+      }
+      assert.deepEqual(
+        result.accepted.map((sample) => ({
+          slot: sample.slot,
+          tMs: sample.tMs,
+          raw: sample.raw,
+          sourceIndex: sample.sourceIndex,
+          batchLength: sample.batchLength,
+        })),
+        acceptedDetails,
+      );
+      assert.deepEqual(
+        result.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+        rejectedDetails,
+      );
+      return { start, rejected: rejectedDetails.length > 0 && acceptedDetails.length === 0 };
+    };
+
     const rounds = 4 + Math.floor(nextRandom() * 5);
     for (let round = 0; round < rounds; round += 1) {
       const currentLength = 1 + Math.floor(nextRandom() * 4);
@@ -1199,47 +1290,31 @@ test('stream: deterministic random differential maintains missing-samples gap mo
           raws.push(value.raw);
           entries.push(value);
         }
-        const result = stream.ingestSamples(channel, raws, at);
-        assert.deepEqual(
-          result.rejected.map((entry) => [entry.index, entry.reason]),
-          entries
-            .map((entry, index) => (entry.valid ? null : [index, entry.reason]))
-            .filter((entry) => entry !== null),
-        );
-        assert.equal(result.accepted.length, entries.filter((entry) => entry.valid).length);
+        const batch = ingestModeled(channel, entries, at);
         const holes = [];
         for (let index = 0; index < length; index += 1) {
-          const slot = slotCursor + index;
-          const tMs = slot * periodMs;
-          if (!entries[index].valid) {
-            expectedFiltered[entries[index].reason] += 1;
-            if (index < length - 1) holes.push({ slot, tMs });
-            continue;
+          if (entries[index].valid) continue;
+          const slot = batch.start + index;
+          if (index < length - 1 && slot * periodMs < at && !slotValues[channel].has(slot)) {
+            holes.push({ slot, tMs: slot * periodMs });
           }
-          expectedRaw.push({ channel, raw: entries[index].raw, slot, tMs, sourceIndex: index });
-          slotValues[channel].set(slot, entries[index].raw);
         }
         if (holes.length > 0 && nextRandom() < 0.75) {
           const hole = holes[Math.floor(nextRandom() * holes.length)];
           const rawValue = channel === 'current' ? validCurrent() : validVoltage();
-          const late = stream.ingestSamples(channel, [rawValue], hole.tMs);
-          assert.equal(late.rejected.length, 0);
-          assert.equal(late.accepted.length, 1);
-          assert.equal(late.accepted[0].slot, hole.slot);
-          assert.equal(late.accepted[0].tMs, hole.tMs);
-          expectedRaw.push({ channel, raw: rawValue, slot: hole.slot, tMs: hole.tMs, sourceIndex: 0 });
-          slotValues[channel].set(hole.slot, rawValue);
+          const late = ingestModeled(channel, [{ raw: rawValue, reason: null, valid: true }], hole.tMs);
+          assert.equal(late.rejected, false);
+          assert.equal(late.start, hole.slot);
+          assert.equal(slotValues[channel].get(hole.slot), rawValue);
         }
         const hasDistinctValues = new Set(raws).size > 1;
         if (entries.every((entry) => entry.valid) && hasDistinctValues && nextRandom() < 0.5) {
-          const duplicate = stream.ingestSamples(channel, raws, at);
-          assert.equal(duplicate.accepted.length, 0);
-          assert.equal(duplicate.rejected.length, length);
-          assert.deepEqual(
-            duplicate.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-            entries.map((entry, index) => [index, 'late-sample', slotCursor + index, (slotCursor + index) * periodMs]),
-          );
-          expectedFiltered['late-sample'] += length;
+          // Same-clock repeated frame is a legal new consecutive frame; the
+          // oracle derives its start from max(desiredStart, consumedEnd + 1).
+          const consumedBefore = consumedEndByChannel[channel];
+          const repeated = ingestModeled(channel, entries, at);
+          assert.equal(repeated.rejected, false);
+          assert.ok(repeated.start >= consumedBefore + 1, 'repeated frame continues above consumed slots');
         }
       }
       slotCursor += Math.max(currentLength, voltageLength);
@@ -1296,7 +1371,8 @@ test('stream: deterministic random differential maintains missing-samples gap mo
     }
 
     const width = [10, 20, 50, 100][Math.floor(nextRandom() * 4)];
-    const toMs = Math.ceil((slotCursor * periodMs) / width) * width;
+    const lastSlot = Math.max(slotCursor - 1, maxSlotSeen);
+    const toMs = Math.ceil(((lastSlot + 1) * periodMs) / width) * width;
     const result = stream.readBuckets({ fromMs: 0, toMs, bucketMs: width });
     assert.equal(result.ok, true);
     const expectedBucketGaps = new Map();
@@ -1529,95 +1605,105 @@ test('stream: fractional epoch base gap split leaves one canonical right segment
   assert.deepEqual(missing(), []);
 });
 
-test('stream: same-clock shorter and prefix replay stay on original slots and old batch replay is rejected', () => {
+test('stream: same-clock shorter and prefix frames are accepted as legal new frames without replay rejection', () => {
   const { stream } = makeStream();
   const first = stream.ingestSamples('current', [100000, 200000, 300000], 20);
   assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 1, 2]);
 
+  // Shorter frames are legal device output (1..maxSamplesPerFrame); without
+  // frame/sequence identity they are kept as the next consecutive frames
+  // instead of being classified as a shortened replay of the previous batch.
   const shorter = stream.ingestSamples('current', [100000, 200000], 20);
-  assert.equal(shorter.accepted.length, 0);
+  assert.equal(shorter.rejected.length, 0);
   assert.deepEqual(
-    shorter.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'late-sample', 0, 0], [1, 'late-sample', 1, 10]],
+    shorter.accepted.map((sample) => [sample.slot, sample.tMs, sample.raw]),
+    [[3, 30, 100000], [4, 40, 200000]],
   );
   const prefix = stream.ingestSamples('current', [100000], 20);
-  assert.equal(prefix.accepted.length, 0);
+  assert.equal(prefix.rejected.length, 0);
   assert.deepEqual(
-    prefix.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'late-sample', 0, 0]],
+    prefix.accepted.map((sample) => [sample.slot, sample.tMs, sample.raw]),
+    [[5, 50, 100000]],
   );
-  assert.equal(stream.stats().rawSize, 3);
-  assert.deepEqual(stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot), [0, 1, 2]);
-
-  const { stream: oldStream } = makeStream();
-  oldStream.ingestSamples('current', [100000, 200000], 10);
-  oldStream.ingestSamples('current', [300000, 400000], 20);
-  const replay = oldStream.ingestSamples('current', [100000, 200000], 20);
-  assert.equal(replay.accepted.length, 0);
+  assert.equal(stream.stats().rawSize, 6);
+  assert.equal(stream.stats().filtered['late-sample'], 0);
   assert.deepEqual(
-    replay.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'late-sample', 0, 0], [1, 'late-sample', 1, 10]],
+    stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot),
+    [0, 1, 2, 3, 4, 5],
   );
-  assert.equal(oldStream.stats().rawSize, 4);
-  const next = oldStream.ingestSamples('current', [500000], 30);
-  assert.equal(next.accepted.length, 1);
-  assert.equal(next.accepted[0].slot, 4);
+  const missing = stream.gaps().filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+  assert.deepEqual(missing, []);
 });
 
-test('stream: old batch replay matching an occupied raw run is rejected while a fresh different value continues', () => {
+test('stream: non-backdated repeated old batch continues at next unconsumed slots and fresh values continue too', () => {
   const { stream } = makeStream();
   stream.ingestSamples('current', [100000, 200000], 10);
   stream.ingestSamples('current', [300000, 400000], 20);
-  // Fresh sample at the occupied desired slot with a different raw value must
-  // not be mistaken for a duplicate just because the slot is occupied.
+  // Fresh sample at the nominal desired slot continues at the next unconsumed
+  // slot rather than being mistaken for a duplicate of an occupied slot.
   const fresh = stream.ingestSamples('current', [500000], 20);
+  assert.equal(fresh.rejected.length, 0);
   assert.equal(fresh.accepted.length, 1);
   assert.equal(fresh.accepted[0].slot, 4);
   assert.equal(fresh.accepted[0].raw, 500000);
 
-  const { stream: replayStream } = makeStream();
-  replayStream.ingestSamples('current', [100000, 200000], 10);
-  replayStream.ingestSamples('current', [300000, 400000], 20);
-  const replay = replayStream.ingestSamples('current', [100000, 200000], 20);
-  assert.equal(replay.accepted.length, 0);
-  assert.deepEqual(replay.rejected.map((entry) => entry.slot), [0, 1]);
-  assert.equal(replayStream.stats().rawSize, 4);
+  const { stream: repeatStream } = makeStream();
+  repeatStream.ingestSamples('current', [100000, 200000], 10);
+  repeatStream.ingestSamples('current', [300000, 400000], 20);
+  // A repeated old batch is accepted as new consecutive frames; the stream
+  // records potential raw ambiguity only as non-destructive uncertainty.
+  const repeated = repeatStream.ingestSamples('current', [100000, 200000], 20);
+  assert.equal(repeated.rejected.length, 0);
+  assert.deepEqual(
+    repeated.accepted.map((sample) => [sample.slot, sample.raw]),
+    [[4, 100000], [5, 200000]],
+  );
+  assert.equal(repeatStream.stats().rawSize, 6);
+  assert.equal(repeatStream.stats().filtered['late-sample'], 0);
 
-  // A batch sharing only the first occupied raw value must not be treated as
-  // an old-batch replay: every element must match the occupied raw run.
-  const nearMatch = replayStream.ingestSamples('current', [100000, 999999], 20);
-  assert.equal(nearMatch.accepted.length, 2);
-  assert.deepEqual(nearMatch.accepted.map((sample) => [sample.slot, sample.raw]), [[4, 100000], [5, 999999]]);
-  assert.equal(replayStream.stats().filtered['late-sample'], 2);
+  const nearMatch = repeatStream.ingestSamples('current', [100000, 999999], 20);
+  assert.equal(nearMatch.rejected.length, 0);
+  assert.deepEqual(nearMatch.accepted.map((sample) => [sample.slot, sample.raw]), [[6, 100000], [7, 999999]]);
+  assert.equal(repeatStream.stats().filtered['late-sample'], 0);
 });
 
-test('stream: lastBatch state ignores backdated fills and advances after all-filtered batches', () => {
+test('stream: backdated fills keep window semantics while repeated and filtered frames advance slots', () => {
   const { stream } = makeStream({ lateWindowSlots: 2 });
   const first = stream.ingestSamples('current', [100000, -1, 300000], 20);
   assert.deepEqual(first.accepted.map((sample) => sample.slot), [0, 2]);
+  // Arrival clock 10 < previous arrival 20: true backdated hole fill keeps its
+  // nominal slot 1 and retracts the missing gap.
   const fill = stream.ingestSamples('current', [200000], 10);
   assert.equal(fill.accepted.length, 1);
   assert.equal(fill.accepted[0].slot, 1);
+  assert.deepEqual(stream.gaps().filter((gap) => gap.reason === 'missing-samples'), []);
 
-  const replay = stream.ingestSamples('current', [100000, -1, 300000], 20);
-  assert.equal(replay.accepted.length, 0);
+  // Same elapsed clock as the original batch (not backdated) is treated as a
+  // new consecutive frame at slots 3..5; the filtered -1 still leaves its own
+  // hole and is not accepted.
+  const repeat = stream.ingestSamples('current', [100000, -1, 300000], 20);
+  assert.deepEqual(repeat.accepted.map((sample) => [sample.slot, sample.raw]), [[3, 100000], [5, 300000]]);
   assert.deepEqual(
-    replay.rejected.map((entry) => [entry.index, entry.reason, entry.slot]),
-    [[0, 'late-sample', 0], [1, 'negative-value', 1], [2, 'late-sample', 2]],
+    repeat.rejected.map((entry) => [entry.index, entry.reason, entry.slot]),
+    [[1, 'negative-value', 4]],
   );
-  assert.equal(stream.stats().rawSize, 3);
+  assert.equal(stream.stats().rawSize, 5);
+  assert.equal(stream.stats().filtered['late-sample'], 0);
 
   const { stream: filteredStream } = makeStream();
   filteredStream.ingestSamples('current', [100000, 200000], 10);
   const allFiltered = filteredStream.ingestSamples('current', [-1, -2], 20);
   assert.equal(allFiltered.accepted.length, 0);
   assert.deepEqual(allFiltered.rejected.map((entry) => [entry.slot, entry.tMs]), [[2, 20], [3, 30]]);
-  const repeat = filteredStream.ingestSamples('current', [-1, -2], 20);
-  assert.equal(repeat.accepted.length, 0);
+  // Even after an all-filtered batch the next frame continues above the
+  // consumed nominal span rather than reusing those slots.
+  const repeatFiltered = filteredStream.ingestSamples('current', [-1, -2], 20);
+  assert.equal(repeatFiltered.accepted.length, 0);
   assert.deepEqual(
-    repeat.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-    [[0, 'negative-value', 2, 20], [1, 'negative-value', 3, 30]],
+    repeatFiltered.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
+    [[0, 'negative-value', 4, 40], [1, 'negative-value', 5, 50]],
   );
+  assert.equal(filteredStream.stats().filtered['negative-value'], 4);
 });
 
 test('stream: accepted samples retain original batchLength and overflow filter gaps use canonical slot time', () => {
@@ -1679,7 +1765,7 @@ test('stream: epoch-scoped missing gaps are isolated when canonical times coinci
   assert.deepEqual(epoch0Missing(), [[10, 20]]);
 });
 
-test('stream: deterministic random differential covers fractional periods, same-chunk frames, prefix replays and late mixed fills', () => {
+test('stream: deterministic random differential derives non-backdated and backdated batch starts independently', () => {
   let seed = 349;
   const nextRandom = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -1726,55 +1812,89 @@ test('stream: deterministic random differential covers fractional periods, same-
       'late-sample': 0,
     };
     let consumedEnd = -1;
-    let lastArrivalTime = null;
-    let lastBatch = null;
+    let lastArrival = null;
 
-    const modelBatch = (entries, batchStart, at, { backdated = false } = {}) => {
+    // Independent slot-assignment oracle derived only from arrival time and
+    // model state (never from the stream's own bookkeeping):
+    //   non-backdated: batchStart = max(desiredStartSlot, previousBatchSlot + 1)
+    //   backdated within late window: batchStart = nominal desiredStartSlot
+    //   backdated outside late window: whole batch rejected as late-sample
+    const modelBatch = (entries, at, { sameClockFrame = false } = {}) => {
       const batchLength = entries.length;
-      const batchEnd = batchStart + batchLength - 1;
-      const prevConsumed = consumedEnd;
-      const prevArrival = lastArrivalTime;
+      const currentSlot = Math.max(0, Math.floor((at / period) + 1e-9));
+      const desiredStartSlot = Math.max(0, currentSlot - (batchLength - 1));
+      const nominalEndSlot = desiredStartSlot + batchLength - 1;
+      const previousConsumed = consumedEnd;
+      const previousArrival = lastArrival;
+      const backdated = previousArrival !== null && at < previousArrival;
       const acceptedDetails = [];
       const rejectedDetails = [];
-      for (let index = 0; index < batchLength; index += 1) {
-        const slot = batchStart + index;
-        const entry = entries[index];
-        if (entry.reason !== null) {
-          expectedFiltered[entry.reason] += 1;
-          rejectedDetails.push([index, entry.reason, slot, slot * period]);
-          continue;
+      let nextConsumed = previousConsumed;
+      let nextArrival = previousArrival === null ? at : Math.max(previousArrival, at);
+      if (backdated) {
+        const lateBySlots = previousConsumed - nominalEndSlot;
+        if (lateBySlots > lateWindowSlots) {
+          for (let index = 0; index < batchLength; index += 1) {
+            const slot = desiredStartSlot + index;
+            expectedFiltered['late-sample'] += 1;
+            rejectedDetails.push([index, 'late-sample', slot, slot * period]);
+          }
+          // Stream returns before committing arrival/slot state on rejection.
+          nextConsumed = previousConsumed;
+          nextArrival = previousArrival;
+        } else {
+          const batchStart = desiredStartSlot;
+          const batchEnd = batchStart + batchLength - 1;
+          for (let index = 0; index < batchLength; index += 1) {
+            const slot = batchStart + index;
+            const tMs = slot * period;
+            const entry = entries[index];
+            if (entry.reason !== null) {
+              expectedFiltered[entry.reason] += 1;
+              rejectedDetails.push([index, entry.reason, slot, tMs]);
+              continue;
+            }
+            if (occupied.has(slot)) {
+              expectedFiltered['late-sample'] += 1;
+              rejectedDetails.push([index, 'late-sample', slot, tMs]);
+              continue;
+            }
+            occupied.set(slot, entry.raw);
+            const detail = { slot, tMs, raw: entry.raw, sourceIndex: index, batchLength };
+            expectedAccepted.push(detail);
+            acceptedDetails.push(detail);
+          }
+          nextConsumed = Math.max(previousConsumed, batchEnd);
         }
-        if (occupied.has(slot)) {
-          expectedFiltered['late-sample'] += 1;
-          rejectedDetails.push([index, 'late-sample', slot, slot * period]);
-          continue;
+      } else {
+        const batchStart = Math.max(desiredStartSlot, previousConsumed + 1);
+        if (sameClockFrame) {
+          assert.equal(batchStart, previousConsumed + 1, 'frozen-clock frame continues at next unconsumed slot');
         }
-        occupied.set(slot, entry.raw);
-        const detail = {
-          slot,
-          tMs: slot * period,
-          raw: entry.raw,
-          sourceIndex: index,
-          batchLength,
-        };
-        expectedAccepted.push(detail);
-        acceptedDetails.push(detail);
+        const batchEnd = batchStart + batchLength - 1;
+        for (let index = 0; index < batchLength; index += 1) {
+          const slot = batchStart + index;
+          const tMs = slot * period;
+          const entry = entries[index];
+          if (entry.reason !== null) {
+            expectedFiltered[entry.reason] += 1;
+            rejectedDetails.push([index, entry.reason, slot, tMs]);
+            continue;
+          }
+          if (occupied.has(slot)) {
+            expectedFiltered['late-sample'] += 1;
+            rejectedDetails.push([index, 'late-sample', slot, tMs]);
+            continue;
+          }
+          occupied.set(slot, entry.raw);
+          const detail = { slot, tMs, raw: entry.raw, sourceIndex: index, batchLength };
+          expectedAccepted.push(detail);
+          acceptedDetails.push(detail);
+        }
+        nextConsumed = Math.max(previousConsumed, batchEnd);
       }
-      consumedEnd = Math.max(prevConsumed, batchEnd);
-      lastArrivalTime = prevArrival === null ? at : Math.max(prevArrival, at);
-      if (!backdated && (acceptedDetails.length > 0 || batchEnd > prevConsumed)) {
-        lastBatch = {
-          startSlot: batchStart,
-          endSlot: batchEnd,
-          raws: entries.map((entry) => entry.raw),
-          allValid: entries.every((entry) => entry.reason === null),
-        };
-      }
-      return { acceptedDetails, rejectedDetails };
-    };
-
-    const runModeledBatch = (entries, batchStart, at, options = {}) => {
-      const model = modelBatch(entries, batchStart, at, options);
+      consumedEnd = nextConsumed;
+      lastArrival = nextArrival;
       const result = stream.ingestSamples('current', entries.map((entry) => entry.raw), at);
       assert.deepEqual(
         result.accepted.map((sample) => ({
@@ -1784,11 +1904,11 @@ test('stream: deterministic random differential covers fractional periods, same-
           sourceIndex: sample.sourceIndex,
           batchLength: sample.batchLength,
         })),
-        model.acceptedDetails,
+        acceptedDetails,
       );
       assert.deepEqual(
         result.rejected.map((entry) => [entry.index, entry.reason, entry.slot, entry.tMs]),
-        model.rejectedDetails,
+        rejectedDetails,
       );
     };
 
@@ -1796,61 +1916,57 @@ test('stream: deterministic random differential covers fractional periods, same-
       // On-time all-valid batch establishes a fresh previous batch.
       const seedLength = 2 + Math.floor(nextRandom() * 3);
       const seedStart = consumedEnd + 1;
-      const seedEnd = seedStart + seedLength - 1;
-      const seedAt = (seedEnd + 0.5) * period;
+      const seedAt = (seedStart + seedLength - 1 + 0.5) * period;
       const seedEntries = mixedEntries(seedLength, { invalidChance: 0 });
-      runModeledBatch(seedEntries, seedStart, seedAt);
+      modelBatch(seedEntries, seedAt);
       const lastRaw = seedEntries[seedEntries.length - 1].raw;
 
-      // Same-chunk consecutive legal frame at the frozen clock with a shared
-      // boundary sample and fresh tail samples.
-      const sameLength = 2 + Math.floor(nextRandom() * 2);
-      const sameEntries = [{ raw: lastRaw, reason: null }];
-      for (let index = 1; index < sameLength; index += 1) sameEntries.push(validEntry());
-      const sameStart = Math.max(0, Math.floor(seedAt / period) - (sameLength - 1));
-      const sameExpectedStart = Math.max(sameStart, consumedEnd + 1);
-      runModeledBatch(sameEntries, sameExpectedStart, seedAt);
+      // Same-clock frame sharing the previous boundary value plus fresh tail
+      // samples: accepted as a new consecutive frame at next unconsumed slots.
+      const boundaryLength = 2 + Math.floor(nextRandom() * 2);
+      const boundaryEntries = [{ raw: lastRaw, reason: null }];
+      for (let index = 1; index < boundaryLength; index += 1) boundaryEntries.push(validEntry());
+      modelBatch(boundaryEntries, seedAt, { sameClockFrame: true });
 
-      // Same-clock shorter prefix replay is rejected on its original slots.
-      const prefixLength = 1 + Math.floor(nextRandom() * (sameLength - 1));
-      const prefixEntries = sameEntries.slice(0, prefixLength);
-      runModeledBatch(prefixEntries, lastBatch.startSlot, seedAt);
+      // Same-clock identical repeat of the seed frame: still a legal frame.
+      modelBatch(seedEntries, seedAt, { sameClockFrame: true });
+
+      // Same-clock shorter prefix frame: legal device output, not a replay.
+      const prefixLength = 1 + Math.floor(nextRandom() * (seedLength - 1));
+      modelBatch(seedEntries.slice(0, prefixLength), seedAt, { sameClockFrame: true });
 
       // On-time batch after a skipped gap, with mixed filters and a trailing
       // hole; the trailing filtered slot still consumes its nominal slot.
       const gapSlots = 1 + Math.floor(nextRandom() * 2);
       const gapLength = 2 + Math.floor(nextRandom() * 3);
       const gapStart = consumedEnd + 1 + gapSlots;
-      const gapEnd = gapStart + gapLength - 1;
-      const gapAt = (gapEnd + 0.5) * period;
+      const gapAt = (gapStart + gapLength - 1 + 0.5) * period;
       const gapEntries = mixedEntries(gapLength, { trailingInvalid: true, invalidChance: 0.3 });
-      runModeledBatch(gapEntries, gapStart, gapAt);
+      modelBatch(gapEntries, gapAt);
 
-      // Backdated late batch inside the window fills holes / trailing holes
-      // and mixes filtered entries with valid late samples.
-      const holes = [];
-      for (let slot = Math.max(0, consumedEnd - lateWindowSlots); slot < consumedEnd; slot += 1) {
-        if (!occupied.has(slot)) holes.push(slot);
-      }
-      if (holes.length > 0) {
-        const targetEndSlot = holes[Math.floor(nextRandom() * holes.length)];
-        const lateLength = 1 + Math.floor(nextRandom() * 3);
-        const lateStart = Math.max(0, targetEndSlot - (lateLength - 1));
-        const lateAt = (targetEndSlot + 0.5) * period;
-        const lateEntries = mixedEntries(lateLength, { invalidChance: 0.35 });
-        runModeledBatch(lateEntries, lateStart, lateAt, { backdated: true });
+      // Backdated late batch inside the window keeps its nominal slots,
+      // filling holes and rejecting occupied slots as late-sample.
+      const lateLength = 1 + Math.floor(nextRandom() * 3);
+      const maxTargetEnd = Math.max(lateLength - 1, consumedEnd - 1);
+      const minTargetEnd = Math.max(lateLength - 1, consumedEnd - 1 - lateWindowSlots);
+      const targetEndSlot = minTargetEnd + Math.floor(nextRandom() * (maxTargetEnd - minTargetEnd + 1));
+      const lateAt = (targetEndSlot + 0.5) * period;
+      const lateEntries = mixedEntries(lateLength, { invalidChance: 0.35 });
+      modelBatch(lateEntries, lateAt);
+
+      // Backdated batch outside the window is rejected whole with late-sample.
+      const outLength = 1 + Math.floor(nextRandom() * 3);
+      const outNominalEnd = consumedEnd - lateWindowSlots - 2;
+      if (outNominalEnd >= outLength - 1) {
+        const outAt = (outNominalEnd + 0.5) * period;
+        modelBatch(mixedEntries(outLength, { invalidChance: 0.2 }), outAt);
       }
 
-      // Same-chunk consecutive frame after the late fill, frozen again at the
-      // latest arrival clock; mixed filters incl. trailing holes.
+      // Same-clock tail frame at the latest committed arrival: frozen clock
+      // still continues at the next unconsumed slot, never rewinding.
       const tailLength = 1 + Math.floor(nextRandom() * 3);
-      const tailStart = Math.max(
-        0,
-        Math.floor(lastArrivalTime / period) - (tailLength - 1),
-      );
-      const tailExpectedStart = Math.max(tailStart, consumedEnd + 1);
       const tailEntries = mixedEntries(tailLength, { invalidChance: 0.25 });
-      runModeledBatch(tailEntries, tailExpectedStart, lastArrivalTime);
+      modelBatch(tailEntries, lastArrival, { sameClockFrame: true });
     }
 
     const raw = stream.readRaw({ limit: 1000 });
@@ -1894,4 +2010,281 @@ test('stream: deterministic random differential covers fractional periods, same-
       assert.equal(filtered[reason], expectedFiltered[reason], `filtered ${reason}`);
     }
   }
+});
+
+test('stream: legal consecutive frame shapes keep every raw sample and preserve slot pairing', () => {
+  // (a) Same arrival, shared boundary value: both frames are kept on slots 0..3.
+  const sameArrival = makeStream();
+  sameArrival.stream.ingestSamples('voltage', [960, 970], 0);
+  sameArrival.stream.ingestSamples('voltage', [970, 980], 0);
+  assert.deepEqual(
+    sameArrival.stream.readRaw({ limit: 10 }).value.samples.map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 970], [3, 980]],
+  );
+
+  // (b) Advancing clock by one slot with a shared boundary value.
+  const advancing = makeStream();
+  advancing.stream.ingestSamples('current', [100000, 200000, 300000, 400000], 30);
+  advancing.stream.ingestSamples('voltage', [960, 970], 0);
+  advancing.stream.ingestSamples('voltage', [970, 980], 10);
+  assert.deepEqual(
+    advancing.stream.readRaw({ limit: 10 }).value.samples
+      .filter((sample) => sample.channel === 'voltage')
+      .map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 970], [3, 980]],
+  );
+  const advancingBucket = advancing.stream.readBuckets({ fromMs: 0, toMs: 100, bucketMs: 100 }).value.buckets[0];
+  assert.equal(advancingBucket.pairedCount, 4);
+  assert.equal(advancingBucket.power.sum, 97.3);
+  assert.equal(advancing.stream.stats().filtered['late-sample'], 0);
+
+  // (c) Same chunk, two identical non-constant frames: all four slots kept.
+  const identical = makeStream();
+  identical.stream.ingestSamples('current', [100000, 200000, 300000, 400000], 30);
+  identical.stream.ingestSamples('voltage', [960, 970], 0);
+  identical.stream.ingestSamples('voltage', [960, 970], 0);
+  assert.deepEqual(
+    identical.stream.readRaw({ limit: 10 }).value.samples
+      .filter((sample) => sample.channel === 'voltage')
+      .map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 960], [3, 970]],
+  );
+  const identicalBucket = identical.stream.readBuckets({ fromMs: 0, toMs: 100, bucketMs: 100 }).value.buckets[0];
+  assert.equal(identicalBucket.pairedCount, 4);
+  assert.equal(identicalBucket.power.sum, 96.6);
+  assert.equal(identical.stream.stats().filtered['late-sample'], 0);
+  assert.equal(identical.stream.stats().unverifiedReplaySuspects, 2);
+
+  // (d) Same chunk, legal shorter frame (1 sample): kept as the third slot.
+  const shorter = makeStream();
+  shorter.stream.ingestSamples('current', [100000, 200000, 300000], 20);
+  shorter.stream.ingestSamples('voltage', [960, 970], 0);
+  shorter.stream.ingestSamples('voltage', [960], 0);
+  assert.deepEqual(
+    shorter.stream.readRaw({ limit: 10 }).value.samples
+      .filter((sample) => sample.channel === 'voltage')
+      .map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 960]],
+  );
+  const shorterBucket = shorter.stream.readBuckets({ fromMs: 0, toMs: 100, bucketMs: 100 }).value.buckets[0];
+  assert.equal(shorterBucket.pairedCount, 3);
+  assert.equal(shorterBucket.power.sum, 57.8);
+  assert.equal(shorter.stream.stats().filtered['late-sample'], 0);
+  assert.equal(shorter.stream.stats().unverifiedReplaySuspects, 1);
+});
+
+test('stream: 14-sample non-constant consecutive frames with equal boundary values keep every sample and slot', () => {
+  const first = Array.from({ length: 14 }, (_, index) => 100000 + index);
+  const second = Array.from({ length: 14 }, (_, index) => 100013 + index);
+  assert.equal(first[first.length - 1], second[0]);
+  for (const [label, secondAt] of [['same arrival', 130], ['advancing slot', 140]]) {
+    const { stream } = makeStream({ lateWindowSlots: 2 });
+    const a = stream.ingestSamples('current', first, 130);
+    const b = stream.ingestSamples('current', second, secondAt);
+    assert.deepEqual(a.accepted.map((sample) => sample.slot), Array.from({ length: 14 }, (_, index) => index), label);
+    assert.deepEqual(b.accepted.map((sample) => sample.slot), Array.from({ length: 14 }, (_, index) => 14 + index), label);
+    assert.equal(b.accepted[0].raw, 100013, label);
+    assert.equal(stream.stats().rawSize, 28, label);
+    assert.equal(stream.stats().filtered['late-sample'], 0, label);
+    const raw = stream.readRaw({ limit: 100 });
+    assert.equal(raw.ok, true, label);
+    assert.deepEqual(raw.value.samples.map((sample) => sample.slot), Array.from({ length: 28 }, (_, index) => index), label);
+    const missing = stream.gaps().filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+    assert.deepEqual(missing, [], label);
+  }
+});
+
+test('session: identical, shorter and advancing-boundary frames keep every legal sample', async () => {
+  const identical = makePowerSession();
+  assert.equal((await identical.session.initialize()).ok, true);
+  identical.transport.emitData(concatBytes(
+    voltageFrame([960, 970]),
+    voltageFrame([960, 970]),
+  ));
+  assert.deepEqual(
+    identical.session.readRaw({ limit: 100 }).value.samples.map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 960], [3, 970]],
+  );
+  assert.equal(identical.session.stream.stats().filtered['late-sample'], 0);
+  await identical.session.close();
+
+  const shorter = makePowerSession();
+  assert.equal((await shorter.session.initialize()).ok, true);
+  shorter.transport.emitData(concatBytes(
+    voltageFrame([960, 970]),
+    voltageFrame([960]),
+  ));
+  assert.deepEqual(
+    shorter.session.readRaw({ limit: 100 }).value.samples.map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 960]],
+  );
+  assert.equal(shorter.session.stream.stats().filtered['late-sample'], 0);
+  await shorter.session.close();
+
+  const advancing = makePowerSession();
+  assert.equal((await advancing.session.initialize()).ok, true);
+  advancing.transport.emitData(voltageFrame([960, 970]));
+  advancing.advance(10);
+  advancing.transport.emitData(voltageFrame([970, 980]));
+  assert.deepEqual(
+    advancing.session.readRaw({ limit: 100 }).value.samples.map((sample) => [sample.slot, sample.raw]),
+    [[0, 960], [1, 970], [2, 970], [3, 980]],
+  );
+  assert.equal(advancing.session.stream.stats().filtered['late-sample'], 0);
+  await advancing.session.close();
+});
+
+test('stream: fractional epoch base exact slot boundary uses a tiny relative epsilon', () => {
+  const base = 123.456789;
+  const rate = 18;
+  const period = 1000 / rate;
+  const { stream } = makeStream({ lateWindowSlots: 4 });
+  assert.equal(stream.setRate(rate, 0).ok, true);
+  stream.markDiscontinuity('pause', base);
+  const zero = stream.ingestSamples('current', [100000], base);
+  assert.equal(zero.accepted[0].slot, 0);
+  // (base + 9 * period - base) / period is 8.999999999999998 in IEEE-754.
+  const exact = stream.ingestSamples('current', [200000], base + 9 * period);
+  assert.equal(exact.accepted.length, 1);
+  assert.equal(exact.accepted[0].slot, 9);
+  assert.equal(exact.accepted[0].tMs, base + 9 * period);
+
+  const early = makeStream({ lateWindowSlots: 4 });
+  assert.equal(early.stream.setRate(rate, 0).ok, true);
+  early.stream.markDiscontinuity('pause', base);
+  // A sample p/20 before the boundary must remain in the previous slot.
+  const almost = early.stream.ingestSamples('current', [300000], base + 9 * period - period / 20);
+  assert.equal(almost.accepted.length, 1);
+  assert.equal(almost.accepted[0].slot, 8);
+
+  const firstBoundary = makeStream({ lateWindowSlots: 4 });
+  assert.equal(firstBoundary.stream.setRate(rate, 0).ok, true);
+  firstBoundary.stream.markDiscontinuity('pause', base);
+  const nearStart = firstBoundary.stream.ingestSamples('current', [310000], base + period / 20);
+  assert.equal(nearStart.accepted[0].slot, 0);
+});
+
+test('stream: left-edge late fill retracts the gap head deterministically without a new seq', () => {
+  const { stream } = makeStream({ lateWindowSlots: 3 });
+  stream.ingestSamples('voltage', [960], 0);
+  stream.ingestSamples('voltage', [980], 40);
+  const missing = () => stream.gaps().filter((gap) => gap.kind === 'gap' && gap.reason === 'missing-samples');
+  const initial = missing();
+  assert.equal(initial.length, 1);
+  assert.deepEqual([initial[0].startMs, initial[0].endMs], [10, 40]);
+  const originalSeq = initial[0].seq;
+
+  // Filling the first slot of the gap leaves the single right segment. The
+  // gap split emits the right segment in place, so it retains the original
+  // event seq; the adjacency safety-net recompute finds the range already
+  // indexed and does not append a duplicate event. (This is why the split's
+  // right-segment emission is redundant with adjacency recompute for retained
+  // upper neighbors, and the assertion pins its deterministic audit order.)
+  const fill = stream.ingestSamples('voltage', [965], 10);
+  assert.equal(fill.accepted.length, 1);
+  assert.equal(fill.accepted[0].slot, 1);
+  const after = missing();
+  assert.equal(after.length, 1);
+  assert.deepEqual([after[0].startMs, after[0].endMs], [20, 40]);
+  assert.equal(after[0].seq, originalSeq);
+});
+
+test('stream: sequential legal ingestion has O(1) scan visits independent of window and ring size', () => {
+  const runScenario = ({ pendingFrames, maxEvents, fillRing, frames, rateHz, timedSamples }) => {
+    const profile = {
+      ...EMK850_PROFILE,
+      limits: { ...EMK850_PROFILE.limits, maxPendingFrames: pendingFrames, maxEvents },
+    };
+    const period = 1000 / rateHz;
+    const warmupSlots = Math.min(pendingFrames * EMK850_PROFILE.framing.maxSamplesPerFrame, 4096) + 16;
+    const runOnce = () => {
+      let mono = 0;
+      const stream = createPowerAnalyzerStream({
+        profile,
+        now: () => mono,
+        sessionStartAt: 0,
+        rateHz,
+        lateWindowSlots: 2,
+        rawCapacity: 65536,
+        maxEvents,
+        classifySample: (input) => adapter.classifySample(input),
+      });
+      let slot = 0;
+      if (fillRing) {
+        // Fill the bounded fact ring with filter facts (no missing gaps) to
+        // prove the sequential path never scans the ring.
+        for (let index = 0; index < maxEvents; index += 1) {
+          const rejected = stream.ingestSamples('current', [-1], (slot + 0.25) * period);
+          assert.equal(rejected.accepted.length, 0);
+          slot += 1;
+        }
+      }
+      for (let covered = 0; covered < warmupSlots; covered += frames) {
+        const batch = Array.from({ length: frames }, () => 100000);
+        const at = (slot + frames - 1 + 0.25) * period;
+        const result = stream.ingestSamples('current', batch, at);
+        assert.equal(result.accepted.length, frames);
+        slot += frames;
+      }
+      const before = stream.stats().scanVisits;
+      const started = performance.now();
+      let acceptedSamples = 0;
+      while (acceptedSamples < timedSamples) {
+        const batch = Array.from({ length: frames }, () => 100000);
+        const at = (slot + frames - 1 + 0.25) * period;
+        const result = stream.ingestSamples('current', batch, at);
+        assert.equal(result.accepted.length, frames);
+        acceptedSamples += frames;
+        slot += frames;
+      }
+      const elapsedMs = performance.now() - started;
+      const after = stream.stats().scanVisits;
+      const frameCount = acceptedSamples / frames;
+      return {
+        occupiedPerFrame: (after.occupied - before.occupied) / frameCount,
+        gapPerFrame: (after.gap - before.gap) / frameCount,
+        msPerSample: elapsedMs / acceptedSamples,
+      };
+    };
+    const runs = [];
+    for (let rep = 0; rep < 5; rep += 1) runs.push(runOnce());
+    const ms = runs.map((entry) => entry.msPerSample).sort((left, right) => left - right);
+    return {
+      occupiedPerFrame: runs[0].occupiedPerFrame,
+      gapPerFrame: runs[0].gapPerFrame,
+      medianMsPerSample: ms[Math.floor(ms.length / 2)],
+    };
+  };
+
+  // Single-sample steady stream: W = 14 vs W = 4096, E = 64 vs E = 4096.
+  const smallSingle = runScenario({
+    pendingFrames: 1, maxEvents: 64, fillRing: false, frames: 1, rateHz: 1000, timedSamples: 2000,
+  });
+  const largeSingle = runScenario({
+    pendingFrames: 512, maxEvents: 4096, fillRing: true, frames: 1, rateHz: 1000, timedSamples: 2000,
+  });
+  assert.equal(smallSingle.gapPerFrame, 0);
+  assert.equal(largeSingle.gapPerFrame, 0);
+  assert.equal(smallSingle.occupiedPerFrame, 3);
+  assert.equal(largeSingle.occupiedPerFrame, 3);
+  assert.ok(
+    largeSingle.medianMsPerSample <= smallSingle.medianMsPerSample * 10,
+    `steady ns/sample must not scale with window/ring: small=${smallSingle.medianMsPerSample} large=${largeSingle.medianMsPerSample}`,
+  );
+
+  // 14-sample 10 kHz frames: W = 70 vs W = 4096, E = 64 vs E = 4096.
+  const smallFrames = runScenario({
+    pendingFrames: 5, maxEvents: 64, fillRing: false, frames: 14, rateHz: 10000, timedSamples: 14000,
+  });
+  const largeFrames = runScenario({
+    pendingFrames: 512, maxEvents: 4096, fillRing: true, frames: 14, rateHz: 10000, timedSamples: 14000,
+  });
+  assert.equal(smallFrames.gapPerFrame, 0);
+  assert.equal(largeFrames.gapPerFrame, 0);
+  assert.equal(smallFrames.occupiedPerFrame, largeFrames.occupiedPerFrame);
+  assert.ok(smallFrames.occupiedPerFrame <= 2 * 14 + 2);
+  assert.ok(
+    largeFrames.medianMsPerSample <= smallFrames.medianMsPerSample * 10,
+    `frame ns/sample must not scale with window/ring: small=${smallFrames.medianMsPerSample} large=${largeFrames.medianMsPerSample}`,
+  );
 });
