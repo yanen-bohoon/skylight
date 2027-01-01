@@ -2358,6 +2358,39 @@ test('stream: 30000 canonical fractional-rate boundaries land on their exact slo
   assert.deepEqual(failures, []);
 });
 
+test('stream: nextDown rejects non-number inputs and keeps number monotonicity at exact boundaries', () => {
+  const rejected = [null, undefined, '1', {}, [], true, false, 1n, Symbol('x'), () => 1];
+  for (const value of rejected) {
+    assert.throws(
+      () => nextDown(value),
+      (error) => error instanceof TypeError && /nextDown must be called with a number/.test(error.message),
+      `nextDown(${String(value)}) must reject with TypeError`,
+    );
+  }
+  assert.throws(() => nextDown(), TypeError, 'missing argument must reject');
+  assert.throws(() => nextDown(new Number(1)), TypeError, 'boxed number is not a primitive number');
+
+  // Normal number behavior: strictly decreasing across exact neighbors and
+  // spot checks on 0, negative, and exact bracket/slot boundaries.
+  assert.equal(nextDown(0), -Number.MIN_VALUE);
+  assert.equal(nextDown(-0), -Number.MIN_VALUE);
+  assert.equal(nextDown(Number.MIN_VALUE), 0);
+  assert.equal(nextDown(-Number.MIN_VALUE), -2 * Number.MIN_VALUE);
+  assert.equal(nextDown(1), 1 - Number.EPSILON / 2);
+  assert.equal(nextDown(1 - Number.EPSILON / 2), 1 - Number.EPSILON);
+  assert.equal(nextDown(2), 2 - Number.EPSILON);
+  assert.equal(nextDown(-1), -1 - Number.EPSILON);
+  assert.equal(nextDown(Number.MAX_VALUE), Number.MAX_VALUE - 2 ** 971);
+  assert.equal(nextDown(Infinity), Number.MAX_VALUE);
+  assert.equal(nextDown(-Infinity), -Infinity);
+  assert.equal(Number.isNaN(nextDown(Number.NaN)), true);
+  for (const value of [0, 1, -1, 0.1, 123.456789, 1.7e12, -987.654321]) {
+    const below = nextDown(value);
+    assert.ok(below < value, `${below} < ${value}`);
+    assert.equal(nextDown(below) < below, true, `nextDown is strictly decreasing at ${value}`);
+  }
+});
+
 test('stream: canonical boundaries and nextDown stay exact across rates and session origins', () => {
   assert.equal(nextDown(0), -Number.MIN_VALUE);
   assert.equal(nextDown(1), 1 - Number.EPSILON / 2);

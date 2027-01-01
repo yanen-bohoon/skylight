@@ -44,9 +44,13 @@ const NEXT_DOWN_VIEW = new DataView(new ArrayBuffer(8));
 /**
  * Exact IEEE-754 double predecessor: the largest representable number strictly
  * below `value`. Non-finite inputs are handled per IEEE-754 (nextDown(+Inf) is
- * Number.MAX_VALUE, NaN and -Infinity are returned unchanged).
+ * Number.MAX_VALUE, NaN and -Infinity are returned unchanged). Non-number
+ * inputs are rejected explicitly instead of being coerced.
  */
 export function nextDown(value) {
+  if (typeof value !== 'number') {
+    throw new TypeError(`nextDown must be called with a number, received ${value === null ? 'null' : typeof value}`);
+  }
   if (Number.isNaN(value) || value === -Infinity) return value;
   if (value === Infinity) return Number.MAX_VALUE;
   if (value === 0) return -Number.MIN_VALUE;
