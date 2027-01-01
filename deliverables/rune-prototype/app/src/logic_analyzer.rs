@@ -80,6 +80,16 @@ const BOTTOM_BAR_NARROW_STACK_W: f32 = 520.0;
 /// keeps a margin above that). Below this the bar stacks a range + disclosure line
 /// above the action row and drops edge stats.
 const BOTTOM_BAR_WIDE_STACK_W: f32 = 1080.0;
+/// In wide non-lossy bars a status message shares the single line with the range, the
+/// secondary edge stats and the four wide actions. The 5000-row non-lossy export status
+/// `CSV 就绪 (5000 行，内存)` is ~128px (~138px with a wider CJK/fallback font), the edge
+/// stats ~73px (~86px in a wider mono fallback) and the four wide actions ~220px (~225px),
+/// so keeping the 180px range minimum needs 20 + 180 + 8 + 86 + 8 + 138 + 5 + 225 ≈ 670px
+/// (measured: 20 + 180 + 8 + 72.578 + 8 + 127.281 + 5 + 219.31 ≈ 640px). Below this
+/// threshold the bar stacks range + edge stats + status on the first line and the actions
+/// on the second, so edge stats and status never overlap the range or each other; above it
+/// the single line fits with ~30px of margin. Lossy bars keep their own wider thresholds.
+const BOTTOM_BAR_STATUS_STACK_W: f32 = 700.0;
 /// Below this reported width inside the stacked narrow bar the compact marker (~141.5px)
 /// and standard compact actions (~142.9px) leave too little room in the actions row:
 /// 12 + 141.5 + 6 + 142.9 ≈ 302px against a 285.5px pane. The display layer clamps the
@@ -4838,11 +4848,18 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
     };
     let narrow_stacked = narrow && avail_w < BOTTOM_BAR_NARROW_STACK_W;
     let wide_marker = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_MARKER_W;
-    let wide_stacked = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_STACK_W;
-    // Edge stats are secondary: the roomy single-line lossy bar keeps them, while the
-    // stacked lossy bar (and every narrow bar, which uses compact chrome) gives their
-    // width to the range and the lossy disclosure.
-    let show_edge = !narrow && (!lossy || !wide_stacked);
+    // Any wide status (lossy disclosure or the plain CSV/error/operation status) must make
+    // the bar fit-aware: below the stacking threshold the single line would overflow and
+    // push the status over the edge stats. Non-lossy bars stack at the narrower
+    // BOTTOM_BAR_STATUS_STACK_W and keep the edge stats on the first line.
+    let status_stacked =
+        !narrow && !lossy && la.last_status.is_some() && avail_w < BOTTOM_BAR_STATUS_STACK_W;
+    let wide_stacked =
+        !narrow && ((lossy && avail_w < BOTTOM_BAR_WIDE_STACK_W) || status_stacked);
+    // Edge stats are secondary: the roomy single-line bars keep them, while the stacked
+    // lossy bar (and every narrow bar, which uses compact chrome) gives their width to the
+    // range and the lossy disclosure. Non-lossy stacked bars keep them on the range line.
+    let show_edge = !narrow && !wide_stacked;
 
     if narrow_stacked || wide_stacked {
         // Two-line bar: the top line carries the range at full bar content width (plus
@@ -4867,6 +4884,18 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                     .truncate(),
             );
         if wide_stacked {
+            // Non-lossy stacked bars keep the secondary edge stats beside the range; the
+            // status after them is shrinkable, so a long message truncates instead of
+            // overflowing the bar, while the plain CSV confirmation fits untruncated.
+            if !lossy {
+                line1 = line1.child(
+                    text(edge_text.clone())
+                        .key("la-bottom-edge")
+                        .font(BOTTOM_BAR_RANGE_STACK_FONT)
+                        .color(t.text2)
+                        .nowrap(),
+                );
+            }
             if let Some(status) = la.last_status.as_deref() {
                 line1 = line1.child(
                     text(status)
@@ -6499,6 +6528,171 @@ mod tests {
         assert!(!status_ok.contains("lossy"), "{status_ok}");
         assert!(!csv_ok.contains("lossy_display_summary"));
         assert!(!csv_ok.contains("# decimated="));
+    }
+
+    #[test]
+    fn nonlossy_csv_export_status_geometry_stays_inside_bar_without_overlap() {
+        // Non-lossy 5000-row export (no decimation): last_status is the plain CSV
+        // confirmation, so none of the lossy stacking/marker rules apply. The wide bar
+        // must still be fit-aware: range, edge stats, status and the four actions stay
+        // fully visible inside the bar and pairwise non-overlapping from the 560px wide
+        // threshold up past the narrow single-line boundary.
+        let nonlossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 5000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 5000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(!csv.contains("# decimated="), "5000 rows must not be decimated");
+            assert!(!csv.contains("lossy_display_summary"));
+            let status = state
+                .logic_analyzer
+                .as_ref()
+                .unwrap()
+                .last_status
+                .clone()
+                .expect("non-lossy export status");
+            assert_eq!(status, "CSV 就绪 (5000 行，内存)");
+            assert!(!status_reports_lossy_summary(&status), "{status}");
+            state
+        };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        for width in [559.0f32, 560.0, 600.0, 631.0, 632.0, 633.0, 700.0, 800.0] {
+            let rt = render_la_rt(nonlossy_state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("non-lossy width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", &ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            if pane.rect[2] < BOTTOM_BAR_NARROW_W {
+                // Narrow chrome drops the edge stats and the long status text; only the
+                // range and the four compact actions remain, and the lossy compact marker
+                // is absent for a non-lossy export.
+                assert!(
+                    find_el(&els, "la-bottom-edge").is_none(),
+                    "{ctx}: narrow bar must not draw edge stats"
+                );
+                assert!(
+                    find_el(&els, "la-bottom-status").is_none(),
+                    "{ctx}: narrow bar has no status text"
+                );
+            } else {
+                let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+                assert_fully_visible(edge, &format!("{ctx}: edge"));
+                assert!(
+                    rect_inside(edge, bar, 0.5),
+                    "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                    edge.rect,
+                    bar.rect
+                );
+                assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+                let drawn_edge = displayed(&rt, "la-bottom-edge", &ctx);
+                assert!(!drawn_edge.is_empty(), "{ctx}: edge drawn text is empty");
+                items.push(("edge", edge.clone()));
+
+                let status = find_el(&els, "la-bottom-status").expect("wide status");
+                assert_eq!(status.text.as_deref(), Some("CSV 就绪 (5000 行，内存)"));
+                assert!(
+                    !status.text_cut,
+                    "{ctx}: non-lossy CSV status must stay fully drawn: rect={:?}",
+                    status.rect
+                );
+                assert_fully_visible(status, &format!("{ctx}: status"));
+                assert!(
+                    rect_inside(status, bar, 0.5),
+                    "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                    status.rect,
+                    bar.rect
+                );
+                let drawn_status = displayed(&rt, "la-bottom-status", &ctx);
+                assert_eq!(
+                    drawn_status, "CSV 就绪 (5000 行，内存)",
+                    "{ctx}: essential CSV feedback lost"
+                );
+                items.push(("status", status.clone()));
+            }
+
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                items.push((key, button.clone()));
+            }
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        }
     }
 
     #[test]
