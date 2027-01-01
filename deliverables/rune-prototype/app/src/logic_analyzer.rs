@@ -60,11 +60,27 @@ const BOTTOM_BAR_NARROW_W: f32 = 560.0;
 /// In wide bars below this width the full status competes with the action buttons,
 /// so the compact non-truncating lossy marker is shown alongside it.
 const BOTTOM_BAR_WIDE_MARKER_W: f32 = 800.0;
+/// Readable minimum width reserved for the measurement range text (channel, sample
+/// span and time scale). Secondary edge stats and the truncatable lossy status give
+/// way before the range drops below this; `D0 [0,6000) Δt=6…` needs ~103px.
+const BOTTOM_BAR_RANGE_MIN_W: f32 = 104.0;
 /// Below this pane width the narrow bottom bar cannot fit the compact lossy marker
-/// (~141.5px) and the four actions (~142.9px plus 4*5px gaps) on one line together
-/// with the bar padding (20px) and main gap (8px), which needs ~317px. The marker
-/// then stacks above the action row so marker, actions and range text stay visible.
-const BOTTOM_BAR_NARROW_STACK_W: f32 = 330.0;
+/// (~141.5px plus a 5px gap), the four compact actions (~142.9px including their
+/// 3*5px gaps) and the range minimum on one line together with the bar padding
+/// (20px), main gap (8px) and the left row's hidden-edge gap (8px): 20 + 104 + 8 +
+/// 8 + 141.5 + 5 + 142.9 ≈ 430px. The marker then stacks above the action row so
+/// marker, actions and a readable range text stay visible.
+const BOTTOM_BAR_NARROW_STACK_W: f32 = 430.0;
+/// Above the wide marker threshold, wide lossy bars below this width cannot keep
+/// the untruncated full status (~503px), the four wide actions (~219px), the edge
+/// stats (~73px) and the range minimum on one line with padding and gaps
+/// (20 + 104 + 8 + 73 + 8 + 5 + 219 + 503 ≈ 940px). The full status stacks above
+/// the action row until a single line can reserve the range minimum with the edge
+/// stats.
+const BOTTOM_BAR_WIDE_STACK_W: f32 = 940.0;
+/// Stacked status/marker line height: 13 + 22px action row = 35px, which fits the
+/// 36px bar inside its 0.5px top border clip without a 1px top crop.
+const BOTTOM_BAR_STACK_FONT: rune::TextStyle = rune::TextStyle::new(10.5, 400.0).lh(13.0);
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4705,10 +4721,11 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         .last_status
         .as_deref()
         .filter(|status| status_reports_lossy_summary(status));
-    let compact_marker = |status: &str| {
+    let lossy = lossy_status.is_some();
+    let compact_marker = |status: &str, font: rune::TextStyle| {
         text(LOSSY_STATUS_COMPACT)
             .key("la-bottom-status")
-            .font(tokens::UI_10_5)
+            .font(font)
             .color(t.warn_ink)
             .nowrap()
             .help(status.to_string())
@@ -4773,15 +4790,37 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
                 .color(Color::srgb(0x0B1120))
                 .max_lines(1),
         );
-    let narrow_stacked =
-        narrow && lossy_status.is_some() && avail_w < BOTTOM_BAR_NARROW_STACK_W;
-    let right = if narrow_stacked {
-        // At the minimum supported window with the widest sidebar and a horizontal
-        // split, one line cannot hold the compact marker and all four actions.
-        // Stack the marker above the actions so both stay fully visible and disjoint.
-        let mut stack = col().gap(0.0).items_end().min_w(0.0).shrink();
-        if let Some(status) = lossy_status {
-            stack = stack.child(compact_marker(status));
+    let narrow_stacked = narrow && lossy && avail_w < BOTTOM_BAR_NARROW_STACK_W;
+    let wide_marker = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_MARKER_W;
+    let wide_stacked =
+        !narrow && lossy && !wide_marker && avail_w < BOTTOM_BAR_WIDE_STACK_W;
+    // Edge stats are secondary: below the wide marker threshold the lossy marker and
+    // full status compete for the same line, so only the range keeps its width there.
+    let show_edge = !narrow && (!lossy || !wide_marker);
+    let right = if narrow_stacked || wide_stacked {
+        // One line cannot hold both the lossy disclosure (compact marker in narrow,
+        // full status in wide) and all four actions plus a readable range.
+        // Stack the disclosure above the actions so everything stays fully visible
+        // and disjoint inside the bar.
+        let mut stack = col()
+            .gap(0.0)
+            .items_end()
+            .min_w(0.0)
+            .shrink()
+            .self_end();
+        if narrow_stacked {
+            if let Some(status) = lossy_status {
+                stack = stack.child(compact_marker(status, BOTTOM_BAR_STACK_FONT));
+            }
+        } else if let Some(status) = la.last_status.as_deref() {
+            stack = stack.child(
+                text(status)
+                    .key("la-bottom-status")
+                    .font(BOTTOM_BAR_STACK_FONT)
+                    .color(t.success_ink)
+                    .max_lines(1)
+                    .truncate(),
+            );
         }
         stack.child(
             row()
@@ -4800,7 +4839,7 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
             // Narrow chrome drops the long status text, but CSV export remains reachable,
             // so a lossy export keeps a compact, non-truncating marker in the bar.
             if let Some(status) = lossy_status {
-                right = right.child(compact_marker(status));
+                right = right.child(compact_marker(status, tokens::UI_10_5));
             }
         } else {
             if let Some(status) = lossy_status {
@@ -4844,27 +4883,35 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         .items_center()
         .justify_between()
         .clip_corners([0.0; 4])
-        .child(
-            row()
+        .child({
+            let mut left = row()
                 .gap(8.0)
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(BOTTOM_BAR_RANGE_MIN_W)
                 .items_center()
                 .child(
                     text(range_text)
+                        .key("la-bottom-range")
                         .font(tokens::MONO_11)
                         .color(t.accent_ink)
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(BOTTOM_BAR_RANGE_MIN_W)
                         .max_lines(1)
                         .truncate(),
-                )
-                .child(if narrow {
-                    el().size(0.0, 0.0)
-                } else {
-                    text(edge_text).font(tokens::MONO_11).color(t.text2).max_lines(1)
-                }),
-        )
+                );
+            if narrow {
+                left = left.child(el().size(0.0, 0.0));
+            } else if show_edge {
+                left = left.child(
+                    text(edge_text)
+                        .key("la-bottom-edge")
+                        .font(tokens::MONO_11)
+                        .color(t.text2)
+                        .max_lines(1),
+                );
+            }
+            left
+        })
         .child(right)
 }
 
@@ -4951,13 +4998,17 @@ mod tests {
         cx >= px - tol && cy >= py - tol && cx + cw <= px + pw + tol && cy + ch <= py + ph + tol
     }
 
-    fn render_la(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+    fn render_la_rt(s: State, w: f32, h: f32) -> rune::Runtime<State> {
         let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut rt = rune::Runtime::new(s, crate::display::view, (w, h), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        rt.elements()
+        rt
+    }
+
+    fn render_la(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+        render_la_rt(s, w, h).elements()
     }
 
     fn la_state(width: LogicWidth) -> State {
@@ -5592,21 +5643,27 @@ mod tests {
             assert!(status.contains("不能保证保留每个通道的全部短脉冲"), "{status}");
             state
         };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
         let assert_bar_actions_inside = |els: &[rune::ElementInfo], bar: &rune::ElementInfo, ctx: &str| {
             for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
                 let button = find_el(els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
                 assert!(
-                    rect_inside(button, bar, 1.0),
+                    rect_inside(button, bar, 0.5),
                     "{ctx}: {key} overflows bottom bar: {:?} vs {:?}",
                     button.rect,
                     bar.rect
                 );
-                assert!(
-                    (button.visible[2] - button.rect[2]).abs() <= 0.5,
-                    "{ctx}: {key} clipped: rect={:?} visible={:?}",
-                    button.rect,
-                    button.visible
-                );
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
             }
         };
         let assert_compact_marker = |marker: &rune::ElementInfo, bar: &rune::ElementInfo, ctx: &str| {
@@ -5626,14 +5683,11 @@ mod tests {
                 "{ctx}: marker clipped: rect={:?} text_w={text_w}",
                 marker.rect
             );
+            // Fully visible in BOTH dimensions: a stacked marker must not lose its top
+            // pixel to the bottom bar's clip, so visible equals rect on every edge.
+            assert_fully_visible(marker, &format!("{ctx}: compact marker"));
             assert!(
-                (marker.visible[2] - marker.rect[2]).abs() <= 0.5,
-                "{ctx}: compact marker clipped: rect={:?} visible={:?}",
-                marker.rect,
-                marker.visible
-            );
-            assert!(
-                rect_inside(marker, bar, 1.0),
+                rect_inside(marker, bar, 0.5),
                 "{ctx}: marker outside bottom bar: {:?} vs {:?}",
                 marker.rect,
                 bar.rect
@@ -5646,27 +5700,71 @@ mod tests {
                 "{ctx}: marker help must carry full short-pulse warning"
             );
         };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        // Compares the text Rune actually draws (ElementDetails::displayed_text) against
+        // the un-elided ElementInfo.text source: a cut element must draw a leading source
+        // prefix ending in '…', never the whole source or a bare ellipsis.
+        let assert_drawn_prefix = |rt: &rune::Runtime<State>,
+                                   el: &rune::ElementInfo,
+                                   key: &str,
+                                   ctx: &str|
+         -> String {
+            let source = el.text.as_deref().unwrap_or("");
+            let drawn = displayed(rt, key, ctx);
+            if el.text_cut {
+                let prefix = drawn.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut {key} must draw an elided prefix ending in …: {drawn:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut {key} drew only an ellipsis: {drawn:?}");
+                assert!(
+                    source.starts_with(prefix),
+                    "{ctx}: {key} drawn prefix {drawn:?} is not a leading prefix of the source {source:?}"
+                );
+                assert_ne!(drawn, source, "{ctx}: cut {key} must not draw the whole source");
+            } else {
+                assert_eq!(drawn, source, "{ctx}: uncut {key} must draw its whole source");
+            }
+            drawn
+        };
         let short_pulse_warning = "不能保证保留每个通道的全部短脉冲";
-        // A single truncated status line keeps only a leading prefix. The short-pulse
-        // warning must stay before the "CSV 就绪…" tail that is elided first, so moving
-        // the warning after the tail must fail this assertion.
-        let assert_warning_precedes_elidable_tail = |full: &rune::ElementInfo, ctx: &str| {
-            let text = full.text.as_deref().unwrap_or("");
-            let warn_end = text
-                .find(short_pulse_warning)
-                .map(|i| i + short_pulse_warning.len())
-                .unwrap_or_else(|| panic!("{ctx}: missing short-pulse warning: {text}"));
-            let tail_start = text
-                .find("CSV 就绪")
-                .unwrap_or_else(|| panic!("{ctx}: missing CSV-ready tail: {text}"));
+        // Checks the drawn text, not the un-elided source. Wherever the drawn prefix
+        // reaches the elidable "CSV 就绪…" tail, the short-pulse warning must already be
+        // complete before it, so moving the warning after the tail turns this red. A cut
+        // prefix that stops before the warning is allowed only because the compact marker
+        // drawn whole in the same bar carries the warning (asserted by the callers).
+        let assert_drawn_warning_before_csv_tail = |drawn: &str, ctx: &str| {
+            if let Some(tail_start) = drawn.find("CSV 就绪") {
+                let warn_end = drawn
+                    .find(short_pulse_warning)
+                    .map(|i| i + short_pulse_warning.len())
+                    .unwrap_or_else(|| {
+                        panic!("{ctx}: drawn CSV tail without the short-pulse warning: {drawn:?}")
+                    });
+                assert!(
+                    warn_end <= tail_start,
+                    "{ctx}: drawn short-pulse warning must precede the elidable CSV tail: {drawn:?}"
+                );
+            }
+        };
+        let assert_compact_marker_drawn = |rt: &rune::Runtime<State>, key: &str, ctx: &str| {
+            let drawn = displayed(rt, key, ctx);
             assert!(
-                warn_end <= tail_start,
-                "{ctx}: short-pulse warning must stay in the retained prefix before the elidable CSV tail: {text}"
+                drawn.contains("短脉冲不保证"),
+                "{ctx}: compact marker drawn text lost the short-pulse warning: {drawn:?}"
+            );
+            assert!(
+                drawn.contains("有损") && drawn.contains("lossy"),
+                "{ctx}: compact marker drawn text: {drawn:?}"
             );
         };
 
         for (width, narrow) in [(559.0f32, true), (560.0f32, false)] {
-            let els = render_la(lossy_state(), width, 640.0);
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
             let ctx = format!("width={width}");
             let pane = find_el(&els, "la-primary-pane").expect("pane");
             assert!(
@@ -5680,22 +5778,31 @@ mod tests {
             if narrow {
                 let marker = find_el(&els, "la-bottom-status").expect("compact narrow status");
                 assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status", &ctx);
                 assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
             } else {
                 let marker = find_el(&els, "la-bottom-status-marker").expect("compact wide marker");
                 assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
                 assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
                 let full = find_el(&els, "la-bottom-status").expect("full wide status");
                 assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
-                assert!(rect_inside(full, bar, 1.0), "{ctx}: full status outside bottom bar");
+                assert_fully_visible(full, &format!("{ctx}: full status"));
+                assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
                 let full_text = full.text.as_deref().unwrap_or("");
                 assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
                 assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
-                assert!(full_text.contains("不能保证保留每个通道的全部短脉冲"), "{ctx}: {full_text}");
-                assert_warning_precedes_elidable_tail(full, &ctx);
+                assert!(full_text.contains(short_pulse_warning), "{ctx}: {full_text}");
                 // At the 560px threshold the full single-line status is cut by design; the
-                // compact non-truncating marker above must keep the warning visible anyway.
+                // drawn prefix must be a real elided source prefix, and the compact
+                // non-truncating marker drawn whole beside it keeps the warning visible
+                // when the prefix stops before the warning.
                 assert!(full.text_cut, "{ctx}: expected truncated status text at threshold");
+                let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", &ctx);
+                assert_drawn_warning_before_csv_tail(&drawn, &ctx);
+                if !drawn.contains(short_pulse_warning) {
+                    assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                }
             }
         }
 
@@ -5704,7 +5811,8 @@ mod tests {
         for (width, expect_compact_marker, expect_full_cut) in
             [(799.0f32, true, true), (800.0f32, false, false)]
         {
-            let els = render_la(lossy_state(), width, 640.0);
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
             let ctx = format!("width={width}");
             let pane = find_el(&els, "la-primary-pane").expect("pane");
             assert!(
@@ -5716,7 +5824,8 @@ mod tests {
             assert_bar_actions_inside(&els, bar, &ctx);
             let full = find_el(&els, "la-bottom-status").expect("full status");
             assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
-            assert!(rect_inside(full, bar, 1.0), "{ctx}: full status outside bottom bar");
+            assert_fully_visible(full, &format!("{ctx}: full status"));
+            assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
             assert_eq!(
                 full.text_cut, expect_full_cut,
                 "{ctx}: full status text_cut={} expected {expect_full_cut}",
@@ -5726,7 +5835,8 @@ mod tests {
             assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
             assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
             assert!(full_text.contains(short_pulse_warning), "{ctx}: {full_text}");
-            assert_warning_precedes_elidable_tail(full, &ctx);
+            let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", &ctx);
+            assert_drawn_warning_before_csv_tail(&drawn, &ctx);
             let wide_marker = find_el(&els, "la-bottom-status-marker");
             assert_eq!(
                 wide_marker.is_some(),
@@ -5735,8 +5845,19 @@ mod tests {
             );
             if let Some(marker) = wide_marker {
                 assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
                 let export = find_el(&els, "la-export-csv").expect("CSV button");
                 assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                if !drawn.contains(short_pulse_warning) {
+                    assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                }
+            } else {
+                // Untruncated full status draws its whole source, so the drawn text itself
+                // must show the short-pulse warning complete before the CSV tail.
+                assert!(
+                    drawn.contains(short_pulse_warning) && drawn.contains("CSV 就绪"),
+                    "{ctx}: uncut drawn status must carry warning and CSV tail: {drawn:?}"
+                );
             }
         }
 
@@ -5745,7 +5866,8 @@ mod tests {
         let mut split = lossy_state();
         split.host_split = Some("s2".into());
         split.host_split_vertical = false;
-        let els = render_la(split, 1024.0, 640.0);
+        let rt = render_la_rt(split, 1024.0, 640.0);
+        let els = rt.elements();
         let pane = find_el(&els, "la-primary-pane").expect("split pane");
         assert!(pane.rect[2] < BOTTOM_BAR_NARROW_W, "split pane width={}", pane.rect[2]);
         let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
@@ -5753,19 +5875,21 @@ mod tests {
         let export = find_el(&els, "la-export-csv").expect("split CSV button");
         let marker = find_el(&els, "la-bottom-status").expect("split compact status");
         assert_compact_marker(marker, bar, "1024x640 split");
+        assert_compact_marker_drawn(&rt, "la-bottom-status", "1024x640 split");
         assert!(rect_inside(marker, pane, 1.5), "split marker outside primary pane");
         assert!(!rects_overlap(marker, export), "split marker overlaps CSV button");
 
         // Minimum supported window (1024x640) + widest sidebar (440) + horizontal split:
         // the primary pane is 285.5 wide and enters the compact layout. The compact lossy
-        // marker and all four actions must be fully visible (visible rect == rect) and
-        // pairwise disjoint inside the bottom bar.
+        // marker and all four actions must be fully visible (visible rect == rect on every
+        // edge) and pairwise disjoint inside the bottom bar.
         let mut min_split = lossy_state();
         min_split.host_split = Some("s2".into());
         min_split.host_split_vertical = false;
         min_split.sidebar_width = 440.0;
         min_split.sidebar_open = true;
-        let els = render_la(min_split, 1024.0, 640.0);
+        let rt = render_la_rt(min_split, 1024.0, 640.0);
+        let els = rt.elements();
         let pane = find_el(&els, "la-primary-pane").expect("min-window split pane");
         assert!(
             (pane.rect[2] - 285.5).abs() < 0.5,
@@ -5777,16 +5901,12 @@ mod tests {
         assert_bar_actions_inside(&els, bar, "1024x640 max-sidebar split");
         let marker = find_el(&els, "la-bottom-status").expect("min-window split compact status");
         assert_compact_marker(marker, bar, "1024x640 max-sidebar split");
+        assert_compact_marker_drawn(&rt, "la-bottom-status", "1024x640 max-sidebar split");
         assert!(rect_inside(marker, pane, 1.5), "min-window split marker outside primary pane");
         let mut action_rects = Vec::new();
         for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
             let button = find_el(&els, key).unwrap_or_else(|| panic!("missing {key}"));
-            assert!(
-                (button.visible[2] - button.rect[2]).abs() <= 0.5,
-                "min-window split {key} clipped: rect={:?} visible={:?}",
-                button.rect,
-                button.visible
-            );
+            assert_fully_visible(button, &format!("min-window split {key}"));
             assert!(
                 rect_inside(button, bar, 0.5),
                 "min-window split {key} outside bar: {:?} vs {:?}",
@@ -5816,14 +5936,227 @@ mod tests {
 
         // 1280x820 wide layout above the marker threshold still shows the full status without
         // cutting the warning; no compact duplicate is needed there.
-        let els = render_la(lossy_state(), 1280.0, 820.0);
+        let rt = render_la_rt(lossy_state(), 1280.0, 820.0);
+        let els = rt.elements();
         let full = find_el(&els, "la-bottom-status").expect("wide full status");
         assert!(!full.text_cut, "1280x820 full status should fit");
+        assert_fully_visible(full, "1280x820 full status");
         assert!(find_el(&els, "la-bottom-status-marker").is_none());
         assert!(full.text.as_deref().unwrap().starts_with(LOSSY_STATUS_ZH));
         assert!(full.text.as_deref().unwrap().contains(LOSSY_STATUS_EN));
-        assert!(full.text.as_deref().unwrap().contains("不能保证保留每个通道的全部短脉冲"));
-        assert_warning_precedes_elidable_tail(full, "1280x820");
+        assert!(full.text.as_deref().unwrap().contains(short_pulse_warning));
+        let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", "1280x820");
+        assert!(
+            drawn.contains(short_pulse_warning) && drawn.contains("CSV 就绪"),
+            "1280x820 drawn status must carry warning and CSV tail: {drawn:?}"
+        );
+        assert_drawn_warning_before_csv_tail(&drawn, "1280x820");
+    }
+
+    #[test]
+    fn lossy_range_text_keeps_readable_width_and_drawn_prefix_across_layout_widths() {
+        let lossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(csv.contains("# decimated=lossy_display_summary"));
+            state
+        };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let assert_range_readable = |rt: &rune::Runtime<State>,
+                                     els: &[rune::ElementInfo],
+                                     bar: &rune::ElementInfo,
+                                     ctx: &str| {
+            let range = find_el(els, "la-bottom-range")
+                .unwrap_or_else(|| panic!("{ctx}: missing bottom range text"));
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}: rect={:?} visible={:?}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W,
+                range.rect,
+                range.visible
+            );
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            for key in [
+                "la-bottom-edge",
+                "la-bottom-status",
+                "la-bottom-status-marker",
+                "la-ch-cycle",
+                "la-pin-meas",
+                "la-export-csv",
+                "la-copy-summary",
+            ] {
+                if let Some(other) = find_el(els, key) {
+                    assert!(
+                        !rects_overlap(range, other),
+                        "{ctx}: range overlaps {key}: {:?} vs {:?}",
+                        range.rect,
+                        other.rect
+                    );
+                }
+            }
+            let source = range.text.as_deref().unwrap_or("");
+            let drawn = rt
+                .element_details("la-bottom-range")
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn range text"));
+            // The drawn prefix (not the un-elided ElementInfo.text) must keep the
+            // measurement channel, sample span and time scale visible.
+            assert!(
+                drawn.starts_with("D0 [0,6000) Δt=6"),
+                "{ctx}: drawn range text lost channel/span/time scale: {drawn:?} (rect width {})",
+                range.rect[2]
+            );
+            if range.text_cut {
+                let prefix = drawn.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut range must draw an elided prefix ending in …: {drawn:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: range drew only an ellipsis: {drawn:?}");
+                assert!(
+                    source.starts_with(prefix),
+                    "{ctx}: drawn range {drawn:?} is not a leading prefix of {source:?}"
+                );
+            } else {
+                assert_eq!(drawn, source, "{ctx}: uncut range must draw its whole source");
+            }
+        };
+        let assert_actions_inside = |els: &[rune::ElementInfo], bar: &rune::ElementInfo, ctx: &str| {
+            let mut rects = Vec::new();
+            for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+                let button = find_el(els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} overflows bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                for (other_key, other) in &rects {
+                    assert!(
+                        !rects_overlap(button, other),
+                        "{ctx}: actions overlap: {key} {:?} vs {other_key} {:?}",
+                        button.rect,
+                        other.rect
+                    );
+                }
+                rects.push((key, button.clone()));
+            }
+        };
+
+        // 440px sidebar + horizontal split: primary pane widths 329.5, 330 and 330.5
+        // straddle the old 330 stacking cliff. All three must keep a readable range and a
+        // stacked compact marker that is fully visible in both dimensions.
+        for (win, pane_w) in [(1112.0f32, 329.5f32), (1113.0, 330.0), (1114.0, 330.5)] {
+            let mut st = lossy_state();
+            st.host_split = Some("s2".into());
+            st.host_split_vertical = false;
+            st.sidebar_width = 440.0;
+            st.sidebar_open = true;
+            let rt = render_la_rt(st, win, 640.0);
+            let els = rt.elements();
+            let ctx = format!("split window={win} pane={pane_w}");
+            let pane = find_el(&els, "la-primary-pane").expect("split pane");
+            assert!(
+                (pane.rect[2] - pane_w).abs() < 0.5,
+                "{ctx}: pane width={} expected {pane_w}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert_range_readable(&rt, &els, bar, &ctx);
+            assert_actions_inside(&els, bar, &ctx);
+            let marker = find_el(&els, "la-bottom-status").expect("stacked compact marker");
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            assert!(!marker.text_cut, "{ctx}: compact marker must not be truncated");
+            assert_fully_visible(marker, &format!("{ctx}: stacked compact marker"));
+            assert!(
+                rect_inside(marker, bar, 0.5),
+                "{ctx}: stacked marker outside bottom bar: {:?} vs {:?}",
+                marker.rect,
+                bar.rect
+            );
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+        }
+
+        // Single-pane pane widths across both thresholds (559/560 narrow, 799/800 marker,
+        // 939.5/940 status stacking) and the minimum 285.5 pane all keep the range readable.
+        for width in [
+            285.5f32, 329.5, 330.0, 330.5, 350.0, 400.0, 429.5, 430.0, 500.0, 559.0, 560.0, 600.0,
+            700.0, 799.0, 800.0, 820.0, 900.0, 939.5, 940.0, 1280.0,
+        ] {
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            let pane_w = pane.rect[2];
+            let expected_pane = if width == 1280.0 { 960.0 } else { width };
+            let ctx = format!("window={width} pane={pane_w}");
+            assert!(
+                (pane_w - expected_pane).abs() < 0.5,
+                "{ctx}: pane width={pane_w} expected {expected_pane}"
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_range_readable(&rt, &els, bar, &ctx);
+            assert_actions_inside(&els, bar, &ctx);
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            if pane_w < BOTTOM_BAR_NARROW_W {
+                let marker = find_el(&els, "la-bottom-status").expect("compact narrow marker");
+                assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+                assert!(!marker.text_cut, "{ctx}: compact marker must not be truncated");
+                assert_fully_visible(marker, &format!("{ctx}: compact narrow marker"));
+                assert!(rect_inside(marker, bar, 0.5), "{ctx}: narrow marker outside bar");
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                assert!(find_el(&els, "la-bottom-status-marker").is_none(), "{ctx}");
+            } else {
+                let full = find_el(&els, "la-bottom-status").expect("full status");
+                assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+                assert_fully_visible(full, &format!("{ctx}: full status"));
+                assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
+                let wide_marker = find_el(&els, "la-bottom-status-marker");
+                assert_eq!(
+                    wide_marker.is_some(),
+                    pane_w < BOTTOM_BAR_WIDE_MARKER_W,
+                    "{ctx}: compact wide marker presence"
+                );
+                assert_eq!(
+                    full.text_cut,
+                    wide_marker.is_some(),
+                    "{ctx}: full status cut={} with marker present={}",
+                    full.text_cut,
+                    wide_marker.is_some()
+                );
+                if let Some(marker) = wide_marker {
+                    assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+                    assert!(!marker.text_cut, "{ctx}: compact wide marker must not be truncated");
+                    assert_fully_visible(marker, &format!("{ctx}: compact wide marker"));
+                    assert!(rect_inside(marker, bar, 0.5), "{ctx}: wide marker outside bar");
+                    assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                }
+            }
+        }
     }
 
     #[test]
