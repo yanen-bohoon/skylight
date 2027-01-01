@@ -1030,70 +1030,22 @@ export function describeBreakPhases(rawBreaks, {
       phaseUnknown: false,
     }));
   }
-  const defaultUnit = unit === 'sample' ? 'sample' : 'byte';
-  const records = [];
-  const mergedByOffset = new Map();
-  for (let index = 0; index < rawBreaks.length; index += 1) {
-    const parsed = parseBreakEntry(rawBreaks[index], { width, sampleBaseOffset, defaultUnit });
-    if (parsed === null) {
-      records.push({ index, entry: null });
-      continue;
-    }
-    const entry = {
-      offsetBytes: Number.isInteger(parsed.offsetBytes) && parsed.offsetBytes >= 0 ? parsed.offsetBytes : 0,
-      reasons: normalizeBreakReasonList(parsed.reasons ?? ['discontinuity']),
-      overflow: parsed.overflow === true,
-      taintToEnd: parsed.taintToEnd === true || parsed.overflow === true,
-    };
-    if (parsed.proofRejected === true) entry.proofInvalid = true;
-    if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) entry.anchor = { ...parsed.proofAnchor };
-    if (Number.isSafeInteger(parsed.lostByteCount) && parsed.lostByteCount >= 0) entry.lostByteCount = parsed.lostByteCount;
-    records.push({ index, entry });
-    const offset = entry.offsetBytes;
-    let merged = mergedByOffset.get(offset);
-    if (merged === undefined) {
-      merged = {
-        offsetBytes: offset,
-        reasons: [...entry.reasons],
-        overflow: entry.overflow === true,
-        taintToEnd: entry.taintToEnd === true,
-        ...(entry.proofInvalid === true ? { proofInvalid: true } : {}),
-        ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
-        ...(entry.lostByteCount === undefined ? {} : { lostByteCount: entry.lostByteCount }),
-      };
-      if (merged.overflow) {
-        merged.taintToEnd = true;
-        delete merged.anchor;
-        delete merged.lostByteCount;
-        delete merged.proofInvalid;
-      }
-      mergedByOffset.set(offset, merged);
-      continue;
-    }
-    for (const reason of entry.reasons) {
-      if (!merged.reasons.includes(reason)) merged.reasons.push(reason);
-    }
-    if (entry.overflow === true) {
-      merged.overflow = true;
-      merged.taintToEnd = true;
-      delete merged.anchor;
-      delete merged.lostByteCount;
-      delete merged.proofInvalid;
-      continue;
-    }
-    if (merged.overflow === true) continue;
-    mergeNormalizedBreakProof(merged, entry);
-  }
-  const ordered = [...mergedByOffset.values()].sort((a, b) => a.offsetBytes - b.offsetBytes);
-  apply16BitBreakPhases(ordered);
+  // Same normalization as normalizeBreakOffsets and build16BitPhaseRuns so
+  // every entry point annotates a shared offset identically.
+  const { merged, rawKeys } = normalizeBreakTable(rawBreaks, {
+    width: LA_WIDTH_16,
+    sampleBaseOffset,
+    unit,
+  });
   const output = new Array(rawBreaks.length);
-  for (const record of records) {
-    if (record.entry === null) {
-      output[record.index] = { phase: 'unknown', phaseUnknown: true, phaseSource: 'unproven', reasons: [PHASE_UNKNOWN_REASON] };
+  for (let index = 0; index < rawBreaks.length; index += 1) {
+    const key = rawKeys[index];
+    if (key === null) {
+      output[index] = { phase: 'unknown', phaseUnknown: true, phaseSource: 'unproven', reasons: [PHASE_UNKNOWN_REASON] };
       continue;
     }
-    const entry = mergedByOffset.get(record.entry.offsetBytes);
-    output[record.index] = {
+    const entry = merged.get(key);
+    output[index] = {
       phase: entry.phase,
       phaseUnknown: entry.phaseUnknown === true,
       ...(entry.phaseSource === undefined ? {} : { phaseSource: entry.phaseSource }),
@@ -1338,19 +1290,29 @@ function mergeNormalizedBreakProof(existing, entry) {
 }
 
 /**
- * Normalize capture-store break entries (byte offsets or sample offsets) into
- * absolute sample boundary entries. Input broken by a seq gap, bad frame or
- * resync is converted without guessing a missing-sample count.
+ * Shared break-table normalization: parse each entry, group same-offset
+ * entries regardless of input order, merge reasons, poison conflicting
+ * proofs, let overflow sentinels win, sort by offset and (for 16-bit) apply
+ * the phase rules once. normalizeBreakOffsets, describeBreakPhases,
+ * build16BitPhaseRuns and the bounded break store all consume this result so
+ * every entry point fails closed identically on same-offset conflicts.
+ *
+ * Returns { ordered, merged, rawKeys }: the ordered merged entries (already
+ * phase-annotated for 16-bit), the key → merged entry map, and the key parsed
+ * for each raw input index (or null when the input could not be parsed).
  */
-export function normalizeBreakOffsets(rawBreaks, {
+function normalizeBreakTable(rawBreaks, {
   width = 8,
   sampleBaseOffset = 0,
   unit = 'byte',
 } = {}) {
-  if (!Array.isArray(rawBreaks)) return [];
+  const is16 = width === LA_WIDTH_16;
+  const list = Array.isArray(rawBreaks) ? rawBreaks : [];
   const defaultUnit = unit === 'sample' ? 'sample' : 'byte';
   const merged = new Map();
-  for (const item of rawBreaks) {
+  const rawKeys = new Array(list.length).fill(null);
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index];
     const parsed = parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit });
     if (parsed === null) continue;
     const entry = {
@@ -1372,7 +1334,7 @@ export function normalizeBreakOffsets(rawBreaks, {
       entry.taintToEnd = true;
       if (Number.isInteger(parsed.droppedBreaks) && parsed.droppedBreaks > 0) entry.droppedBreaks = parsed.droppedBreaks;
     }
-    if (width === LA_WIDTH_16) {
+    if (is16) {
       if (!isOverflow) {
         if (parsed.proofRejected === true) entry.proofInvalid = true;
         if (parsed.proofAnchor !== undefined && parsed.proofAnchor !== null) {
@@ -1386,9 +1348,13 @@ export function normalizeBreakOffsets(rawBreaks, {
         if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0) entry.offsetBytes = parsed.rawOffsetBytes;
         else if (Number.isInteger(entry.offsetSamples) && entry.offsetSamples >= 0) entry.offsetBytes = entry.offsetSamples * 2;
         else if (Number.isInteger(entry.gapStart) && entry.gapStart >= 0) entry.offsetBytes = entry.gapStart * 2;
+        else entry.offsetBytes = 0;
       }
     }
-    const key = `${entry.gapStart}:${entry.gapEnd}`;
+    // 16-bit phases are defined per absolute byte offset, so same-offset
+    // entries share one group even when their sample-boundary framing differs.
+    const key = is16 ? `offset:${entry.offsetBytes}` : `${entry.gapStart}:${entry.gapEnd}`;
+    rawKeys[index] = key;
     const existing = merged.get(key);
     if (existing === undefined) {
       merged.set(key, entry);
@@ -1409,7 +1375,7 @@ export function normalizeBreakOffsets(rawBreaks, {
     } else if (existing.overflow === true) {
       // An existing overflow sentinel is terminal; later proof claims at the
       // same offset cannot reopen it.
-    } else if (width === LA_WIDTH_16) {
+    } else if (is16) {
       mergeNormalizedBreakProof(existing, entry);
     }
     if (entry.taintToEnd === true) {
@@ -1420,29 +1386,43 @@ export function normalizeBreakOffsets(rawBreaks, {
       delete existing.proofInvalid;
     }
     if (existing.droppedBreaks === undefined && entry.droppedBreaks !== undefined) existing.droppedBreaks = entry.droppedBreaks;
-    if (width === LA_WIDTH_16) {
+    if (is16) {
       if (Number.isInteger(entry.offsetBytes) && entry.offsetBytes >= 0
         && (!Number.isInteger(existing.offsetBytes) || entry.offsetBytes < existing.offsetBytes)) {
         existing.offsetBytes = entry.offsetBytes;
       }
     }
   }
-  const normalized = [...merged.values()];
-  if (width === LA_WIDTH_16) {
-    normalized.sort((a, b) => (
+  let ordered;
+  if (is16) {
+    ordered = [...merged.values()].sort((a, b) => (
       ((Number.isInteger(a.offsetBytes) ? a.offsetBytes : 0) - (Number.isInteger(b.offsetBytes) ? b.offsetBytes : 0))
       || (a.gapStart - b.gapStart)
       || (a.gapEnd - b.gapEnd)
     ));
-    apply16BitBreakPhases(normalized);
+    apply16BitBreakPhases(ordered);
   } else {
-    normalized.sort((a, b) => (a.gapStart - b.gapStart) || (a.gapEnd - b.gapEnd));
+    ordered = [...merged.values()].sort((a, b) => (a.gapStart - b.gapStart) || (a.gapEnd - b.gapEnd));
   }
-  for (const entry of normalized) {
+  for (const entry of ordered) {
     entry.reason = entry.reasons[0];
     delete entry.proofInvalid;
   }
-  return normalized;
+  return { ordered, merged, rawKeys };
+}
+
+/**
+ * Normalize capture-store break entries (byte offsets or sample offsets) into
+ * absolute sample boundary entries. Input broken by a seq gap, bad frame or
+ * resync is converted without guessing a missing-sample count.
+ */
+export function normalizeBreakOffsets(rawBreaks, {
+  width = 8,
+  sampleBaseOffset = 0,
+  unit = 'byte',
+} = {}) {
+  if (!Array.isArray(rawBreaks)) return [];
+  return normalizeBreakTable(rawBreaks, { width, sampleBaseOffset, unit }).ordered;
 }
 
 function buildWindowSegmentation({ start, end, base, breaks }) {
@@ -1549,13 +1529,15 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
   const initialPhase = mod2(byteBase);
   const baseSample = Math.floor(byteBase / 2);
   const totalSamplesAbs = baseSample + Math.floor(length / 2);
-  const ordered = [];
-  for (const entry of Array.isArray(breaks) ? breaks : []) {
-    if (entry === null || typeof entry !== 'object') continue;
-    if (!Number.isSafeInteger(entry.offsetBytes) || entry.offsetBytes < 0) continue;
-    ordered.push(entry);
-  }
-  ordered.sort((a, b) => a.offsetBytes - b.offsetBytes);
+  // Normalize through the shared table so sorting, same-offset grouping,
+  // conflicting-proof poisoning and overflow priority match normalize,
+  // describe, the break store and readSamples for raw entries passed directly.
+  const { ordered } = normalizeBreakTable(Array.isArray(breaks) ? breaks : [], {
+    width: LA_WIDTH_16,
+    sampleBaseOffset: 0,
+    unit: 'byte',
+  });
+  const entries = ordered.filter((entry) => Number.isSafeInteger(entry.offsetBytes) && entry.offsetBytes >= 0);
   const state = { known: true, terminal: false, shift: 0 };
   const runs = [];
   const pendingInfos = [];
@@ -1598,7 +1580,7 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
     state.known = false;
   };
   let runStart = 0;
-  for (const entry of ordered) {
+  for (const entry of entries) {
     const bufferByte = entry.offsetBytes - byteBase;
     if (bufferByte <= 0) {
       applyEntry(entry, bufferByte);

@@ -86,6 +86,10 @@ function mergeBreakProof(target, resolution) {
  */
 export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
   const entries = [];
+  // Same-offset merges (and conflict poisoning) apply to any entry in the
+  // table, not only the most recently appended one, so out-of-order break
+  // writes collapse onto one offset-keyed entry.
+  const entriesByOffset = new Map();
   let dropped = 0;
   let firstDroppedOffset = null;
   const droppedReasons = [];
@@ -128,57 +132,57 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
       const proofResolution = overflowInput
         ? { state: 'none', proof: null }
         : extractBreakProofMeta(meta, normalized);
-      const last = entries[entries.length - 1];
-      if (last !== undefined && last.offsetBytes === offset) {
+      const existing = entriesByOffset.get(offset);
+      if (existing !== undefined) {
         if (overflowInput) {
-          const merged = canonicalOverflowReasons([...last.reasons, ...normalized]);
-          last.reasons = merged;
-          last.reason = merged[0];
-          last.overflow = true;
-          last.taintToEnd = true;
-          delete last.anchor;
-          delete last.lostByteCount;
-          delete last.proofInvalid;
+          const merged = canonicalOverflowReasons([...existing.reasons, ...normalized]);
+          existing.reasons = merged;
+          existing.reason = merged[0];
+          existing.overflow = true;
+          existing.taintToEnd = true;
+          delete existing.anchor;
+          delete existing.lostByteCount;
+          delete existing.proofInvalid;
           if (sourceDropped > 0) {
-            const prior = Number.isInteger(last.droppedBreaks) ? last.droppedBreaks : 0;
-            last.droppedBreaks = prior + sourceDropped;
+            const prior = Number.isInteger(existing.droppedBreaks) ? existing.droppedBreaks : 0;
+            existing.droppedBreaks = prior + sourceDropped;
           }
         } else {
           for (const reason of normalized) {
-            if (!last.reasons.includes(reason)) last.reasons.push(reason);
+            if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
           }
-          if (last.overflow === true) {
-            last.taintToEnd = true;
-            delete last.anchor;
-            delete last.lostByteCount;
-            delete last.proofInvalid;
-            return last;
+          if (existing.overflow === true) {
+            existing.taintToEnd = true;
+            delete existing.anchor;
+            delete existing.lostByteCount;
+            delete existing.proofInvalid;
+            return existing;
           }
           // Reasons merged onto an existing proof can invalidate it (e.g. a
           // resync reason), so re-validate the combined break before keeping
           // or attaching a proof.
-          if (last.proofInvalid === true) {
-            rejectBreakProof(last);
-          } else if (last.anchor !== undefined || last.lostByteCount !== undefined) {
+          if (existing.proofInvalid === true) {
+            rejectBreakProof(existing);
+          } else if (existing.anchor !== undefined || existing.lostByteCount !== undefined) {
             const combined = parsePhaseProof(
               {
-                ...(last.anchor === undefined ? {} : { anchor: last.anchor }),
-                ...(last.lostByteCount === undefined ? {} : { lostByteCount: last.lostByteCount }),
+                ...(existing.anchor === undefined ? {} : { anchor: existing.anchor }),
+                ...(existing.lostByteCount === undefined ? {} : { lostByteCount: existing.lostByteCount }),
               },
-              { reasons: last.reasons },
+              { reasons: existing.reasons },
             );
-            if (combined.state !== 'valid') rejectBreakProof(last);
+            if (combined.state !== 'valid') rejectBreakProof(existing);
           }
           if (proofResolution.state === 'valid') {
-            const combined = parsePhaseProof(proofResolution.proof, { reasons: last.reasons });
-            mergeBreakProof(last, combined.state === 'valid'
+            const combined = parsePhaseProof(proofResolution.proof, { reasons: existing.reasons });
+            mergeBreakProof(existing, combined.state === 'valid'
               ? { state: 'valid', proof: proofResolution.proof }
               : { state: 'invalid', proof: null });
           } else {
-            mergeBreakProof(last, proofResolution);
+            mergeBreakProof(existing, proofResolution);
           }
         }
-        return last;
+        return existing;
       }
       if (entries.length >= maxBreaks) {
         if (overflowInput) {
@@ -208,10 +212,15 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
         }
       }
       entries.push(entry);
+      entriesByOffset.set(offset, entry);
       return entry;
     },
     list() {
-      const result = entries.map((entry) => ({
+      // Canonical ascending offset order regardless of write order; the
+      // overflow sentinel stays appended because its offset may not be the
+      // highest when out-of-order writes were dropped.
+      const ordered = [...entries].sort((a, b) => a.offsetBytes - b.offsetBytes);
+      const result = ordered.map((entry) => ({
         offsetBytes: entry.offsetBytes,
         reason: entry.reason,
         reasons: [...entry.reasons],

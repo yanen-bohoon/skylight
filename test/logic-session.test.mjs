@@ -20,6 +20,7 @@ import {
   BREAK_TABLE_OVERFLOW_REASON,
   MAX_STORE_BREAKS,
 } from '../host/logic-stream.js';
+import { build16BitPhaseRuns } from '../host/logic-analysis.js';
 
 const CONFIG_8 = { width: 8, clkSrc: 1, sampleCount: 64 };
 
@@ -1827,6 +1828,29 @@ function paginateSamplePages(session, limit) {
   assert.fail(`pagination did not terminate at limit ${limit}`);
 }
 
+function expectedPageSampleStart(store, offsetBytes) {
+  const stats = store.stats();
+  const byteBase = stats.oldestOffset;
+  const runs = build16BitPhaseRuns({
+    byteLength: stats.bufferedBytes,
+    byteBase,
+    breaks: store.breaks(),
+  }).runs;
+  const startRel = offsetBytes - byteBase;
+  for (const run of runs) {
+    if (!run.phaseKnown || run.alignStartByte === null) continue;
+    const firstRel = run.alignStartByte;
+    let pairRel = firstRel;
+    if (pairRel < startRel) pairRel = firstRel + 2 * Math.ceil((startRel - firstRel) / 2);
+    if (pairRel >= startRel && pairRel + 1 < run.endByte) {
+      // Sample index of the first decoded pair, anchored on the run's
+      // firstAbsoluteSample computed by build16BitPhaseRuns.
+      return run.firstAbsoluteSample + (pairRel - firstRel) / 2;
+    }
+  }
+  return null;
+}
+
 function assertKnownReanchorPagination(session, limit, expectedSamples) {
   const full = session.readSamples({ limit: 100 });
   assert.equal(full.ok, true, JSON.stringify(full));
@@ -1835,6 +1859,14 @@ function assertKnownReanchorPagination(session, limit, expectedSamples) {
   assert.equal(full.value.samplesSuppressed, undefined);
   assert.equal(full.value.complete, false);
   assert.deepEqual(full.value.samples, expectedSamples, `full window limit 100`);
+  const store = session.currentCapture.store;
+  if (full.value.sampleCount > 0) {
+    assert.equal(
+      full.value.sampleStart,
+      expectedPageSampleStart(store, full.value.offsetBytes),
+      'full window sampleStart',
+    );
+  }
   const pages = paginateSamplePages(session, limit);
   const collected = [];
   let offset = full.value.oldestOffset;
@@ -1852,6 +1884,16 @@ function assertKnownReanchorPagination(session, limit, expectedSamples) {
     // A 16-bit page may add one byte past `limit` to close its final pair.
     assert.ok(page.byteLength <= limit + 1, label);
     assert.equal(Buffer.from(page.dataBase64, 'base64').length, page.byteLength, label);
+    if (page.sampleCount > 0) {
+      // sampleStart must be the logical index of the first decoded pair, not a
+      // fixed floor(offsetBytes / 2) that misreports odd high-byte page heads.
+      const expectedSampleStart = expectedPageSampleStart(store, page.offsetBytes);
+      assert.notEqual(expectedSampleStart, null, label);
+      assert.equal(page.sampleStart, expectedSampleStart, `${label} sampleStart`);
+    } else {
+      // No decoded pair: sampleStart is the nominal page sample coordinate.
+      assert.equal(page.sampleStart, Math.floor(page.offsetBytes / 2), `${label} empty sampleStart`);
+    }
     collected.push(...page.samples);
     offset += page.byteLength;
     if (index === pages.length - 1) {
@@ -2299,5 +2341,241 @@ test('item349 multi-break odd loss then anchor paginates exactly and cursor cros
     } finally {
       await session.close();
     }
+  }
+});
+
+test('item349 round2 sampleStart follows the first decoded pair at odd page heads (stream + burst)', async () => {
+  const prefix3 = Uint8Array.from([0x00, 0x00, 0x01]);
+  const post8 = Uint8Array.from([0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00]);
+  const anchor0 = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  const expectedPage = { offsetBytes: 3, byteLength: 3, sampleStart: 2, samples: [768], nextOffset: 6 };
+  const expectedLimitThree = [
+    { offsetBytes: 0, byteLength: 3, sampleStart: 0, samples: [0], nextOffset: 3, eof: false },
+    { ...expectedPage, eof: false },
+    { offsetBytes: 6, byteLength: 4, sampleStart: 3, samples: [1024, 1280], nextOffset: 10, eof: false },
+    { offsetBytes: 10, byteLength: 1, sampleStart: 5, samples: [], nextOffset: null, eof: true },
+  ];
+  const checkLimitThree = (session, label) => {
+    const pages = paginateSamplePages(session, 3);
+    assert.equal(pages.length, expectedLimitThree.length, label);
+    for (let index = 0; index < pages.length; index += 1) {
+      const page = pages[index];
+      const expected = expectedLimitThree[index];
+      const pageLabel = `${label} page=${index}`;
+      assert.equal(page.offsetBytes, expected.offsetBytes, pageLabel);
+      assert.equal(page.byteLength, expected.byteLength, pageLabel);
+      assert.equal(page.sampleStart, expected.sampleStart, pageLabel);
+      assert.deepEqual(page.samples, expected.samples, pageLabel);
+      assert.equal(page.sampleCount, expected.samples.length, pageLabel);
+      assert.equal(page.nextOffset, expected.nextOffset, pageLabel);
+      assert.equal(page.eof, expected.eof, pageLabel);
+    }
+    const stats = session.currentCapture.store.stats();
+    const runs = build16BitPhaseRuns({
+      byteLength: stats.bufferedBytes,
+      byteBase: stats.oldestOffset,
+      breaks: session.currentCapture.store.breaks(),
+    }).runs;
+    const reanchorRun = runs.find((run) => run.startByte === 3);
+    assert.equal(reanchorRun.phaseKnown, true, label);
+    assert.equal(reanchorRun.alignStartByte, 4, label);
+    assert.equal(reanchorRun.firstAbsoluteSample, 2, label);
+    // Offset 3 is an orphan high byte; the offset-3 page starts at the run's
+    // firstAbsoluteSample (2), not at floor(3 / 2) = 1.
+    assert.equal(pages[1].sampleStart, reanchorRun.firstAbsoluteSample, label);
+    assert.equal(pages[2].sampleStart, reanchorRun.firstAbsoluteSample + 1, label);
+  };
+
+  for (const kind of ['stream', 'burst']) {
+    const captured = kind === 'stream'
+      ? await captureStreamPhase({ prefix: prefix3, post: post8, proof: { lostByteCount: 2 } })
+      : await captureBurstPhase({ prefix: prefix3, post: post8, proof: { lostByteCount: 2 } });
+    try {
+      checkLimitThree(captured.session, `lost2@3 ${kind}`);
+
+      // Mixed cursor limits 1,1,2,3: the offset-3 page decodes its first pair
+      // at byte 4 and reports sampleStart 2.
+      const sequence = [];
+      let cursor = null;
+      for (const limit of [1, 1, 2, 3]) {
+        const result = cursor === null
+          ? captured.session.readSamples({ limit })
+          : captured.session.readSamples({ cursor, limit });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        sequence.push(result.value);
+        cursor = result.value.nextCursor;
+      }
+      assert.deepEqual(sequence.map((page) => ({
+        offsetBytes: page.offsetBytes,
+        sampleStart: page.sampleStart,
+        samples: page.samples,
+        nextOffset: page.nextOffset,
+      })), [
+        { offsetBytes: 0, sampleStart: 0, samples: [0], nextOffset: 2 },
+        { offsetBytes: 2, sampleStart: 1, samples: [], nextOffset: 3 },
+        { offsetBytes: 3, sampleStart: 2, samples: [768], nextOffset: 6 },
+        { offsetBytes: 6, sampleStart: 3, samples: [1024, 1280], nextOffset: 10 },
+      ], `mixed cursor 1,1,2,3 ${kind}`);
+
+      // Mixed cursor limits 1,1,1,2 crosses the orphan high byte at offset 3
+      // and decodes its first pair at byte 4; the empty odd page keeps the
+      // nominal page sample coordinate.
+      const mixed = [];
+      let mixedCursor = null;
+      for (const limit of [1, 1, 1, 2]) {
+        const result = mixedCursor === null
+          ? captured.session.readSamples({ limit })
+          : captured.session.readSamples({ cursor: mixedCursor, limit });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        mixed.push(result.value);
+        mixedCursor = result.value.nextCursor;
+      }
+      assert.deepEqual(mixed.map((page) => [page.offsetBytes, page.sampleStart, page.samples]), [
+        [0, 0, [0]],
+        [2, 1, []],
+        [3, 1, []],
+        [4, 2, [768]],
+      ], `mixed cursor 1,1,1,2 ${kind}`);
+    } finally {
+      await captured.session.close();
+    }
+  }
+
+  // Odd/even phase combinations: odd loss at 3, anchor at 3, even loss at 3,
+  // anchor at 4 and even loss at 4 all paginate with sampleStart anchored to
+  // build16BitPhaseRuns firstAbsoluteSample for limits 1..8 (stream + burst).
+  const prefix4 = Uint8Array.from([0x00, 0x00, 0x02, 0x00]);
+  const post8Even = Uint8Array.from([0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06, 0x00]);
+  const combinations = [
+    { label: 'lost1@3', prefix: prefix3, post: post8, proof: { lostByteCount: 1 }, expected: [0, 2, 3, 4, 5] },
+    { label: 'anchor@3', prefix: prefix3, post: post8, proof: { anchor: anchor0 }, expected: [0, 2, 3, 4, 5] },
+    { label: 'lost2@3', prefix: prefix3, post: post8, proof: { lostByteCount: 2 }, expected: [0, 768, 1024, 1280] },
+    { label: 'anchor@4', prefix: prefix4, post: post8Even, proof: { anchor: anchor0 }, expected: [0, 2, 3, 4, 5, 6] },
+    { label: 'lost2@4', prefix: prefix4, post: post8Even, proof: { lostByteCount: 2 }, expected: [0, 2, 3, 4, 5, 6] },
+  ];
+  for (const entry of combinations) {
+    for (const kind of ['stream', 'burst']) {
+      if (kind === 'burst' && entry.label === 'lost2@4') continue;
+      const captured = kind === 'stream'
+        ? await captureStreamPhase({ prefix: entry.prefix, post: entry.post, proof: entry.proof })
+        : await captureBurstPhase({ prefix: entry.prefix, post: entry.post, proof: entry.proof });
+      try {
+        for (let limit = 1; limit <= 8; limit += 1) {
+          assertKnownReanchorPagination(captured.session, limit, entry.expected);
+        }
+        // Every page that begins exactly at a known run's alignStartByte
+        // reports that run's firstAbsoluteSample.
+        const store = captured.session.currentCapture.store;
+        const stats = store.stats();
+        const runs = build16BitPhaseRuns({
+          byteLength: stats.bufferedBytes,
+          byteBase: stats.oldestOffset,
+          breaks: store.breaks(),
+        }).runs.filter((run) => run.phaseKnown && run.alignStartByte !== null && run.firstAbsoluteSample !== null);
+        const pages = paginateSamplePages(captured.session, 1);
+        for (const page of pages) {
+          if (page.sampleCount === 0) continue;
+          const pageRel = page.offsetBytes - stats.oldestOffset;
+          for (const run of runs) {
+            if (pageRel === run.alignStartByte) {
+              assert.equal(page.sampleStart, run.firstAbsoluteSample, `${entry.label} ${kind} limit=1 offset=${page.offsetBytes}`);
+            }
+          }
+        }
+      } finally {
+        await captured.session.close();
+      }
+    }
+  }
+});
+
+test('item349 round2 stream out-of-order conflicting proofs stay phase-unknown and readSamples never emits known samples', async () => {
+  const bytes = new Uint8Array(24);
+  // Non-zero suffix bytes so a leaked known sample from the tainted suffix
+  // (offsets 10..23) is distinguishable from trusted prefix zeros.
+  bytes.fill(0x5a, 10);
+  const { fake, session } = await makeSession();
+  try {
+    const started = await session.startStream({ config: { width: 16, clkSrc: 1, sampleCount: 32 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const store = session.currentCapture.store;
+    store.addBreak(10, ['seq-gap'], { lostByteCount: 2 });
+    store.addBreak(3, ['seq-gap'], { lostByteCount: 1 });
+    store.addBreak(10, ['seq-gap'], { lostByteCount: 1 });
+    fake.emitStream(bytes, { chunkSize: 500 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.capture.phaseUnknown, true);
+    assert.ok(stopped.value.integrity.reasons.includes('phase-unknown'));
+    assert.equal(stopped.value.capture.breaks.length, 2);
+    assert.deepEqual(stopped.value.capture.breaks.map((entry) => entry.offsetBytes), [3, 10]);
+    assert.equal(stopped.value.capture.breaks[0].phase, 'known');
+    assert.equal(stopped.value.capture.breaks[0].phaseUnknown, false);
+    assert.equal(stopped.value.capture.breaks[1].phase, 'unknown');
+    assert.equal(stopped.value.capture.breaks[1].phaseUnknown, true);
+    assert.equal(stopped.value.capture.breaks[1].lostByteCount, undefined);
+    assert.equal(stopped.value.capture.breaks[1].anchor, undefined);
+
+    const measured = session.measure({ channels: [0, 8] });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    assert.equal(measured.value.phaseUnknown, true);
+    assert.equal(measured.value.complete, false);
+    assert.equal(measured.value.precision, 'partial');
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'));
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 1], [1, 4]],
+    );
+    for (const channel of measured.value.channels) {
+      assert.equal(channel.edgeCount, 0);
+      assert.equal(channel.pulseWidth.high.count, 0);
+    }
+    const edges = session.readEdges({ channels: [0, 8], limit: 100 });
+    assert.equal(edges.ok, true, JSON.stringify(edges));
+    assert.equal(edges.value.phaseUnknown, true);
+    assert.equal(edges.value.precision, 'partial');
+    assert.equal(edges.value.edgeCount, 0);
+    assert.deepEqual(edges.value.edges, []);
+
+    const full = session.readSamples({ limit: 100 });
+    assert.equal(full.ok, true, JSON.stringify(full));
+    assert.equal(full.value.phase, 'unknown');
+    assert.equal(full.value.phaseUnknown, true);
+    assert.equal(full.value.samplesSuppressed, true);
+    assert.deepEqual(full.value.samples, []);
+    assert.equal(full.value.sampleCount, 0);
+    assert.equal(full.value.complete, false);
+    assert.ok(full.value.incompleteReasons.includes('phase-unknown'));
+    assert.equal(full.value.capture.phaseUnknown, true);
+
+    // Pagination never returns known samples from the tainted suffix (offset
+    // 10 onward); pages touching it are suppressed phase-unknown.
+    for (let limit = 1; limit <= 8; limit += 1) {
+      const pages = paginateSamplePages(session, limit);
+      assert.equal(pages[pages.length - 1].eof, true, `limit=${limit}`);
+      let offset = 0;
+      for (const page of pages) {
+        const label = `limit=${limit} offset=${page.offsetBytes}`;
+        assert.equal(page.offsetBytes, offset, label);
+        offset += page.byteLength;
+        if (page.offsetBytes + page.byteLength > 10) {
+          assert.equal(page.phase, 'unknown', label);
+          assert.equal(page.phaseUnknown, true, label);
+          assert.equal(page.samplesSuppressed, true, label);
+          assert.deepEqual(page.samples, [], label);
+          assert.equal(page.sampleCount, 0, label);
+          assert.ok(page.incompleteReasons.includes('phase-unknown'), label);
+        } else {
+          assert.equal(page.phase, 'known', label);
+          assert.equal(page.phaseUnknown, false, label);
+          assert.equal(page.samplesSuppressed, undefined, label);
+          for (const sample of page.samples) assert.equal(sample, 0, label);
+        }
+      }
+      assert.equal(offset, bytes.length, `limit=${limit} byte coverage`);
+    }
+  } finally {
+    await session.close();
   }
 });

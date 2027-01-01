@@ -1817,3 +1817,265 @@ test('item349 break-table overflow sentinel integrates with ordinary phase-unkno
   assert.ok(terminal.value.completenessReasons.includes('phase-unknown'));
   assert.deepEqual(terminal.value.segments.map((segment) => [segment.startSample, segment.endSample]), [[0, 1]]);
 });
+
+test('item349 round2 same-offset conflicting proofs poison build16BitPhaseRuns and out-of-order break stores', () => {
+  const anchor0 = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  const conflictSets = [
+    {
+      label: 'two lost counts at offset 3',
+      breaks: [
+        { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2 },
+        { offsetBytes: 3, reason: 'bad-frame', lostBytes: 1 },
+      ],
+    },
+    {
+      label: 'anchor and lost at offset 3',
+      breaks: [
+        { offsetBytes: 3, reason: 'seq-gap', anchor: anchor0 },
+        { offsetBytes: 3, reason: 'bad-frame', lostByteCount: 1 },
+      ],
+    },
+    {
+      label: 'invalid alias proof after anchor at offset 3',
+      breaks: [
+        { offsetBytes: 3, reason: 'seq-gap', anchor: anchor0 },
+        { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2, lostBytes: 1 },
+      ],
+    },
+  ];
+  for (const { label, breaks } of conflictSets) {
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 24, false],
+    ], label);
+    assert.equal(runs.runs[0].sampleCount, 1, label);
+    assert.equal(runs.runs[1].sampleCount, 0, label);
+    assert.equal(runs.runs[1].firstAbsoluteSample, null, label);
+    assert.equal(runs.breakInfos.length, 1, label);
+    assert.equal(runs.breakInfos[0].phaseUnknown, true, label);
+    assert.equal(runs.breakInfos[0].entry.phaseUnknown, true, label);
+    assert.equal(runs.breakInfos[0].entry.anchor, undefined, label);
+    assert.equal(runs.breakInfos[0].entry.lostByteCount, undefined, label);
+    // normalize and describe agree with the direct build.
+    assert.equal(normalizeBreakOffsets(breaks, { width: LA_WIDTH_16 })[0].phase, 'unknown', label);
+    assert.equal(normalizeBreakOffsets(breaks, { width: LA_WIDTH_16 })[0].phaseUnknown, true, label);
+    assert.equal(describeBreakPhases(breaks, { width: LA_WIDTH_16 })[0].phaseUnknown, true, label);
+    // measure fails closed on the same raw conflict set.
+    const measured = measureChannels({
+      bytes: new Uint8Array(24),
+      width: LA_WIDTH_16,
+      channels: [0],
+      complete: true,
+      breaks,
+    });
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+    assert.notEqual(measured.value.precision, 'sample', label);
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 1]],
+      label,
+    );
+    assert.equal(measured.value.channels[0].edgeCount, 0, label);
+    assert.equal(measured.value.channels[0].pulseWidth.high.count, 0, label);
+  }
+
+  // Consistent same-offset duplicate proofs still merge into one known run,
+  // and input order does not matter.
+  for (const order of ['sorted', 'reverse']) {
+    const breaks = [
+      { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 1 },
+      { offsetBytes: 9, reason: 'bad-frame', anchor: anchor0 },
+    ];
+    if (order === 'reverse') breaks.reverse();
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 9, true],
+      [9, 24, true],
+    ], order);
+    assert.equal(runs.breakInfos.length, 2, order);
+  }
+  const duplicateSame = build16BitPhaseRuns({
+    byteLength: 24,
+    byteBase: 0,
+    breaks: [
+      { offsetBytes: 3, reason: 'seq-gap', lostByteCount: 1 },
+      { offsetBytes: 3, reason: 'bad-frame', lostBytes: 1 },
+    ],
+  });
+  assert.deepEqual(duplicateSame.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+    [0, 3, true],
+    [3, 24, true],
+  ]);
+  assert.equal(duplicateSame.runs[1].sampleCount, 10);
+  assert.equal(duplicateSame.breakInfos.length, 1);
+  assert.equal(duplicateSame.breakInfos[0].phaseUnknown, false);
+  assert.equal(duplicateSame.breakInfos[0].entry.lostByteCount, 1);
+
+  const openStore = (kind) => {
+    if (kind === 'tracker') {
+      const tracker = createBreakTracker();
+      return {
+        add: (offset, reasons, meta) => tracker.add(offset, reasons, meta),
+        list: () => tracker.list(),
+      };
+    }
+    const store = kind === 'burst'
+      ? createBurstStore({ maxBytes: 64 })
+      : createStreamRing({ capacityBytes: 64, sampleBytes: 2 });
+    return {
+      add: (offset, reasons, meta) => store.addBreak(offset, reasons, meta),
+      list: () => store.breaks(),
+    };
+  };
+
+  // Out-of-order writes 10, 3, 10 with conflicting proofs at offset 10 merge
+  // onto one offset-keyed entry and poison the suffix in every store kind.
+  for (const kind of ['tracker', 'burst', 'stream']) {
+    const api = openStore(kind);
+    assert.notEqual(api.add(10, 'seq-gap', { lostByteCount: 2 }), null, kind);
+    assert.notEqual(api.add(3, 'seq-gap', { lostByteCount: 1 }), null, kind);
+    const merged = api.add(10, 'seq-gap', { lostByteCount: 1 });
+    assert.notEqual(merged, null, kind);
+    const list = api.list();
+    assert.deepEqual(list.map((entry) => entry.offsetBytes), [3, 10], kind);
+    assert.equal(list[0].lostByteCount, 1, kind);
+    assert.equal(list[1].lostByteCount, undefined, kind);
+    assert.equal(list[1].anchor, undefined, kind);
+    const described = describeBreakPhases(list, { width: LA_WIDTH_16 });
+    assert.equal(described[0].phase, 'known', kind);
+    assert.equal(described[1].phase, 'unknown', kind);
+    assert.equal(described[1].phaseUnknown, true, kind);
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: list });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 10, true],
+      [10, 24, false],
+    ], kind);
+    assert.equal(runs.breakInfos.length, 2, kind);
+    assert.equal(runs.breakInfos[1].bufferByte, 10, kind);
+    assert.equal(runs.breakInfos[1].phaseUnknown, true, kind);
+    const measured = measureChannels({
+      bytes: new Uint8Array(24),
+      width: LA_WIDTH_16,
+      channels: [0],
+      complete: true,
+      breaks: list,
+    });
+    assert.equal(measured.value.phaseUnknown, true, kind);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), kind);
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 1], [1, 4]],
+      kind,
+    );
+  }
+
+  // A consistent out-of-order duplicate (same lost count) stays known.
+  {
+    const api = openStore('tracker');
+    api.add(10, 'seq-gap', { lostByteCount: 1 });
+    api.add(3, 'seq-gap', { lostByteCount: 1 });
+    api.add(10, 'seq-gap', { lostByteCount: 1 });
+    const list = api.list();
+    assert.deepEqual(list.map((entry) => entry.offsetBytes), [3, 10]);
+    assert.equal(list[1].lostByteCount, 1);
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: list });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 10, true],
+      [10, 24, true],
+    ]);
+  }
+
+  // Copying an out-of-order conflict table across stores preserves the poison.
+  const source = createBreakTracker();
+  source.add(10, 'seq-gap', { lostByteCount: 2 });
+  source.add(3, 'seq-gap', { lostByteCount: 1 });
+  source.add(10, 'seq-gap', { lostByteCount: 1 });
+  const sourceList = source.list();
+  assert.deepEqual(sourceList.map((entry) => entry.offsetBytes), [3, 10]);
+  const targetBurst = createBurstStore({ maxBytes: 64 });
+  const targetTracker = createBreakTracker();
+  for (const entry of sourceList) {
+    targetBurst.addBreak(entry.offsetBytes, entry.reasons, entry);
+    targetTracker.add(entry.offsetBytes, entry.reasons, entry);
+  }
+  assert.deepEqual(targetBurst.breaks(), sourceList);
+  assert.deepEqual(targetTracker.list(), sourceList);
+  for (const list of [targetBurst.breaks(), targetTracker.list()]) {
+    assert.equal(describeBreakPhases(list, { width: LA_WIDTH_16 })[1].phaseUnknown, true);
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: list });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 10, true],
+      [10, 24, false],
+    ]);
+  }
+
+  // Overflow wins over a same-offset conflict regardless of write order.
+  {
+    const conflictThenOverflow = createBreakTracker();
+    conflictThenOverflow.add(10, 'seq-gap', { lostByteCount: 2 });
+    conflictThenOverflow.add(3, 'seq-gap', { lostByteCount: 1 });
+    conflictThenOverflow.add(10, 'seq-gap', { lostByteCount: 1 });
+    conflictThenOverflow.add(10, [BREAK_TABLE_OVERFLOW_REASON], { overflow: true, taintToEnd: false, anchor: anchor0 });
+    const list = conflictThenOverflow.list();
+    assert.deepEqual(list.map((entry) => entry.offsetBytes), [3, 10]);
+    assert.equal(list[1].overflow, true);
+    assert.equal(list[1].taintToEnd, true);
+    assert.equal(list[1].anchor, undefined);
+    assert.equal(list[1].lostByteCount, undefined);
+    const described = describeBreakPhases(list, { width: LA_WIDTH_16 });
+    assert.equal(described[1].phase, 'unknown');
+    assert.equal(described[1].phaseUnknown, true);
+    assert.equal(described[1].phaseSource, 'break-table-overflow');
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: list });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 10, true],
+      [10, 24, false],
+    ]);
+
+    const overflowThenConflict = createBreakTracker();
+    overflowThenConflict.add(10, [BREAK_TABLE_OVERFLOW_REASON], { overflow: true, taintToEnd: false });
+    overflowThenConflict.add(10, 'seq-gap', { lostByteCount: 2 });
+    overflowThenConflict.add(10, 'seq-gap', { lostByteCount: 1 });
+    overflowThenConflict.add(12, 'seq-gap', { anchor: anchor0 });
+    const overflowList = overflowThenConflict.list();
+    assert.deepEqual(overflowList.map((entry) => entry.offsetBytes), [10, 12]);
+    assert.equal(overflowList[0].overflow, true);
+    assert.equal(overflowList[0].taintToEnd, true);
+    assert.equal(overflowList[0].lostByteCount, undefined);
+    assert.equal(overflowList[0].anchor, undefined);
+    const overflowRuns = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: overflowList });
+    assert.deepEqual(overflowRuns.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 10, true],
+      [10, 12, false],
+      [12, 24, false],
+    ]);
+    assert.deepEqual(overflowRuns.breakInfos.map((info) => info.phaseUnknown), [true, true]);
+  }
+
+  // Multiple out-of-order breaks sort canonically through the shared table.
+  {
+    const mixed = createBreakTracker();
+    mixed.add(12, 'bad-frame', { anchor: anchor0 });
+    mixed.add(3, 'seq-gap', { lostByteCount: 1 });
+    mixed.add(10, 'seq-gap', { lostByteCount: 2 });
+    mixed.add(10, 'seq-gap', { lostByteCount: 1 });
+    const mixedList = mixed.list();
+    assert.deepEqual(mixedList.map((entry) => entry.offsetBytes), [3, 10, 12]);
+    const mixedRuns = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: mixedList });
+    assert.deepEqual(mixedRuns.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 10, true],
+      [10, 12, false],
+      [12, 24, true],
+    ]);
+    assert.equal(mixedRuns.runs[3].alignStartByte, 12);
+    assert.deepEqual(mixedRuns.breakInfos.map((info) => info.phaseUnknown), [false, true, false]);
+  }
+});

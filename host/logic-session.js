@@ -2065,6 +2065,7 @@ export class LogicSession {
     let samplesSuppressed = false;
     let incompleteReasons = null;
     let eof = read.eof === true;
+    let sampleStart = offsetBytes;
     if (width === LA_WIDTH_16) {
       const breaks = typeof capture.store.breaks === 'function' ? capture.store.breaks() : [];
       const byteBase = stats.oldestOffset;
@@ -2078,6 +2079,9 @@ export class LogicSession {
         run.startByte < budgetEndRel && run.endByte > pageStartRel
       ));
       phaseUnknown = overlappingRuns.some((run) => !run.phaseKnown);
+      // Buffer-relative byte index of the first sample pair actually decoded
+      // in this page, or null when the page yields no sample.
+      let firstPairIndex = null;
       if (phaseUnknown) {
         // Suppress the whole page, but never swallow buffered bytes of a later
         // known run (e.g. an anchored suffix after the tainted range): stop the
@@ -2118,6 +2122,7 @@ export class LogicSession {
             // Pairs never cross a break boundary; a low byte at the end of the
             // byte budget may consume its partner byte just past the budget.
             if (partner < run.endByte && partnerAvailable) {
+              if (firstPairIndex === null) firstPairIndex = index;
               const lo = index - pageStartRel;
               sampleValues.push(read.bytes[lo] | (read.bytes[lo + 1] << 8));
               index = partner + 1;
@@ -2131,6 +2136,14 @@ export class LogicSession {
         bytes = read.bytes.subarray(0, consumedBytes);
         unpacked = { samples: sampleValues, sampleCount: sampleValues.length, truncatedBytes: skipped };
       }
+      // sampleStart is the logical sample index of samples[0]: the absolute
+      // byte position of the first decoded pair, which can sit one byte past
+      // an odd page head (an orphan high byte) after a reanchor. When the page
+      // decodes no pair, sampleStart stays the page's nominal sample
+      // coordinate floor(offsetBytes / 2).
+      sampleStart = firstPairIndex === null
+        ? Math.floor(offsetBytes / 2)
+        : Math.floor((byteBase + firstPairIndex) / 2);
       eof = offsetBytes + consumedBytes >= stats.newestOffset;
       const reasonList = [];
       for (const reason of Array.isArray(capture.integrity?.reasons) ? capture.integrity.reasons : []) {
@@ -2161,7 +2174,7 @@ export class LogicSession {
       dataBase64: Buffer.from(bytes).toString('base64'),
       encoding: 'base64',
       samples: unpacked.samples,
-      sampleStart: width === LA_WIDTH_16 ? Math.floor(offsetBytes / 2) : offsetBytes,
+      sampleStart,
       sampleCount: unpacked.sampleCount,
       leftoverBytes: unpacked.truncatedBytes,
       eof,
