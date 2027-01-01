@@ -85,7 +85,29 @@ function parserDelta(current, base) {
     shortFrames,
     badFrames: badMagic + badLength + badHeaderCrc + shortFrames,
     badMagicBytes: diff('badMagicBytes'),
+    resyncs: diff('resyncs'),
   };
+}
+
+/**
+ * Parser-side loss between two counter snapshots becomes an explicit capture
+ * discontinuity. Integrity counters keep their original definitions; resyncs
+ * are tracked separately so badFrames is unchanged.
+ */
+function parserLossSince(before, after) {
+  const delta = parserDelta(after ?? {}, before ?? {});
+  const reasons = [];
+  if (delta.badMagic > 0) reasons.push('bad-magic');
+  if (delta.badLength > 0) reasons.push('bad-length');
+  if (delta.badHeaderCrc > 0) reasons.push('bad-header-crc');
+  if (delta.shortFrames > 0) reasons.push('short-frame');
+  if (delta.badFrames > 0) reasons.push('bad-frame');
+  if (delta.resyncs > 0) reasons.push('resync');
+  return { ...delta, reasons };
+}
+
+function snapshotParserCounters(source) {
+  return source !== null && typeof source === 'object' ? { ...source } : {};
 }
 
 function raceWithTimeout(promise, timeoutMs) {
@@ -393,6 +415,7 @@ export class LogicSession {
         badHeaderCrc: delta.badHeaderCrc,
         shortFrames: delta.shortFrames,
         badFrames: delta.badFrames,
+        resyncs: delta.resyncs,
       });
     }
     for (const event of events) {
@@ -431,12 +454,21 @@ export class LogicSession {
   #handleDataFrame(event) {
     if (event.ok !== true) return;
     const payload = event.payload;
+    const parserCounters = event.parserCounters ?? this.#parserSnapshot();
     // Burst READ_BURST collector.
     if (this.#burstCollector !== null) {
       const collector = this.#burstCollector;
+      const capture = this.#capture;
+      const observed = collector.seqTracker.observe(event.seq);
+      const breakReasons = [];
+      if (capture !== null) {
+        breakReasons.push(...parserLossSince(capture.lastParserCounters, parserCounters).reasons);
+      }
+      if (observed.gap) breakReasons.push('seq-gap');
+      if (breakReasons.length > 0) collector.store.addBreak(collector.receivedBytes, breakReasons);
+      if (capture !== null) capture.lastParserCounters = snapshotParserCounters(parserCounters);
       collector.receivedBytes += payload.length;
       collector.store.append(payload);
-      const observed = collector.seqTracker.observe(event.seq);
       if (observed.gap) {
         this.#appendEvent('seq-gap', {
           captureId: collector.captureId,
@@ -463,6 +495,11 @@ export class LogicSession {
       return;
     }
     const beforeStats = target.store.stats();
+    const observed = target.seqTracker.observe(event.seq);
+    const breakReasons = parserLossSince(target.lastParserCounters, parserCounters).reasons;
+    if (observed.gap) breakReasons.push('seq-gap');
+    if (breakReasons.length > 0) target.store.addBreak(beforeStats.newestOffset, breakReasons);
+    target.lastParserCounters = snapshotParserCounters(parserCounters);
     target.receivedBytes += payload.length;
     target.store.append(payload);
     const afterStats = target.store.stats();
@@ -475,7 +512,6 @@ export class LogicSession {
         capacityBytes: afterStats.capacityBytes,
       });
     }
-    const observed = target.seqTracker.observe(event.seq);
     if (observed.gap) {
       this.#appendEvent('seq-gap', {
         captureId: target.captureId,
@@ -712,6 +748,15 @@ export class LogicSession {
       calibratedExternalHz: this.#calibratedExternalHz,
       hostDurationMs: capture.finalizedAt !== null ? Math.max(0, capture.finalizedAt - capture.createdAt) : null,
     });
+    const sampleBytes = capture.config.width === LA_WIDTH_16 ? 2 : 1;
+    const rawBreaks = typeof capture.store.breaks === 'function' ? capture.store.breaks() : [];
+    const breaks = rawBreaks.map((entry) => ({
+      offsetBytes: entry.offsetBytes,
+      offsetSamples: Math.floor(entry.offsetBytes / sampleBytes),
+      aligned: entry.offsetBytes % sampleBytes === 0,
+      reason: entry.reason,
+      reasons: [...entry.reasons],
+    }));
     return {
       sessionId: this.#sessionId,
       captureId: capture.captureId,
@@ -733,6 +778,9 @@ export class LogicSession {
       bufferedBytes: stats.bufferedBytes,
       oldestOffset: stats.oldestOffset,
       hostRingOverwritten: stats.overwrittenBytes,
+      breaks,
+      breakCount: breaks.length,
+      breaksDropped: stats.breaksDropped ?? 0,
       sampleCount: capture.config.width === LA_WIDTH_16
         ? Math.floor(stats.bufferedBytes / 2)
         : stats.bufferedBytes,
@@ -1068,6 +1116,17 @@ export class LogicSession {
     };
   }
 
+  #recordTailParserBreak(capture) {
+    if (capture === null || capture.store === null || typeof capture.store.addBreak !== 'function') return;
+    const current = snapshotParserCounters(this.#parserSnapshot());
+    const loss = parserLossSince(capture.lastParserCounters, current);
+    if (loss.reasons.length > 0) {
+      const stats = capture.store.stats();
+      capture.store.addBreak(stats.newestOffset, loss.reasons);
+    }
+    capture.lastParserCounters = current;
+  }
+
   #finalizeCapture(capture, {
     status,
     expectedState,
@@ -1075,6 +1134,7 @@ export class LogicSession {
     extraReasons = [],
     expectedBytes = undefined,
   } = {}) {
+    this.#recordTailParserBreak(capture);
     const previousSeqStats = capture.seqTracker.stats();
     if (capture.mode === 'burst' && capture.readSeqStats !== undefined && capture.readSeqStats !== null) {
       // Burst collector used a dedicated seq tracker; keep its stats.
@@ -1177,6 +1237,7 @@ export class LogicSession {
         seqTracker: createSeqTracker(),
         readSeqStats: null,
         parserBaseline: this.#parserSnapshot(),
+        lastParserCounters: this.#parserSnapshot(),
         receivedBytes: 0,
         expectedBytes: null,
         readTruncatedBytes: 0,
@@ -1240,6 +1301,10 @@ export class LogicSession {
         capture.expectedBytes = readResult.total;
         capture.readSeqStats = readResult.seqStats;
         if (readResult.bytes.length > 0) capture.store.append(readResult.bytes);
+        const readBreaks = typeof readResult.store?.breaks === 'function' ? readResult.store.breaks() : [];
+        for (const entry of readBreaks) {
+          capture.store.addBreak(entry.offsetBytes, entry.reasons);
+        }
         if (readResult.truncated) capture.readTruncatedBytes += readResult.truncatedBytes;
       } else {
         capture.expectedBytes = 0;
@@ -1312,6 +1377,7 @@ export class LogicSession {
         seqTracker: createSeqTracker(),
         readSeqStats: null,
         parserBaseline: this.#parserSnapshot(),
+        lastParserCounters: this.#parserSnapshot(),
         receivedBytes: 0,
         expectedBytes: null,
         readTruncatedBytes: 0,
@@ -1900,7 +1966,8 @@ export class LogicSession {
     const rate = getRateInfo(status ?? capture.config, { calibratedExternalHz: this.#calibratedExternalHz });
     const sampleBytes = capture.config.width === LA_WIDTH_16 ? 2 : 1;
     const sampleBaseOffset = Math.floor(stats.oldestOffset / sampleBytes);
-    return { capture, bytes, stats, rate, status, sampleBytes, sampleBaseOffset };
+    const breaks = typeof capture.store.breaks === 'function' ? capture.store.breaks() : [];
+    return { capture, bytes, stats, rate, status, sampleBytes, sampleBaseOffset, breaks };
   }
 
   readEdges(params = {}) {
@@ -1966,7 +2033,7 @@ export class LogicSession {
   measure(params = {}) {
     const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
     if (selected.error !== undefined) return selected.error;
-    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset, breaks } = selected;
     const result = measureChannels({
       bytes,
       width: capture.config.width,
@@ -1980,6 +2047,7 @@ export class LogicSession {
       complete: capture.complete === true,
       integrity: capture.integrity,
       sampleBaseOffset,
+      breaks,
     });
     if (result.ok !== true) {
       if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {

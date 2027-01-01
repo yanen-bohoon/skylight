@@ -334,3 +334,27 @@ test('u16 SKYL seq tracker accepts arbitrary start and only adjacent (prev+1)&0x
   assert.equal(fresh.observe(1234).first, true);
   assert.equal(fresh.stats().seqGaps, 0);
 });
+
+test('parser exposes per-frame loss snapshots and resync count without changing badFrames sum', () => {
+  const parser = new LogicStreamParser();
+  const good1 = encodeSkylFrame(10, Uint8Array.from([1, 2]));
+  const bad = encodeSkylFrame(11, Uint8Array.from([3]));
+  bad[8] ^= 0xff;
+  const good2 = encodeSkylFrame(12, Uint8Array.from([4]));
+  const events = parser.feed(Uint8Array.from([...good1, ...bad, ...good2]));
+  const skyl = events.filter((event) => event.type === 'skyl');
+  assert.equal(skyl.length, 2);
+  assert.equal(skyl[0].parserCounters.badFrames, 0);
+  assert.equal(skyl[0].parserCounters.resyncs, 0);
+  assert.equal(skyl[1].parserCounters.badHeaderCrc, 1);
+  assert.equal(skyl[1].parserCounters.badFrames, 1);
+  assert.equal(skyl[1].parserCounters.resyncs >= 1, true);
+  assert.equal(parser.counters.resyncs >= 1, true);
+  assert.equal(
+    parser.counters.badFrames,
+    parser.counters.badMagic + parser.counters.badLength + parser.counters.badHeaderCrc + parser.counters.shortFrames,
+  );
+  parser.resetCounters();
+  assert.equal(parser.counters.resyncs, 0);
+  assert.equal(parser.counters.badFrames, 0);
+});

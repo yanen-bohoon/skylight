@@ -641,6 +641,9 @@ export class LogicStreamParser {
     badHeaderCrc: 0,
     shortFrames: 0,
     badMagicBytes: 0,
+    // Resynchronization actions (discarded magic byte or skipped bad-magic
+    // prefix). Kept outside badFrames so integrity accounting is unchanged.
+    resyncs: 0,
   };
 
   get counters() {
@@ -653,7 +656,14 @@ export class LogicStreamParser {
 
   resetCounters() {
     this.#attributing = false;
-    this.#counters = { badMagic: 0, badLength: 0, badHeaderCrc: 0, shortFrames: 0, badMagicBytes: 0 };
+    this.#counters = {
+      badMagic: 0,
+      badLength: 0,
+      badHeaderCrc: 0,
+      shortFrames: 0,
+      badMagicBytes: 0,
+      resyncs: 0,
+    };
   }
 
   reset() {
@@ -668,6 +678,7 @@ export class LogicStreamParser {
 
   #discardMagicByte() {
     this.#attributing = true;
+    this.#counters.resyncs += 1;
     this.#discard(1);
   }
 
@@ -680,6 +691,7 @@ export class LogicStreamParser {
           if (!this.#attributing) {
             this.#counters.badMagic += 1;
             this.#counters.badMagicBytes += this.#buffer.length;
+            this.#counters.resyncs += 1;
           }
           this.#buffer = new Uint8Array(0);
         } else {
@@ -689,6 +701,7 @@ export class LogicStreamParser {
             if (!this.#attributing) {
               this.#counters.badMagic += 1;
               this.#counters.badMagicBytes += drop;
+              this.#counters.resyncs += 1;
             }
             this.#buffer = this.#buffer.slice(drop);
           }
@@ -707,6 +720,7 @@ export class LogicStreamParser {
             if (!this.#attributing) {
               this.#counters.badMagic += 1;
               this.#counters.badMagicBytes += drop;
+              this.#counters.resyncs += 1;
             }
             this.#buffer = this.#buffer.slice(drop);
           }
@@ -718,6 +732,7 @@ export class LogicStreamParser {
         if (!this.#attributing) {
           this.#counters.badMagic += 1;
           this.#counters.badMagicBytes += found.index;
+          this.#counters.resyncs += 1;
         }
         this.#discard(found.index);
         this.#attributing = false;
@@ -761,6 +776,9 @@ export class LogicStreamParser {
           type: 'skyl',
           ...decoded,
           frame,
+          // Snapshot at emit time so the session can attribute discarded
+          // frames/resyncs to the exact payload boundary that follows them.
+          parserCounters: this.counters,
         });
         continue;
       }

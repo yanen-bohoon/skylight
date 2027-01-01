@@ -396,3 +396,147 @@ test('event ring caps at 4096, pages by integer cursor and expires old/old-gener
   const maxRing = createLogicEventRing({ capacity: 9999 });
   assert.equal(maxRing.capacity, LOGIC_LIMITS.maxEventsRing);
 });
+
+test('capture stores retain break offsets for seq gaps/bad frames/resync and coalesce same offset', () => {
+  const burst = createBurstStore({ maxBytes: 16 });
+  burst.append(Uint8Array.from([1, 2, 3]));
+  burst.addBreak(burst.stats().newestOffset, 'seq-gap');
+  burst.addBreak(3, ['bad-frame', 'resync']);
+  assert.equal(burst.stats().newestOffset, 3);
+  burst.append(Uint8Array.from([4, 5]));
+  assert.deepEqual(burst.breaks(), [
+    { offsetBytes: 3, reason: 'seq-gap', reasons: ['seq-gap', 'bad-frame', 'resync'] },
+  ]);
+  assert.equal(burst.stats().breakCount, 1);
+  assert.equal(burst.stats().breaksDropped, 0);
+
+  const ring = createStreamRing({ capacityBytes: 8, sampleBytes: 1 });
+  ring.append(Uint8Array.from([1, 2, 3, 4]));
+  ring.addBreak(4, 'resync');
+  ring.append(Uint8Array.from([5, 6, 7, 8]));
+  ring.addBreak(8, 'bad-magic');
+  ring.append(Uint8Array.from([9, 10, 11, 12]));
+  assert.deepEqual(ring.breaks().map((entry) => [entry.offsetBytes, entry.reason]), [[4, 'resync'], [8, 'bad-magic']]);
+  assert.equal(ring.stats().breakCount, 2);
+  assert.equal(ring.stats().breaksDropped, 0);
+});
+
+test('measurement segments at breaks and excludes cross-gap highPulse/period/duty fakes', () => {
+  // Concatenating these payloads without break metadata produces 5/6/0.8333.
+  const bytes = Uint8Array.from([0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0]);
+  const continuous = measureChannels({ bytes, width: 8, channels: [0] });
+  assert.equal(continuous.value.channels[0].pulseWidth.high.firstSamples, 5);
+  assert.equal(continuous.value.channels[0].period.firstSamples, 6);
+  assert.ok(Math.abs(continuous.value.channels[0].dutyCycle.first - 5 / 6) < 1e-12);
+
+  const segmented = measureChannels({
+    bytes,
+    width: 8,
+    channels: [0],
+    breaks: [{ offsetBytes: 4, reason: 'seq-gap' }],
+  });
+  assert.equal(segmented.ok, true, JSON.stringify(segmented));
+  assert.equal(segmented.value.complete, false);
+  assert.deepEqual(segmented.value.gapRanges, [{
+    startSample: 4,
+    endSample: 4,
+    atSample: 4,
+    offsetBytes: 4,
+    offsetSamples: 4,
+    reason: 'seq-gap',
+    reasons: ['seq-gap'],
+  }]);
+  assert.deepEqual(segmented.value.segments, [
+    { startSample: 0, endSample: 4, sampleCount: 4 },
+    { startSample: 4, endSample: 11, sampleCount: 7 },
+  ]);
+  const channel = segmented.value.channels[0];
+  assert.equal(channel.pulseWidth.high.count, 1);
+  assert.equal(channel.pulseWidth.high.firstSamples, 3);
+  assert.notEqual(channel.pulseWidth.high.firstSamples, 5);
+  assert.equal(channel.period.count, 0);
+  assert.equal(channel.dutyCycle.count, 0);
+  assert.notEqual(channel.dutyCycle.first, 5 / 6);
+  assert.equal(channel.pulseWidth.high.complete, false);
+  assert.equal(channel.incomplete.dueToBreaks, true);
+  assert.equal(channel.incomplete.highPulseOpenAtSegmentBoundary, true);
+  assert.ok(segmented.value.completeness.reasons.includes('seq-gap'));
+  assert.ok(segmented.value.incompleteReasons.includes('seq-gap'));
+
+  // Sample-offset and bare numeric break inputs are accepted too.
+  const bySample = measureChannels({ bytes, width: 8, channels: [0], breaks: [{ offsetSamples: 4, reason: 'bad-frame' }] });
+  assert.equal(bySample.value.gapRanges.length, 1);
+  assert.equal(bySample.value.gapRanges[0].reason, 'bad-frame');
+  assert.equal(bySample.value.channels[0].period.count, 0);
+  const byNumber = measureChannels({ bytes, width: 8, channels: [0], breaks: [4] });
+  assert.equal(byNumber.value.gapRanges.length, 1);
+  assert.equal(byNumber.value.channels[0].period.count, 0);
+});
+
+test('multi-segment measurement window splits at every break and reports all gap ranges', () => {
+  const bytes = Uint8Array.from([
+    0, 1, 1, 1,
+    1, 1, 0, 1, 1, 1, 0,
+    1, 1, 0, 1, 1, 1, 0,
+  ]);
+  const result = measureChannels({
+    bytes,
+    width: 8,
+    channels: [0],
+    breaks: [
+      { offsetBytes: 4, reason: 'seq-gap' },
+      { offsetBytes: 11, reason: 'bad-magic' },
+    ],
+    offsetSamples: 2,
+    sampleCount: 14,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.value.segments, [
+    { startSample: 2, endSample: 4, sampleCount: 2 },
+    { startSample: 4, endSample: 11, sampleCount: 7 },
+    { startSample: 11, endSample: 16, sampleCount: 5 },
+  ]);
+  assert.deepEqual(result.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.reasons]), [
+    [4, 4, ['seq-gap']],
+    [11, 11, ['bad-magic']],
+  ]);
+  assert.equal(result.value.channels[0].period.count, 0);
+  assert.equal(result.value.channels[0].dutyCycle.count, 0);
+  assert.equal(result.value.channels[0].pulseWidth.high.firstSamples, 3);
+  assert.notEqual(result.value.channels[0].pulseWidth.high.firstSamples, 5);
+  assert.ok(result.value.completeness.reasons.includes('seq-gap'));
+  assert.ok(result.value.completeness.reasons.includes('bad-magic'));
+});
+
+test('16-bit breaks convert byte offsets to sample boundaries and exclude an unaligned straddling sample', () => {
+  const bytes = Uint8Array.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]);
+  const continuous = measureChannels({ bytes, width: LA_WIDTH_16, channels: [0] });
+  assert.equal(continuous.value.channels[0].pulseWidth.high.firstSamples, 2);
+
+  const aligned = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 4, reason: 'seq-gap' }],
+  });
+  assert.deepEqual(aligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[2, 2]]);
+  assert.deepEqual(aligned.value.segments, [
+    { startSample: 0, endSample: 2, sampleCount: 2 },
+    { startSample: 2, endSample: 4, sampleCount: 2 },
+  ]);
+  assert.equal(aligned.value.channels[0].pulseWidth.high.count, 0);
+
+  const unaligned = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
+  });
+  assert.equal(unaligned.value.gapRanges[0].aligned, false);
+  assert.deepEqual(unaligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[1, 2]]);
+  assert.deepEqual(unaligned.value.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1 },
+    { startSample: 2, endSample: 4, sampleCount: 2 },
+  ]);
+  assert.equal(unaligned.value.channels[0].pulseWidth.high.count, 0);
+});

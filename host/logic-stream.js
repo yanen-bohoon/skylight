@@ -15,6 +15,62 @@ function copyBytes(bytes) {
   return Uint8Array.from(bytes ?? []);
 }
 
+const MAX_STORE_BREAKS = 16384;
+
+function normalizeBreakReasons(input) {
+  const list = Array.isArray(input) ? input : [input];
+  const reasons = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || item.trim() === '') continue;
+    const reason = item.trim();
+    if (!reasons.includes(reason)) reasons.push(reason);
+  }
+  return reasons;
+}
+
+/**
+ * Continuity breaks are boundaries in the concatenated payload store where the
+ * captured device sample stream is not continuous (seq gap, bad frame, resync).
+ * Missing duration is unknown, so each entry records the byte offset of the
+ * discontinuity plus one or more reasons instead of inventing sample counts.
+ */
+function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
+  const entries = [];
+  let dropped = 0;
+  return {
+    add(offsetBytes, reasons) {
+      if (!Number.isFinite(offsetBytes) || offsetBytes < 0) return null;
+      const offset = Math.trunc(offsetBytes);
+      const normalized = normalizeBreakReasons(reasons);
+      if (normalized.length === 0) return null;
+      const last = entries[entries.length - 1];
+      if (last !== undefined && last.offsetBytes === offset) {
+        for (const reason of normalized) {
+          if (!last.reasons.includes(reason)) last.reasons.push(reason);
+        }
+        return last;
+      }
+      if (entries.length >= maxBreaks) {
+        dropped += 1;
+        return null;
+      }
+      const entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
+      entries.push(entry);
+      return entry;
+    },
+    list() {
+      return entries.map((entry) => ({
+        offsetBytes: entry.offsetBytes,
+        reason: entry.reason,
+        reasons: [...entry.reasons],
+      }));
+    },
+    stats() {
+      return { breakCount: entries.length, breaksDropped: dropped };
+    },
+  };
+}
+
 /** Linear capture store used for Mode A bursts (max 1 MiB). */
 export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {}) {
   const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : LOGIC_LIMITS.maxCaptureBytes;
@@ -23,6 +79,7 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
   let length = 0;
   let overflowBytes = 0;
   let totalReceived = 0;
+  const breakTracker = createBreakTracker();
 
   function ensure(needed) {
     if (needed <= capacity) return;
@@ -62,6 +119,15 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
         eof: offsetBytes + take >= length,
       };
     },
+    recordBreak(offsetBytes, reasons) {
+      return breakTracker.add(offsetBytes, reasons);
+    },
+    addBreak(offsetBytes, reasons) {
+      return breakTracker.add(offsetBytes, reasons);
+    },
+    breaks() {
+      return breakTracker.list();
+    },
     stats() {
       return {
         totalBytes: length,
@@ -72,6 +138,7 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
         overwrittenBytes: 0,
         overflowBytes,
         capacityBytes: limit,
+        ...breakTracker.stats(),
       };
     },
     allBytes() {
@@ -96,6 +163,7 @@ export function createStreamRing({
   let size = 0;
   let totalReceived = 0;
   let overwrittenBytes = 0;
+  const breakTracker = createBreakTracker();
 
   function dropFront(count) {
     const drop = Math.min(size, count);
@@ -178,6 +246,15 @@ export function createStreamRing({
         newestOffset: newest,
       };
     },
+    recordBreak(offsetBytes, reasons) {
+      return breakTracker.add(offsetBytes, reasons);
+    },
+    addBreak(offsetBytes, reasons) {
+      return breakTracker.add(offsetBytes, reasons);
+    },
+    breaks() {
+      return breakTracker.list();
+    },
     stats() {
       return {
         totalBytes: totalReceived,
@@ -187,6 +264,7 @@ export function createStreamRing({
         overwrittenBytes,
         overflowBytes: 0,
         capacityBytes: capacity,
+        ...breakTracker.stats(),
       };
     },
     allBytes() {

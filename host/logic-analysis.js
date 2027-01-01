@@ -661,8 +661,14 @@ function statOfValues(values) {
   };
 }
 
-function durationStat(values, rate) {
+function durationStat(values, rate, { complete = true, reasons = [] } = {}) {
   const stat = statOfValues(values);
+  const reasonList = Array.isArray(reasons) ? [...reasons] : [];
+  const meta = {
+    complete: complete !== false,
+    incomplete: complete === false,
+    reasons: reasonList,
+  };
   if (stat.count === 0) {
     return {
       count: 0,
@@ -681,6 +687,7 @@ function durationStat(values, rate) {
       uncertaintySamples: 1,
       source: rate?.source ?? 'unknown',
       seconds: null,
+      ...meta,
     };
   }
   const known = rate?.known === true && rate.hz > 0;
@@ -716,77 +723,372 @@ function durationStat(values, rate) {
       first: convert(stat.first),
       last: convert(stat.last),
     } : null,
+    ...meta,
   };
 }
 
-function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0) {
-  const firstLevel = start < end ? ((samples[start] >>> channel) & 1) : 0;
-  let previous = firstLevel;
-  let lastEdgeIndex = null;
+/* ─────────────────────── capture break normalization ─────────────────────── */
+
+function normalizeBreakReasonList(input) {
+  const list = Array.isArray(input) ? input : [input];
+  const reasons = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || item.trim() === '') continue;
+    const reason = item.trim();
+    if (!reasons.includes(reason)) reasons.push(reason);
+  }
+  return reasons;
+}
+
+function sampleBreakFromByteOffset(offsetBytes, width, reasons, extra = {}) {
+  if (width === LA_WIDTH_16) {
+    if (offsetBytes % 2 === 0) {
+      const sample = offsetBytes / 2;
+      return {
+        gapStart: sample,
+        gapEnd: sample,
+        atSample: sample,
+        offsetBytes,
+        offsetSamples: sample,
+        aligned: true,
+        reasons,
+        ...extra,
+      };
+    }
+    // A break inside a 16-bit sample corrupts that sample; exclude it rather
+    // than splicing its low byte from one segment with its high byte from another.
+    const sample = Math.floor(offsetBytes / 2);
+    return {
+      gapStart: sample,
+      gapEnd: sample + 1,
+      atSample: sample + 1,
+      offsetBytes,
+      offsetSamples: sample,
+      aligned: false,
+      reasons,
+      ...extra,
+    };
+  }
+  return {
+    gapStart: offsetBytes,
+    gapEnd: offsetBytes,
+    atSample: offsetBytes,
+    offsetBytes,
+    offsetSamples: offsetBytes,
+    aligned: true,
+    reasons,
+    ...extra,
+  };
+}
+
+function sampleBreakFromSampleOffset(offsetSamples, reasons, extra = {}) {
+  return {
+    gapStart: offsetSamples,
+    gapEnd: offsetSamples,
+    atSample: offsetSamples,
+    offsetSamples,
+    aligned: true,
+    reasons,
+    ...extra,
+  };
+}
+
+function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
+  if (typeof item === 'number') {
+    if (!Number.isFinite(item) || item < 0) return null;
+    const value = Math.trunc(item);
+    const reasons = ['discontinuity'];
+    return defaultUnit === 'sample'
+      ? sampleBreakFromSampleOffset(value, reasons)
+      : sampleBreakFromByteOffset(value, width, reasons);
+  }
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+  const reasons = normalizeBreakReasonList(item.reasons ?? item.reason ?? item.cause ?? item.causes);
+  const finalReasons = reasons.length > 0 ? reasons : ['discontinuity'];
+  const unit = item.unit ?? item.units ?? null;
+  const extra = {};
+  if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) extra.rawOffsetBytes = item.offsetBytes;
+  if (item.aligned === false && Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) {
+    return sampleBreakFromByteOffset(item.offsetBytes, width, finalReasons, extra);
+  }
+  if (unit === 'sample') {
+    if (Number.isInteger(item.offset) && item.offset >= 0) {
+      return sampleBreakFromSampleOffset(item.offset, finalReasons, extra);
+    }
+  }
+  for (const field of ['offsetSamples', 'sampleOffset', 'sampleIndex', 'atSample', 'boundarySample']) {
+    if (Number.isInteger(item[field]) && item[field] >= 0) {
+      return sampleBreakFromSampleOffset(item[field], finalReasons, extra);
+    }
+  }
+  if (Number.isInteger(item.relativeSampleOffset) && item.relativeSampleOffset >= 0) {
+    return sampleBreakFromSampleOffset(item.relativeSampleOffset + sampleBaseOffset, finalReasons, extra);
+  }
+  if (Number.isInteger(item.gapStart) && item.gapStart >= 0) {
+    const gapEnd = Number.isInteger(item.gapEnd) && item.gapEnd >= item.gapStart
+      ? item.gapEnd
+      : item.gapStart;
+    const atSample = Number.isInteger(item.atSample) && item.atSample >= 0 ? item.atSample : gapEnd;
+    const entry = {
+      gapStart: item.gapStart,
+      gapEnd,
+      atSample,
+      aligned: item.aligned !== false,
+      reasons: finalReasons,
+      ...extra,
+    };
+    if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) entry.offsetBytes = item.offsetBytes;
+    if (Number.isInteger(item.offsetSamples) && item.offsetSamples >= 0) entry.offsetSamples = item.offsetSamples;
+    return entry;
+  }
+  for (const field of ['offsetBytes', 'byteOffset']) {
+    if (Number.isInteger(item[field]) && item[field] >= 0) {
+      const aligned = item[field] % (width === LA_WIDTH_16 ? 2 : 1) === 0;
+      if (item.aligned === false && !aligned) {
+        const entry = sampleBreakFromByteOffset(item[field], width, finalReasons, extra);
+        if (Number.isInteger(item.offsetSamples) && item.offsetSamples >= 0) entry.offsetSamples = item.offsetSamples;
+        return entry;
+      }
+      return sampleBreakFromByteOffset(item[field], width, finalReasons, extra);
+    }
+  }
+  if (Number.isInteger(item.offset) && item.offset >= 0) {
+    return unit === 'sample'
+      ? sampleBreakFromSampleOffset(item.offset, finalReasons, extra)
+      : sampleBreakFromByteOffset(item.offset, width, finalReasons, extra);
+  }
+  return null;
+}
+
+/**
+ * Normalize capture-store break entries (byte offsets or sample offsets) into
+ * absolute sample boundary entries. Input broken by a seq gap, bad frame or
+ * resync is converted without guessing a missing-sample count.
+ */
+export function normalizeBreakOffsets(rawBreaks, {
+  width = 8,
+  sampleBaseOffset = 0,
+  unit = 'byte',
+} = {}) {
+  if (!Array.isArray(rawBreaks)) return [];
+  const defaultUnit = unit === 'sample' ? 'sample' : 'byte';
+  const merged = new Map();
+  for (const item of rawBreaks) {
+    const parsed = parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit });
+    if (parsed === null) continue;
+    const entry = {
+      gapStart: parsed.gapStart,
+      gapEnd: parsed.gapEnd,
+      atSample: parsed.atSample,
+      aligned: parsed.aligned !== false,
+      reasons: normalizeBreakReasonList(parsed.reasons ?? ['discontinuity']),
+    };
+    if (entry.reasons.length === 0) entry.reasons.push('discontinuity');
+    if (Number.isInteger(parsed.offsetBytes) && parsed.offsetBytes >= 0) entry.offsetBytes = parsed.offsetBytes;
+    if (Number.isInteger(parsed.offsetSamples) && parsed.offsetSamples >= 0) entry.offsetSamples = parsed.offsetSamples;
+    if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0 && entry.offsetBytes === undefined) {
+      entry.offsetBytes = parsed.rawOffsetBytes;
+    }
+    const key = `${entry.gapStart}:${entry.gapEnd}`;
+    const existing = merged.get(key);
+    if (existing === undefined) {
+      merged.set(key, entry);
+      continue;
+    }
+    for (const reason of entry.reasons) {
+      if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
+    }
+    if (existing.offsetBytes === undefined && entry.offsetBytes !== undefined) existing.offsetBytes = entry.offsetBytes;
+    if (existing.offsetSamples === undefined && entry.offsetSamples !== undefined) existing.offsetSamples = entry.offsetSamples;
+    if (entry.aligned === false) existing.aligned = false;
+  }
+  const normalized = [...merged.values()];
+  for (const entry of normalized) {
+    entry.reason = entry.reasons[0];
+  }
+  normalized.sort((a, b) => (a.gapStart - b.gapStart) || (a.gapEnd - b.gapEnd));
+  return normalized;
+}
+
+function buildWindowSegmentation({ start, end, base, breaks }) {
+  const windowStartAbs = base + start;
+  const windowEndAbs = base + end;
+  const breaksInWindow = [];
+  const cuts = new Set();
+  const excluded = [];
+  for (const entry of breaks) {
+    const zeroWidth = entry.gapEnd <= entry.gapStart;
+    const inside = zeroWidth
+      ? (entry.gapStart >= windowStartAbs && entry.gapStart <= windowEndAbs)
+      : (entry.gapStart < windowEndAbs && entry.gapEnd > windowStartAbs);
+    if (!inside) continue;
+    breaksInWindow.push(entry);
+    if (zeroWidth) {
+      const relative = entry.gapStart - base;
+      if (relative > start && relative < end) cuts.add(relative);
+      continue;
+    }
+    const relativeStart = Math.max(start, entry.gapStart - base);
+    const relativeEnd = Math.min(end, entry.gapEnd - base);
+    if (relativeEnd > relativeStart) {
+      excluded.push([relativeStart, relativeEnd]);
+      cuts.add(relativeStart);
+      cuts.add(relativeEnd);
+    }
+  }
+  const points = [start, end];
+  for (const cut of cuts) {
+    if (cut > start && cut < end) points.push(cut);
+  }
+  points.sort((a, b) => a - b);
+  const uniquePoints = [];
+  for (const point of points) {
+    if (uniquePoints[uniquePoints.length - 1] !== point) uniquePoints.push(point);
+  }
+  excluded.sort((a, b) => a[0] - b[0]);
+  const mergedExcluded = [];
+  for (const range of excluded) {
+    const last = mergedExcluded[mergedExcluded.length - 1];
+    if (last !== undefined && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+    else mergedExcluded.push([range[0], range[1]]);
+  }
+  const segments = [];
+  for (let index = 0; index < uniquePoints.length - 1; index += 1) {
+    const segmentStart = uniquePoints[index];
+    const segmentEnd = uniquePoints[index + 1];
+    if (segmentEnd <= segmentStart) continue;
+    let cursor = segmentStart;
+    for (const [exStart, exEnd] of mergedExcluded) {
+      if (exEnd <= cursor || exStart >= segmentEnd) continue;
+      if (exStart > cursor) {
+        const chunkEnd = Math.min(exStart, segmentEnd);
+        if (chunkEnd > cursor) segments.push({ start: cursor, end: chunkEnd });
+      }
+      cursor = Math.max(cursor, Math.min(exEnd, segmentEnd));
+      if (cursor >= segmentEnd) break;
+    }
+    if (cursor < segmentEnd) segments.push({ start: cursor, end: segmentEnd });
+  }
+  const gapRanges = breaksInWindow.map((entry) => ({
+    startSample: entry.gapStart,
+    endSample: entry.gapEnd,
+    atSample: entry.atSample,
+    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+    ...(entry.aligned === false ? { aligned: false } : {}),
+    reason: entry.reasons[0],
+    reasons: [...entry.reasons],
+  }));
+  return { segments, gapRanges, breaksInWindow };
+}
+
+function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0, options = {}) {
+  const layoutSegments = Array.isArray(options.segments) ? options.segments : [{ start, end }];
+  const effectiveSegments = layoutSegments.filter((segment) => (
+    segment.end > segment.start && segment.end > start && segment.start < end
+  ));
+  const reasonList = Array.isArray(options.reasons) ? [...options.reasons] : [];
+  const breakCount = Number.isInteger(options.breakCount) ? options.breakCount : 0;
+  const hasBreaks = breakCount > 0;
+  let firstLevel = 0;
+  let lastLevel = 0;
+  let firstSampleCaptured = false;
+  let firstEdgeDirection = null;
   let lastEdgeDirection = null;
-  let lastRising = null;
-  let lastFalling = null;
+  let lastEdgeIndex = null;
+  let risingCount = 0;
+  let fallingCount = 0;
+  let edges = 0;
+  let samplesScanned = 0;
+  let highPulseOpenAtSegmentBoundary = false;
+  let lowPulseOpenAtSegmentBoundary = false;
   const highPulses = [];
   const lowPulses = [];
   const periods = [];
   const duties = [];
-  let risingCount = 0;
-  let fallingCount = 0;
-  let edges = 0;
-  let firstEdgeDirection = null;
-  let currentHighSamples = null;
-  for (let index = start + 1; index < end; index += 1) {
-    const level = (samples[index] >>> channel) & 1;
-    if (level !== previous) {
-      edges += 1;
-      const direction = level === 1 ? 'rising' : 'falling';
-      if (firstEdgeDirection === null) firstEdgeDirection = direction;
-      if (level === 1) {
-        risingCount += 1;
-        if (lastFalling !== null) {
-          lowPulses.push(index - lastFalling);
-        }
-        if (lastRising !== null) {
-          const period = index - lastRising;
-          periods.push(period);
-          if (currentHighSamples !== null && currentHighSamples > 0) {
-            duties.push(currentHighSamples / period);
-          }
-        }
-        lastRising = index;
-        currentHighSamples = null;
-      } else {
-        fallingCount += 1;
-        if (lastRising !== null) {
-          const width = index - lastRising;
-          highPulses.push(width);
-          currentHighSamples = width;
-        }
-        lastFalling = index;
-      }
-      lastEdgeIndex = index;
-      lastEdgeDirection = direction;
+  for (let segmentIndex = 0; segmentIndex < effectiveSegments.length; segmentIndex += 1) {
+    const segment = effectiveSegments[segmentIndex];
+    const segStart = Math.max(start, segment.start);
+    const segEnd = Math.min(end, segment.end);
+    const segFirst = (samples[segStart] >>> channel) & 1;
+    if (!firstSampleCaptured) {
+      firstLevel = segFirst;
+      firstSampleCaptured = true;
     }
-    previous = level;
+    if (segmentIndex > 0) {
+      if (segFirst === 1) highPulseOpenAtSegmentBoundary = true;
+      else lowPulseOpenAtSegmentBoundary = true;
+    }
+    samplesScanned += segEnd - segStart;
+    let previous = segFirst;
+    let lastRising = null;
+    let lastFalling = null;
+    let currentHighSamples = null;
+    for (let index = segStart + 1; index < segEnd; index += 1) {
+      const level = (samples[index] >>> channel) & 1;
+      if (level !== previous) {
+        edges += 1;
+        const direction = level === 1 ? 'rising' : 'falling';
+        if (firstEdgeDirection === null) firstEdgeDirection = direction;
+        if (level === 1) {
+          risingCount += 1;
+          if (lastFalling !== null) {
+            lowPulses.push(index - lastFalling);
+          }
+          if (lastRising !== null) {
+            const period = index - lastRising;
+            periods.push(period);
+            if (currentHighSamples !== null && currentHighSamples > 0) {
+              duties.push(currentHighSamples / period);
+            }
+          }
+          lastRising = index;
+          currentHighSamples = null;
+        } else {
+          fallingCount += 1;
+          if (lastRising !== null) {
+            const width = index - lastRising;
+            highPulses.push(width);
+            currentHighSamples = width;
+          }
+          lastFalling = index;
+        }
+        lastEdgeIndex = index;
+        lastEdgeDirection = direction;
+      }
+      previous = level;
+    }
+    lastLevel = previous;
+    if (segmentIndex < effectiveSegments.length - 1) {
+      if (previous === 1) highPulseOpenAtSegmentBoundary = true;
+      else lowPulseOpenAtSegmentBoundary = true;
+    }
   }
-  const lastLevel = end > start ? ((samples[end - 1] >>> channel) & 1) : 0;
+  if (!firstSampleCaptured) {
+    firstLevel = 0;
+    lastLevel = 0;
+  }
   const truncatedStart = firstLevel === 1 || (edges > 0 && firstEdgeDirection === 'rising');
   const truncatedEnd = lastLevel === 1 || (edges > 0 && lastEdgeDirection === 'falling');
+  const truncatedAny = truncatedStart || truncatedEnd || hasBreaks;
   const dutyStat = statOfValues(duties);
+  const statMeta = { complete: !hasBreaks, reasons: reasonList };
   return {
     channel,
-    samplesScanned: Math.max(0, end - start),
+    samplesScanned,
     edgeCount: edges,
     risingCount,
     fallingCount,
     lastEdgeSample: lastEdgeIndex === null ? null : sampleBaseOffset + lastEdgeIndex,
     flat: edges === 0,
-    truncated: { start: truncatedStart, end: truncatedEnd, any: truncatedStart || truncatedEnd },
+    complete: !hasBreaks,
+    incompleteReasons: reasonList,
+    truncated: { start: truncatedStart, end: truncatedEnd, any: truncatedAny, breaks: hasBreaks },
     pulseWidth: {
-      high: durationStat(highPulses, rate),
-      low: durationStat(lowPulses, rate),
+      high: durationStat(highPulses, rate, statMeta),
+      low: durationStat(lowPulses, rate, statMeta),
     },
-    period: durationStat(periods, rate),
+    period: durationStat(periods, rate, statMeta),
     dutyCycle: {
       count: dutyStat.count,
       min: dutyStat.min,
@@ -796,6 +1098,9 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
       last: dutyStat.last,
       unit: 'ratio',
       precision: 'sample',
+      complete: !hasBreaks,
+      incomplete: hasBreaks,
+      reasons: reasonList,
       note: 'duty cycle is exact at sample resolution; seconds not involved',
     },
     incomplete: {
@@ -803,6 +1108,12 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
       highPulseOpenAtEnd: lastLevel === 1,
       lowPulseOpenAtStart: edges > 0 && firstEdgeDirection === 'rising',
       lowPulseOpenAtEnd: edges > 0 && lastEdgeDirection === 'falling',
+      dueToBreaks: hasBreaks,
+      breakCount,
+      segmentCount: effectiveSegments.length,
+      reasons: reasonList,
+      highPulseOpenAtSegmentBoundary,
+      lowPulseOpenAtSegmentBoundary,
     },
     note: edges === 0
       ? 'channel is flat in the scanned window (no complete period statistics)'
@@ -823,6 +1134,13 @@ export function measureChannels({
   complete = null,
   integrity = null,
   sampleBaseOffset = 0,
+  breaks = undefined,
+  breakOffsets = undefined,
+  gapOffsets = undefined,
+  gaps = undefined,
+  discontinuities = undefined,
+  breakUnit = 'byte',
+  breaksUnit = undefined,
 } = {}) {
   const selection = parseChannelSelection({ channels, channelMask }, width);
   if (selection.ok !== true) {
@@ -858,7 +1176,59 @@ export function measureChannels({
     end = Math.min(totalRelative, start + sampleCount);
   }
   const limitWindow = Math.min(end, start + LOGIC_LIMITS.maxMeasureSamples);
-  const perChannel = selection.channels.map((channel) => measureChannel(unpacked.samples, channel, start, limitWindow, rate, base));
+  const defaultUnit = (breaksUnit ?? breakUnit) === 'sample' ? 'sample' : 'byte';
+  const rawBreaks = breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [];
+  const normalizedBreaks = normalizeBreakOffsets(rawBreaks, {
+    width,
+    sampleBaseOffset: base,
+    unit: defaultUnit,
+  });
+  const layout = buildWindowSegmentation({ start, end: limitWindow, base, breaks: normalizedBreaks });
+  const breakReasons = [];
+  for (const entry of layout.breaksInWindow) {
+    for (const reason of entry.reasons) {
+      if (!breakReasons.includes(reason)) breakReasons.push(reason);
+    }
+  }
+  const integrityReasons = Array.isArray(integrity?.reasons)
+    ? integrity.reasons.filter((reason) => typeof reason === 'string' && reason !== '')
+    : [];
+  const completenessReasons = [];
+  for (const reason of [...breakReasons, ...integrityReasons]) {
+    if (!completenessReasons.includes(reason)) completenessReasons.push(reason);
+  }
+  if (complete === false && completenessReasons.length === 0) completenessReasons.push('capture-incomplete');
+  const windowHasLoss = layout.breaksInWindow.length > 0 || unpacked.truncatedBytes > 0 || complete === false;
+  const resultComplete = windowHasLoss ? false : complete;
+  const perChannel = selection.channels.map((channel) => measureChannel(
+    unpacked.samples,
+    channel,
+    start,
+    limitWindow,
+    rate,
+    base,
+    {
+      segments: layout.segments,
+      reasons: completenessReasons,
+      breakCount: layout.breaksInWindow.length,
+    },
+  ));
+  const segments = layout.segments.map((segment) => ({
+    startSample: base + segment.start,
+    endSample: base + segment.end,
+    sampleCount: segment.end - segment.start,
+  }));
+  const samplesScanned = layout.segments.reduce((sum, segment) => sum + (segment.end - segment.start), 0);
+  const breaksValue = normalizedBreaks.map((entry) => ({
+    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+    startSample: entry.gapStart,
+    endSample: entry.gapEnd,
+    atSample: entry.atSample,
+    aligned: entry.aligned !== false,
+    reason: entry.reasons[0],
+    reasons: [...entry.reasons],
+  }));
   return {
     ok: true,
     value: {
@@ -871,15 +1241,32 @@ export function measureChannels({
       newestSampleOffset: totalSamples,
       sampleStart: base + start,
       sampleEnd: base + limitWindow,
-      samplesScanned: Math.max(0, limitWindow - start),
+      samplesScanned,
       totalSamples,
       rate,
       precision: 'sample',
       uncertaintySamples: 1,
       truncated: unpacked.truncatedBytes > 0,
       truncatedBytes: unpacked.truncatedBytes,
-      complete,
+      complete: resultComplete,
       integrity,
+      segments,
+      segmentCount: segments.length,
+      gapRanges: layout.gapRanges,
+      gaps: layout.gapRanges,
+      breaks: breaksValue,
+      completeness: {
+        complete: resultComplete,
+        reasons: completenessReasons,
+        breakReasons,
+        integrityReasons,
+        gapCount: layout.gapRanges.length,
+        breakCount: layout.breaksInWindow.length,
+        segmentCount: segments.length,
+      },
+      incompleteReasons: completenessReasons,
+      completenessReasons,
+      reasons: completenessReasons,
     },
   };
 }
