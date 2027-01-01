@@ -12,6 +12,13 @@ import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
 import { failure } from '../host/operation-result.js';
+import {
+  CORE_PAGE_TOOLS_BYTES,
+  DEFAULT_DEPLOYMENT_POLICY,
+  LEGACY_CORE_TOOLS_BYTES,
+  MAX_PAGE_TOOLS_BYTES,
+  toolsListPage,
+} from '../host/mcp-catalog.js';
 
 /**
  * MCP 面（契约 §4.7、§9.1 第 8 条、§5.4.1「显式 project」、§1 serial_flash、§3 serial_wait）的
@@ -952,9 +959,17 @@ test('http: /mcp tools/list equals the proxy\'s', async (t) => {
   const body = await response.json();
   assert.equal(body.jsonrpc, '2.0');
   assert.equal(body.id, 1);
-  // stdio 代理把 `face.TOOLS` 原样交出去；HTTP 这一份必须与它逐字相等（名字、必填、枚举一个不差）。
-  assert.deepEqual(body.result.tools, face.TOOLS);
+  // 目录页与 stdio 代理共用同一份静态 catalog；工具名与 inputSchema 与 face.TOOLS 逐字相等，
+  // 仅描述按 18432 B 全响应预算压缩，legacy face.TOOLS 字节基线仍是 18418 B。
   assert.deepEqual(body.result.tools.map((tool) => tool.name), [...face.TOOL_NAMES]);
+  assert.equal(body.result.tools.length, face.TOOLS.length);
+  for (let index = 0; index < face.TOOLS.length; index += 1) {
+    assert.deepEqual(body.result.tools[index].inputSchema, face.TOOLS[index].inputSchema, face.TOOLS[index].name);
+  }
+  assert.deepEqual(body.result.tools, toolsListPage({ policy: DEFAULT_DEPLOYMENT_POLICY }).result.tools);
+  assert.equal(Buffer.byteLength(JSON.stringify(body.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+  assert.ok(CORE_PAGE_TOOLS_BYTES <= MAX_PAGE_TOOLS_BYTES);
+  assert.equal(Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_flash'), 'serial_flash 是 MCP 工具');
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_wait'), 'serial_wait 是 MCP 工具');
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_raw_read'), 'serial_raw_read 是 MCP 工具');

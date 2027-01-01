@@ -5,24 +5,62 @@
  * - no I/O, no Host requests, no hardware enumeration, no native/WinUSB/serialport imports;
  * - `tools/list` pages depend only on the static deployment policy, never on project,
  *   binding or instantaneous hardware state;
- * - page 0 is the frozen core 17-tool catalog (JSON.stringify(tools) === 18418 B);
- * - module pages are fixed order, each independently bounded at 18432 B;
- * - opaque cursors bind catalog version, enabled module set, page position and expiry;
- *   malformed/expired/corrupt/oversized/cross-version cursors are rejected with -32602.
+ * - page 0 carries the frozen core 17 tool schemas (inputSchema byte-identical to mcp-face);
+ *   legacy mcp-face TOOLS remains byte-exact 18418 B; catalog descriptions are compacted so
+ *   the complete result and JSON-RPC response stay <= 18432 B UTF-8 JSON on every transport;
+ * - module pages are fixed order, each independently bounded at 18432 B (full result/response);
+ * - opaque server-side random cursors bind catalog version, enabled module set, page position
+ *   and expiry; unissued/malformed/expired/corrupt/oversized/cross-policy cursors are rejected
+ *   with -32602.
  */
 
 import { TOOLS as CORE_TOOLS, TOOL_NAMES as CORE_TOOL_NAMES } from './mcp-face.js';
 import { BENCH_TOOLS, BENCH_TOOL_NAMES } from './bench-mcp-face.js';
 import { createPowerTools, POWER_TOOL_NAMES } from './power-mcp-face.js';
 import { LOGIC_TOOLS, LOGIC_TOOL_NAMES } from './logic-mcp-face.js';
-import { sha256Hex } from './bench-contract.js';
 
 export const CATALOG_VERSION = 1;
-export const CORE_PAGE_TOOLS_BYTES = 18418;
+/** Legacy mcp-face TOOLS serialization size; the legacy gate stays byte-exact at this value. */
+export const LEGACY_CORE_TOOLS_BYTES = 18418;
 export const MAX_PAGE_TOOLS_BYTES = 18432;
+export const MAX_FULL_RESPONSE_BYTES = 18432;
 export const CURSOR_MAX_LENGTH = 512;
 export const CURSOR_TTL_MS = 5 * 60 * 1000;
 export const JSONRPC_INVALID_PARAMS = -32602;
+export const INVALID_TOOL_NAME_MESSAGE = 'invalid tool name: expected a string';
+
+/**
+ * Compact descriptions for the catalog copy of the core 17 tools. Input schemas stay
+ * byte-identical to mcp-face; only free-text descriptions are shortened so the first
+ * page plus nextCursor and JSON-RPC envelope fits the 18432 B hard budget. Legacy
+ * mcp-face TOOLS is untouched (18418 B).
+ */
+const COMPACT_CORE_DESCRIPTIONS = Object.freeze({
+  serial_status: 'Host status; read-only; cycles/flashes/firmware; no transport.',
+  serial_list: 'List sessions; groupByWorkspace groups channels.',
+  serial_open: 'Open/reuse persistent session; name/stableId optional; warnings []; offline recovers.',
+  serial_write: 'Write text; CR/LF caller; project,devSessionId,text.',
+  serial_read: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef.',
+  serial_close: 'Close serial session; devSessionId.',
+  ssh_open: 'Open SSH; name optional; profileId managed credentials; project,host,username.',
+  ssh_exec: 'Run command; stdout/stderr/exitCode; project,devSessionId,command.',
+  ssh_close: 'Close SSH; devSessionId.',
+  serial_flash: 'BIN/ELF flash; devSessionId; ELF layout/config (no offset); BIN sourceElf; executed/exitCode/sessionRecovery; no auto-retry.',
+  serial_wait: 'Wait existing session; never creates; afterCursor=event.cursor; event line+match.contains; no serial_read cursor.',
+  serial_raw_read: 'Read raw RX (base64) by offset; nextOffset until eof; no host paths.',
+  debug_session: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3|stm32u5a5; elfRef.',
+  debug_inspect: 'Read snapshotId or devSessionId+generation.',
+  debug_control: 'Debug control; plan pure; token-auto.',
+  debug_trace: 'Trace: source serial_event, streamRef, filter.contains; read nextCursor+gaps; stop idempotent.',
+  debug_experiment: 'Experiment plan/start; gaps invalid; project,action,devSessionId,generation,trigger.',
+});
+
+const CORE_CATALOG_TOOLS = Object.freeze(CORE_TOOLS.map((tool) => Object.freeze({
+  ...tool,
+  description: COMPACT_CORE_DESCRIPTIONS[tool.name] ?? tool.description,
+})));
+
+export const CORE_PAGE_TOOLS_BYTES = Buffer.byteLength(JSON.stringify(CORE_CATALOG_TOOLS), 'utf8');
 
 /** Legacy independent module endpoints remain compatible and expose this version marker. */
 export const LEGACY_MCP_COMPATIBILITY_VERSION = 1;
@@ -110,11 +148,13 @@ export const MODULES = Object.freeze({
 const POLICY_KEYS = Object.freeze(['benchList', 'benchResolve', 'benchBind', 'power', 'logic']);
 
 /**
- * Default deployment exposes only implemented read tooling: core 17 + bench_list.
- * bench_resolve/identify/bind/unbind and power/logic stay absent and calls fail closed.
+ * Default deployment exposes only the core 17 tools. bench_list requires an explicitly
+ * wired read-only bench service; with no production wiring it is opt-in (SKYLIGHT_BENCH_LIST=1)
+ * and never claimed available by default. bench_resolve/identify/bind/unbind and power/logic
+ * stay absent and calls fail closed.
  */
 export const DEFAULT_DEPLOYMENT_POLICY = Object.freeze({
-  benchList: true,
+  benchList: false,
   benchResolve: false,
   benchBind: false,
   power: false,
@@ -162,6 +202,7 @@ export function normalizeDeploymentPolicy(input = undefined) {
 /** Deployment policy derived from explicit Host flags / environment flags. */
 export function deploymentPolicyFromEnv(env = {}, flags = {}) {
   const input = {};
+  if (env?.SKYLIGHT_BENCH_LIST === '1') input.benchList = true;
   if (env?.SKYLIGHT_BENCH_LIST === '0') input.benchList = false;
   if (env?.SKYLIGHT_BENCH_RESOLVE === '1') input.benchResolve = true;
   if (env?.SKYLIGHT_BENCH_BIND === '1') input.benchBind = true;
@@ -182,7 +223,7 @@ export function enabledModuleIds(policy = DEFAULT_DEPLOYMENT_POLICY) {
 
 /** Fixed page list for a policy: core first, then enabled module pages in MODULE_ORDER. */
 export function catalogPages(policy = DEFAULT_DEPLOYMENT_POLICY) {
-  const pages = [{ moduleId: 'core', family: 'core', tools: CORE_TOOLS }];
+  const pages = [{ moduleId: 'core', family: 'core', tools: CORE_CATALOG_TOOLS }];
   for (const moduleId of enabledModuleIds(policy)) {
     const module = MODULES[moduleId];
     pages.push({ moduleId, family: module.family, tools: module.tools });
@@ -222,14 +263,13 @@ export function isExtensionToolName(name) {
   return ALL_EXTENSION_TOOLS.has(name);
 }
 
-const CURSOR_DOMAIN = `skylight-mcp-cursor-v${CATALOG_VERSION}`;
+const CURSOR_TOKEN_PATTERN = /^c1\.[A-Za-z0-9_-]{16}$/u;
+const CURSOR_TOKEN_BYTES = 12;
+const CURSOR_MAX_RECORDS = 2048;
+const cursorRecords = new Map();
 
 function moduleSetToken(policy) {
   return `core+${enabledModuleIds(policy).join(',')}`;
-}
-
-function cursorChecksum(payloadText, policy) {
-  return sha256Hex(`${CURSOR_DOMAIN}\n${moduleSetToken(policy)}\n${payloadText}`).slice(0, 16);
 }
 
 function cursorError(reason, message) {
@@ -243,60 +283,70 @@ function cursorError(reason, message) {
   });
 }
 
+function pruneCursorRecords(at) {
+  for (const [token, record] of cursorRecords) {
+    if (Number.isFinite(at) && at > record.expiresAt) cursorRecords.delete(token);
+  }
+  while (cursorRecords.size >= CURSOR_MAX_RECORDS) {
+    const oldest = cursorRecords.keys().next().value;
+    cursorRecords.delete(oldest);
+  }
+}
+
+function randomCursorToken() {
+  const bytes = new Uint8Array(CURSOR_TOKEN_BYTES);
+  globalThis.crypto.getRandomValues(bytes);
+  return `c1.${Buffer.from(bytes).toString('base64url')}`;
+}
+
 function decodeCursor(cursor, policy, now) {
   if (typeof cursor !== 'string') return cursorError('invalid-cursor', 'invalid cursor');
   if (cursor.length === 0 || cursor.length > CURSOR_MAX_LENGTH) {
     return cursorError('cursor-length', 'invalid cursor: length out of bounds');
   }
-  if (!/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/u.test(cursor)) return cursorError('corrupt-cursor', 'invalid cursor');
-  const dot = cursor.indexOf('.');
-  const token = cursor.slice(0, dot);
-  const checksum = cursor.slice(dot + 1);
-  let payloadText;
-  try {
-    const bytes = Buffer.from(token, 'base64url');
-    if (bytes.toString('base64url') !== token) return cursorError('corrupt-cursor', 'invalid cursor');
-    payloadText = bytes.toString('utf8');
-  } catch {
-    return cursorError('corrupt-cursor', 'invalid cursor');
-  }
-  let payload;
-  try {
-    payload = JSON.parse(payloadText);
-  } catch {
-    return cursorError('corrupt-cursor', 'invalid cursor');
-  }
-  if (!isPlainObject(payload)
-    || Object.keys(payload).length !== 4
-    || !Number.isSafeInteger(payload.v)
-    || typeof payload.m !== 'string'
-    || !Number.isSafeInteger(payload.p)
-    || !Number.isFinite(payload.e)) {
-    return cursorError('corrupt-cursor', 'invalid cursor');
-  }
-  if (payload.v !== CATALOG_VERSION) {
+  if (!CURSOR_TOKEN_PATTERN.test(cursor)) return cursorError('corrupt-cursor', 'invalid cursor');
+  const record = cursorRecords.get(cursor);
+  if (record === undefined) return cursorError('corrupt-cursor', 'invalid cursor');
+  if (record.version !== CATALOG_VERSION) {
+    cursorRecords.delete(cursor);
     return cursorError('cursor-version', 'invalid cursor: catalog version mismatch');
   }
-  if (cursorChecksum(payloadText, policy) !== checksum) {
-    return cursorError('corrupt-cursor', 'invalid cursor');
-  }
-  if (payload.m !== moduleSetToken(policy)) {
+  if (record.moduleSet !== moduleSetToken(policy)) {
     return cursorError('cursor-module-set', 'invalid cursor: catalog module set changed');
   }
-  if (!Number.isFinite(now) || now > payload.e) {
+  if (!Number.isFinite(now) || now > record.expiresAt) {
+    cursorRecords.delete(cursor);
     return cursorError('cursor-expired', 'invalid cursor: expired');
   }
-  return { ok: true, pageIndex: payload.p };
+  return { ok: true, pageIndex: record.pageIndex };
 }
 
 function issueCursor(policy, pageIndex, now) {
-  const moduleSet = moduleSetToken(policy);
-  const payload = { v: CATALOG_VERSION, m: moduleSet, p: pageIndex, e: Math.trunc(now) + CURSOR_TTL_MS };
-  const payloadText = JSON.stringify(payload);
-  const token = Buffer.from(payloadText, 'utf8').toString('base64url');
-  const cursor = `${token}.${cursorChecksum(payloadText, policy)}`;
-  if (cursor.length > CURSOR_MAX_LENGTH) throw new RangeError('cursor exceeds maximum length');
-  return cursor;
+  const at = Number.isFinite(now) ? now : Date.now();
+  pruneCursorRecords(at);
+  let token;
+  do {
+    token = randomCursorToken();
+  } while (cursorRecords.has(token));
+  cursorRecords.set(token, Object.freeze({
+    version: CATALOG_VERSION,
+    moduleSet: moduleSetToken(policy),
+    pageIndex,
+    expiresAt: Math.trunc(at) + CURSOR_TTL_MS,
+  }));
+  if (token.length > CURSOR_MAX_LENGTH) throw new RangeError('cursor exceeds maximum length');
+  return token;
+}
+
+/**
+ * Shared tool-name gate for Host `/mcp`, legacy module endpoints and the stdio proxy.
+ * Non-string names (including objects that cannot be stringified) are rejected with a
+ * fixed -32602 message instead of throwing.
+ */
+export function toolNameOf(params) {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) return null;
+  const name = params.name;
+  return typeof name === 'string' ? name : null;
 }
 
 /**
@@ -330,7 +380,7 @@ export function toolsListPage({
 
 /** Measure every page: tools array bytes and full result bytes including nextCursor. */
 export function measureCatalogPages({
-  policy = { ...DEFAULT_DEPLOYMENT_POLICY, benchResolve: true, benchBind: true, power: true, logic: true },
+  policy = { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true, benchResolve: true, benchBind: true, power: true, logic: true },
   now = 1_760_000_000_000,
 } = {}) {
   const resolvedPolicy = normalizeDeploymentPolicy(policy);
@@ -342,11 +392,17 @@ export function measureCatalogPages({
     const result = { tools: page.tools };
     if (index + 1 < pages.length) result.nextCursor = issueCursor(resolvedPolicy, index + 1, now);
     const fullResultBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    const fullResponseBytes = Buffer.byteLength(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result,
+    }), 'utf8');
     rows.push(Object.freeze({
       moduleId: page.moduleId,
       toolCount: page.tools.length,
       toolsBytes,
       fullResultBytes,
+      fullResponseBytes,
       hasNextCursor: index + 1 < pages.length,
     }));
   }

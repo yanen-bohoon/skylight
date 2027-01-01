@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import { ClientRegistry } from '../host/client-registry.js';
@@ -20,12 +21,15 @@ import {
   ALL_EXTENSION_TOOL_NAMES,
   CORE_PAGE_TOOLS_BYTES,
   DEFAULT_DEPLOYMENT_POLICY,
+  INVALID_TOOL_NAME_MESSAGE,
+  LEGACY_CORE_TOOLS_BYTES,
   LEGACY_MCP_COMPATIBILITY_VERSION,
+  MAX_FULL_RESPONSE_BYTES,
   MAX_PAGE_TOOLS_BYTES,
   catalogPages,
   toolsListPage,
 } from '../host/mcp-catalog.js';
-import { createHostLink, createMcpServer } from '../mcp/proxy.mjs';
+import { createHostLink, createMcpServer, createStdioServer } from '../mcp/proxy.mjs';
 import { importSpecifiers } from './architecture-guards.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -111,6 +115,7 @@ async function startHost(t, {
   now = () => FIXED_NOW,
   powerMcp = false,
   logicMcp = false,
+  env = null,
 } = {}) {
   const registry = clients ?? new ClientRegistry({ rootToken: ROOT_TOKEN });
   const granted = registry.register({ kind: 'mcp', projectKey: PROJECT_A, agent: 'extension-agent', pid: 777 });
@@ -118,7 +123,8 @@ async function startHost(t, {
   const server = createHostServer({
     dispatcher,
     clientRegistry: registry,
-    deploymentPolicy: policy,
+    ...(policy === null ? {} : { deploymentPolicy: policy }),
+    env,
     bench,
     now,
     powerMcp,
@@ -146,7 +152,7 @@ async function postRpc(baseUrl, pathname, message, token) {
   const text = await response.text();
   let body = null;
   try { body = text === '' ? null : JSON.parse(text); } catch { body = text; }
-  return { status: response.status, headers: response.headers, body };
+  return { status: response.status, headers: response.headers, body, rawText: text };
 }
 
 const mcpCall = (baseUrl, token, name, args, id = 1) => postRpc(baseUrl, '/mcp', {
@@ -278,6 +284,7 @@ test('Host extension dispatch: disabled modules fail closed before touching benc
   const bench = makeBenchService();
   const host = await startHost(t, { policy: DEFAULT_DEPLOYMENT_POLICY, bench });
   const disabledCases = [
+    ['bench_list', { project: PROJECT_A }, 'bench-list', 'benchList'],
     ['bench_resolve', { project: PROJECT_A }, 'bench-resolve', 'benchResolve'],
     ['bench_identify', { project: PROJECT_A, candidateId: 'candidate-1' }, 'bench-resolve', 'benchResolve'],
     ['bench_bind', validBindArguments(), 'bench-bind', 'benchBind'],
@@ -296,17 +303,27 @@ test('Host extension dispatch: disabled modules fail closed before touching benc
     assert.equal(payload.error.details.tool, name);
     assert.equal(policyKey.length > 0, true);
   }
-  // Only bench_list is enabled by default; it reaches the bench service.
-  const allowed = await mcpCall(host.baseUrl, host.token, 'bench_list', { project: PROJECT_A });
-  assert.equal(allowed.body.result.isError, undefined);
-  assert.equal(bench.calls.length, 1);
+  assert.equal(bench.calls.length, 0, 'disabled modules never touch bench service');
   assert.equal(host.dispatches.length, 0);
 
-  // Disabled page is absent from Host tools/list; only core page + bench_list module are served.
-  const listed = await mcpList(host.baseUrl, host.token);
-  assert.deepEqual(listed.body.result.tools, TOOLS);
+  // Default policy exposes only the core 17 tools: no bench_list and no second page.
+  const listedDefault = await mcpList(host.baseUrl, host.token);
+  assert.equal(listedDefault.status, 200);
+  assert.deepEqual(listedDefault.body.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.equal(Object.hasOwn(listedDefault.body.result, 'nextCursor'), false);
+  assert.equal(JSON.stringify(listedDefault.body.result.tools).includes('bench_list'), false);
+  assert.ok(Buffer.byteLength(listedDefault.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+
+  // Explicitly enabling benchList exposes only the bench_list module page and reaches the bench service.
+  const enabled = await startHost(t, { policy: { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true }, bench });
+  const allowed = await mcpCall(enabled.baseUrl, enabled.token, 'bench_list', { project: PROJECT_A });
+  assert.equal(allowed.body.result.isError, undefined);
+  assert.equal(bench.calls.length, 1);
+  assert.equal(enabled.dispatches.length, 0);
+  const listed = await mcpList(enabled.baseUrl, enabled.token);
+  assert.deepEqual(listed.body.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
   assert.equal(typeof listed.body.result.nextCursor, 'string');
-  const second = await mcpList(host.baseUrl, host.token, listed.body.result.nextCursor);
+  const second = await mcpList(enabled.baseUrl, enabled.token, listed.body.result.nextCursor);
   assert.deepEqual(second.body.result.tools.map((tool) => tool.name), ['bench_list']);
   assert.equal(Object.hasOwn(second.body.result, 'nextCursor'), false);
   const allPresent = new Set([
@@ -416,27 +433,54 @@ test('proxy and Host extension dispatch agree on tools/list and calls (HTTP/stdi
   assert.equal(invalidPayload.error.code, 'tool/invalid-arguments');
   assert.equal(invalidPayload.error.details.tool, 'bench_bind');
 
-  // tools/list pages, cursors and results are identical between stdio proxy and Host HTTP.
+  // tools/list pages are identical between stdio proxy and Host HTTP; cursors are
+  // server-issued per process (opaque, not comparable across transports) and each
+  // transport walks its own chain while full responses stay <= 18432 B.
   let proxyCursor;
   let httpCursor;
+  let proxyPages = 0;
+  let httpPages = 0;
   for (let pageIndex = 0; pageIndex < 8; pageIndex += 1) {
     const viaProxy = await server({
       jsonrpc: '2.0', id: 100 + pageIndex, method: 'tools/list',
       ...(proxyCursor === undefined ? {} : { params: { cursor: proxyCursor } }),
     });
     const viaHttp = await mcpList(host.baseUrl, host.token, httpCursor, 200 + pageIndex);
-    assert.deepEqual(viaProxy.result, viaHttp.body.result, `page ${pageIndex}`);
     if (pageIndex === 0) {
-      assert.equal(JSON.stringify(viaProxy.result.tools), JSON.stringify(TOOLS));
+      assert.deepEqual(viaProxy.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+      assert.deepEqual(viaHttp.body.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+      for (let index = 0; index < TOOLS.length; index += 1) {
+        assert.deepEqual(viaProxy.result.tools[index].inputSchema, TOOLS[index].inputSchema);
+        assert.deepEqual(viaHttp.body.result.tools[index].inputSchema, TOOLS[index].inputSchema);
+      }
       assert.equal(Buffer.byteLength(JSON.stringify(viaProxy.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+      assert.equal(Buffer.byteLength(JSON.stringify(viaHttp.body.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
       assert.ok(CORE_PAGE_TOOLS_BYTES <= MAX_PAGE_TOOLS_BYTES);
+      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy), 'utf8') <= MAX_FULL_RESPONSE_BYTES,
+        'stdio full JSON-RPC response must stay <= 18432 B');
+      assert.ok(Buffer.byteLength(viaHttp.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES,
+        'HTTP full JSON-RPC response must stay <= 18432 B');
+      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy.result), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
     }
+    assert.deepEqual(viaProxy.result.tools, viaHttp.body.result.tools, `page ${pageIndex} tools`);
+    assert.equal(Object.hasOwn(viaProxy.result, 'nextCursor'), Object.hasOwn(viaHttp.body.result, 'nextCursor'));
+    if (viaProxy.result.nextCursor === undefined) {
+      assert.equal(viaHttp.body.result.nextCursor, undefined);
+      proxyCursor = undefined;
+      httpCursor = undefined;
+      break;
+    }
+    proxyPages += 1;
+    httpPages += 1;
+    assert.equal(typeof viaProxy.result.nextCursor, 'string');
+    assert.equal(typeof viaHttp.body.result.nextCursor, 'string');
     proxyCursor = viaProxy.result.nextCursor;
     httpCursor = viaHttp.body.result.nextCursor;
-    if (proxyCursor === undefined) break;
   }
   assert.equal(proxyCursor, undefined);
   assert.equal(httpCursor, undefined);
+  assert.equal(proxyPages, 5);
+  assert.equal(httpPages, 5);
 
   // Parity for structured errors: not-implemented, disabled, bad cursor.
   const notImplemented = await server({
@@ -462,7 +506,11 @@ test('proxy and Host extension dispatch agree on tools/list and calls (HTTP/stdi
       return { ok: true, value: { echoed: name, args } };
     },
   };
-  const disabledProxy = createMcpServer({ host: stubHost, policy: DEFAULT_DEPLOYMENT_POLICY, now: () => FIXED_NOW });
+  const disabledProxy = createMcpServer({
+    host: stubHost,
+    policy: { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true },
+    now: () => FIXED_NOW,
+  });
   const disabled = await disabledProxy({
     jsonrpc: '2.0', id: 5, method: 'tools/call',
     params: { name: 'bench_resolve', arguments: { project: PROJECT_A } },
@@ -641,11 +689,15 @@ test('legacy /mcp/power and /mcp/logic stay compatible, mark compatibility versi
   assert.deepEqual(resultPayload(legacyInvalid), resultPayload(unifiedInvalid));
   assert.equal(resultPayload(legacyInvalid).error.code, 'tool/invalid-arguments');
 
-  // Core /mcp page stays the unchanged 17-tool catalog even with modules enabled.
+  // Core /mcp page stays the unchanged 17-tool schema catalog even with modules enabled.
   const core = await mcpList(host.baseUrl, host.token);
-  assert.deepEqual(core.body.result.tools, TOOLS);
-  assert.equal(JSON.stringify(core.body.result.tools), JSON.stringify(TOOLS));
+  assert.deepEqual(core.body.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+  for (let index = 0; index < TOOLS.length; index += 1) {
+    assert.deepEqual(core.body.result.tools[index].inputSchema, TOOLS[index].inputSchema);
+  }
   assert.equal(Buffer.byteLength(JSON.stringify(core.body.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+  assert.equal(Buffer.byteLength(JSON.stringify(TOOLS), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
+  assert.ok(Buffer.byteLength(core.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
   assert.equal(core.body.result.nextCursor === undefined, false);
 
   // Legacy endpoints remain absent when their module is disabled, and still expose the compat marker.
@@ -657,4 +709,164 @@ test('legacy /mcp/power and /mcp/logic stay compatible, mark compatibility versi
     assert.equal(absent.status, 404);
     assert.equal(absent.headers.get('x-skylight-mcp-compat-version'), compatHeader);
   }
+});
+
+test('Host and proxy share one deployment policy source; default never advertises bench_list', async (t) => {
+  const defaultHost = await startHost(t, { policy: null, bench: null, env: {} });
+  const defaultList = await mcpList(defaultHost.baseUrl, defaultHost.token);
+  assert.equal(defaultList.status, 200);
+  assert.deepEqual(defaultList.body.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.equal(Object.hasOwn(defaultList.body.result, 'nextCursor'), false);
+  assert.equal(JSON.stringify(defaultList.body).includes('bench_list'), false);
+  assert.ok(Buffer.byteLength(defaultList.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+
+  const stubHost = { async callTool() { throw new Error('tools/list must not call host'); } };
+  const defaultProxy = createMcpServer({ host: stubHost, env: {}, now: () => FIXED_NOW });
+  const defaultProxyList = await defaultProxy({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.deepEqual(defaultProxyList.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.equal(Object.hasOwn(defaultProxyList.result, 'nextCursor'), false);
+
+  // Explicit SKYLIGHT_BENCH_LIST=1 enables the same bench-list page on Host and proxy.
+  const env = { SKYLIGHT_BENCH_LIST: '1' };
+  const benchHost = await startHost(t, { policy: null, bench: makeBenchService(), env });
+  const hostPages = [];
+  let hostCursor;
+  for (let page = 0; page < 8; page += 1) {
+    const response = await mcpList(benchHost.baseUrl, benchHost.token, hostCursor, 1);
+    assert.equal(response.status, 200);
+    assert.ok(Buffer.byteLength(response.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+    hostPages.push(response.body.result.tools.map((tool) => tool.name));
+    hostCursor = response.body.result.nextCursor;
+    if (hostCursor === undefined) break;
+  }
+  assert.deepEqual(hostPages, [[...TOOL_NAMES], ['bench_list']]);
+  const envProxyHost = {
+    async callTool() { return { ok: false, error: { code: 'host-not-running', message: 'stub' } }; },
+  };
+  const envProxy = createMcpServer({ host: envProxyHost, env, now: () => FIXED_NOW });
+  const proxyPages = [];
+  let proxyCursor;
+  for (let page = 0; page < 8; page += 1) {
+    const response = await envProxy({
+      jsonrpc: '2.0',
+      id: page + 1,
+      method: 'tools/list',
+      ...(proxyCursor === undefined ? {} : { params: { cursor: proxyCursor } }),
+    });
+    proxyPages.push(response.result.tools.map((tool) => tool.name));
+    proxyCursor = response.result.nextCursor;
+    if (proxyCursor === undefined) break;
+  }
+  assert.deepEqual(proxyPages, hostPages);
+
+  const offHost = await startHost(t, { policy: null, bench: null, env: { SKYLIGHT_BENCH_LIST: '0' } });
+  const offList = await mcpList(offHost.baseUrl, offHost.token);
+  assert.equal(offList.body.result.tools.some((tool) => tool.name === 'bench_list'), false);
+  const offProxy = createMcpServer({ host: stubHost, env: { SKYLIGHT_BENCH_LIST: '0' }, now: () => FIXED_NOW });
+  const offProxyList = await offProxy({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(offProxyList.result.tools.some((tool) => tool.name === 'bench_list'), false);
+});
+
+test('non-string tool names fail with fixed -32602 on Host /mcp, /mcp/logic, /mcp/power and stdio proxy', async (t) => {
+  const host = await startHost(t, { policy: ALL_POLICY, bench: makeBenchService() });
+  const hostileNames = [
+    { toString: null },
+    ['serial_list'],
+    null,
+    42,
+    { valueOf: null, toString: null },
+  ];
+  for (const name of hostileNames) {
+    const response = await postRpc(host.baseUrl, '/mcp', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: { project: PROJECT_A } },
+    }, host.token);
+    assert.equal(response.status, 200, `HTTP status for ${JSON.stringify(name)}`);
+    assert.equal(response.body.error?.code, -32602);
+    assert.equal(response.body.error?.message, INVALID_TOOL_NAME_MESSAGE);
+  }
+  // Missing name is also a non-string.
+  const missing = await postRpc(host.baseUrl, '/mcp', {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { arguments: { project: PROJECT_A } },
+  }, host.token);
+  assert.equal(missing.status, 200);
+  assert.equal(missing.body.error?.code, -32602);
+  assert.equal(missing.body.error?.message, INVALID_TOOL_NAME_MESSAGE);
+  // Arbitrary strings (including empty) stay safe unknown-tool errors, never 500.
+  for (const name of ['', 'nope']) {
+    const unknown = await postRpc(host.baseUrl, '/mcp', {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: { project: PROJECT_A } },
+    }, host.token);
+    assert.equal(unknown.status, 200);
+    assert.equal(unknown.body.error?.code, -32602);
+    assert.match(String(unknown.body.error?.message), /^unknown tool /u);
+  }
+
+  for (const endpoint of ['/mcp/logic', '/mcp/power']) {
+    for (const name of hostileNames) {
+      const response = await postRpc(host.baseUrl, endpoint, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name, arguments: { project: PROJECT_A } },
+      }, host.token);
+      assert.equal(response.status, 200, `${endpoint} status for ${JSON.stringify(name)}`);
+      assert.equal(response.body.error?.code, -32602, `${endpoint} ${JSON.stringify(name)}`);
+      assert.equal(response.body.error?.message, INVALID_TOOL_NAME_MESSAGE);
+    }
+  }
+
+  const proxyCalls = [];
+  const proxy = createMcpServer({
+    host: {
+      async callTool(name, args) {
+        proxyCalls.push({ name, args });
+        return { ok: true, value: {} };
+      },
+    },
+    policy: ALL_POLICY,
+    now: () => FIXED_NOW,
+  });
+  for (const name of hostileNames) {
+    const response = await proxy({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name, arguments: { project: PROJECT_A } },
+    });
+    assert.equal(response.error?.code, -32602, `proxy ${JSON.stringify(name)}`);
+    assert.equal(response.error?.message, INVALID_TOOL_NAME_MESSAGE);
+    assert.equal(response.result, undefined);
+  }
+  assert.equal(proxyCalls.length, 0, 'malformed tool names never reach the host');
+
+  // Real stdio transport frames the same call without a native TypeError.
+  const input = new PassThrough();
+  const output = new PassThrough();
+  output.setEncoding('utf8');
+  let stdioOut = '';
+  output.on('data', (chunk) => { stdioOut += chunk; });
+  const stdio = createStdioServer({
+    host: { async callTool() { throw new Error('stdio must not call host'); } },
+    input,
+    output,
+    stderr: new PassThrough(),
+    policy: ALL_POLICY,
+    now: () => FIXED_NOW,
+  });
+  input.write(`${JSON.stringify({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'tools/call',
+    params: { name: { toString: null }, arguments: { project: PROJECT_A } },
+  })}\n`);
+  input.end();
+  await stdio.done;
+  const stdioResponse = JSON.parse(stdioOut.trim());
+  assert.equal(stdioResponse.error?.code, -32602);
+  assert.equal(stdioResponse.error?.message, INVALID_TOOL_NAME_MESSAGE);
+  assert.equal(host.dispatches.length, 0);
+  assert.equal(host.bench.calls.length, 0);
 });

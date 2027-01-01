@@ -829,6 +829,7 @@ export async function createMainHost({
       occupancyContext: () => ({ protectedWork: protectedWork() }),
       logicMcp: wired?.logicMcpEnabled === true,
       powerMcp: wired?.powerMcpEnabled === true,
+      env,
       powerProfile: wired?.power?.profile ?? null,
       log: warn,
     })

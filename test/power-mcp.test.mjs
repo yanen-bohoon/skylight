@@ -7,6 +7,7 @@ import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
 import { TOOLS, TOOL_NAMES } from '../host/mcp-face.js';
+import { CORE_PAGE_TOOLS_BYTES, MAX_PAGE_TOOLS_BYTES } from '../host/mcp-catalog.js';
 import {
   POWER_TOOLS,
   POWER_TOOL_NAMES,
@@ -192,8 +193,11 @@ test('HTTP: core /mcp tools/list stays byte-identical whether power module is di
     assert.equal(response.status, 200);
     const body = await response.json();
     const serialized = JSON.stringify(body.result.tools);
-    assert.equal(Buffer.byteLength(serialized, 'utf8'), CORE_TOOLS_BASELINE_BYTES);
-    assert.equal(serialized, JSON.stringify(TOOLS));
+    assert.equal(Buffer.byteLength(serialized, 'utf8'), CORE_PAGE_TOOLS_BYTES);
+    assert.ok(Buffer.byteLength(serialized, 'utf8') <= MAX_PAGE_TOOLS_BYTES);
+    assert.deepEqual(body.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+    assert.deepEqual(body.result.tools.map((tool) => tool.inputSchema), TOOLS.map((tool) => tool.inputSchema));
+    assert.equal(Buffer.byteLength(JSON.stringify(TOOLS), 'utf8'), CORE_TOOLS_BASELINE_BYTES);
     assert.equal(body.result.tools.some((tool) => tool.name.startsWith('power_')), false);
   }
 });

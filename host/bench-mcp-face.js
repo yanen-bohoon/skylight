@@ -34,6 +34,14 @@ export const BENCH_MCP_ERROR_CODES = Object.freeze({
   DISCOVERY_UNAVAILABLE: 'bench/discovery-unavailable',
 });
 
+/** item345/HNQ: Bench never locks out legacy non-Bench workflows. */
+export const BENCH_LEGACY_PASS_THROUGH_DESCRIPTION = 'Bench is a permissive convenience directory: '
+  + 'unbound bare devices can keep using auditable legacy non-Bench params.';
+export const BENCH_TOOL_PHASE = Object.freeze({
+  IMPLEMENTED: 'p3-implemented',
+  PLACEHOLDER: 'p3-placeholder',
+});
+
 const projectSchema = Object.freeze({
   type: 'string',
   description: 'Required literal project key.',
@@ -71,9 +79,11 @@ const bindingSchema = Object.freeze({
 const BENCH_DEFINITIONS = [
   {
     name: 'bench_list',
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
     description: 'Read-only project bench inventory: bound benches and observed candidates with per-channel '
       + 'liveState, verified/unverified capabilities, executable actions, preconditions and reasons. Redacted; '
-      + 'never opens devices, creates sessions, writes bindings or identifies targets.',
+      + 'never opens devices, creates sessions, writes bindings or identifies targets. '
+      + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -83,9 +93,12 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_resolve',
-    description: 'Read-only resolve of a bound bench to existing tool references (profileRef/deviceRef/probeRef). '
-      + 'Omit benchId to auto-resolve the current project\'s unique online Bench; if two or more benches exist or '
-      + 'ambiguity is detected, returns a structured ambiguity error and never blind-picks.',
+    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
+    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
+      + 'mcp/tool-not-implemented). Planned read-only resolve of a bound bench to existing tool references '
+      + '(profileRef/deviceRef/probeRef). Omit benchId to auto-resolve the current project\'s unique online Bench; '
+      + 'if two or more benches exist or ambiguity is detected, returns a structured ambiguity error and never '
+      + 'blind-picks. ' + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -99,9 +112,12 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_identify',
-    description: 'Read-only candidate identification evidence for one observed candidate; never opens a debug '
-      + 'session, resets/halts the target, writes claims or bindings. Returns bench/target-unverified when no '
-      + 'verified zero-side-effect backend exists.',
+    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
+    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
+      + 'mcp/tool-not-implemented). Planned read-only candidate identification evidence for one observed '
+      + 'candidate; never opens a debug session, resets/halts the target, writes claims or bindings. Returns '
+      + 'bench/target-unverified when no verified zero-side-effect backend exists. '
+      + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -116,10 +132,13 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_bind',
-    description: 'Bind observed candidates to the current project bench with CAS expectedRevision (new bench '
-      + 'requires 0; update requires benchId + current revision). Host issues hostEvidence from the current '
-      + 'read-only observation and authorizes via project token; client-supplied evidence/keys/passwords are '
-      + 'rejected. Roles are bindable channels only.',
+    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
+    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
+      + 'mcp/tool-not-implemented). Planned bind of observed candidates to the current project bench with CAS '
+      + 'expectedRevision (new bench requires 0; update requires benchId + current revision). Host issues '
+      + 'hostEvidence from the current read-only observation and authorizes via project token; client-supplied '
+      + 'evidence/keys/passwords are rejected. Roles are bindable channels only. '
+      + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -137,9 +156,12 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_unbind',
-    description: 'Remove one bench record from the current project with CAS expectedRevision; requires benchId '
-      + 'and the current binding revision. Only the current project is touched; other projects are never '
-      + 'modified and their keys are never disclosed.',
+    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
+    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
+      + 'mcp/tool-not-implemented). Planned removal of one bench record from the current project with CAS '
+      + 'expectedRevision; requires benchId and the current binding revision. Only the current project is '
+      + 'touched; other projects are never modified and their keys are never disclosed. '
+      + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,

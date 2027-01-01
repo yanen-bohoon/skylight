@@ -8,6 +8,7 @@
  * Stable identities come from the P1 contract (Host-issued evidence + typed IDs).
  */
 
+import { createHmac, randomBytes } from 'node:crypto';
 import {
   CHANNEL_CARD_STATUSES,
   DISCOVERY_STATUSES,
@@ -24,7 +25,9 @@ import { mcpProjectKeyProblem } from './project-scope.js';
 
 export const BENCH_DISCOVERY_DEFAULT_RESCAN_MS = 60_000;
 export const BENCH_DISCOVERY_DEFAULT_HOTPLUG_DEBOUNCE_MS = 250;
+export const BENCH_DISCOVERY_DEFAULT_ENUMERATE_TIMEOUT_MS = 5_000;
 export const BENCH_LIST_AUDIT_MERGE_MS = 30_000;
+const BENCH_LIST_AUDIT_MAX_WINDOWS = 256;
 
 const CHANNEL_KEYS = Object.freeze(['serial', 'debug', 'rtt', 'ssh', 'logic', 'power']);
 const BINDABLE_CHANNELS = Object.freeze(['serial', 'debug', 'ssh', 'logic', 'power']);
@@ -288,7 +291,7 @@ function groupRecords(records) {
       groups.set(record.stableDeviceId, group);
     }
     group.records.push(record);
-    if (record.ambiguous) group.ambiguous = true;
+    if (record.ambiguous || group.records.length > 1) group.ambiguous = true;
     const first = group.records[0];
     if (first.auxiliary !== null && record.auxiliary !== null) {
       if ((first.auxiliary.vidPid !== null && record.auxiliary.vidPid !== null
@@ -336,6 +339,7 @@ function unavailableCard(channel, {
   occupied = undefined,
   occupiedReason = undefined,
   derived = undefined,
+  unverifiedCapabilities = undefined,
 } = {}) {
   const card = {
     channel,
@@ -347,7 +351,7 @@ function unavailableCard(channel, {
     status,
     available: false,
     verifiedCapabilities: [],
-    unverifiedCapabilities: [...CARD_CAPABILITIES[channel]],
+    unverifiedCapabilities: [...(unverifiedCapabilities ?? CARD_CAPABILITIES[channel])],
     availableActions: [],
     preconditions: [...preconditions],
     reason,
@@ -438,8 +442,22 @@ function regularCard(channel, { bound, observation, binding, occupiedOther = fal
   const reported = Array.isArray(observation.capabilities)
     ? observation.capabilities.filter((capability) => allow.includes(capability))
     : [];
-  const verified = ONLINE_VERIFIED[channel].filter((capability) => reported.length === 0 || reported.includes(capability));
-  const verifiedCapabilities = verified.length > 0 ? [...verified] : [...ONLINE_VERIFIED[channel]];
+  const verified = ONLINE_VERIFIED[channel].filter((capability) => reported.includes(capability));
+  if (reported.length === 0 || verified.length === 0) {
+    // Online observation without reported/verified capabilities must not inherit
+    // executable status: keep it unverified with ONLINE_UNVERIFIED as the unverified set.
+    return unavailableCard(channel, {
+      bound: true,
+      identityStatus: 'bound',
+      bindable,
+      liveState: 'unverified',
+      status: 'unverified',
+      reason: 'capabilities-unverified',
+      preconditions: ['verified-capabilities'],
+      unverifiedCapabilities: ONLINE_UNVERIFIED[channel],
+    });
+  }
+  const verifiedCapabilities = [...verified];
   const actions = [...CHANNEL_ACTIONS[channel]];
   if (channel === 'debug' && observation.debug?.active !== true) {
     actions.splice(actions.indexOf('debug-close'), 1);
@@ -888,6 +906,8 @@ function snapshotForService(snapshot) {
 /**
  * Shared read-only discovery service.
  * Observation runs on Host startup, hotplug notification (debounced) and low-frequency rescan.
+ * An explicit enumerator is required; failures, timeouts, cancellation and partial results
+ * invalidate the snapshot so stale observations never claim online/ready state.
  */
 export function createBenchDiscovery({
   readDeviceDirectory = null,
@@ -895,12 +915,17 @@ export function createBenchDiscovery({
   now = Date.now,
   rescanIntervalMs = BENCH_DISCOVERY_DEFAULT_RESCAN_MS,
   hotplugDebounceMs = BENCH_DISCOVERY_DEFAULT_HOTPLUG_DEBOUNCE_MS,
+  enumerateTimeoutMs = BENCH_DISCOVERY_DEFAULT_ENUMERATE_TIMEOUT_MS,
   staleAfterMs = rescanIntervalMs * 3,
   scheduler = null,
 } = {}) {
-  const enumerate = typeof readDeviceDirectory === 'function'
-    ? readDeviceDirectory
-    : async () => ({ interfaces: [], candidates: [] });
+  if (typeof readDeviceDirectory !== 'function') {
+    throw new TypeError('createBenchDiscovery requires an explicit readDeviceDirectory enumerator');
+  }
+  const enumerate = readDeviceDirectory;
+  const resolvedTimeoutMs = Number.isFinite(enumerateTimeoutMs) && enumerateTimeoutMs > 0
+    ? enumerateTimeoutMs
+    : BENCH_DISCOVERY_DEFAULT_ENUMERATE_TIMEOUT_MS;
   const timerSetInterval = typeof scheduler?.setInterval === 'function'
     ? scheduler.setInterval.bind(scheduler)
     : (fn, ms) => globalThis.setInterval(fn, ms);
@@ -928,17 +953,80 @@ export function createBenchDiscovery({
     return handle;
   }
 
-  async function doRefresh() {
+  function invalidateSnapshot() {
+    current = null;
+  }
+
+  function observationFailure(reason, message) {
+    return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, message, {
+      details: { reason },
+    });
+  }
+
+  async function doRefresh(signal = null) {
+    if (signal !== null && signal.aborted === true) {
+      lastError = 'cancelled';
+      invalidateSnapshot();
+      return observationFailure('cancelled', 'read-only device observation was cancelled');
+    }
+    const controller = new AbortController();
     let raw;
     try {
-      raw = await enumerate({ now: now() });
+      const enumeration = Promise.resolve().then(() => enumerate({ now: now(), signal: controller.signal }));
+      enumeration.catch(() => {});
+      raw = await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        let onAbort = null;
+        const settle = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            globalThis.clearTimeout(timer);
+            timer = null;
+          }
+          if (signal !== null && onAbort !== null && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+          fn(value);
+        };
+        timer = globalThis.setTimeout(() => {
+          const error = new Error('enumeration timed out');
+          error.code = 'enumeration-timeout';
+          controller.abort();
+          settle(reject, error);
+        }, resolvedTimeoutMs);
+        unref(timer);
+        onAbort = () => {
+          controller.abort();
+          const error = new Error('enumeration cancelled');
+          error.code = 'enumeration-cancelled';
+          settle(reject, error);
+        };
+        if (signal !== null && typeof signal.addEventListener === 'function') {
+          if (signal.aborted === true) onAbort();
+          else signal.addEventListener('abort', onAbort, { once: true });
+        }
+        enumeration.then((value) => settle(resolve, value), (error) => settle(reject, error));
+      });
     } catch (error) {
+      invalidateSnapshot();
+      if (error?.code === 'enumeration-timeout') {
+        lastError = 'enumeration-timeout';
+        return observationFailure('enumeration-timeout', 'read-only device observation timed out');
+      }
+      if (error?.code === 'enumeration-cancelled' || error?.name === 'AbortError') {
+        lastError = 'cancelled';
+        return observationFailure('cancelled', 'read-only device observation was cancelled');
+      }
       lastError = 'enumeration-failed';
+      const cause = safeToken(error?.code, 64);
       return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation failed', {
-        details: { reason: 'enumeration-failed', cause: typeof error?.code === 'string' ? error.code : undefined },
+        details: { reason: 'enumeration-failed', ...(cause === null ? {} : { cause }) },
       });
     }
     if (raw === null || typeof raw !== 'object') {
+      invalidateSnapshot();
       lastError = 'invalid-enumeration-result';
       return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation returned an invalid result', {
         details: { reason: 'invalid-enumeration-result' },
@@ -950,9 +1038,22 @@ export function createBenchDiscovery({
       rawInterfaces = raw;
       rawCandidates = [];
     } else {
+      const errorList = raw.errors;
+      const hasErrors = Array.isArray(errorList) ? errorList.length > 0 : (errorList !== undefined && errorList !== null);
+      const partial = raw.partial === true || (raw.partial !== undefined && raw.partial !== null && raw.partial !== false);
+      if (partial || hasErrors) {
+        invalidateSnapshot();
+        const reason = partial ? 'enumeration-partial' : 'enumeration-errors';
+        lastError = reason;
+        return observationFailure(
+          reason,
+          partial ? 'read-only device observation was partial' : 'read-only device observation reported errors',
+        );
+      }
       rawInterfaces = Array.isArray(raw.interfaces) ? raw.interfaces : null;
       rawCandidates = Array.isArray(raw.candidates) ? raw.candidates : [];
       if (rawInterfaces === null) {
+        invalidateSnapshot();
         lastError = 'invalid-enumeration-result';
         return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation returned an invalid result', {
           details: { reason: 'invalid-enumeration-result' },
@@ -976,9 +1077,15 @@ export function createBenchDiscovery({
     return { ok: true, snapshot: current };
   }
 
-  function refresh() {
+  function refresh(options = {}) {
+    const signal = options !== null && typeof options === 'object' ? (options.signal ?? null) : null;
+    if (signal !== null && signal.aborted === true) {
+      lastError = 'cancelled';
+      invalidateSnapshot();
+      return Promise.resolve(observationFailure('cancelled', 'read-only device observation was cancelled'));
+    }
     if (inFlight !== null) return inFlight;
-    inFlight = doRefresh().finally(() => { inFlight = null; });
+    inFlight = doRefresh(signal).finally(() => { inFlight = null; });
     return inFlight;
   }
 
@@ -1040,6 +1147,7 @@ export function createBenchDiscovery({
     rescanIntervalMs,
     hotplugDebounceMs,
     staleAfterMs,
+    enumerateTimeoutMs: resolvedTimeoutMs,
     registry,
   });
 }
@@ -1079,6 +1187,153 @@ export function createBenchListService({
     throw new TypeError('bench list service requires a discovery service');
   }
   const auditWindows = new Map();
+  const candidateHmacKey = randomBytes(32);
+
+  function candidateIdFor(projectKey, key) {
+    const digest = createHmac('sha256', candidateHmacKey)
+      .update(`bench-candidate-v1\n${projectKey}\n${key}`, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+    return `candidate-${digest}`;
+  }
+
+  function auditClientOf(client) {
+    if (client !== null && typeof client === 'object') {
+      return {
+        kind: ['shell', 'mcp', 'cli'].includes(client.kind) ? client.kind : 'mcp',
+        pid: Number.isInteger(client.pid) && client.pid >= 1 ? client.pid : process.pid,
+        ...(typeof client.name === 'string' && client.name.trim() !== '' ? { name: client.name.trim() } : {}),
+      };
+    }
+    return { kind: 'mcp', pid: process.pid };
+  }
+
+  function actorKeyOf(auditClient) {
+    return auditClient.name !== undefined
+      ? `${auditClient.kind}:name:${auditClient.name}`
+      : `${auditClient.kind}:pid:${auditClient.pid}`;
+  }
+
+  function windowKeyOf(projectKey, auditClient) {
+    return `${projectKey}\u0000${actorKeyOf(auditClient)}`;
+  }
+
+  async function attemptAudit(entry) {
+    if (audit === null || typeof audit?.recordBestEffort !== 'function') return true;
+    try {
+      const returned = await audit.recordBestEffort(entry);
+      return returned !== null && returned !== undefined && returned !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function recordRejectionAudit({ projectKey, auditClient, reason, code }) {
+    if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+    await attemptAudit({
+      client: auditClient,
+      sessionId: 'bench_list',
+      sessionType: 'bench',
+      project: projectKey,
+      action: BENCH_LIST_AUDIT_ACTION,
+      outcome: 'failed',
+      ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
+      details: { event: 'rejected', reason: safeToken(reason, 64) ?? 'rejected' },
+    });
+  }
+
+  function abortedFailure() {
+    return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench_list observation was cancelled', {
+      details: { reason: 'cancelled' },
+    });
+  }
+
+  function raceWithSignal(promise, signal) {
+    if (signal === null || signal === undefined || typeof signal.addEventListener !== 'function') {
+      return Promise.resolve(promise);
+    }
+    if (signal.aborted === true) return Promise.resolve(abortedFailure());
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(abortedFailure());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation failed', {
+            details: { reason: 'enumeration-failed' },
+          }));
+        },
+      );
+    });
+  }
+
+  async function refreshWithSignal(signal) {
+    if (signal !== null && signal !== undefined && signal.aborted === true) return abortedFailure();
+    let pending;
+    try {
+      pending = discovery.refresh({ signal });
+    } catch {
+      return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation failed', {
+        details: { reason: 'enumeration-failed' },
+      });
+    }
+    return raceWithSignal(pending, signal);
+  }
+
+  async function recordSuccessfulAudit({
+    projectKey, auditClient, at, snapshot, value,
+  }) {
+    if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+    const signature = sha256Hex(JSON.stringify({
+      generation: snapshot.generation,
+      benches: value.benches.map((bench) => [bench.benchId, bench.status, bench.online, bench.occupied, bench.bindingRevision]),
+      candidates: value.candidates.map((candidate) => [candidate.candidateId, candidate.status, candidate.available, candidate.reason]),
+    })).slice(0, 16);
+    const windowKey = windowKeyOf(projectKey, auditClient);
+    const previous = auditWindows.get(windowKey);
+    let event = null;
+    if (previous === undefined) event = 'first';
+    else if (previous.generation !== snapshot.generation || previous.signature !== signature) event = 'boundary';
+    else if (Number.isFinite(previous.at) && at - previous.at >= auditMergeMs) event = 'refresh';
+    if (event === null) return;
+    const recorded = await attemptAudit({
+      client: auditClient,
+      sessionId: 'bench_list',
+      sessionType: 'bench',
+      project: projectKey,
+      action: BENCH_LIST_AUDIT_ACTION,
+      outcome: 'succeeded',
+      details: {
+        event,
+        generation: snapshot.generation,
+        benchCount: value.benches.length,
+        candidateCount: value.candidates.length,
+        reason: event,
+      },
+    });
+    if (!recorded) return;
+    auditWindows.delete(windowKey);
+    auditWindows.set(windowKey, { generation: snapshot.generation, signature, at });
+    while (auditWindows.size > BENCH_LIST_AUDIT_MAX_WINDOWS) {
+      const oldest = auditWindows.keys().next().value;
+      auditWindows.delete(oldest);
+    }
+  }
 
   async function list({
     projectKey,
@@ -1089,34 +1344,90 @@ export function createBenchListService({
     signal = null,
   } = {}) {
     void args;
-    void signal;
     const at = Number.isFinite(clock) ? clock : now();
+    const auditClient = auditClientOf(client);
     if (typeof projectKey !== 'string' || mcpProjectKeyProblem(projectKey) !== null) {
       return failure('bench/scope-required', 'projectKey is required for bench_list', { details: { reason: 'project-key-required' } });
     }
     if (scope !== null && scope !== undefined) {
       if (scope.level !== 'project' && scope.level !== 'global') {
+        await recordRejectionAudit({
+          projectKey, auditClient, reason: 'scope-required', code: 'bench/scope-required',
+        });
         return failure('bench/scope-required', 'bench_list requires a project scope', { details: { reason: 'scope-required' } });
       }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
+        await recordRejectionAudit({
+          projectKey, auditClient, reason: 'scope-mismatch', code: 'session/scope-required',
+        });
         return failure('session/scope-required', 'project does not match token scope', { details: { reason: 'scope-mismatch' } });
       }
     }
+    if (signal !== null && signal !== undefined && signal.aborted === true) {
+      await recordRejectionAudit({
+        projectKey,
+        auditClient,
+        reason: 'cancelled',
+        code: BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+      return abortedFailure();
+    }
     if (registry === null || typeof registry !== 'object' || typeof registry.list !== 'function') {
+      await recordRejectionAudit({
+        projectKey,
+        auditClient,
+        reason: 'registry-unavailable',
+        code: BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
       return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench registry is unavailable', {
         details: { reason: 'registry-unavailable' },
       });
     }
     let snapshot = typeof discovery.snapshot === 'function' ? discovery.snapshot() : null;
-    if (snapshot === null || snapshot === undefined) {
-      const refreshed = await discovery.refresh();
-      if (refreshed?.ok !== true) return refreshed;
+    const stale = snapshot !== null && snapshot !== undefined && typeof discovery.isStale === 'function'
+      ? discovery.isStale(at) === true
+      : false;
+    if (snapshot === null || snapshot === undefined || stale) {
+      const refreshed = await refreshWithSignal(signal);
+      if (refreshed?.ok !== true) {
+        const reason = safeToken(refreshed?.error?.details?.reason, 64) ?? 'discovery-unavailable';
+        await recordRejectionAudit({
+          projectKey,
+          auditClient,
+          reason,
+          code: BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+        });
+        return refreshed;
+      }
       snapshot = refreshed.snapshot;
+      if (snapshot === null || snapshot === undefined) {
+        await recordRejectionAudit({
+          projectKey,
+          auditClient,
+          reason: 'discovery-unavailable',
+          code: BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+        });
+        return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench discovery snapshot is unavailable', {
+          details: { reason: 'discovery-unavailable' },
+        });
+      }
     }
     const { groups, unverified } = snapshotForService(snapshot);
-    const listed = await registry.list(projectKey);
+    let listed;
+    try {
+      listed = await registry.list(projectKey);
+    } catch {
+      listed = null;
+    }
     if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
-      return registryFailureToMcp(listed);
+      const mapped = registryFailureToMcp(listed);
+      await recordRejectionAudit({
+        projectKey,
+        auditClient,
+        reason: mapped.error?.details?.reason ?? 'registry-read-failed',
+        code: mapped.error?.code ?? BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+      return mapped;
     }
     const benchesRecords = Array.isArray(listed.benches) ? listed.benches : [];
     const boundStableIds = new Set();
@@ -1129,12 +1440,24 @@ export function createBenchListService({
     }
     let ownership = null;
     if (typeof registry.ownershipQuery === 'function' && allStableIds.size > 0) {
-      const query = await registry.ownershipQuery(projectKey, {
-        stableDeviceIds: [...allStableIds],
-        targetIds: benchesRecords.map((bench) => bench.targetId),
-      });
+      let query;
+      try {
+        query = await registry.ownershipQuery(projectKey, {
+          stableDeviceIds: [...allStableIds],
+          targetIds: benchesRecords.map((bench) => bench.targetId),
+        });
+      } catch {
+        query = null;
+      }
       if (query === null || typeof query !== 'object' || query.ok !== true) {
-        return registryFailureToMcp(query);
+        const mapped = registryFailureToMcp(query);
+        await recordRejectionAudit({
+          projectKey,
+          auditClient,
+          reason: mapped.error?.details?.reason ?? 'registry-read-failed',
+          code: mapped.error?.code ?? BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+        });
+        return mapped;
       }
       ownership = query;
     }
@@ -1174,7 +1497,7 @@ export function createBenchListService({
       const record = mergeRecordsForChannel(group.records, group.records[0].channel) ?? group.records[0];
       const mergedRecord = {
         ...record,
-        candidateId: `candidate-${sha256Hex(`stable\n${stableDeviceId}`).slice(0, 16)}`,
+        candidateId: candidateIdFor(projectKey, `stable\n${stableDeviceId}`),
         stableDeviceId,
         identitySource: group.records[0].identitySource,
         identityVerified: true,
@@ -1191,7 +1514,14 @@ export function createBenchListService({
         ? 'free'
         : (ownership?.stableDeviceIds?.[record.stableDeviceId] ?? 'free');
       if (record.stableDeviceId !== null && boundStableIds.has(record.stableDeviceId)) continue;
-      candidateEntries.push(candidateEntry(record, null, ownershipStatus));
+      const scopedKey = record.stableDeviceId !== null
+        ? `stable\n${record.stableDeviceId}`
+        : `observed\n${record.candidateId}`;
+      const scopedRecord = {
+        ...record,
+        candidateId: candidateIdFor(projectKey, scopedKey),
+      };
+      candidateEntries.push(candidateEntry(scopedRecord, null, ownershipStatus));
     }
     candidateEntries.sort((left, right) => String(left.candidateId).localeCompare(String(right.candidateId)));
     benchEntries.sort((left, right) => String(left.benchId).localeCompare(String(right.benchId)));
@@ -1213,57 +1543,17 @@ export function createBenchListService({
       },
     };
 
-    await recordAudit({ projectKey, client, at, snapshot, value });
+    await recordSuccessfulAudit({
+      projectKey, auditClient, at, snapshot, value,
+    });
     return { ok: true, value };
-  }
-
-  async function recordAudit({ projectKey, client, at, snapshot, value }) {
-    if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
-    const signature = sha256Hex(JSON.stringify({
-      generation: snapshot.generation,
-      benches: value.benches.map((bench) => [bench.benchId, bench.status, bench.online, bench.occupied, bench.bindingRevision]),
-      candidates: value.candidates.map((candidate) => [candidate.candidateId, candidate.status, candidate.available, candidate.reason]),
-    })).slice(0, 16);
-    const previous = auditWindows.get(projectKey);
-    let event = null;
-    if (previous === undefined) event = 'first';
-    else if (previous.generation !== snapshot.generation || previous.signature !== signature) event = 'boundary';
-    else if (Number.isFinite(previous.at) && at - previous.at >= auditMergeMs) event = 'refresh';
-    if (event === null) return;
-    auditWindows.set(projectKey, { generation: snapshot.generation, signature, at });
-    const auditClient = client !== null && typeof client === 'object'
-      ? {
-        kind: ['shell', 'mcp', 'cli'].includes(client.kind) ? client.kind : 'mcp',
-        pid: Number.isInteger(client.pid) && client.pid >= 1 ? client.pid : process.pid,
-        ...(typeof client.name === 'string' && client.name.trim() !== '' ? { name: client.name.trim() } : {}),
-      }
-      : { kind: 'mcp', pid: process.pid };
-    try {
-      await audit.recordBestEffort({
-        client: auditClient,
-        sessionId: 'bench_list',
-        sessionType: 'bench',
-        project: projectKey,
-        action: BENCH_LIST_AUDIT_ACTION,
-        outcome: 'succeeded',
-        details: {
-          event,
-          generation: snapshot.generation,
-          benchCount: value.benches.length,
-          candidateCount: value.candidates.length,
-          reason: event,
-        },
-      });
-    } catch {
-      // Audit is best effort for a read; it never turns a successful list into failure.
-    }
   }
 
   return Object.freeze({
     list,
     start: () => (typeof discovery.start === 'function' ? discovery.start() : discovery.refresh()),
     stop: () => (typeof discovery.stop === 'function' ? discovery.stop() : undefined),
-    refresh: () => discovery.refresh(),
+    refresh: (options) => discovery.refresh(options),
     snapshot: () => discovery.snapshot(),
     discovery,
   });

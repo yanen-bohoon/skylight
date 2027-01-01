@@ -36,10 +36,12 @@ import {
 } from '../host/mcp-face.js';
 import {
   EXTENSION_UNSUPPORTED_CODE,
+  INVALID_TOOL_NAME_MESSAGE,
   JSONRPC_INVALID_PARAMS,
   extensionToolEntry,
   normalizeDeploymentPolicy,
   deploymentPolicyFromEnv,
+  toolNameOf,
   toolsListPage,
 } from '../host/mcp-catalog.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths, resolveUserHome } from '../app/announce.mjs';
@@ -1330,10 +1332,12 @@ export function createMcpServer({ host, policy = undefined, env = undefined, now
 
   async function callTool(id, params) {
     const args = params?.arguments ?? {};
-    const tool = TOOLS.find((entry) => entry.name === params?.name);
+    const name = toolNameOf(params);
+    if (name === null) return rpcError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+    const tool = TOOLS.find((entry) => entry.name === name);
     if (tool === undefined) {
-      const extension = extensionToolEntry(params?.name);
-      if (extension === null) return rpcError(id, -32602, `unknown tool ${String(params?.name)}`);
+      const extension = extensionToolEntry(name);
+      if (extension === null) return rpcError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
       if (resolvedPolicy[extension.policyKey] !== true) {
         return extensionResult(id, {
           ok: false,

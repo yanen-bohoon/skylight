@@ -44,9 +44,12 @@ import {
   benchToolArgumentFailure,
 } from './bench-mcp-face.js';
 import {
+  INVALID_TOOL_NAME_MESSAGE,
   LEGACY_MCP_COMPATIBILITY_VERSION,
+  deploymentPolicyFromEnv,
   extensionToolEntry,
   normalizeDeploymentPolicy,
+  toolNameOf,
   toolsListPage,
 } from './mcp-catalog.js';
 import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
@@ -332,20 +335,23 @@ export function createHostServer({
   // item 346 P3: static deployment policy (module pages independent of hardware).
   deploymentPolicy = null,
   mcpModules = null,
+  // Environment flags resolved with the same function as the stdio proxy.
+  env = null,
   // Optional read-only bench inventory service (discovery + bench_list).
   bench = null,
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
-  // Deployment policy is static: explicit policy wins; otherwise legacy module
-  // flags map into the unified catalog. Hardware online/binding never changes it.
+  // Deployment policy is static: explicit policy wins; otherwise env + legacy module
+  // flags map through the shared catalog resolver (same source as the stdio proxy).
+  // Hardware online/binding never changes it.
   const resolvedDeploymentPolicy = deploymentPolicy !== null && deploymentPolicy !== undefined
     ? normalizeDeploymentPolicy(deploymentPolicy)
     : mcpModules !== null && mcpModules !== undefined
       ? normalizeDeploymentPolicy(mcpModules)
-      : normalizeDeploymentPolicy({
-        ...(powerMcp === true ? { power: true } : {}),
-        ...(logicMcp === true ? { logic: true } : {}),
+      : deploymentPolicyFromEnv(env ?? {}, {
+        ...(powerMcp === true ? { powerMcp: true } : {}),
+        ...(logicMcp === true ? { logicMcp: true } : {}),
       });
   const sockets = new Set();
   // 挂上来的 upgrade 路由：`/events` 是本文件的，两条流是传输层自己的。
@@ -637,10 +643,12 @@ export function createHostServer({
   /** 一次工具调用：结果与错误形状由 `mcp-face` 的 `mcpResult` 统一（与 stdio 代理逐字一致）。 */
   async function callMcpTool(id, params, token, operation) {
     const args = params?.arguments ?? {};
-    const tool = TOOLS.find((entry) => entry.name === params?.name);
+    const name = toolNameOf(params);
+    if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+    const tool = TOOLS.find((entry) => entry.name === name);
     if (tool === undefined) {
-      const extension = extensionToolEntry(params?.name);
-      if (extension === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+      const extension = extensionToolEntry(name);
+      if (extension === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
       return callExtensionMcpTool(id, extension, args, token, operation);
     }
     const argFailure = toolArgumentFailure(tool, args);
@@ -796,8 +804,10 @@ export function createHostServer({
         return mcpReply(id, { tools: face.TOOLS });
       case 'tools/call': {
         const args = params?.arguments ?? {};
-        const tool = face.TOOLS.find((entry) => entry.name === params?.name);
-        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+        const name = toolNameOf(params);
+        if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+        const tool = face.TOOLS.find((entry) => entry.name === name);
+        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
         const argFailure = face.logicToolArgumentFailure(tool, args);
         if (argFailure !== null) return mcpReply(id, face.logicMcpResult(argFailure, tool.name));
         if (dispatcher === null || typeof dispatcher !== 'object') {
@@ -893,8 +903,10 @@ export function createHostServer({
         return mcpReply(id, { tools: powerTools });
       case 'tools/call': {
         const args = params?.arguments ?? {};
-        const tool = powerTools.find((entry) => entry.name === params?.name);
-        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+        const name = toolNameOf(params);
+        if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+        const tool = powerTools.find((entry) => entry.name === name);
+        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
         const argFailure = face.powerToolArgumentFailure(tool, args);
         if (argFailure !== null) return mcpReply(id, face.powerMcpResult(argFailure, tool.name));
         if (dispatcher === null || typeof dispatcher !== 'object') {

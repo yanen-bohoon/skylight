@@ -106,6 +106,7 @@ function baseDirectory() {
           pnpPath: 'USB\\VID_303A&PID_1001\\5&1a2b3c&0&1',
         },
         online: true,
+        capabilities: ['serial', 'stream'],
       },
       {
         channel: 'debug',
@@ -131,6 +132,7 @@ function baseDirectory() {
         evidence: serialEvidence('BSERIAL'),
         clues: { comPort: 'COM77' },
         online: true,
+        capabilities: ['serial', 'stream'],
       },
       // Trusted, configured SSH candidate (identity evidence from Host issuer).
       {
@@ -139,6 +141,7 @@ function baseDirectory() {
         evidence: sshEvidence(),
         clues: { ip: '192.168.50.10', hostname: 'trusted-host.local' },
         online: true,
+        capabilities: ['ssh', 'shell', 'control'],
         ssh: {
           configured: true,
           trustedDiscovery: true,
@@ -154,6 +157,7 @@ function baseDirectory() {
         evidence: powerEvidence('EMK-77'),
         clues: { comPort: 'COM99' },
         online: true,
+        capabilities: ['power', 'measure'],
       },
     ],
     candidates: [
@@ -545,4 +549,386 @@ test('host lifecycle starts injected bench discovery on listen and stops it on c
   assert.deepEqual(events, ['start']);
   await server.close();
   assert.deepEqual(events, ['start', 'stop']);
+});
+
+test('bench discovery: duplicate trusted observations with the same stableDeviceId are ambiguous', async () => {
+  const directory = baseDirectory();
+  directory.interfaces.push({ ...directory.interfaces[0], clues: { comPort: 'COM43' } });
+  directory.interfaces.push({
+    channel: 'serial',
+    role: 'serial',
+    evidence: serialEvidence('UDUP1'),
+    clues: { comPort: 'COM45' },
+    online: true,
+    capabilities: ['serial', 'stream'],
+  });
+  directory.interfaces.push({
+    channel: 'serial',
+    role: 'serial',
+    evidence: serialEvidence('UDUP1'),
+    clues: { comPort: 'COM46' },
+    online: true,
+    capabilities: ['serial', 'stream'],
+  });
+  const s = setup({ directory });
+  const listed = await s.service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+  });
+  assert.equal(listed.ok, true);
+  const bench = listed.value.benches[0];
+  assert.equal(bench.status, DISCOVERY_STATUSES.AMBIGUOUS);
+  assert.equal(bench.ambiguous, true);
+  assert.equal(bench.online, false);
+  assert.equal(bench.available, false);
+  assert.equal(bench.reason, 'device-ambiguous');
+  assert.equal(bench.channels.serial.liveState, 'ambiguous');
+  assert.equal(bench.channels.serial.available, false);
+  assert.equal(channelCardProblem(bench.channels.serial), null);
+  const duplicateCandidate = listed.value.candidates.find(
+    (entry) => entry.channel === 'serial' && entry.status === DISCOVERY_STATUSES.AMBIGUOUS,
+  );
+  assert.ok(duplicateCandidate, 'duplicate unbound stable identity must surface as ambiguous');
+  assert.equal(duplicateCandidate.available, false);
+  assert.equal(duplicateCandidate.allowedToBind, false);
+  assert.equal(duplicateCandidate.ambiguous, true);
+  assert.equal(duplicateCandidate.reason, 'device-ambiguous');
+  assert.equal(channelCardProblem(duplicateCandidate.channels.serial), null);
+});
+
+test('bench discovery: empty capabilities stay unverified and never claim executable online state', async () => {
+  const directory = {
+    interfaces: [{
+      channel: 'serial',
+      role: 'serial',
+      evidence: serialEvidence('ABC123'),
+      clues: { comPort: 'COM42' },
+      online: true,
+      capabilities: [],
+    }],
+    candidates: [],
+  };
+  const s = setup({ directory });
+  const listed = await s.service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+  });
+  assert.equal(listed.ok, true);
+  const bench = listed.value.benches[0];
+  const card = bench.channels.serial;
+  assert.equal(card.status, 'unverified');
+  assert.equal(card.liveState, 'unverified');
+  assert.equal(card.available, false);
+  assert.deepEqual(card.verifiedCapabilities, []);
+  assert.deepEqual(card.unverifiedCapabilities, ['control']);
+  assert.deepEqual(card.availableActions, []);
+  assert.equal(card.reason, 'capabilities-unverified');
+  assert.ok(card.preconditions.includes('verified-capabilities'));
+  assert.equal(channelCardProblem(card), null);
+  assert.equal(bench.status, DISCOVERY_STATUSES.BOUND_OFFLINE);
+  assert.equal(bench.online, false);
+  assert.equal(bench.available, false);
+});
+
+test('bench discovery: missing enumerator throws and partial/error/timeout/cancel/failure never report healthy snapshots', async () => {
+  assert.throws(() => createBenchDiscovery({}), TypeError);
+  assert.throws(() => createBenchDiscovery({ readDeviceDirectory: null }), TypeError);
+  let mode = 'healthy';
+  let currentNow = 1_000;
+  const healthyDirectory = baseDirectory();
+  const enumerator = async () => {
+    if (mode === 'partial') return { interfaces: [], candidates: [], partial: true };
+    if (mode === 'errors') return { interfaces: [], candidates: [], errors: ['boom SECRET_ENUM_VALUE'] };
+    if (mode === 'throw') {
+      const error = new Error('SECRET_THROWN_MESSAGE');
+      error.code = 'EIO';
+      throw error;
+    }
+    if (mode === 'never') return new Promise(() => {});
+    return healthyDirectory;
+  };
+  const benchA = makeBench({ projectKey: PROJECT_A, mac: MAC_A, serial: 'ABC123', alias: 'bench-alpha', roles: ['serial', 'probe'] });
+  const { registry } = createRegistryWith({ [PROJECT_A]: { [benchA.benchId]: benchA } });
+  const audit = createFakeAudit();
+  const scheduler = createFakeScheduler();
+  const discovery = createBenchDiscovery({
+    readDeviceDirectory: enumerator,
+    now: () => currentNow,
+    scheduler,
+    rescanIntervalMs: 1_000,
+    hotplugDebounceMs: 100,
+    staleAfterMs: 100,
+    enumerateTimeoutMs: 30,
+  });
+  const service = createBenchListService({ discovery, registry, audit, now: () => currentNow });
+  const list = (signal = null) => service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 33, name: 'neg-agent' },
+    signal,
+  });
+
+  const good = await list();
+  assert.equal(good.ok, true);
+  assert.equal(good.value.benches[0].status, DISCOVERY_STATUSES.BOUND_ONLINE);
+
+  mode = 'partial';
+  const partial = await discovery.refresh();
+  assert.equal(partial.ok, false);
+  assert.equal(partial.error.code, 'bench/discovery-unavailable');
+  assert.equal(partial.error.details.reason, 'enumeration-partial');
+  assert.equal(discovery.snapshot(), null);
+  const partialList = await list();
+  assert.equal(partialList.ok, false);
+  assert.equal(partialList.error.details.reason, 'enumeration-partial');
+
+  mode = 'errors';
+  const errored = await discovery.refresh();
+  assert.equal(errored.ok, false);
+  assert.equal(errored.error.details.reason, 'enumeration-errors');
+  assert.equal(JSON.stringify(errored).includes('SECRET_ENUM_VALUE'), false);
+
+  mode = 'throw';
+  const thrown = await discovery.refresh();
+  assert.equal(thrown.ok, false);
+  assert.equal(thrown.error.details.reason, 'enumeration-failed');
+  assert.equal(JSON.stringify(thrown).includes('SECRET_THROWN_MESSAGE'), false);
+  assert.equal(discovery.snapshot(), null);
+  const failedList = await list();
+  assert.equal(failedList.ok, false);
+  assert.equal(failedList.error.code, 'bench/discovery-unavailable');
+  assert.equal(failedList.error.details.reason, 'enumeration-failed');
+
+  // Healthy snapshot must not keep claiming online after a later refresh failure.
+  mode = 'healthy';
+  assert.equal((await discovery.refresh()).ok, true);
+  assert.equal((await list()).value.benches[0].status, DISCOVERY_STATUSES.BOUND_ONLINE);
+  mode = 'throw';
+  assert.equal((await discovery.refresh()).ok, false);
+  assert.equal((await list()).ok, false);
+  assert.equal(discovery.snapshot(), null);
+
+  // Timed out observation clears in-flight state and leaves no stale snapshot.
+  mode = 'never';
+  const startedAt = Date.now();
+  const timedOut = await discovery.refresh();
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.error.details.reason, 'enumeration-timeout');
+  assert.ok(Date.now() - startedAt < 500, 'observation timeout must be bounded');
+  assert.equal(discovery.snapshot(), null);
+  const timedOutList = await list();
+  assert.equal(timedOutList.ok, false);
+  assert.equal(timedOutList.error.details.reason, 'enumeration-timeout');
+
+  // Stale snapshot triggers refresh; failure returns unavailable instead of old online data.
+  mode = 'healthy';
+  currentNow = 2_000;
+  assert.equal((await discovery.refresh()).ok, true);
+  currentNow = 2_500;
+  mode = 'throw';
+  const staleList = await list();
+  assert.equal(staleList.ok, false);
+  assert.equal(staleList.error.details.reason, 'enumeration-failed');
+  assert.equal(discovery.snapshot(), null);
+
+  // Cancelled observation resolves promptly even when the enumerator never settles.
+  const cancelDiscovery = createBenchDiscovery({
+    readDeviceDirectory: async () => new Promise(() => {}),
+    now: () => currentNow,
+    enumerateTimeoutMs: 5_000,
+  });
+  const cancelService = createBenchListService({ discovery: cancelDiscovery, registry, audit, now: () => currentNow });
+  const controller = new AbortController();
+  const pending = cancelService.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 34, name: 'cancel-agent' },
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 5);
+  const cancelled = await Promise.race([
+    pending,
+    new Promise((resolve) => setTimeout(() => resolve({ outcome: 'pending' }), 50)),
+  ]);
+  assert.notEqual(cancelled.outcome, 'pending', 'cancelled request must not stay pending');
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.error.details.reason, 'cancelled');
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const immediate = await cancelService.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    signal: preAborted.signal,
+  });
+  assert.equal(immediate.ok, false);
+  assert.equal(immediate.error.details.reason, 'cancelled');
+  assert.ok(audit.records.some((row) => row.outcome === 'failed' && row.details?.event === 'rejected'));
+});
+
+test('bench discovery: candidateIds are project-scoped and unlinkable across projects for the same device', async () => {
+  const directory = {
+    interfaces: [{
+      channel: 'serial',
+      role: 'serial',
+      evidence: serialEvidence('BSERIAL'),
+      clues: { comPort: 'COM77' },
+      online: true,
+      capabilities: ['serial', 'stream'],
+    }],
+    candidates: [],
+  };
+  const s = setup({ directory });
+  const listFor = (projectKey) => s.service.list({
+    projectKey,
+    scope: { level: 'project', projectKey },
+  });
+  const alpha = await listFor(PROJECT_A);
+  const gammaProject = 'project-gamma';
+  const gamma = await listFor(gammaProject);
+  assert.equal(alpha.ok, true);
+  assert.equal(gamma.ok, true);
+  const occupiedAlpha = alpha.value.candidates.filter((entry) => entry.status === DISCOVERY_STATUSES.OCCUPIED);
+  const occupiedGamma = gamma.value.candidates.filter((entry) => entry.status === DISCOVERY_STATUSES.OCCUPIED);
+  assert.equal(occupiedAlpha.length, 1);
+  assert.equal(occupiedGamma.length, 1);
+  assert.match(occupiedAlpha[0].candidateId, /^candidate-[0-9a-f]{16}$/u);
+  assert.match(occupiedGamma[0].candidateId, /^candidate-[0-9a-f]{16}$/u);
+  assert.notEqual(occupiedAlpha[0].candidateId, occupiedGamma[0].candidateId,
+    'same physical device must not correlate across projects');
+  assert.equal(occupiedAlpha[0].reason, 'other-project-occupied');
+  assert.equal(occupiedGamma[0].reason, 'other-project-occupied');
+  const alphaAgain = await listFor(PROJECT_A);
+  const occupiedAgain = alphaAgain.value.candidates.filter((entry) => entry.status === DISCOVERY_STATUSES.OCCUPIED);
+  assert.equal(occupiedAgain[0].candidateId, occupiedAlpha[0].candidateId,
+    'project-scoped candidateId stays stable within one project/service');
+});
+
+test('bench discovery: audit merge is actor-scoped, retries failed writes and records redacted rejection audits', async () => {
+  const s = setup();
+  const listAs = (name, pid) => s.service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid, name },
+  });
+  await listAs('alice', 11);
+  await listAs('bob', 12);
+  assert.equal(s.audit.records.length, 2);
+  assert.deepEqual(s.audit.records.map((row) => row.client.name), ['alice', 'bob']);
+  assert.equal(s.audit.records[0].details.event, 'first');
+  assert.equal(s.audit.records[1].details.event, 'first');
+  s.clock.advance(1_000);
+  await listAs('alice', 11);
+  assert.equal(s.audit.records.length, 2, 'same actor inside merge window still merges');
+  await listAs('alice', 99);
+  assert.equal(s.audit.records.length, 2, 'authenticated actor name keeps one merge window across pids');
+
+  // Failed writes (throw or null) must not advance the merge window; next reads retry.
+  const retry = setup();
+  let attempts = 0;
+  retry.audit.recordBestEffort = async (entry) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('SECRET_AUDIT_WRITE_ERROR');
+    if (attempts === 2) return null;
+    retry.audit.records.push(entry);
+    return entry;
+  };
+  const retryList = () => retry.service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 21, name: 'retry-agent' },
+  });
+  assert.equal((await retryList()).ok, true);
+  assert.equal(attempts, 1);
+  assert.equal(retry.audit.records.length, 0);
+  assert.equal((await retryList()).ok, true);
+  assert.equal(attempts, 2);
+  assert.equal(retry.audit.records.length, 0);
+  assert.equal((await retryList()).ok, true);
+  assert.equal(attempts, 3);
+  assert.equal(retry.audit.records.length, 1);
+  assert.equal(retry.audit.records[0].details.event, 'first');
+  assert.equal((await retryList()).ok, true);
+  assert.equal(attempts, 3, 'successful write advances the merge window');
+  assert.equal(JSON.stringify(retry.audit.records).includes('SECRET_AUDIT_WRITE_ERROR'), false);
+
+  // Rejection paths emit whitelisted redacted failure audits.
+  const rejecting = setup();
+  const cross = await rejecting.service.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_B },
+    client: { kind: 'mcp', pid: 31, name: 'scope-agent' },
+  });
+  assert.equal(cross.ok, false);
+  assert.equal(rejecting.audit.records.length, 1);
+  assert.equal(rejecting.audit.records[0].outcome, 'failed');
+  assert.equal(rejecting.audit.records[0].details.event, 'rejected');
+  assert.equal(rejecting.audit.records[0].details.reason, 'scope-mismatch');
+  assert.equal(rejecting.audit.records[0].code, 'session/scope-required');
+
+  const noRegistryService = createBenchListService({
+    discovery: rejecting.discovery,
+    registry: null,
+    audit: rejecting.audit,
+  });
+  const noRegistry = await noRegistryService.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 31, name: 'scope-agent' },
+  });
+  assert.equal(noRegistry.ok, false);
+  assert.equal(noRegistry.error.details.reason, 'registry-unavailable');
+  assert.equal(rejecting.audit.records.at(-1).outcome, 'failed');
+  assert.equal(rejecting.audit.records.at(-1).details.reason, 'registry-unavailable');
+
+  const throwingRegistry = {
+    async list() { throw new Error('SECRET_REGISTRY_MESSAGE'); },
+    async ownershipQuery() { throw new Error('SECRET_OWNERSHIP_MESSAGE'); },
+  };
+  const registryThrowService = createBenchListService({
+    discovery: rejecting.discovery,
+    registry: throwingRegistry,
+    audit: rejecting.audit,
+  });
+  const registryFailed = await registryThrowService.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 31, name: 'scope-agent' },
+  });
+  assert.equal(registryFailed.ok, false);
+  assert.equal(registryFailed.error.code, 'bench/discovery-unavailable');
+  assert.equal(registryFailed.error.details.reason, 'registry-read-failed');
+  assert.equal(rejecting.audit.records.at(-1).outcome, 'failed');
+  assert.equal(rejecting.audit.records.at(-1).details.reason, 'registry-read-failed');
+  assert.equal(JSON.stringify(rejecting.audit.records).includes('SECRET_'), false);
+
+  const failingDirectory = {
+    interfaces: [],
+    candidates: [],
+    errors: ['SECRET_ENUM_AUDIT_VALUE'],
+  };
+  const failingDiscovery = createBenchDiscovery({ readDeviceDirectory: async () => failingDirectory });
+  const failingAudit = createFakeAudit();
+  const enumFailService = createBenchListService({
+    discovery: failingDiscovery,
+    registry: rejecting.registry,
+    audit: failingAudit,
+  });
+  const enumFailed = await enumFailService.list({
+    projectKey: PROJECT_A,
+    scope: { level: 'project', projectKey: PROJECT_A },
+    client: { kind: 'mcp', pid: 41, name: 'enum-agent' },
+  });
+  assert.equal(enumFailed.ok, false);
+  assert.equal(enumFailed.error.details.reason, 'enumeration-errors');
+  assert.equal(failingAudit.records.length, 1);
+  assert.equal(failingAudit.records[0].outcome, 'failed');
+  assert.equal(failingAudit.records[0].details.event, 'rejected');
+  assert.equal(failingAudit.records[0].details.reason, 'enumeration-errors');
+  for (const row of [...rejecting.audit.records, ...failingAudit.records]) {
+    for (const key of Object.keys(row.details)) {
+      assert.ok(['event', 'generation', 'benchCount', 'candidateCount', 'reason'].includes(key), `unexpected audit detail ${key}`);
+    }
+  }
+  assert.equal(JSON.stringify(failingAudit.records).includes('SECRET_'), false);
+  assert.equal(JSON.stringify(enumFailed).includes('SECRET_'), false);
 });

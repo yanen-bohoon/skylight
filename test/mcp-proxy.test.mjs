@@ -9,6 +9,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { discoveryFileName } from '../app/announce.mjs';
 import { TOOLS, mcpErrorCode } from '../host/mcp-face.js';
+import { CORE_PAGE_TOOLS_BYTES, MAX_PAGE_TOOLS_BYTES } from '../host/mcp-catalog.js';
 import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostLink, createStdioServer, probeLiveHost, resolveAgent, projectOf } from '../mcp/proxy.mjs';
 import * as proxyModule from '../mcp/proxy.mjs';
@@ -367,8 +368,11 @@ test('stdio: tools/list and initialize are the host/mcp-face.js definitions', as
 
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
   const listed = await client.next();
-  // 逐字就是那唯一一份：代理里没有第二张表（G2 / §9.1 第 8 条）。
-  assert.deepEqual(listed.result.tools, TOOLS);
+  // 工具名与 inputSchema 逐字就是 mcp-face 的唯一一份；目录页只压缩描述以守住 18432 B。
+  assert.deepEqual(listed.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+  assert.deepEqual(listed.result.tools.map((tool) => tool.inputSchema), TOOLS.map((tool) => tool.inputSchema));
+  assert.equal(Buffer.byteLength(JSON.stringify(listed.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+  assert.ok(Buffer.byteLength(JSON.stringify(listed.result.tools), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), [
     'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
     'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
