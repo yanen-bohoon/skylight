@@ -6,13 +6,16 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CMSIS_DAP_V2_PROBE_PROFILE,
+  CMSIS_DAP_V2_PROTOCOL_CAPABILITIES,
   CMSIS_DAP_V2_SERIAL_PATTERN,
   ESP32S3_PROBE_PROFILE,
   ProbeRegistry,
   createCmsisDapV2ProbeProfile,
   createProbeRegistry,
   normalizeProbeDescriptor,
+  probeTargetCompatibilityProblem,
 } from '../host/probe-registry.js';
+import { STM32U5A5_TARGET_PROFILE } from '../host/target-profile-registry.js';
 import {
   bindCmsisDapV2Candidates,
   cmsisDapV2ProbeRefOf,
@@ -180,7 +183,8 @@ test('CMSIS-DAP v2 标准 1209:0001 成功绑定：描述符不变量、物理�
   assert.equal(CMSIS_DAP_V2_PROBE_PROFILE.productId, '0001');
   assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.vidPidWhitelist, [{ vendorId: '1209', productId: '0001' }]);
   assert.equal(CMSIS_DAP_V2_PROBE_PROFILE.serialPattern, CMSIS_DAP_V2_SERIAL_PATTERN);
-  assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.capabilities, { swd: true, jtag: true });
+  assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.protocolCapabilities, { swd: true, jtag: true });
+  assert.equal(CMSIS_DAP_V2_PROBE_PROFILE.capabilities, CMSIS_DAP_V2_PROBE_PROFILE.protocolCapabilities);
   assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.interfaceNumbers, ['00']);
   assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.interfaceGuids, [GUID]);
   assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.requiredUsbFacts, { speed: 3, maxPacketSize: 512 });
@@ -217,16 +221,23 @@ test('CMSIS-DAP v2 标准 1209:0001 成功绑定：描述符不变量、物理�
   assert.equal(probe.devicePath, winUsbPath());
   assert.equal(probe.interfaceNumber, '00');
   assert.equal(probe.identitySource, 'usb-device-descriptor');
-  assert.deepEqual(probe.capabilities, CMSIS_DAP_V2_PROBE_PROFILE.capabilities);
+  // 真实 reader 尚未读取 DAP_Info：描述符不得自动宣称 SWD+JTAG 已验证。
+  assert.deepEqual(probe.verifiedCapabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.deepEqual(probe.capabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.equal(probe.capabilityVerification, 'unverified');
+  assert.equal(probe.capabilitySource, null);
   assert.equal(Object.isFrozen(probe), true);
   assert.equal(Object.isFrozen(probe.capabilities), true);
+  assert.equal(Object.isFrozen(probe.verifiedCapabilities), true);
 
   const descriptor = normalizeProbeDescriptor(validDescriptor(), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
   assert.equal(descriptor.ok, true, JSON.stringify(descriptor));
   assert.equal(descriptor.value.physicalId, `usb:1209:0001:${SERIAL}`);
   assert.equal(descriptor.value.locator, winUsbPath());
   assert.equal(descriptor.value.interfaceNumber, '00');
-  assert.deepEqual(descriptor.value.capabilities, CMSIS_DAP_V2_PROBE_PROFILE.capabilities);
+  assert.deepEqual(descriptor.value.capabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.deepEqual(descriptor.value.verifiedCapabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.equal(descriptor.value.capabilityVerification, 'unverified');
 
   const registry = createProbeRegistry([], { profile: CMSIS_DAP_V2_PROBE_PROFILE });
   registry.register(descriptor.value);
@@ -236,6 +247,135 @@ test('CMSIS-DAP v2 标准 1209:0001 成功绑定：描述符不变量、物理�
     (error) => error.code === 'probe/duplicate' && error.reason === 'duplicate-probe');
   assert.throws(() => registry.register(validDescriptor({ probeRef: 'winusb:1209:0001:other-ref' })),
     (error) => error.code === 'probe/identity-invalid' && error.reason === 'probe-ref-mismatch');
+});
+
+test('能力分离：SWD-only 假设备、标准设备 DAP_Info 与无 DAP_Info fail-closed 回归', () => {
+  // 标准 1209:0001 假设备经 DAP_Info 报告 SWD+JTAG：能力已验证但仍保持原有物理绑定。
+  const standard = bindTrusted([device({ dapInfo: { protocol: '2.1.1', caps: 0x03 } })]);
+  assert.equal(standard.probes.length, 1, JSON.stringify(standard.errors));
+  const standardProbe = standard.probes[0];
+  assert.equal(standardProbe.probeRef, `winusb:1209:0001:${SERIAL}`);
+  assert.equal(standardProbe.physicalId, `usb:1209:0001:${SERIAL}`);
+  assert.deepEqual(standardProbe.verifiedCapabilities, { swd: true, jtag: true });
+  assert.deepEqual(standardProbe.capabilities, { swd: true, jtag: true });
+  assert.equal(standardProbe.capabilityVerification, 'verified');
+  assert.equal(standardProbe.capabilitySource, 'dap-info');
+  assert.deepEqual(CMSIS_DAP_V2_PROBE_PROFILE.protocolCapabilities, { swd: true, jtag: true });
+  assert.equal(probeTargetCompatibilityProblem(standardProbe, STM32U5A5_TARGET_PROFILE), null);
+  const normalizedStandard = normalizeProbeDescriptor(standardProbe, { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(normalizedStandard.ok, true, JSON.stringify(normalizedStandard));
+  assert.deepEqual(normalizedStandard.value.verifiedCapabilities, { swd: true, jtag: true });
+
+  // SWD-only 假设备：DAP_Info 只报告 SWD，jtag 为 false 而非自动继承 profile 的允许能力。
+  const swdOnly = bindTrusted([device({ dapInfo: { caps: '01' } })]);
+  assert.equal(swdOnly.probes.length, 1, JSON.stringify(swdOnly.errors));
+  const swdProbe = swdOnly.probes[0];
+  assert.deepEqual(swdProbe.verifiedCapabilities, { swd: true, jtag: false });
+  assert.equal(swdProbe.capabilityVerification, 'verified');
+  assert.equal(swdProbe.capabilitySource, 'dap-info');
+  assert.equal(probeTargetCompatibilityProblem(swdProbe, STM32U5A5_TARGET_PROFILE), null);
+  const jtagRequiredTarget = {
+    ...STM32U5A5_TARGET_PROFILE,
+    debugBackend: {
+      ...STM32U5A5_TARGET_PROFILE.debugBackend,
+      requiredProbeCapabilities: Object.freeze({ jtag: true }),
+    },
+  };
+  const jtagProblem = probeTargetCompatibilityProblem(swdProbe, jtagRequiredTarget);
+  assert.equal(jtagProblem.code, 'device/unsupported');
+  assert.equal(jtagProblem.reason, 'probe-capability-missing');
+  assert.equal(jtagProblem.details.requiredCapability, 'jtag');
+
+  // DAP_Info 对象形式同样可用。
+  const objectForm = bindTrusted([device({ dapInfo: { capabilities: { swd: true, jtag: false } } })]);
+  assert.equal(objectForm.probes.length, 1);
+  assert.deepEqual(objectForm.probes[0].verifiedCapabilities, { swd: true, jtag: false });
+
+  // 实测证据（verifiedCapabilities）同样可绑定，并保留来源。
+  const measured = bindTrusted([device({
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
+  })]);
+  assert.equal(measured.probes.length, 1, JSON.stringify(measured.errors));
+  assert.deepEqual(measured.probes[0].verifiedCapabilities, { swd: true, jtag: false });
+  assert.equal(measured.probes[0].capabilityVerification, 'verified');
+  assert.equal(measured.probes[0].capabilitySource, 'measured');
+
+  // 无 DAP_Info（真实 WinUSB reader 当前形态）：描述符显式 unverified/unknown 且物理绑定仍保留。
+  const unverified = bindTrusted([device()]);
+  assert.equal(unverified.probes.length, 1, JSON.stringify(unverified.errors));
+  const unverifiedProbe = unverified.probes[0];
+  assert.equal(unverifiedProbe.probeRef, `winusb:1209:0001:${SERIAL}`);
+  assert.deepEqual(unverifiedProbe.verifiedCapabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.deepEqual(unverifiedProbe.capabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.equal(unverifiedProbe.capabilityVerification, 'unverified');
+  assert.equal(unverifiedProbe.capabilitySource, null);
+  const missing = probeTargetCompatibilityProblem(unverifiedProbe, STM32U5A5_TARGET_PROFILE);
+  assert.equal(missing.code, 'device/unsupported');
+  assert.equal(missing.reason, 'probe-capability-missing');
+  assert.equal(missing.details.requiredCapability, 'swd');
+  assert.equal(missing.details.capabilityVerification, 'unverified');
+  const explicitNullDap = bindTrusted([device({ dapInfo: null })]);
+  assert.deepEqual(explicitNullDap.probes[0].verifiedCapabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.equal(explicitNullDap.probes[0].capabilityVerification, 'unverified');
+
+  // 既有物理唯一绑定与冲突错误不变：重复路径仍拒绝。
+  const duplicatePath = bindTrusted([device(), device({ serialNumber: OTHER_SERIAL })]);
+  assert.deepEqual(duplicatePath.probes, []);
+  assert.equal(duplicatePath.errors.length, 2);
+  assert.equal(duplicatePath.errors[0].code, 'probe/ambiguous');
+  assert.equal(duplicatePath.errors[0].reason, 'duplicate-winbus-path');
+});
+
+test('能力冲突：DAP_Info 越权位、证据互斥、状态矛盾与 profile 不允许能力均结构化拒绝', () => {
+  const extraBits = bindTrusted([device({ dapInfo: { caps: 0x05 } })]);
+  assert.deepEqual(extraBits.probes, []);
+  assert.equal(extraBits.errors[0].code, 'probe/capability-conflict');
+  assert.equal(extraBits.errors[0].reason, 'probe-capability-conflict');
+  assert.equal(extraBits.errors[0].details.unsupportedBits, 0x04);
+
+  const evidenceConflict = bindTrusted([
+    device({ dapInfo: { caps: 0x01 }, verifiedCapabilities: { swd: true, jtag: true } }),
+  ]);
+  assert.deepEqual(evidenceConflict.probes, []);
+  assert.equal(evidenceConflict.errors[0].code, 'probe/capability-conflict');
+  assert.equal(evidenceConflict.errors[0].reason, 'probe-capability-conflict');
+  assert.deepEqual(evidenceConflict.errors[0].details.fields, ['dapInfo', 'verifiedCapabilities']);
+
+  const internalConflict = bindTrusted([
+    device({ dapInfo: { caps: 0x01, capabilities: { swd: true, jtag: true } } }),
+  ]);
+  assert.deepEqual(internalConflict.probes, []);
+  assert.equal(internalConflict.errors[0].reason, 'probe-capability-conflict');
+
+  const capabilityNotAllowed = bindTrusted([
+    device({ verifiedCapabilities: { swd: true, swo: true } }),
+  ]);
+  assert.deepEqual(capabilityNotAllowed.probes, []);
+  assert.equal(capabilityNotAllowed.errors[0].code, 'probe/capability-conflict');
+
+  const statusConflict = normalizeProbeDescriptor(validDescriptor({
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'unverified',
+    capabilitySource: 'dap-info',
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(statusConflict.ok, false);
+  assert.equal(statusConflict.code, 'probe/capability-conflict');
+  assert.equal(statusConflict.reason, 'probe-capability-conflict');
+
+  const extraKeyDescriptor = normalizeProbeDescriptor(validDescriptor({
+    verifiedCapabilities: { swd: true, jtag: false, swo: true },
+    capabilityVerification: 'verified',
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(extraKeyDescriptor.ok, false);
+  assert.equal(extraKeyDescriptor.code, 'probe/capability-conflict');
+
+  const verifiedWithoutEvidence = normalizeProbeDescriptor(validDescriptor({
+    capabilityVerification: 'verified',
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(verifiedWithoutEvidence.ok, false);
+  assert.equal(verifiedWithoutEvidence.code, 'probe/capability-conflict');
 });
 
 test('配置化 VID/PID 白名单：单对/多对筛选生效，且白名单不降低序列号唯一性', () => {
@@ -312,7 +452,7 @@ test('P1 完整候选集冲突：能力注入/身份不一致/序列号别名/�
   const bPath = winUsbPath({ instance: '7&b&0&0000' });
   const a = device({ path: aPath, serialNumber: SERIAL });
   const variants = [
-    ['dapInfo', device({ path: bPath, serialNumber: SERIAL, dapInfo: { caps: 'x' } }), 'probe/capability-injected', 'injected-probe-capability'],
+    ['dapInfo-invalid', device({ path: bPath, serialNumber: SERIAL, dapInfo: { caps: 'x' } }), 'probe/capability-evidence-invalid', 'dap-info-invalid'],
     ['caps', device({ path: bPath, serialNumber: SERIAL, caps: 'evil' }), 'probe/capability-injected', 'injected-probe-capability'],
     ['vid-mismatch', device({ path: bPath, serialNumber: SERIAL, vid: '1208' }), 'probe/identity-mismatch', 'winusb-identity-mismatch'],
     ['mi-mismatch', device({ path: bPath, serialNumber: SERIAL, interfaceNumber: 1 }), 'probe/identity-mismatch', 'winusb-identity-mismatch'],
@@ -526,11 +666,10 @@ test('能力字段注入校验：全部能力字段检查，仅唯一且与 prof
     { capabilities: { swd: false, jtag: false } },
     { capabilities: { swd: true, jtag: true } },
     { caps: '0100' },
-    { dapInfo: { protocol: '2.1.1', caps: '0100' } },
     { protocolVersion: '2.1.1' },
     { features: ['swd'] },
     { capabilities: { swd: true, jtag: true }, caps: 'evil' },
-    { capabilities: { swd: true, jtag: true }, dapInfo: { x: 1 }, protocolVersion: '2.1.1' },
+    { capabilities: { swd: true, jtag: true }, dapInfo: { caps: 0x03 }, protocolVersion: '2.1.1' },
   ]) {
     const result = bindTrusted([device(injected)]);
     assert.deepEqual(result.probes, [], JSON.stringify(injected));
@@ -539,23 +678,46 @@ test('能力字段注入校验：全部能力字段检查，仅唯一且与 prof
     assert.equal(result.errors[0].reason, 'injected-probe-capability', JSON.stringify(injected));
   }
   const multiField = bindTrusted([
-    device({ capabilities: { swd: true, jtag: true }, caps: 'evil', dapInfo: { x: 1 } }),
+    device({ capabilities: { swd: true, jtag: true }, caps: 'evil' }),
   ]);
-  assert.deepEqual(multiField.errors[0].details.fields, ['capabilities', 'caps', 'dapInfo']);
+  assert.deepEqual(multiField.errors[0].details.fields, ['capabilities', 'caps']);
   const unknownCandidateField = bindTrusted([device({ capabilityFlags: { swd: true } })]);
   assert.deepEqual(unknownCandidateField.probes, []);
   assert.equal(unknownCandidateField.errors[0].code, 'probe/invalid');
   assert.equal(unknownCandidateField.errors[0].reason, 'invalid-candidate-field');
   assert.equal(unknownCandidateField.errors[0].details.field, 'capabilityFlags');
 
-  const exactCapabilities = normalizeProbeDescriptor(validDescriptor({
+  // descriptor 不得仅凭 capabilities 自动宣称设备已验证 SWD+JTAG。
+  const claimedCapabilities = normalizeProbeDescriptor(validDescriptor({
     capabilities: { swd: true, jtag: true },
   }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
-  assert.equal(exactCapabilities.ok, true, JSON.stringify(exactCapabilities));
+  assert.equal(claimedCapabilities.ok, false);
+  assert.equal(claimedCapabilities.code, 'probe/capability-injected');
+  assert.equal(claimedCapabilities.reason, 'injected-probe-capability');
+
+  // 枚举输出携带 verifiedCapabilities 时，capabilities 只能作为其同值镜像透传。
+  const verifiedMirror = normalizeProbeDescriptor(validDescriptor({
+    capabilities: { swd: true, jtag: false },
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(verifiedMirror.ok, true, JSON.stringify(verifiedMirror));
+  assert.deepEqual(verifiedMirror.value.verifiedCapabilities, { swd: true, jtag: false });
+  assert.deepEqual(verifiedMirror.value.capabilities, { swd: true, jtag: false });
+  assert.equal(verifiedMirror.value.capabilityVerification, 'verified');
+  assert.equal(verifiedMirror.value.capabilitySource, 'dap-info');
+  const conflictingMirror = normalizeProbeDescriptor(validDescriptor({
+    capabilities: { swd: true, jtag: true },
+    verifiedCapabilities: { swd: true, jtag: false },
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(conflictingMirror.ok, false);
+  assert.equal(conflictingMirror.code, 'probe/capability-conflict');
+  assert.equal(conflictingMirror.reason, 'probe-capability-conflict');
 
   for (const extra of [
     { capabilities: { swd: true, jtag: true }, caps: 'evil' },
-    { capabilities: { swd: true, jtag: true }, dapInfo: { x: 1 } },
+    { capabilities: { swd: true, jtag: true }, dapInfo: { caps: 0x03 } },
     { capabilities: { swd: true, jtag: true }, protocolVersion: '2.1.1' },
     { capabilities: { swd: false, jtag: false } },
     { caps: '0100' },
@@ -831,7 +993,7 @@ test('遍历顺序无关：完整候选集冲突统计在任意顺序下一致�
   const injectedPeer = device({
     path: winUsbPath({ instance: '7&p2&0&0000' }),
     serialNumber: 'SN-P',
-    dapInfo: { caps: 'x' },
+    caps: 'evil',
   });
   const duplicatePath = [
     device({ path: winUsbPath({ instance: '7&b&0&0000' }), serialNumber: 'SN-DUP-B1' }),
@@ -1045,6 +1207,8 @@ test('P3-1 手工 profile 断言与工厂契约一致：所有非法覆盖均在
     ['unfrozen-capabilities', { ...CMSIS_DAP_V2_PROBE_PROFILE, capabilities: { swd: true, jtag: true } }],
     ['custom-capabilities', { ...CMSIS_DAP_V2_PROBE_PROFILE, capabilities: Object.freeze({ swd: true, jtag: false }) }],
     ['partial-capabilities', { ...CMSIS_DAP_V2_PROBE_PROFILE, capabilities: Object.freeze({ swd: true }) }],
+    ['unfrozen-protocol-capabilities', { ...CMSIS_DAP_V2_PROBE_PROFILE, protocolCapabilities: { swd: true, jtag: true } }],
+    ['custom-protocol-capabilities', { ...CMSIS_DAP_V2_PROBE_PROFILE, protocolCapabilities: Object.freeze({ swd: true, jtag: false }) }],
   ];
   for (const [label, profile] of invalidProfiles) {
     assert.throws(() => bindTrusted([device()], { profile }),
@@ -1164,6 +1328,312 @@ test('P3-3 WinUSB 路径解析器配置错误结构化：不抛原生 TypeError'
   assert.equal(wrapperGetterResult.ok, false);
   assert.equal(wrapperGetterResult.error.code, 'probe/invalid-path-config');
   assert.equal(wrapperGetterResult.error.reason, 'winusb-parser-config-invalid');
+});
+
+test('P1-1/P2-2 兼容性与描述符：拒绝 legacy 自报 verified、非法/空白/未知状态、非法来源与静态 profile 伪装', () => {
+  const baseProbe = {
+    probeRef: `winusb:1209:0001:${SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    serial: SERIAL,
+  };
+  // legacy capabilities + 自报 capabilityVerification=verified 不得升级为设备已验证能力。
+  const legacyVerifiedClaim = probeTargetCompatibilityProblem({
+    ...baseProbe,
+    capabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.notEqual(legacyVerifiedClaim, null);
+  assert.equal(legacyVerifiedClaim.code, 'device/unsupported');
+  assert.equal(legacyVerifiedClaim.reason, 'probe-capability-conflict');
+  // legacy capabilities 单独出现只是未验证别名，缺必需已验证能力仍 fail-closed。
+  const legacyOnly = probeTargetCompatibilityProblem({
+    ...baseProbe,
+    capabilities: { swd: true, jtag: true },
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.equal(legacyOnly.reason, 'probe-capability-missing');
+  // 非法/空白/未知 verification 一律 fail-closed。
+  for (const [label, verification, expectedReason] of [
+    ['number', 123, 'invalid-capability-verification'],
+    ['empty', '', 'invalid-capability-verification'],
+    ['blank', '   ', 'invalid-capability-verification'],
+    ['bogus', 'sometimes', 'invalid-capability-verification'],
+    ['unknown-with-boolean', 'unknown', 'probe-capability-conflict'],
+  ]) {
+    const problem = probeTargetCompatibilityProblem({
+      ...baseProbe,
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: verification,
+      capabilitySource: 'measured',
+    }, STM32U5A5_TARGET_PROFILE);
+    assert.notEqual(problem, null, label);
+    assert.equal(problem.code, 'device/unsupported', label);
+    assert.equal(problem.reason, expectedReason, label);
+  }
+  for (const [label, probe, expectedReason] of [
+    ['missing-verification', {
+      ...baseProbe,
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilitySource: 'measured',
+    }, 'invalid-capability-verification'],
+    ['missing-source', {
+      ...baseProbe,
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: 'verified',
+    }, 'probe-capability-conflict'],
+    ['invalid-source', {
+      ...baseProbe,
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: 'verified',
+      capabilitySource: 'evil',
+    }, 'invalid-capability-source'],
+    ['source-without-evidence', {
+      ...baseProbe,
+      capabilitySource: 'measured',
+    }, 'capability-source-without-evidence'],
+    ['all-unknown-claim-verified', {
+      ...baseProbe,
+      verifiedCapabilities: { swd: 'unknown', jtag: 'unknown' },
+      capabilityVerification: 'verified',
+      capabilitySource: 'dap-info',
+    }, 'probe-capability-conflict'],
+    ['mirror-partial-keys', {
+      ...baseProbe,
+      capabilities: { swd: true },
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: 'verified',
+      capabilitySource: 'measured',
+    }, 'probe-capability-conflict'],
+  ]) {
+    const problem = probeTargetCompatibilityProblem(probe, STM32U5A5_TARGET_PROFILE);
+    assert.notEqual(problem, null, label);
+    assert.equal(problem.code, 'device/unsupported', label);
+    assert.equal(problem.reason, expectedReason, label);
+  }
+  // 普通无 probeRef 对象伪装静态 profile（id + protocolCapabilities + 自报 capabilities）不得绕过。
+  const staticShape = probeTargetCompatibilityProblem({
+    id: CMSIS_DAP_V2_PROBE_PROFILE.id,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    serial: SERIAL,
+    protocolCapabilities: { swd: true, jtag: true },
+    capabilities: { swd: true, jtag: true },
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.equal(staticShape.code, 'device/unsupported');
+  assert.equal(staticShape.reason, 'probe-capability-missing');
+  // 合法实测/已验证 SWD-only 证据仍兼容（正例）。
+  assert.equal(probeTargetCompatibilityProblem({
+    ...baseProbe,
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
+  }, STM32U5A5_TARGET_PROFILE), null);
+
+  // 描述符入口同域一致：verified 布尔必须有显式 verification 与合法 source；source 不可无证据。
+  const invalidDescriptors = [
+    ['verified-without-source', validDescriptor({
+      verifiedCapabilities: { swd: true, jtag: true },
+      capabilityVerification: 'verified',
+    }), 'probe/capability-conflict', 'probe-capability-conflict'],
+    ['verified-without-verification', validDescriptor({
+      verifiedCapabilities: { swd: true, jtag: true },
+      capabilitySource: 'measured',
+    }), 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['invalid-source', validDescriptor({
+      verifiedCapabilities: { swd: true, jtag: true },
+      capabilityVerification: 'verified',
+      capabilitySource: 'evil',
+    }), 'probe/capability-evidence-invalid', 'invalid-capability-source'],
+    ['source-only', validDescriptor({ capabilitySource: 'measured' }),
+      'probe/capability-evidence-invalid', 'capability-source-without-evidence'],
+    ['unknown-values-with-source', validDescriptor({
+      verifiedCapabilities: { swd: 'unknown', jtag: 'unknown' },
+      capabilityVerification: 'unverified',
+      capabilitySource: 'dap-info',
+    }), 'probe/capability-evidence-invalid', 'capability-source-without-evidence'],
+    ['blank-verification', validDescriptor({
+      verifiedCapabilities: { swd: true, jtag: true },
+      capabilityVerification: '   ',
+      capabilitySource: 'measured',
+    }), 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['number-verification', validDescriptor({
+      verifiedCapabilities: { swd: true, jtag: true },
+      capabilityVerification: 42,
+      capabilitySource: 'measured',
+    }), 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['mirror-partial-keys', validDescriptor({
+      capabilities: { swd: true },
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: 'verified',
+      capabilitySource: 'measured',
+    }), 'probe/capability-conflict', 'probe-capability-conflict'],
+    ['all-unknown-claim-verified', validDescriptor({
+      verifiedCapabilities: { swd: 'unknown', jtag: 'unknown' },
+      capabilityVerification: 'verified',
+    }), 'probe/capability-conflict', 'probe-capability-conflict'],
+  ];
+  const registry = createProbeRegistry([], { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  for (const [label, input, code, reason] of invalidDescriptors) {
+    const checked = normalizeProbeDescriptor(input, { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+    assert.equal(checked.ok, false, label);
+    assert.equal(checked.code, code, label);
+    assert.equal(checked.reason, reason, label);
+    assert.throws(() => registry.register(input),
+      (error) => error.code === code && error.reason === reason, label);
+  }
+  const explicitUnknown = normalizeProbeDescriptor(validDescriptor({
+    verifiedCapabilities: { swd: 'unknown', jtag: 'unknown' },
+    capabilityVerification: 'unknown',
+  }), { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  assert.equal(explicitUnknown.ok, true, JSON.stringify(explicitUnknown));
+  assert.equal(explicitUnknown.value.capabilityVerification, 'unknown');
+  assert.equal(explicitUnknown.value.capabilitySource, null);
+});
+
+test('P2-1/P2-5/P3-2 候选证据：来源判定、JTAG-only、无能力与错误优先级回归', () => {
+  // 只有实测证据却声明 capabilitySource=dap-info：必须拒绝，不得误标为 dap-info。
+  const mislabel = bindTrusted([device({
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+  })]);
+  assert.deepEqual(mislabel.probes, []);
+  assert.equal(mislabel.errors[0].code, 'probe/capability-conflict');
+  assert.equal(mislabel.errors[0].reason, 'probe-capability-conflict');
+  assert.deepEqual(mislabel.errors[0].details.fields, ['capabilitySource', 'dapInfo']);
+
+  // dapInfo 与 capabilitySource=measured 冲突。
+  const dapSourceConflict = bindTrusted([device({ dapInfo: { caps: 0x03 }, capabilitySource: 'measured' })]);
+  assert.deepEqual(dapSourceConflict.probes, []);
+  assert.equal(dapSourceConflict.errors[0].code, 'probe/capability-conflict');
+  assert.equal(dapSourceConflict.errors[0].reason, 'probe-capability-conflict');
+
+  // 来源/状态非法与无证据来源。
+  for (const [label, overrides, code, reason] of [
+    ['source-without-evidence', { capabilitySource: 'measured' },
+      'probe/capability-evidence-invalid', 'capability-source-without-evidence'],
+    ['unknown-measured-source', {
+      verifiedCapabilities: { swd: 'unknown', jtag: 'unknown' },
+      capabilityVerification: 'unverified',
+      capabilitySource: 'measured',
+    }, 'probe/capability-evidence-invalid', 'capability-source-without-evidence'],
+    ['invalid-source', { capabilitySource: 'evil' },
+      'probe/capability-evidence-invalid', 'invalid-capability-source'],
+    ['invalid-verification-number', {
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: 123,
+    }, 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['invalid-verification-blank', {
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: '   ',
+    }, 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['invalid-verification-null', {
+      verifiedCapabilities: { swd: true, jtag: false },
+      capabilityVerification: null,
+    }, 'probe/capability-evidence-invalid', 'invalid-capability-verification'],
+    ['claimed-verified-without-evidence', { capabilityVerification: 'verified' },
+      'probe/capability-conflict', 'probe-capability-conflict'],
+  ]) {
+    const result = bindTrusted([device(overrides)]);
+    assert.deepEqual(result.probes, [], label);
+    assert.equal(result.errors[0].code, code, label);
+    assert.equal(result.errors[0].reason, reason, label);
+  }
+
+  // 实测证据未声明来源时标注 measured；显式 unknown 无证据时保留 unknown。
+  const measuredDefault = bindTrusted([device({
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+  })]);
+  assert.equal(measuredDefault.probes.length, 1, JSON.stringify(measuredDefault.errors));
+  assert.equal(measuredDefault.probes[0].capabilitySource, 'measured');
+  const unknownExplicit = bindTrusted([device({ capabilityVerification: 'unknown' })]);
+  assert.equal(unknownExplicit.probes.length, 1, JSON.stringify(unknownExplicit.errors));
+  assert.equal(unknownExplicit.probes[0].capabilityVerification, 'unknown');
+  assert.equal(unknownExplicit.probes[0].capabilitySource, null);
+
+  // JTAG-only（caps=0x02）不得误判为 SWD；无能力（caps=0/空列表/零字节）不继承 profile。
+  const jtagOnly = bindTrusted([device({ dapInfo: { caps: 0x02 } })]);
+  assert.equal(jtagOnly.probes.length, 1, JSON.stringify(jtagOnly.errors));
+  assert.deepEqual(jtagOnly.probes[0].verifiedCapabilities, { swd: false, jtag: true });
+  assert.equal(jtagOnly.probes[0].capabilityVerification, 'verified');
+  assert.equal(jtagOnly.probes[0].capabilitySource, 'dap-info');
+  const jtagOnlyForU5 = probeTargetCompatibilityProblem(jtagOnly.probes[0], STM32U5A5_TARGET_PROFILE);
+  assert.equal(jtagOnlyForU5.reason, 'probe-capability-missing');
+  assert.equal(jtagOnlyForU5.details.requiredCapability, 'swd');
+  const jtagRequiredTarget = {
+    ...STM32U5A5_TARGET_PROFILE,
+    debugBackend: {
+      ...STM32U5A5_TARGET_PROFILE.debugBackend,
+      requiredProbeCapabilities: Object.freeze({ jtag: true }),
+    },
+  };
+  assert.equal(probeTargetCompatibilityProblem(jtagOnly.probes[0], jtagRequiredTarget), null);
+  for (const caps of [0, '0', '00', []]) {
+    const noCap = bindTrusted([device({ dapInfo: { caps } })]);
+    assert.equal(noCap.probes.length, 1, `caps=${JSON.stringify(caps)} ${JSON.stringify(noCap.errors)}`);
+    assert.deepEqual(noCap.probes[0].verifiedCapabilities, { swd: false, jtag: false }, `caps=${JSON.stringify(caps)}`);
+    assert.equal(noCap.probes[0].capabilityVerification, 'verified');
+    assert.equal(noCap.probes[0].capabilitySource, 'dap-info');
+    const noCapProblem = probeTargetCompatibilityProblem(noCap.probes[0], STM32U5A5_TARGET_PROFILE);
+    assert.equal(noCapProblem.reason, 'probe-capability-missing', `caps=${JSON.stringify(caps)}`);
+  }
+
+  // 重复能力名按冲突拒绝。
+  const duplicateNames = bindTrusted([device({ dapInfo: { caps: ['swd', 'swd'] } })]);
+  assert.deepEqual(duplicateNames.probes, []);
+  assert.equal(duplicateNames.errors[0].code, 'probe/capability-conflict');
+  assert.equal(duplicateNames.errors[0].reason, 'probe-capability-conflict');
+
+  // 错误优先级：注入/未知字段错误优先于能力证据错误。
+  const injectedAndCapability = bindTrusted([device({
+    dapInfo: { caps: 0x05 },
+    capabilities: { swd: true, jtag: true },
+  })]);
+  assert.deepEqual(injectedAndCapability.probes, []);
+  assert.equal(injectedAndCapability.errors[0].code, 'probe/capability-injected');
+  assert.equal(injectedAndCapability.errors[0].reason, 'injected-probe-capability');
+  const unknownAndCapability = bindTrusted([device({
+    dapInfo: { caps: 0x05 },
+    capabilityFlags: { swd: true },
+  })]);
+  assert.deepEqual(unknownAndCapability.probes, []);
+  assert.equal(unknownAndCapability.errors[0].code, 'probe/invalid');
+  assert.equal(unknownAndCapability.errors[0].reason, 'invalid-candidate-field');
+  assert.equal(unknownAndCapability.errors[0].details.field, 'capabilityFlags');
+});
+
+test('P3-1 直接描述符/兼容性入口对抛错 getter 返回结构化错误而不抛原生异常', () => {
+  const descriptor = validDescriptor();
+  Object.defineProperty(descriptor, 'capabilityVerification', {
+    enumerable: true,
+    get() { throw new Error('descriptor getter exploded'); },
+  });
+  let checked;
+  assert.doesNotThrow(() => {
+    checked = normalizeProbeDescriptor(descriptor, { profile: CMSIS_DAP_V2_PROBE_PROFILE });
+  });
+  assert.equal(checked.ok, false);
+  assert.equal(checked.code, 'probe/invalid');
+  assert.equal(checked.reason, 'candidate-read-failed');
+
+  const probe = {
+    probeRef: `winusb:1209:0001:${SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    serial: SERIAL,
+  };
+  Object.defineProperty(probe, 'verifiedCapabilities', {
+    enumerable: true,
+    get() { throw new Error('probe getter exploded'); },
+  });
+  let problem;
+  assert.doesNotThrow(() => {
+    problem = probeTargetCompatibilityProblem(probe, STM32U5A5_TARGET_PROFILE);
+  });
+  assert.notEqual(problem, null);
+  assert.equal(problem.code, 'device/unsupported');
+  assert.equal(problem.reason, 'probe-invalid');
 });
 
 test('枚举入口副作用证明：传递依赖图无真实枚举/适配器，provider 是唯一可观测注入点', async () => {
