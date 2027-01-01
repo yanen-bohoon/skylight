@@ -13,6 +13,7 @@
 // R5 §1：release 是 GUI 子系统（PE subsystem=2），不弹控制台；debug/test 保持控制台可看日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod debug_takeover;
 mod display;
 mod event_hub;
@@ -624,6 +625,8 @@ struct State {
     update: update::Update,
     /// item 327：8/16-bit 数字逻辑分析仪（纯 Rune UI + 可替换数据源；host 模式默认 None，不把 Mock 当真实会话）。
     logic_analyzer: Option<logic_analyzer::LogicAnalyzerState>,
+    /// item 346：目标板卡四通道前端状态；生产默认无 provider = 显式不可用，不静默回退模拟数据。
+    bench: bench::BenchUi,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -1180,6 +1183,7 @@ impl Default for State {
             host_action_error: None,
             host_rename: None,
             logic_analyzer: None,
+            bench: bench::BenchUi::unavailable(),
             persistent: persistent::PersistentState::default(),
             host_connection: 0,
             host_status: host_source::LogStatus::default(),
