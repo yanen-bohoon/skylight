@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LogicSession } from '../host/logic-session.js';
 import { normalizeLogicDevice } from '../host/logic-sky-adapter.js';
-import { encodeSkylFrame } from '../host/logic-codec.js';
+import { encodeSkylFrame, encodeSky1Response } from '../host/logic-codec.js';
 import {
   LA_STATE,
   LA_STAT_FLAGS,
@@ -16,6 +16,10 @@ import {
   fixtureBytes,
   sampleDevice,
 } from './logic-test-helpers.mjs';
+import {
+  BREAK_TABLE_OVERFLOW_REASON,
+  MAX_STORE_BREAKS,
+} from '../host/logic-stream.js';
 
 const CONFIG_8 = { width: 8, clkSrc: 1, sampleCount: 64 };
 
@@ -139,9 +143,92 @@ test('bad frames during READ_BURST are counted/isolated and never enter sample d
     assert.ok(result.value.integrity.reasons.includes('bad-frame'));
     assert.ok(result.value.integrity.reasons.includes('bad-header-crc'));
     assert.ok(result.value.integrity.badFrames >= 1);
+    assert.equal(result.value.breaks.length, 1);
+    assert.equal(result.value.breaks[0].offsetBytes, 0);
+    assert.ok(result.value.breaks[0].reasons.includes('bad-header-crc'));
+    assert.ok(result.value.breaks[0].reasons.includes('resync'));
+    const measured = session.measure({ channels: [0] });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    assert.equal(measured.value.complete, false);
+    assert.ok(measured.value.gapRanges.some((gap) => gap.startSample === 0 && gap.reasons.includes('bad-header-crc')));
     const page = session.readSamples({ limit: 64 });
     assert.equal(page.ok, true);
     assert.deepEqual(page.value.samples, [1, 2, 3, 4, 5, 6, 7, 8]);
+  } finally {
+    await session.close();
+  }
+});
+
+test('burst collector overflow sentinel copies into the capture store with merged droppedBreaks and fail-closed measurement', async () => {
+  const expectedDropped = 5;
+  const gapCount = MAX_STORE_BREAKS + expectedDropped;
+  const frameCount = gapCount + 1;
+  const totalBytes = 16392; // 4-byte aligned; last frame carries the remaining 3 bytes
+  const frames = [];
+  let seq = 0x100;
+  for (let index = 0; index < frameCount; index += 1) {
+    const payloadLength = index === frameCount - 1 ? totalBytes - (frameCount - 1) : 1;
+    frames.push(encodeSkylFrame(seq & 0xffff, new Uint8Array(payloadLength)));
+    seq = (seq + 2) & 0xffff;
+  }
+  const encodedTotal = frames.reduce((sum, frame) => sum + frame.length, 0);
+  const encoded = new Uint8Array(encodedTotal);
+  let cursor = 0;
+  for (const frame of frames) {
+    encoded.set(frame, cursor);
+    cursor += frame.length;
+  }
+  let injected = false;
+  const { session } = await makeSession({
+    sampleData: new Uint8Array(totalBytes),
+    injectReadBurst(fakeApi) {
+      if (injected) return;
+      injected = true;
+      fakeApi.transport.pushRaw(encoded);
+    },
+    corruptReadBurst() {
+      return new Uint8Array(0);
+    },
+  });
+  try {
+    const result = await session.startBurst({
+      config: { width: 8, clkSrc: 1, sampleCount: totalBytes },
+    });
+    assert.equal(result.ok, true, result.error ? JSON.stringify(result.error) : 'startBurst failed');
+    const capture = result.value;
+    assert.equal(capture.breaksDropped, expectedDropped);
+    assert.equal(capture.breaksOverflow, true);
+    assert.equal(capture.firstDroppedOffsetBytes, MAX_STORE_BREAKS + 1);
+    assert.equal(capture.breaks.length, MAX_STORE_BREAKS + 1);
+    const sentinel = capture.breaks.at(-1);
+    assert.equal(sentinel.offsetBytes, MAX_STORE_BREAKS + 1);
+    assert.equal(sentinel.reason, BREAK_TABLE_OVERFLOW_REASON);
+    assert.deepEqual(sentinel.reasons, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap']);
+    assert.equal(sentinel.overflow, true);
+    assert.equal(sentinel.taintToEnd, true);
+    assert.equal(sentinel.droppedBreaks, expectedDropped);
+    assert.equal(sentinel.reasons.filter((reason) => reason === BREAK_TABLE_OVERFLOW_REASON).length, 1);
+    assert.equal(sentinel.reasons.filter((reason) => reason === 'seq-gap').length, 1);
+
+    const measured = session.measure({ channels: [0] });
+    assert.equal(measured.ok, true, measured.error ? JSON.stringify(measured.error) : 'measure failed');
+    assert.equal(measured.value.complete, false);
+    assert.ok(measured.value.completeness.reasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+    assert.ok(measured.value.completeness.reasons.includes('seq-gap'));
+    const overflowGap = measured.value.gapRanges.find((gap) => gap.overflow === true);
+    assert.ok(overflowGap, 'overflow sentinel gap range must be present');
+    assert.equal(overflowGap.startSample, MAX_STORE_BREAKS + 1);
+    assert.equal(overflowGap.endSample, totalBytes);
+    assert.equal(overflowGap.taintToEnd, true);
+    assert.equal(overflowGap.droppedBreaks, expectedDropped);
+    assert.deepEqual(overflowGap.reasons, [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap']);
+    // The tainted suffix from the earliest dropped break onward is excluded
+    // from measurement: no segment may cover samples >= firstDroppedOffset.
+    assert.equal(
+      measured.value.segments.every((segment) => segment.endSample <= MAX_STORE_BREAKS + 1),
+      true,
+    );
+    assert.equal(measured.value.channels[0].complete, false);
   } finally {
     await session.close();
   }
@@ -1007,5 +1094,393 @@ test('session_disconnected event forwards transportFault and op without leaking 
     assert.equal(events.filter((event) => event.type === 'capture_unknown').length, 0);
   } finally {
     await session.close().catch(() => {});
+  }
+});
+
+test('stream seq gap 10->12 is retained as a capture break and measurement never splices payloads', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+    fake.transport.pushRaw(encodeSkylFrame(10, Uint8Array.from([0, 1, 1, 1])));
+    fake.transport.pushRaw(encodeSkylFrame(12, Uint8Array.from([1, 1, 0, 1, 1, 1, 0])));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.complete, false);
+    assert.equal(stopped.value.integrity.seqGaps, 1);
+    assert.equal(stopped.value.integrity.gapFrames, 1);
+    assert.ok(stopped.value.integrity.reasons.includes('seq-gap'));
+    assert.equal(stopped.value.capture.breaks.length, 1);
+    assert.deepEqual(stopped.value.capture.breaks[0], {
+      offsetBytes: 4,
+      offsetSamples: 4,
+      aligned: true,
+      reason: 'seq-gap',
+      reasons: ['seq-gap'],
+    });
+    assert.deepEqual(session.snapshot().capture.breaks, stopped.value.capture.breaks);
+    const measured = session.measure({ channels: [0] });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    assert.equal(measured.value.complete, false);
+    assert.deepEqual(measured.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.reasons]), [
+      [4, 4, ['seq-gap']],
+    ]);
+    assert.deepEqual(measured.value.segments, [
+      { startSample: 0, endSample: 4, sampleCount: 4 },
+      { startSample: 4, endSample: 11, sampleCount: 7 },
+    ]);
+    const channel = measured.value.channels[0];
+    assert.notEqual(channel.pulseWidth.high.firstSamples, 5);
+    assert.equal(channel.pulseWidth.high.firstSamples, 3);
+    assert.notEqual(channel.period.firstSamples, 6);
+    assert.equal(channel.period.count, 0);
+    assert.equal(channel.dutyCycle.count, 0);
+    assert.notEqual(channel.dutyCycle.first, 5 / 6);
+    assert.equal(channel.pulseWidth.high.complete, false);
+    assert.equal(channel.incomplete.dueToBreaks, true);
+    assert.equal(channel.incomplete.highPulseOpenAtSegmentBoundary, true);
+    assert.ok(measured.value.completeness.reasons.includes('seq-gap'));
+    assert.ok(measured.value.incompleteReasons.includes('seq-gap'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('stream bad CRC, bad magic and resync become explicit breaks with preserved integrity counts', async () => {
+  const payload = Uint8Array.from([1, 1, 0, 1, 1, 1, 0]);
+  const frame10 = encodeSkylFrame(10, Uint8Array.from([0, 1, 1, 1]));
+  const frame11 = encodeSkylFrame(11, payload);
+  const frame12 = encodeSkylFrame(12, payload);
+  const badCrc = encodeSkylFrame(11, payload);
+  badCrc[8] ^= 0xff;
+  const cases = [
+    {
+      label: 'bad-crc',
+      frames: [frame10, badCrc, frame12],
+      expectedReason: 'bad-header-crc',
+      integrityReasons: ['seq-gap', 'bad-frame', 'bad-header-crc'],
+      counts: { seqGaps: 1, gapFrames: 1, badHeaderCrc: 1, badFrames: 1 },
+    },
+    {
+      label: 'bad-magic',
+      frames: [frame10, Uint8Array.from([0, 0x53, 0x4b, 0, 0x11, 0x22]), frame11],
+      expectedReason: 'bad-magic',
+      integrityReasons: ['bad-frame', 'bad-magic'],
+      counts: { seqGaps: 0, badMagic: 2, badFrames: 2 },
+    },
+    {
+      label: 'resync',
+      frames: [frame10, Uint8Array.from([0x53, 0x4b, 0x59]), frame11],
+      expectedReason: 'bad-magic',
+      integrityReasons: ['bad-frame', 'bad-magic'],
+      counts: { seqGaps: 0, badMagic: 1, badFrames: 1 },
+    },
+  ];
+  for (const entry of cases) {
+    const { fake, session } = await makeSession();
+    try {
+      await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+      for (const frame of entry.frames) fake.transport.pushRaw(frame);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true, `${entry.label}: ${JSON.stringify(stopped)}`);
+      assert.equal(stopped.value.complete, false, entry.label);
+      for (const reason of entry.integrityReasons) {
+        assert.ok(stopped.value.integrity.reasons.includes(reason), `${entry.label}: ${reason}`);
+      }
+      for (const [key, value] of Object.entries(entry.counts)) {
+        assert.equal(stopped.value.integrity[key], value, `${entry.label}: ${key}`);
+      }
+      assert.equal(stopped.value.capture.breaks.length, 1, entry.label);
+      assert.equal(stopped.value.capture.breaks[0].offsetBytes, 4, entry.label);
+      assert.ok(stopped.value.capture.breaks[0].reasons.includes(entry.expectedReason), `${entry.label}: ${JSON.stringify(stopped.value.capture.breaks[0])}`);
+      assert.ok(stopped.value.capture.breaks[0].reasons.includes('resync'), entry.label);
+      const measured = session.measure({ channels: [0] });
+      assert.equal(measured.ok, true, `${entry.label}: ${JSON.stringify(measured)}`);
+      assert.equal(measured.value.complete, false, entry.label);
+      assert.equal(measured.value.gapRanges.length, 1, entry.label);
+      assert.equal(measured.value.gapRanges[0].startSample, 4, entry.label);
+      assert.ok(measured.value.gapRanges[0].reasons.includes(entry.expectedReason), entry.label);
+      const channel = measured.value.channels[0];
+      assert.notEqual(channel.pulseWidth.high.firstSamples, 5, entry.label);
+      assert.equal(channel.pulseWidth.high.firstSamples, 3, entry.label);
+      assert.notEqual(channel.period.firstSamples, 6, entry.label);
+      assert.equal(channel.period.count, 0, entry.label);
+      assert.equal(channel.dutyCycle.count, 0, entry.label);
+      assert.notEqual(channel.dutyCycle.first, 5 / 6, entry.label);
+      assert.equal(channel.pulseWidth.high.complete, false, entry.label);
+      assert.equal(channel.incomplete.dueToBreaks, true, entry.label);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test('multi-segment measure window splits at every retained break and reports all gap ranges', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+    fake.transport.pushRaw(encodeSkylFrame(10, Uint8Array.from([0, 1, 1, 1])));
+    fake.transport.pushRaw(encodeSkylFrame(12, Uint8Array.from([1, 1, 0, 1, 1, 1, 0])));
+    fake.transport.pushRaw(encodeSkylFrame(14, Uint8Array.from([1, 1, 0, 1, 1, 1, 0])));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.deepEqual(stopped.value.capture.breaks.map((entry) => [entry.offsetBytes, entry.reasons]), [
+      [4, ['seq-gap']],
+      [11, ['seq-gap']],
+    ]);
+    const full = session.measure({ channels: [0] });
+    assert.equal(full.ok, true, JSON.stringify(full));
+    assert.deepEqual(full.value.segments, [
+      { startSample: 0, endSample: 4, sampleCount: 4 },
+      { startSample: 4, endSample: 11, sampleCount: 7 },
+      { startSample: 11, endSample: 18, sampleCount: 7 },
+    ]);
+    assert.equal(full.value.gapRanges.length, 2);
+    assert.equal(full.value.channels[0].period.count, 0);
+    assert.equal(full.value.channels[0].dutyCycle.count, 0);
+    assert.notEqual(full.value.channels[0].pulseWidth.high.firstSamples, 5);
+
+    const windowed = session.measure({ channels: [0], offsetSamples: 2, sampleCount: 14 });
+    assert.equal(windowed.ok, true, JSON.stringify(windowed));
+    assert.deepEqual(windowed.value.segments, [
+      { startSample: 2, endSample: 4, sampleCount: 2 },
+      { startSample: 4, endSample: 11, sampleCount: 7 },
+      { startSample: 11, endSample: 16, sampleCount: 5 },
+    ]);
+    assert.deepEqual(windowed.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[4, 4], [11, 11]]);
+    assert.equal(windowed.value.channels[0].period.count, 0);
+    assert.equal(windowed.value.channels[0].dutyCycle.count, 0);
+    assert.equal(windowed.value.channels[0].pulseWidth.high.firstSamples, 3);
+    assert.notEqual(windowed.value.channels[0].pulseWidth.high.firstSamples, 5);
+    assert.ok(windowed.value.completeness.reasons.includes('seq-gap'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('burst finalize flushes a partial trailing SKYL frame into short-frame/resync tail break and incomplete capture', async () => {
+  const tails = [
+    ['short-header', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 8)],
+    ['full-header-missing-payload', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 12)],
+    ['partial-payload', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 13)],
+  ];
+  for (const [label, tail] of tails) {
+    let injected = false;
+    const fake = createFakeProbeTransport({
+      onRequest({ opcode, seq, fake: fakeApi }) {
+        if (opcode !== SKY_OPCODES.LA_READ_BURST || injected) return false;
+        injected = true;
+        const body = new Uint8Array(8);
+        body[0] = 8;
+        fakeApi.transport.pushRaw(encodeSky1Response(opcode, seq, SKY_STATUS.OK, body));
+        fakeApi.transport.pushRaw(encodeSkylFrame(10, Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0])));
+        fakeApi.transport.pushRaw(tail);
+        return true;
+      },
+    });
+    const normalized = normalizeLogicDevice(sampleDevice());
+    assert.equal(normalized.ok, true);
+    const session = new LogicSession({
+      sessionId: `burst-tail-${label}`,
+      device: normalized.device,
+      transport: fake.transport,
+      readPollMs: 2,
+    });
+    try {
+      const opened = await session.initialize();
+      assert.equal(opened.ok, true, `${label}: ${JSON.stringify(opened)}`);
+      const result = await session.startBurst({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+      assert.equal(result.ok, true, `${label}: ${JSON.stringify(result)}`);
+      assert.equal(result.value.complete, false, label);
+      assert.equal(result.value.integrity.ok, false, label);
+      assert.equal(result.value.integrity.shortFrames, 1, label);
+      assert.ok(result.value.integrity.reasons.includes('short-frame'), label);
+      assert.ok(result.value.integrity.reasons.includes('bad-frame'), label);
+      assert.equal(result.value.breaks.length, 1, `${label}: ${JSON.stringify(result.value.breaks)}`);
+      assert.equal(result.value.breaks[0].offsetBytes, 8, label);
+      for (const reason of ['short-frame', 'bad-frame', 'resync']) {
+        assert.ok(result.value.breaks[0].reasons.includes(reason), `${label}: ${reason}`);
+      }
+      const measured = session.measure({ channels: [0] });
+      assert.equal(measured.ok, true, `${label}: ${JSON.stringify(measured)}`);
+      assert.equal(measured.value.complete, false, label);
+      assert.ok(measured.value.incompleteReasons.includes('short-frame'), label);
+      assert.ok(measured.value.gapRanges.some((gap) => gap.startSample === 8 && gap.reasons.includes('short-frame')), label);
+      assert.equal(measured.value.channels[0].complete, false, label);
+      assert.notEqual(measured.value.complete, true, label);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test('stream finalize flushes truncated header/payload tails and never reports complete=true', async () => {
+  const tails = [
+    ['short-header', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 8)],
+    ['full-header-missing-payload', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 12)],
+    ['partial-payload', encodeSkylFrame(11, Uint8Array.from([1, 2, 3])).slice(0, 13)],
+  ];
+  for (const [label, tail] of tails) {
+    const { fake, session } = await makeSession();
+    try {
+      await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+      fake.transport.pushRaw(encodeSkylFrame(10, Uint8Array.from([0, 0, 0, 0])));
+      fake.transport.pushRaw(tail);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true, `${label}: ${JSON.stringify(stopped)}`);
+      assert.equal(stopped.value.complete, false, label);
+      assert.equal(stopped.value.integrity.shortFrames, 1, label);
+      assert.ok(stopped.value.integrity.reasons.includes('short-frame'), label);
+      assert.ok(stopped.value.integrity.reasons.includes('bad-frame'), label);
+      assert.equal(stopped.value.capture.breaks.length, 1, `${label}: ${JSON.stringify(stopped.value.capture.breaks)}`);
+      assert.equal(stopped.value.capture.breaks[0].offsetBytes, 4, label);
+      for (const reason of ['short-frame', 'bad-frame', 'resync']) {
+        assert.ok(stopped.value.capture.breaks[0].reasons.includes(reason), `${label}: ${reason}`);
+      }
+      const measured = session.measure({ channels: [0] });
+      assert.equal(measured.ok, true, `${label}: ${JSON.stringify(measured)}`);
+      assert.equal(measured.value.complete, false, label);
+      assert.ok(measured.value.incompleteReasons.includes('short-frame'), label);
+      assert.ok(measured.value.gapRanges.some((gap) => gap.startSample === 4 && gap.reasons.includes('short-frame')), label);
+      assert.notEqual(measured.value.complete, true, label);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test('readEdges accepts capture breaks and never returns a deltaSamples=1 edge across a seq gap', async () => {
+  const cases = [
+    {
+      label: 'cross-gap-level-change',
+      frames: [[10, [0, 0]], [12, [1, 1]]],
+      expectedEdges: [],
+    },
+    {
+      label: 'edge-inside-second-segment',
+      frames: [[10, [0, 0]], [12, [0, 1]]],
+      expectedEdges: [{ sampleIndex: 3, previousSampleIndex: 2, direction: 'rising' }],
+    },
+  ];
+  for (const entry of cases) {
+    const { fake, session } = await makeSession();
+    try {
+      await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+      for (const [seq, payload] of entry.frames) {
+        fake.transport.pushRaw(encodeSkylFrame(seq, Uint8Array.from(payload)));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true, `${entry.label}: ${JSON.stringify(stopped)}`);
+      assert.equal(stopped.value.complete, false, entry.label);
+      const measured = session.measure({ channels: [0] });
+      assert.ok(measured.value.gapRanges.some((gap) => gap.startSample === 2), entry.label);
+      const edges = session.readEdges({ channels: [0] });
+      assert.equal(edges.ok, true, `${entry.label}: ${JSON.stringify(edges)}`);
+      assert.equal(edges.value.complete, false, entry.label);
+      assert.ok(edges.value.completeness.reasons.includes('seq-gap'), entry.label);
+      assert.ok(edges.value.incompleteReasons.includes('seq-gap'), entry.label);
+      assert.deepEqual(edges.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.reasons]), [
+        [2, 2, ['seq-gap']],
+      ], entry.label);
+      assert.deepEqual(
+        edges.value.edges.map((edge) => ({
+          sampleIndex: edge.sampleIndex,
+          previousSampleIndex: edge.previousSampleIndex,
+          direction: edge.direction,
+        })),
+        entry.expectedEdges,
+        entry.label,
+      );
+      assert.equal(
+        edges.value.edges.some((edge) => edge.sampleIndex === 2 && edge.deltaSamples === 1),
+        false,
+        entry.label,
+      );
+      for (const edge of edges.value.edges) assert.equal(edge.deltaSamples, 1, entry.label);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test('stream sequence gaps count definite missing frames only while classifying duplicate/out-of-order/forward-jump/wrap', async () => {
+  const cases = [
+    { label: 'duplicate', seqs: [10, 10], classification: 'duplicate', missingFrames: null, gapFrames: 0, legacyGapFrames: 65535, ambiguous: true, complete: false },
+    { label: 'out-of-order', seqs: [10, 9], classification: 'out-of-order', missingFrames: null, gapFrames: 0, legacyGapFrames: 65534, ambiguous: true, complete: false },
+    { label: 'forward-gap', seqs: [10, 12], classification: 'forward-jump', missingFrames: 1, gapFrames: 1, legacyGapFrames: 1, ambiguous: false, complete: false },
+    { label: 'large-jump', seqs: [10, 500], classification: 'forward-jump', missingFrames: 489, gapFrames: 489, legacyGapFrames: 489, ambiguous: false, complete: false },
+    { label: 'normal-wrap', seqs: [65535, 0], classification: null, missingFrames: null, gapFrames: 0, legacyGapFrames: 0, ambiguous: false, complete: true },
+  ];
+  const emptyCounts = {
+    duplicate: 0,
+    'out-of-order': 0,
+    'forward-jump': 0,
+    'wrap-ambiguous': 0,
+  };
+  for (const entry of cases) {
+    const { fake, session } = await makeSession();
+    try {
+      await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 64 } });
+      for (const seq of entry.seqs) {
+        fake.transport.pushRaw(encodeSkylFrame(seq, Uint8Array.from([0, 1, 1, 0])));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true, `${entry.label}: ${JSON.stringify(stopped)}`);
+      assert.equal(stopped.value.complete, entry.complete, entry.label);
+      const integrity = stopped.value.integrity;
+      if (entry.classification === null) {
+        assert.equal(integrity.seqGaps, 0, entry.label);
+        assert.equal(integrity.gapFrames, 0, entry.label);
+        assert.deepEqual(integrity.sequence.classificationCounts, emptyCounts, entry.label);
+        assert.equal(integrity.sequence.ambiguousCount, 0, entry.label);
+        assert.equal(stopped.value.capture.breaks.length, 0, entry.label);
+        const events = session.readEvents({ limit: 100 });
+        assert.equal(events.value.events.some((event) => event.type === 'seq-gap'), false, entry.label);
+        continue;
+      }
+      assert.equal(integrity.seqGaps, 1, entry.label);
+      assert.equal(integrity.gapFrames, entry.gapFrames, entry.label);
+      if (entry.gapFrames === 0 && entry.legacyGapFrames > 0) {
+        // Duplicate/out-of-order have no definite missing frames: outward
+        // gapFrames must be 0, never the misleading legacy 65535/65534 delta.
+        assert.equal(integrity.gapFrames, 0, entry.label);
+        assert.notEqual(integrity.gapFrames, entry.legacyGapFrames, entry.label);
+        assert.notEqual(integrity.gapFrames, 65535, entry.label);
+        assert.notEqual(integrity.gapFrames, 65534, entry.label);
+      }
+      assert.equal(integrity.sequence.classificationCounts[entry.classification], 1, entry.label);
+      assert.equal(
+        Object.entries(integrity.sequence.classificationCounts)
+          .filter(([key]) => key !== entry.classification)
+          .reduce((sum, [, value]) => sum + value, 0),
+        0,
+        entry.label,
+      );
+      assert.equal(integrity.sequence.ambiguousCount, entry.ambiguous ? 1 : 0, entry.label);
+      assert.equal(typeof integrity.sequence.note, 'string', entry.label);
+      assert.equal(stopped.value.capture.breaks.length, 1, entry.label);
+      assert.equal(stopped.value.capture.breaks[0].offsetBytes, 4, entry.label);
+      assert.ok(stopped.value.capture.breaks[0].reasons.includes('seq-gap'), entry.label);
+      const events = session.readEvents({ limit: 100 });
+      const seqEvents = events.value.events.filter((event) => event.type === 'seq-gap');
+      assert.equal(seqEvents.length, 1, `${entry.label}: ${JSON.stringify(events.value.events)}`);
+      const data = seqEvents[0].data;
+      assert.equal(data.classification, entry.classification, entry.label);
+      assert.equal(data.missingFrames, entry.missingFrames, entry.label);
+      assert.equal(data.missingFramesDefinite, entry.classification === 'forward-jump', entry.label);
+      assert.equal(data.wrapAmbiguous, entry.ambiguous, entry.label);
+      assert.equal(data.ambiguous, entry.ambiguous, entry.label);
+      assert.equal(data.legacyGapFrames, entry.legacyGapFrames, entry.label);
+      assert.equal(typeof data.legacyGapFramesMeaning, 'string', entry.label);
+      if (entry.ambiguous) assert.equal(typeof data.ambiguity, 'string', entry.label);
+      else assert.equal(data.ambiguity, null, entry.label);
+    } finally {
+      await session.close();
+    }
   }
 });
