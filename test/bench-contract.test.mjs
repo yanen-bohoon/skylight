@@ -3987,6 +3987,7 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
       isSafeResult: (v, a) => v === null ? (a[0] === 'esp32s3' || a[0] === 'stm32u5a5') : closedFail(v),
     },
     validateBenchRecord: { baseArgs: [record, [evidence]], isSafeResult: (v) => closedFail(v) },
+    validatePersistedBenchRecord: { baseArgs: [record], isSafeResult: (v) => closedFail(v) },
     validateBinding: { baseArgs: [binding, evidence], isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.binding?.role === 'serial') },
     validateBindings: {
       baseArgs: [[binding], [evidence]],
@@ -4001,7 +4002,7 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
     ['bench-host-evidence.js', hostEvidenceExports],
     ['bench-host-issuer.js', hostIssuerExports],
   ];
-  // 四个模块全部函数导出绑定（模块限定名，77 个）与非函数导出绑定（66 个）精确名单。
+  // 四个模块全部函数导出绑定（模块限定名，78 个）与非函数导出绑定（66 个）精确名单。
   // 任何新增同名再导出、新增/删除导出都会立即打破这里的强相等断言。
   const EXPECTED_FUNCTION_BINDINGS = [
     'bench-contract.js:benchAliasProblem',
@@ -4058,6 +4059,7 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
     'bench-contract.js:validateBenchRecord',
     'bench-contract.js:validateBinding',
     'bench-contract.js:validateBindings',
+    'bench-contract.js:validatePersistedBenchRecord',
     'bench-contract.js:verifyBenchId',
     'bench-host-evidence.js:isHostEvidence',
     'bench-host-evidence.js:readHostEvidence',
@@ -4163,15 +4165,15 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
       }
     }
   }
-  assert.equal(new Set(EXPECTED_FUNCTION_BINDINGS).size, 77);
+  assert.equal(new Set(EXPECTED_FUNCTION_BINDINGS).size, 78);
   assert.equal(new Set(EXPECTED_NON_FUNCTION_BINDINGS).size, 66);
-  assert.equal(EXPECTED_FUNCTION_BINDINGS.length, 77);
+  assert.equal(EXPECTED_FUNCTION_BINDINGS.length, 78);
   assert.equal(EXPECTED_NON_FUNCTION_BINDINGS.length, 66);
   assert.deepEqual([...collectedFunctionBindings].sort(), [...EXPECTED_FUNCTION_BINDINGS].sort());
   assert.deepEqual([...collectedNonFunctionBindings].sort(), [...EXPECTED_NON_FUNCTION_BINDINGS].sort());
   const uniqueFunctionNames = new Set([...collectedFunctionBindings].map((entry) => entry.slice(entry.indexOf(':') + 1)));
-  assert.equal(uniqueFunctionNames.size, 63);
-  assert.equal(actualFunctionObjects.size, 64);
+  assert.equal(uniqueFunctionNames.size, 64);
+  assert.equal(actualFunctionObjects.size, 65);
   assert.deepEqual([...uniqueFunctionNames].sort(), [...Object.keys(FUZZ_CASES)].sort());
 
   // 以稳定的「模块名:导出名」代表键为每个不同函数对象登记恰好一个敌意用例。
@@ -4200,8 +4202,8 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
     }
   }
   const coveredFunctionObjects = new Set(Object.values(FUZZ_CASES_BY_BINDING).map((entry) => entry.fn));
-  assert.equal(Object.keys(FUZZ_CASES_BY_BINDING).length, 64);
-  assert.equal(coveredFunctionObjects.size, 64);
+  assert.equal(Object.keys(FUZZ_CASES_BY_BINDING).length, 65);
+  assert.equal(coveredFunctionObjects.size, 65);
   assert.equal(coveredFunctionObjects.size, actualFunctionObjects.size);
   for (const fn of actualFunctionObjects) {
     assert.ok(coveredFunctionObjects.has(fn), 'fuzz mapping does not cover every distinct exported function object');
@@ -4225,6 +4227,7 @@ test('C 方案全导出敌意 fuzz：四个模块全部导出绑定与函数对�
     'bench-contract.js:validateBenchRecord',
     'bench-contract.js:validateBinding',
     'bench-contract.js:validateBindings',
+    'bench-contract.js:validatePersistedBenchRecord',
     'bench-contract.js:verifyBenchId',
     'bench-host-issuer.js:createHostEvidence',
     'bench-identity.js:canonicalOwnershipKey',

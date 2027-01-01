@@ -2567,7 +2567,7 @@ function bindingEvidenceFailure(record, parsed, hostEvidence) {
  *   并要求命名空间格式的 credentialRef；
  * - 输入必须是原型干净的普通对象；继承属性不参与字段检查；返回深拷贝冻结快照。
  */
-function validateBindingCore(record, hostEvidence = undefined) {
+function validateBindingCore(record, hostEvidence = undefined, requireHostEvidence = true) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding must be a plain object', {}, 'invalid-binding');
   }
@@ -2785,8 +2785,10 @@ function validateBindingCore(record, hostEvidence = undefined) {
     }
   }
 
-  const evidenceFailure = bindingEvidenceFailure(record, parsed, hostEvidence);
-  if (evidenceFailure !== null) return evidenceFailure;
+  if (requireHostEvidence !== false) {
+    const evidenceFailure = bindingEvidenceFailure(record, parsed, hostEvidence);
+    if (evidenceFailure !== null) return evidenceFailure;
+  }
 
   // 冻结规范化快照（深拷贝，不保留输入别名）。
   const clone = clonePlainData(record);
@@ -2825,7 +2827,7 @@ export function validateBinding(...args) {
 
 
 /** 校验 bindings 数组：每项合法，且 role 唯一、stableDeviceId 不重复。 */
-function validateBindingsCore(bindings, hostEvidence = undefined) {
+function validateBindingsCore(bindings, hostEvidence = undefined, requireHostEvidence = true) {
   let isArray = false;
   try {
     isArray = Array.isArray(bindings);
@@ -2879,7 +2881,7 @@ function validateBindingsCore(bindings, hostEvidence = undefined) {
   }
   const cloned = [];
   for (const binding of bindings) {
-    const result = validateBinding(binding, hostEvidence);
+    const result = validateBindingCore(binding, hostEvidence, requireHostEvidence);
     if (!result.ok) return result;
     cloned.push(result.binding);
   }
@@ -2965,7 +2967,7 @@ function isSafeNonNegativeInteger(value) {
  * 注意 bindings 每个 role 唯一、stableDeviceId 不重复；bindingRevision 必须为非负安全整数
  * （拒绝 -0）；返回深拷贝冻结快照。
  */
-function validateBenchRecordCore(record, hostEvidence = undefined) {
+function validateBenchRecordCore(record, hostEvidence = undefined, requireHostEvidence = true) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
@@ -3043,7 +3045,7 @@ function validateBenchRecordCore(record, hostEvidence = undefined) {
   }
   const saltResolved = resolveRecordSalt(record);
   if (!saltResolved.ok) return saltResolved.failure;
-  const bindingsResult = validateBindings(record.bindings, hostEvidence);
+  const bindingsResult = validateBindingsCore(record.bindings, hostEvidence, requireHostEvidence);
   if (!bindingsResult.ok) return bindingsResult;
   if (!isSafeNonNegativeInteger(record.bindingRevision)) {
     return benchFailure(
@@ -3063,6 +3065,26 @@ export function validateBenchRecord(...args) {
     return validateBenchRecordCore(...args);
   } catch {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', {}, 'bench-unreadable');
+  }
+}
+
+/**
+ * 持久化 bench 记录离线校验（P2 存储重载用）：复用 validateBenchRecordCore 的全部 schema、
+ * 字段白名单、秘密字段拒绝、角色/稳定 ID/指纹归一化规则，但跳过 live Host 证据匹配。
+ *
+ * Host 证据载体不落盘，Host 重启后无法重新签发；持久记录只需要结构自洽。这不是绑定准入
+ * 判定：新增/修改绑定的准入仍必须调用 validateBenchRecord(record, hostEvidence)，不得用
+ * 本函数替代。返回形状与 validateBenchRecord 相同（{ ok, bench, target } 或结构化失败）。
+ */
+function validatePersistedBenchRecordCore(record) {
+  return validateBenchRecordCore(record, undefined, false);
+}
+
+export function validatePersistedBenchRecord(...args) {
+  try {
+    return validatePersistedBenchRecordCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'persisted bench record cannot be read', {}, 'bench-unreadable');
   }
 }
 
