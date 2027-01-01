@@ -130,6 +130,45 @@ function withReadEnvelope(result) {
   return result;
 }
 
+function inferTransportOp(reason) {
+  if (typeof reason !== 'string') return null;
+  if (reason.startsWith('read-')) return 'read';
+  if (reason.startsWith('write-')) return 'write';
+  return null;
+}
+
+/**
+ * Single whitelist mapper for structured transport fault details shared by
+ * waiter errors, write-error wrapping and event records. Only bounded,
+ * stable fields are forwarded; arbitrary error objects never leak through.
+ */
+function structuredTransportFault(error, {
+  fallbackReason = null,
+  defaultOp = null,
+  forceFault = false,
+  captureId = null,
+  generation = null,
+} = {}) {
+  const source = error !== null && typeof error === 'object' ? error : {};
+  const details = {};
+  const reason = typeof source.reason === 'string' && source.reason !== ''
+    ? source.reason
+    : (typeof fallbackReason === 'string' && fallbackReason !== '' ? fallbackReason : null);
+  if (reason !== null) details.reason = reason;
+  if (source.activeTimeout === true) details.activeTimeout = true;
+  if (source.transportBroken === true || forceFault) details.transportBroken = true;
+  if (source.transportFault === true || forceFault) details.transportFault = true;
+  let op = typeof source.op === 'string' && source.op !== '' ? source.op : null;
+  if (op === null) op = inferTransportOp(reason);
+  if (op === null && typeof defaultOp === 'string' && defaultOp !== '') op = defaultOp;
+  if (op !== null) details.op = op;
+  if (typeof source.captureId === 'string' && source.captureId !== '') details.captureId = source.captureId;
+  if (Number.isSafeInteger(source.generation) && source.generation >= 0) details.generation = source.generation;
+  if (typeof captureId === 'string' && captureId !== '') details.captureId = captureId;
+  if (Number.isSafeInteger(generation)) details.generation = generation;
+  return details;
+}
+
 export class LogicSession {
   #adapter;
   #transport;
@@ -269,7 +308,7 @@ export class LogicSession {
     return this.#parser.counters;
   }
 
-  #markUnknown(reason, { disconnect = false, activeTimeout = false } = {}) {
+  #markUnknown(reason, { disconnect = false, activeTimeout = false, fault = null } = {}) {
     this.#captureState = 'unknown';
     this.#dirty = true;
     this.#writeBlocked = true;
@@ -283,6 +322,9 @@ export class LogicSession {
       captureState: 'unknown',
       dirty: true,
       ...(activeTimeout ? { activeTimeout: true } : {}),
+      ...(fault?.transportBroken === true ? { transportBroken: true } : {}),
+      ...(fault?.transportFault === true ? { transportFault: true } : {}),
+      ...(fault?.op === undefined ? {} : { op: fault.op }),
     });
   }
 
@@ -308,25 +350,31 @@ export class LogicSession {
     this.#lastError = error instanceof Error ? error.message : String(error ?? 'disconnected');
     const active = this.#capture !== null && this.#capture.final !== true;
     const pending = this.#pendingStreamCapture !== null;
-    const faultReason = typeof error?.reason === 'string' && error.reason !== '' ? error.reason : null;
+    const isFault = this.#isTransportFault(error);
     const activeTimeout = error?.activeTimeout === true;
-    const disconnectReason = activeTimeout && faultReason !== null ? faultReason : 'disconnected';
+    const faultFields = structuredTransportFault(error, {
+      fallbackReason: null,
+      forceFault: isFault,
+      captureId: this.#capture?.captureId ?? null,
+      generation: this.#generation,
+    });
+    const disconnectReason = typeof faultFields.reason === 'string' ? faultFields.reason : 'disconnected';
     this.#linkState = 'disconnected';
     if (active || pending || this.#burstCollector !== null) {
-      this.#markUnknown(disconnectReason, { disconnect: true, activeTimeout });
+      this.#markUnknown(disconnectReason, { disconnect: true, activeTimeout, fault: faultFields });
     } else {
       this.#writeBlocked = true;
       this.#appendEvent('session_disconnected', {
-        reason: activeTimeout && faultReason !== null ? faultReason : 'transport-disconnected',
+        ...faultFields,
+        reason: typeof faultFields.reason === 'string' ? faultFields.reason : 'transport-disconnected',
         ...(activeTimeout ? { activeTimeout: true } : {}),
       });
     }
     this.#failAllWaiters({
       kind: 'disconnected',
       error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected', {
-        reason: activeTimeout && faultReason !== null ? faultReason : 'disconnected',
-        ...(activeTimeout ? { activeTimeout: true } : {}),
-        ...(error?.transportBroken === true ? { transportBroken: true } : {}),
+        reason: disconnectReason,
+        ...faultFields,
       }),
     });
     this.#failBurstCollector({ kind: 'disconnected' });
@@ -561,13 +609,22 @@ export class LogicSession {
       clearTimeout(timer);
       this.#waiters.delete(key);
       this.#lastError = result.error instanceof Error ? result.error.message : String(result.error ?? 'write failed');
+      const captureId = this.#capture?.captureId ?? null;
+      const generation = this.#generation;
       if (this.#isTransportFault(result.error)) {
+        const faultFields = structuredTransportFault(result.error, {
+          fallbackReason: 'disconnected',
+          defaultOp: 'write',
+          forceFault: true,
+          captureId,
+          generation,
+        });
         this.#handleDisconnect(result.error);
         return {
           kind: 'disconnected',
           error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic transport disconnected while writing', {
-            reason: result.error?.reason ?? 'disconnected',
-            ...(result.error?.activeTimeout === true ? { activeTimeout: true } : {}),
+            ...faultFields,
+            reason: typeof faultFields.reason === 'string' ? faultFields.reason : 'disconnected',
             detail: this.#lastError,
           }),
         };
@@ -575,13 +632,20 @@ export class LogicSession {
       if (result.error?.timeout === true || result.error?.code === 'LOGIC_WRITE_TIMEOUT') {
         return { kind: 'timeout', writeTimeout: true };
       }
+      const faultFields = structuredTransportFault(result.error, {
+        fallbackReason: 'write-error',
+        defaultOp: 'write',
+        captureId,
+        generation,
+      });
       if (this.#capture !== null && this.#capture.final !== true) {
-        this.#markUnknown('write-error');
+        this.#markUnknown('write-error', { fault: faultFields });
       }
       return {
         kind: 'write-error',
         error: logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'logic transport write failed', {
-          reason: 'write-error',
+          ...faultFields,
+          reason: typeof faultFields.reason === 'string' ? faultFields.reason : 'write-error',
           detail: this.#lastError,
         }),
       };

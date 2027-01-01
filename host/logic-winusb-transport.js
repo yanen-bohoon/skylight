@@ -9,6 +9,18 @@
  * - Device match is strict: interface GUID, MI_05, class 0xFF, exactly the
  *   0x06/0x86 Bulk endpoints with MPS 512, VID/PID 1209:0001 and a 24-hex
  *   serial number. Missing/multiple matches stay fail-closed in the adapter.
+ * - Caller request settlement (short timeout/abort) and native completion are
+ *   tracked separately: the active queue slot stays occupied until the native
+ *   result returns, and a late error/disconnect/partial-write after caller
+ *   settlement fails the transport closed. Only a late success releases the
+ *   slot; a native transfer still pending past PIPE_TRANSFER_TIMEOUT + slack
+ *   keeps the existing active-timeout broken semantics.
+ * - Native handle ownership stays with the worker. On fault/close the host
+ *   asks the worker's control path to cancel the pending transfer and run
+ *   WinUsb_Free/CloseHandle before acknowledging; if that path is unavailable
+ *   or unresponsive the worker is terminated and resourceStatus() /
+ *   fault errors explicitly report `nativeHandlesReclaimPending: true` and
+ *   `resourceReclaim: 'requires-process-restart'` instead of claiming release.
  */
 
 import { Worker } from 'node:worker_threads';
@@ -134,6 +146,8 @@ export function createWinUsbApi(koffiModule) {
     WinUsb_SetPipePolicy: winusb.func('__stdcall', 'WinUsb_SetPipePolicy', 'bool', ['void*', 'uint8', 'uint32', 'uint32', 'void*']),
     WinUsb_WritePipe: winusb.func('__stdcall', 'WinUsb_WritePipe', 'bool', ['void*', 'uint8', 'void*', 'uint32', koffi.out(koffi.pointer('uint32')), 'void*']),
     WinUsb_ReadPipe: winusb.func('__stdcall', 'WinUsb_ReadPipe', 'bool', ['void*', 'uint8', 'void*', 'uint32', koffi.out(koffi.pointer('uint32')), 'void*']),
+    WinUsb_AbortPipe: winusb.func('__stdcall', 'WinUsb_AbortPipe', 'bool', ['void*', 'uint8']),
+    CancelIoEx: kernel32.func('__stdcall', 'CancelIoEx', 'bool', ['void*', 'void*']),
   };
 }
 
@@ -369,13 +383,17 @@ async function settleWithin(promise, budgetMs) {
 }
 
 async function terminateWorker(worker, budgetMs) {
-  if (worker === null || typeof worker !== 'object') return;
+  if (worker === null || typeof worker !== 'object') return false;
+  let settled = false;
   try {
     if (typeof worker.terminate === 'function') {
-      await settleWithin(worker.terminate(), Math.max(1, budgetMs));
+      settled = await settleWithin(worker.terminate(), Math.max(1, budgetMs));
     }
   } catch { /* best effort */ }
+  // Last-resort unref: a koffi FFI thread stuck in a native call cannot be
+  // reclaimed by terminate(), so at minimum it must never pin the Node loop.
   try { worker.unref?.(); } catch { /* best effort */ }
+  return settled;
 }
 
 /**
@@ -427,20 +445,44 @@ export function createWinUsbLogicTransport({
     ...(typeof nativeApiModule === 'string' && nativeApiModule !== '' ? { nativeApiModule } : {}),
   });
   let worker = null;
+  let workerCapabilities = null;
   let opened = false;
   let closed = false;
   let closing = false;
   let broken = false;
   let faultError = null;
   let faultTerminate = null;
+  let faultTerminateTarget = null;
   let openPromise = null;
   let closePromise = null;
-  let closeWait = null;
+  const controlWaiters = new Map();
   let nextId = 1;
   let activeEntry = null;
   const queue = [];
   const closeHandlers = new Set();
   const errorHandlers = new Set();
+  const resourceState = {
+    resourceReclaim: 'not-required',
+    nativeHandlesReclaimPending: false,
+    nativeHandlesReclaimed: false,
+  };
+
+  const setResourceState = (next) => {
+    Object.assign(resourceState, next);
+  };
+
+  const applyResourceFields = (error) => {
+    if (error === null || typeof error !== 'object') return error;
+    error.resourceReclaim = resourceState.resourceReclaim;
+    error.nativeHandlesReclaimPending = resourceState.nativeHandlesReclaimPending;
+    if (resourceState.nativeHandlesReclaimed === true) error.nativeHandlesReclaimed = true;
+    else delete error.nativeHandlesReclaimed;
+    return error;
+  };
+
+  const updateFaultResourceFields = () => {
+    applyResourceFields(faultError);
+  };
 
   const fail = (error) => {
     for (const handler of errorHandlers) {
@@ -448,11 +490,93 @@ export function createWinUsbLogicTransport({
     }
   };
 
-  const releaseCloseWait = () => {
-    if (closeWait === null) return;
-    const wait = closeWait;
-    closeWait = null;
-    wait.onGraceful();
+  const finishControlWaiters = (result) => {
+    for (const finish of Array.from(controlWaiters.values())) finish(result);
+  };
+
+  const awaitControlResponse = (target, op, budgetMs) => new Promise((resolve) => {
+    const id = nextId++;
+    let settled = false;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      controlWaiters.delete(id);
+      resolve(result);
+    };
+    timer = setTimeout(() => finish({ ok: false, timedOut: true, reclaimed: false }), Math.max(1, budgetMs));
+    controlWaiters.set(id, finish);
+    try {
+      target.postMessage({ id, op });
+    } catch {
+      finish({ ok: false, postFailed: true, reclaimed: false });
+    }
+  });
+
+  /**
+   * All fault paths share this tracked, bounded termination. The promise is
+   * recorded in faultTerminate so close() waits for it within its own budget;
+   * terminateWorker always calls unref() as the last resort when terminate()
+   * never settles.
+   */
+  const trackWorkerTermination = (target, budgetMs) => {
+    if (target === null || typeof target !== 'object') return Promise.resolve(false);
+    const promise = terminateWorker(target, budgetMs);
+    faultTerminate = promise;
+    faultTerminateTarget = target;
+    promise.then(() => {
+      if (faultTerminate === promise) {
+        faultTerminate = null;
+        faultTerminateTarget = null;
+      }
+    });
+    return promise;
+  };
+
+  /**
+   * Reclaim ownership of native WinUSB handles after a fault. The worker is
+   * asked to cancel the pending transfer and run WinUsb_Free/CloseHandle; only
+   * an explicit acknowledgement marks the handles reclaimed. If the control
+   * path is unavailable or unresponsive the worker is terminated and the
+   * resource state stays fail-closed as requiring a process restart.
+   */
+  const startFaultCleanup = (target, { stuck = false } = {}) => {
+    if (target === null || typeof target !== 'object') return Promise.resolve();
+    const totalBudget = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget));
+    const reclaimBudget = Math.max(1, Math.floor((totalBudget * 2) / 3));
+    setResourceState({ resourceReclaim: 'in-process', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+    updateFaultResourceFields();
+    faultTerminateTarget = target;
+    const promise = (async () => {
+      const controlSupported = workerCapabilities?.reclaim === true
+        && (stuck === false || workerCapabilities?.reclaimStuck === true);
+      const startedAt = Date.now();
+      let reclaimed = false;
+      if (controlSupported) {
+        const response = await awaitControlResponse(target, 'reclaim', reclaimBudget);
+        reclaimed = response.ok === true && response.reclaimed === true;
+      }
+      const remaining = controlSupported
+        ? Math.max(1, totalBudget - (Date.now() - startedAt))
+        : totalBudget;
+      if (reclaimed) {
+        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
+        updateFaultResourceFields();
+      } else {
+        setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+        updateFaultResourceFields();
+      }
+      await terminateWorker(target, remaining);
+    })().catch(() => {});
+    faultTerminate = promise;
+    promise.then(() => {
+      if (faultTerminate === promise) {
+        faultTerminate = null;
+        faultTerminateTarget = null;
+      }
+    });
+    return promise;
   };
 
   const clearEntryTimer = (entry) => {
@@ -515,16 +639,11 @@ export function createWinUsbLogicTransport({
     },
   );
 
-  const faultActiveTimeout = (entry) => {
-    if (broken || closed || closing) {
-      if (!entry.settled) finalizeEntry(entry, { ok: false, error: activeTimeoutError(entry) });
-      return;
-    }
-    const error = activeTimeoutError(entry);
+  const faultTransport = (error, { target = worker, stuck = false } = {}) => {
+    if (broken || closed || closing) return false;
     broken = true;
     opened = false;
     faultError = error;
-    const target = worker;
     worker = null;
     const active = activeEntry;
     activeEntry = null;
@@ -535,10 +654,105 @@ export function createWinUsbLogicTransport({
     while (queue.length > 0) {
       finalizeEntry(queue.shift(), { ok: false, error });
     }
-    if (target !== null) {
-      faultTerminate = terminateWorker(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget));
-    }
+    startFaultCleanup(target, { stuck });
+    applyResourceFields(error);
     fail(error);
+    return true;
+  };
+
+  const faultActiveTimeout = (entry) => {
+    if (broken || closed || closing) {
+      if (!entry.settled) finalizeEntry(entry, { ok: false, error: activeTimeoutError(entry) });
+      return;
+    }
+    // Existing core rule preserved: a native transfer still pending after
+    // PIPE_TRANSFER_TIMEOUT + slack is active-timeout broken even though the
+    // caller may already have received its shorter requestTimeout.
+    faultTransport(activeTimeoutError(entry), { stuck: true });
+  };
+
+  /**
+   * Validate a native success payload before the slot is released. This runs
+   * for both pending and caller-settled (late) entries, so a late short write
+   * or overflowing read can never be silently discarded.
+   */
+  const validateNativeSuccess = (entry, message) => {
+    if (message?.ok !== true) return null;
+    if (entry.op === 'write') {
+      const requested = entry.payload?.data?.length ?? 0;
+      const transferred = message.transferred;
+      if (!Number.isSafeInteger(transferred) || transferred < 0 || transferred > requested) {
+        return transportError(
+          `WinUsb_WritePipe reported invalid transferred length ${String(transferred)} for ${requested}-byte request`,
+          'LOGIC_WRITE_FAILED',
+          {
+            reason: transferred > requested ? 'transferred-overflow' : 'transferred-invalid',
+            op: 'write',
+            transferred,
+            requested,
+          },
+        );
+      }
+      if (transferred !== requested) {
+        return transportError(`WinUsb_WritePipe partial write ${transferred}/${requested}`, 'LOGIC_WRITE_FAILED', {
+          reason: 'partial-write',
+          op: 'write',
+          transferred,
+          requested,
+        });
+      }
+    }
+    if (entry.op === 'read') {
+      const data = message.data instanceof Uint8Array ? message.data : Uint8Array.from(message.data ?? []);
+      if (data.length > bufferBytes) {
+        return transportError(
+          `WinUsb_ReadPipe reported invalid transferred length ${data.length} for ${bufferBytes}-byte request`,
+          'LOGIC_READ_FAILED',
+          {
+            reason: 'transferred-overflow',
+            op: 'read',
+            transferred: data.length,
+            requested: bufferBytes,
+          },
+        );
+      }
+    }
+    return null;
+  };
+
+  const nativeFailureError = (entry, message) => {
+    if (message?.ok !== true) {
+      const error = deserializeWinUsbError(message?.error);
+      if (error.op === undefined) error.op = entry.op;
+      return error;
+    }
+    return validateNativeSuccess(entry, message);
+  };
+
+  /**
+   * A native result arriving after the caller's own shorter timeout (or abort)
+   * must not be dropped: the slot stayed occupied until this result, and an
+   * error/disconnect/partial-write result fails the transport closed. A normal
+   * late success releases the slot and resumes queue dispatch.
+   */
+  const faultLateNativeFailure = (entry, cause) => {
+    const error = transportError(
+      cause?.message ?? `WinUSB ${entry.op} native result failed after the caller request settled`,
+      'LOGIC_DISCONNECTED',
+      {
+        reason: cause?.reason ?? `${entry.op}-late-failure`,
+        op: entry.op,
+        ...(cause?.code === undefined ? {} : { causeCode: cause.code }),
+        ...(cause?.timeout === true ? { timeout: true } : {}),
+        ...(cause?.win32Error === undefined ? {} : { win32Error: cause.win32Error }),
+        ...(cause?.transferred === undefined ? {} : { transferred: cause.transferred }),
+        ...(cause?.requested === undefined ? {} : { requested: cause.requested }),
+        lateNativeFailure: true,
+        transportBroken: true,
+        transportFault: true,
+      },
+    );
+    faultTransport(error, { target: worker, stuck: false });
   };
 
   const pumpQueue = () => {
@@ -586,41 +800,75 @@ export function createWinUsbLogicTransport({
     faultError = error;
     opened = false;
     worker = null;
+    workerCapabilities = null;
+    // A failed/terminated worker never confirmed WinUsb_Free/CloseHandle.
+    setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+    applyResourceFields(error);
     rejectAll(error);
+    trackWorkerTermination(target, Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget)));
     fail(error);
-    try { target.terminate?.()?.catch?.(() => {}); } catch { /* best effort */ }
   };
 
   const attachWorker = (target) => {
     target.on('message', (message) => {
+      // Control responses (close/reclaim) are matched by id even after a fault
+      // detached `worker`; they are bounded by their own waiters and ids.
+      if (message !== null && typeof message === 'object' && controlWaiters.has(message.id)) {
+        controlWaiters.get(message.id)({
+          ok: message.ok === true,
+          reclaimed: message.reclaimed === true,
+          response: message,
+        });
+        return;
+      }
       if (target !== worker) return;
       if (message !== null && typeof message === 'object' && message.type === 'fatal') {
         if (closing) {
-          releaseCloseWait();
+          finishControlWaiters({ ok: false, workerGone: true, reclaimed: false });
           return;
         }
         if (broken) return;
         handleWorkerFailure(target, deserializeWinUsbError(message.error));
         return;
       }
-      if (closeWait !== null && message?.id === closeWait.id) {
-        closeWait.onGraceful();
-        return;
-      }
       if (broken || activeEntry === null || message?.id !== activeEntry.id) return;
       const entry = activeEntry;
+      const failure = nativeFailureError(entry, message);
+      if (entry.settled) {
+        activeEntry = null;
+        clearActiveTimer(entry);
+        if (failure !== null) {
+          // Late native failure after the caller request settled: fail closed
+          // instead of releasing the slot and dispatching queued I/O.
+          faultLateNativeFailure(entry, failure);
+          return;
+        }
+        pumpQueue();
+        return;
+      }
       activeEntry = null;
       clearActiveTimer(entry);
-      if (!entry.settled) {
-        if (message.ok === true) finalizeEntry(entry, { ok: true, message });
-        else finalizeEntry(entry, { ok: false, error: deserializeWinUsbError(message.error) });
+      if (failure !== null) {
+        finalizeEntry(entry, { ok: false, error: failure });
+      } else {
+        if (entry.op === 'open') {
+          workerCapabilities = message.capabilities !== null && typeof message.capabilities === 'object'
+            ? { ...message.capabilities }
+            : null;
+          setResourceState({ resourceReclaim: 'worker-owned', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: false });
+        }
+        finalizeEntry(entry, { ok: true, message });
+      }
+      if (entry.op === 'open' && failure !== null) {
+        // The worker's open error path closes any partially opened handles.
+        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
       }
       pumpQueue();
     });
     target.on('error', (error) => {
       if (target !== worker) return;
       if (closing) {
-        releaseCloseWait();
+        finishControlWaiters({ ok: false, workerGone: true, reclaimed: false });
         return;
       }
       if (broken) return;
@@ -629,7 +877,7 @@ export function createWinUsbLogicTransport({
     target.on('exit', (code) => {
       if (target !== worker) return;
       if (closing) {
-        releaseCloseWait();
+        finishControlWaiters({ ok: false, workerGone: true, reclaimed: false });
         return;
       }
       if (broken) return;
@@ -669,13 +917,14 @@ export function createWinUsbLogicTransport({
       return;
     }
     if (broken) {
-      reject(transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+      reject(applyResourceFields(transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
         reason: faultError?.reason ?? 'transport-broken',
+        ...(faultError?.op === undefined ? {} : { op: faultError.op }),
         transportBroken: true,
         transportFault: true,
         ...(faultError?.timeout === true ? { timeout: true } : {}),
         ...(faultError?.activeTimeout === true ? { activeTimeout: true } : {}),
-      }));
+      })));
       return;
     }
     if (queue.length >= MAX_QUEUED_REQUESTS) {
@@ -739,14 +988,14 @@ export function createWinUsbLogicTransport({
       throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'closed' });
     }
     if (broken) {
-      throw transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+      throw applyResourceFields(transportError('logic transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
         reason: faultError?.reason ?? 'transport-broken',
         ...(faultError?.op === undefined ? {} : { op: faultError.op }),
         ...(faultError?.timeout === true ? { timeout: true } : {}),
         ...(faultError?.activeTimeout === true ? { activeTimeout: true } : {}),
         transportBroken: true,
         transportFault: true,
-      });
+      }));
     }
     if (!opened || worker === null) {
       throw transportError('logic transport is not open', 'LOGIC_NOT_OPEN', { reason: 'not-open' });
@@ -763,6 +1012,7 @@ export function createWinUsbLogicTransport({
       : new Worker(new URL('./logic-winusb-worker.js', import.meta.url), { workerData: { ...workerConfig } });
     const target = assertWorkerLike(created);
     worker = target;
+    workerCapabilities = null;
     opened = false;
     broken = false;
     activeEntry = null;
@@ -783,32 +1033,18 @@ export function createWinUsbLogicTransport({
         worker = null;
         opened = false;
         rejectAll(error);
-        await terminateWorker(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, openTimeout));
+        // If the open request timed out or the worker died, handle release is
+        // not confirmed; an error response from the worker already closed any
+        // partially opened handles synchronously.
+        if (resourceState.resourceReclaim !== 'reclaimed') {
+          setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+        }
+        await trackWorkerTermination(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, openTimeout));
       }
       broken = false;
       throw error;
     }
   };
-
-  const waitForWorkerClose = (target, budgetMs) => new Promise((resolve) => {
-    const closeId = nextId++;
-    let finished = false;
-    let timer = null;
-    const finish = (graceful) => {
-      if (finished) return;
-      finished = true;
-      if (timer !== null) clearTimeout(timer);
-      if (closeWait !== null && closeWait.id === closeId) closeWait = null;
-      resolve(graceful);
-    };
-    closeWait = { id: closeId, onGraceful: () => finish(true) };
-    timer = setTimeout(() => finish(false), Math.max(1, budgetMs));
-    try {
-      target.postMessage({ id: closeId, op: 'close' });
-    } catch {
-      finish(false);
-    }
-  });
 
   const performClose = async (options = {}) => {
     const requested = options !== null && typeof options === 'object' && Number.isFinite(Number(options.timeoutMs))
@@ -821,22 +1057,35 @@ export function createWinUsbLogicTransport({
     rejectAll(transportError('logic transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' }));
     const target = worker;
     const pendingFaultTermination = faultTerminate;
+    const pendingFaultTarget = faultTerminateTarget;
     faultTerminate = null;
+    faultTerminateTarget = null;
     if (pendingFaultTermination !== null) {
       worker = null;
-      await settleWithin(pendingFaultTermination, Math.max(1, closeDeadlineAt - Date.now()));
+      const settled = await settleWithin(pendingFaultTermination, Math.max(1, closeDeadlineAt - Date.now()));
+      if (!settled) {
+        try { pendingFaultTarget?.unref?.(); } catch { /* best effort */ }
+      }
     } else if (target !== null) {
       const remaining = Math.max(1, closeDeadlineAt - Date.now());
       const terminateGrace = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(remaining / 2)));
       const gracefulBudget = Math.max(1, remaining - terminateGrace);
-      const graceful = await waitForWorkerClose(target, gracefulBudget);
-      if (!graceful) {
-        await terminateWorker(target, Math.max(1, Math.min(terminateGrace, closeDeadlineAt - Date.now())));
+      const control = await awaitControlResponse(target, 'close', gracefulBudget);
+      const reclaimed = control.ok === true && control.reclaimed === true;
+      if (reclaimed) {
+        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
+        updateFaultResourceFields();
+      } else {
+        setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+        updateFaultResourceFields();
       }
+      const terminateBudget = Math.max(1, Math.min(terminateGrace, closeDeadlineAt - Date.now()));
+      await terminateWorker(target, terminateBudget);
       if (worker === target) worker = null;
     }
     opened = false;
     closing = false;
+    workerCapabilities = null;
     for (const handler of closeHandlers) {
       try { handler('closed'); } catch { /* best effort */ }
     }
@@ -846,16 +1095,19 @@ export function createWinUsbLogicTransport({
     kind: 'winusb',
     path,
     maxPacketSize,
+    get resourceReclaim() { return resourceState.resourceReclaim; },
+    get nativeHandlesReclaimPending() { return resourceState.nativeHandlesReclaimPending; },
+    get nativeHandlesReclaimed() { return resourceState.nativeHandlesReclaimed; },
     async open() {
       if (closed) throw transportError('logic WinUSB transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' });
       if (broken) {
-        throw transportError('logic WinUSB transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
+        throw applyResourceFields(transportError('logic WinUSB transport is broken; close and rebuild the transport', 'LOGIC_DISCONNECTED', {
           reason: 'transport-broken',
           ...(faultError?.reason === undefined ? {} : { causeReason: faultError.reason }),
           ...(faultError?.activeTimeout === true ? { activeTimeout: true, timeout: true } : {}),
           transportBroken: true,
           transportFault: true,
-        });
+        }));
       }
       if (opened && worker !== null) return;
       if (openPromise !== null) return openPromise;
@@ -890,26 +1142,7 @@ export function createWinUsbLogicTransport({
           && error?.transportBroken !== true && error?.requestTimeout !== true) fail(error);
         throw error;
       }
-      const transferred = message.transferred;
-      if (!Number.isSafeInteger(transferred) || transferred < 0 || transferred > bytes.length) {
-        const error = transportError(`WinUsb_WritePipe reported invalid transferred length ${String(transferred)} for ${bytes.length}-byte request`, 'LOGIC_WRITE_FAILED', {
-          reason: transferred > bytes.length ? 'transferred-overflow' : 'transferred-invalid',
-          transferred,
-          requested: bytes.length,
-        });
-        fail(error);
-        throw error;
-      }
-      if (transferred !== bytes.length) {
-        const error = transportError(`WinUsb_WritePipe partial write ${transferred}/${bytes.length}`, 'LOGIC_WRITE_FAILED', {
-          reason: 'partial-write',
-          transferred,
-          requested: bytes.length,
-        });
-        fail(error);
-        throw error;
-      }
-      return transferred;
+      return message.transferred;
     },
     async read({ timeoutMs = readTimeout } = {}) {
       const target = requireOpen();
@@ -929,19 +1162,18 @@ export function createWinUsbLogicTransport({
         throw error;
       }
       const data = message.data instanceof Uint8Array ? message.data : Uint8Array.from(message.data ?? []);
-      if (data.length > bufferBytes) {
-        const error = transportError(`WinUsb_ReadPipe reported invalid transferred length ${data.length} for ${bufferBytes}-byte request`, 'LOGIC_READ_FAILED', {
-          reason: 'transferred-overflow',
-          transferred: data.length,
-          requested: bufferBytes,
-        });
-        fail(error);
-        throw error;
-      }
       if (message.timeout === true) {
         Object.defineProperty(data, 'timeout', { value: true, enumerable: false, configurable: true });
       }
       return data;
+    },
+    resourceStatus() {
+      return {
+        resourceReclaim: resourceState.resourceReclaim,
+        nativeHandlesReclaimPending: resourceState.nativeHandlesReclaimPending,
+        nativeHandlesReclaimed: resourceState.nativeHandlesReclaimed,
+        workerCapabilities: workerCapabilities === null ? null : { ...workerCapabilities },
+      };
     },
     onClose(handler) {
       closeHandlers.add(handler);

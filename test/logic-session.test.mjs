@@ -833,6 +833,9 @@ test('structured active timeout read error invalidates a session exactly once wi
     assert.equal(unknownEvents.length, 1, 'capture invalidation is emitted once');
     assert.equal(unknownEvents[0].data.reason, 'read-active-timeout');
     assert.equal(unknownEvents[0].data.activeTimeout, true);
+    assert.equal(unknownEvents[0].data.transportBroken, true);
+    assert.equal(unknownEvents[0].data.transportFault, true);
+    assert.equal(unknownEvents[0].data.op, 'read');
     fake.transport.fail(fault);
     fake.transport.fail(fault);
     await waitMs(10);
@@ -867,6 +870,141 @@ test('structured active timeout read error invalidates a session exactly once wi
     const closedAgain = await session.close();
     assert.equal(closedAgain.ok, true);
     assert.equal(closedAgain.value.closed, true);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
+
+test('waiter errors and capture events carry consistent whitelisted transport fault fields', async () => {
+  const { fake, session } = await makeSession({}, { stopTimeoutMs: 100, closeTimeoutMs: 200 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const capture = session.currentCapture;
+    assert.ok(capture !== null);
+    const generation = session.generation;
+    let signalWrite;
+    const writeStarted = new Promise((resolve) => { signalWrite = resolve; });
+    fake.transport.write = () => {
+      signalWrite();
+      return new Promise(() => {});
+    };
+    const pending = session.queryStatus({ refresh: true });
+    await writeStarted;
+    const fault = Object.assign(new Error('WinUSB write active I/O exceeded native timeout policy'), {
+      code: 'LOGIC_DISCONNECTED',
+      reason: 'write-active-timeout',
+      timeout: true,
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+      op: 'write',
+      devicePath: '\\\\?\\usb#vid_1209&pid_0001&mi_05#secret',
+      raw: { secret: true, nested: { unbounded: true } },
+    });
+    fake.transport.fail(fault);
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    const details = result.error.details;
+    assert.equal(details.reason, 'write-active-timeout');
+    assert.equal(details.activeTimeout, true);
+    assert.equal(details.transportBroken, true);
+    assert.equal(details.transportFault, true);
+    assert.equal(details.op, 'write');
+    assert.equal(details.captureId, capture.captureId);
+    assert.equal(details.generation, generation);
+    assert.equal(details.devicePath, undefined);
+    assert.equal(details.raw, undefined);
+    const events = session.readEvents({ afterCursor: 0, limit: 100 }).value.events;
+    const unknown = events.filter((event) => event.type === 'capture_unknown');
+    assert.equal(unknown.length, 1);
+    assert.equal(unknown[0].data.reason, 'write-active-timeout');
+    assert.equal(unknown[0].data.activeTimeout, true);
+    assert.equal(unknown[0].data.transportBroken, true);
+    assert.equal(unknown[0].data.transportFault, true);
+    assert.equal(unknown[0].data.op, 'write');
+    assert.equal(unknown[0].data.raw, undefined);
+    assert.equal(unknown[0].data.devicePath, undefined);
+    assert.equal(unknown[0].captureId, capture.captureId);
+    assert.equal(unknown[0].generation, generation);
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
+
+test('write-error wrapping forwards transportFault, op, captureId and generation without raw error data', async () => {
+  const { fake, session } = await makeSession({}, { stopTimeoutMs: 100, closeTimeoutMs: 200 });
+  try {
+    const started = await session.startStream({ config: { width: 8, clkSrc: 1, sampleCount: 8 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const capture = session.currentCapture;
+    const generation = session.generation;
+    const fault = Object.assign(new Error('WinUSB write active I/O exceeded native timeout policy'), {
+      code: 'LOGIC_DISCONNECTED',
+      reason: 'write-active-timeout',
+      timeout: true,
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+      op: 'write',
+      devicePath: '\\\\?\\secret',
+      raw: { secret: true },
+    });
+    fake.transport.write = () => Promise.reject(fault);
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
+    const details = stopped.error.details;
+    assert.equal(details.reason, 'write-active-timeout');
+    assert.equal(details.activeTimeout, true);
+    assert.equal(details.transportBroken, true);
+    assert.equal(details.transportFault, true);
+    assert.equal(details.op, 'write');
+    assert.equal(details.captureId, capture.captureId);
+    assert.equal(details.generation, generation);
+    assert.equal(details.devicePath, undefined);
+    assert.equal(details.raw, undefined);
+    const events = session.readEvents({ afterCursor: 0, limit: 100 }).value.events;
+    const unknown = events.filter((event) => event.type === 'capture_unknown');
+    assert.equal(unknown.length, 1);
+    assert.equal(unknown[0].data.reason, 'write-active-timeout');
+    assert.equal(unknown[0].data.transportFault, true);
+    assert.equal(unknown[0].data.op, 'write');
+  } finally {
+    await session.close().catch(() => {});
+  }
+});
+
+test('session_disconnected event forwards transportFault and op without leaking raw error objects', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    const fault = Object.assign(new Error('WinUSB read active I/O exceeded native timeout policy'), {
+      code: 'LOGIC_DISCONNECTED',
+      reason: 'read-active-timeout',
+      timeout: true,
+      activeTimeout: true,
+      transportBroken: true,
+      transportFault: true,
+      op: 'read',
+      devicePath: '\\\\?\\secret',
+      raw: { secret: true },
+    });
+    fake.transport.read = () => Promise.reject(fault);
+    await waitUntil(() => session.linkState === 'disconnected', 500);
+    assert.equal(session.linkState, 'disconnected');
+    const events = session.readEvents({ afterCursor: 0, limit: 100 }).value.events;
+    const disconnected = events.filter((event) => event.type === 'session_disconnected');
+    assert.equal(disconnected.length, 1);
+    const data = disconnected[0].data;
+    assert.equal(data.reason, 'read-active-timeout');
+    assert.equal(data.activeTimeout, true);
+    assert.equal(data.transportBroken, true);
+    assert.equal(data.transportFault, true);
+    assert.equal(data.op, 'read');
+    assert.equal(data.devicePath, undefined);
+    assert.equal(data.raw, undefined);
+    assert.equal(events.filter((event) => event.type === 'capture_unknown').length, 0);
   } finally {
     await session.close().catch(() => {});
   }

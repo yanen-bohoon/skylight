@@ -342,6 +342,13 @@ test('blocked native pipe does not block main-thread timers or loopback HTTP and
     assert.deepEqual(closedEvents, ['closed']);
     const exitCode = await Promise.race([exitPromise, wait(500).then(() => 'timeout')]);
     assert.notEqual(exitCode, 'timeout', 'blocked worker is terminated within the close budget');
+    assert.ok(harness.slot('abortPipeCalls') >= 1, 'blocked native read was cancelled through the worker control path');
+    assert.equal(harness.slot('freeCalls'), 1, 'close frees the blocked worker WinUSB handle without host unblock');
+    assert.equal(harness.slot('closeHandleCalls'), 1, 'close closes the blocked worker device handle without host unblock');
+    const resource = transport.resourceStatus();
+    assert.equal(resource.resourceReclaim, 'reclaimed');
+    assert.equal(resource.nativeHandlesReclaimed, true);
+    assert.equal(resource.nativeHandlesReclaimPending, false);
   } finally {
     harness.unblockRead();
     await transport.close().catch(() => {});
@@ -416,22 +423,29 @@ test('STOP and close stay bounded when the native WinUsb_WritePipe blocks in the
   }
 });
 
-function createManualWorker({ respondOpen = true, terminateHangs = false } = {}) {
+function createManualWorker({ respondOpen = true, terminateHangs = false, capabilities = null } = {}) {
   const worker = new EventEmitter();
   const sent = [];
   worker.sent = sent;
   worker.terminated = 0;
+  worker.unrefCalls = 0;
   worker.postMessage = (message) => {
     sent.push(message);
     if (message.op === 'open' && respondOpen === true) {
-      queueMicrotask(() => worker.emit('message', { id: message.id, ok: true }));
+      queueMicrotask(() => worker.emit('message', {
+        id: message.id,
+        ok: true,
+        ...(capabilities === null ? {} : { capabilities }),
+      }));
     }
   };
   worker.terminate = () => {
     worker.terminated += 1;
     return terminateHangs ? new Promise(() => {}) : Promise.resolve(1);
   };
-  worker.unref = () => {};
+  worker.unref = () => {
+    worker.unrefCalls += 1;
+  };
   return worker;
 }
 
@@ -966,6 +980,17 @@ test('active timeout close terminates the stuck worker and a rebuilt transport r
     assert.notEqual(exitCode, 'timeout', 'the stuck worker thread exits within the bounded close');
     assert.equal(firstErrors.length, 1, 'close does not emit another fault');
     assert.equal(harness.workers.length, 1);
+    // The first (faulted) instance must release its own handles before the
+    // second instance is even created, via the cancelling control path.
+    assert.ok(harness.slot('abortPipeCalls') >= 1, 'stuck native read was cancelled via WinUsb_AbortPipe/CancelIoEx');
+    assert.equal(harness.slot('freeCalls'), 1, 'first instance released exactly its own WinUSB interface handle');
+    assert.equal(harness.slot('closeHandleCalls'), 1, 'first instance closed exactly its own device handle');
+    const firstResource = first.resourceStatus();
+    assert.equal(firstResource.resourceReclaim, 'reclaimed');
+    assert.equal(firstResource.nativeHandlesReclaimed, true);
+    assert.equal(firstResource.nativeHandlesReclaimPending, false);
+    assert.equal(fault.nativeHandlesReclaimed, true);
+    assert.equal(fault.nativeHandlesReclaimPending, false);
     harness.unblockRead();
     const readCallsBefore = harness.slot('readCalls');
     const createCallsBefore = harness.slot('createFileCalls');
@@ -984,8 +1009,11 @@ test('active timeout close terminates the stuck worker and a rebuilt transport r
     } finally {
       await second.close();
     }
-    assert.equal(harness.slot('freeCalls'), 1);
-    assert.equal(harness.slot('closeHandleCalls'), 1);
+    assert.equal(harness.slot('freeCalls'), 2, 'second instance adds its own confirmed handle release');
+    assert.equal(harness.slot('closeHandleCalls'), 2);
+    const secondResource = second.resourceStatus();
+    assert.equal(secondResource.resourceReclaim, 'reclaimed');
+    assert.equal(secondResource.nativeHandlesReclaimed, true);
     assert.equal(firstErrors.length, 1);
   } finally {
     harness.unblockRead();
@@ -1049,6 +1077,9 @@ test('active native read timeout disconnects a logic session once and keeps stat
     assert.equal(unknownEvents.length, 1, 'the capture is invalidated exactly once');
     assert.equal(unknownEvents[0].data.reason, 'read-active-timeout');
     assert.equal(unknownEvents[0].data.activeTimeout, true);
+    assert.equal(unknownEvents[0].data.transportBroken, true);
+    assert.equal(unknownEvents[0].data.transportFault, true);
+    assert.equal(unknownEvents[0].data.op, 'read');
     const snapshotStart = Date.now();
     const snapshot = session.snapshot();
     const samples = session.readSamples({ limit: 64 });
@@ -1176,6 +1207,9 @@ test('active native write timeout during STOP disconnects a logic session once, 
     assert.equal(stopped.error.code, LOGIC_ERROR_CODES.DISCONNECTED);
     assert.equal(stopped.error.details.reason, 'write-active-timeout');
     assert.equal(stopped.error.details.activeTimeout, true);
+    assert.equal(stopped.error.details.transportBroken, true);
+    assert.equal(stopped.error.details.transportFault, true);
+    assert.equal(stopped.error.details.op, 'write');
     assert.equal(stopped.executed, true);
     assert.equal(stopped.outcome, 'unknown');
     assert.equal(queuedStop.ok, false);
@@ -1193,6 +1227,9 @@ test('active native write timeout during STOP disconnects a logic session once, 
     assert.equal(unknownEvents.length, 1, 'the capture is invalidated exactly once');
     assert.equal(unknownEvents[0].data.reason, 'write-active-timeout');
     assert.equal(unknownEvents[0].data.activeTimeout, true);
+    assert.equal(unknownEvents[0].data.transportBroken, true);
+    assert.equal(unknownEvents[0].data.transportFault, true);
+    assert.equal(unknownEvents[0].data.op, 'write');
     const statusStart = Date.now();
     const status = await session.queryStatus({ refresh: true });
     const statusElapsed = Date.now() - statusStart;
@@ -1218,5 +1255,303 @@ test('active native write timeout during STOP disconnects a logic session once, 
   } finally {
     harness.unblockWrite();
     await session.close().catch(() => {});
+  }
+});
+
+test('short caller timeout keeps the slot busy and a late partial write fails the transport closed', async () => {
+  const harness = createFakeWinUsbHarness({ writeResults: [{ ok: true, transferred: 1 }, { ok: true }] });
+  // Reviewer counterexample: 100ms policy, 20ms slack, 30ms caller timeout.
+  const transport = makeTransport(harness, {
+    writeTimeoutMs: 100,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 150,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  try {
+    await transport.open();
+    harness.blockWrite();
+    const first = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 30 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(first.ok, false);
+    assert.equal(first.error.code, 'LOGIC_WRITE_TIMEOUT');
+    assert.equal(first.error.reason, 'write-timeout');
+    assert.equal(first.error.timeout, true);
+    assert.equal(first.error.requestTimeout, true);
+    assert.equal(harness.slot('writeCalls'), 1);
+    const second = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 120 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await wait(5);
+    assert.equal(harness.slot('writeCalls'), 1, 'queued write is not dispatched while the native transfer is still in flight');
+    harness.unblockWrite();
+    const secondResult = await second;
+    assert.equal(secondResult.ok, false);
+    assert.equal(secondResult.error.code, 'LOGIC_DISCONNECTED');
+    assert.equal(secondResult.error.reason, 'partial-write');
+    assert.equal(secondResult.error.op, 'write');
+    assert.equal(secondResult.error.transportBroken, true);
+    assert.equal(secondResult.error.transportFault, true);
+    assert.equal(secondResult.error.lateNativeFailure, true);
+    assert.equal(secondResult.error.transferred, 1);
+    assert.equal(secondResult.error.requested, 2);
+    await wait(10);
+    assert.equal(harness.slot('writeCalls'), 1, 'late partial write never dispatches the queued write');
+    assert.equal(errors.length, 1, 'late partial write emits exactly one structured fault');
+    assert.equal(errors[0].code, 'LOGIC_DISCONNECTED');
+    assert.equal(errors[0].reason, 'partial-write');
+    assert.equal(errors[0].op, 'write');
+    assert.equal(errors[0].transportBroken, true);
+    assert.equal(errors[0].transportFault, true);
+    assert.equal(errors[0].lateNativeFailure, true);
+    const next = await transport.write(Uint8Array.from([5, 6]), { timeoutMs: 120 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(next.ok, false);
+    assert.equal(next.error.code, 'LOGIC_DISCONNECTED');
+    assert.equal(next.error.reason, 'partial-write');
+    assert.equal(next.error.op, 'write');
+    assert.equal(next.error.transportBroken, true);
+    assert.equal(harness.slot('writeCalls'), 1, 'subsequent write never reaches WritePipe after the late partial write');
+    const reopen = await transport.open().then(() => null, (error) => error);
+    assert.ok(reopen !== null);
+    assert.equal(reopen.code, 'LOGIC_DISCONNECTED');
+    assert.equal(reopen.reason, 'transport-broken');
+  } finally {
+    harness.unblockWrite();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('late native reject, disconnect and partial-write after a short caller timeout fail closed without freeing the slot', async () => {
+  const cases = [
+    {
+      name: 'late reject',
+      message: { ok: false, error: { code: 'LOGIC_WRITE_FAILED', reason: 'write-failed', win32Error: 5 } },
+      expectedReason: 'write-failed',
+    },
+    {
+      name: 'late disconnect',
+      message: { ok: false, error: { code: 'LOGIC_DISCONNECTED', reason: 'device-not-connected', win32Error: 1167 } },
+      expectedReason: 'device-not-connected',
+    },
+    {
+      name: 'late partial-write',
+      message: { ok: true, transferred: 1 },
+      expectedReason: 'partial-write',
+    },
+  ];
+  for (const entry of cases) {
+    const worker = createManualWorker();
+    const transport = makeManualTransport(worker, {
+      writeTimeoutMs: 500,
+      writeDeadlineSlackMs: 300,
+      closeTimeoutMs: 150,
+    });
+    const errors = [];
+    transport.onError((error) => errors.push(error));
+    const writes = () => worker.sent.filter((message) => message.op === 'write');
+    try {
+      await transport.open();
+      const first = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 30 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      assert.equal(first.ok, false, entry.name);
+      assert.equal(first.error.code, 'LOGIC_WRITE_TIMEOUT', entry.name);
+      assert.equal(first.error.requestTimeout, true, entry.name);
+      assert.equal(writes().length, 1, entry.name);
+      const firstId = writes()[0].id;
+      const second = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 500 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      await wait(10);
+      assert.equal(writes().length, 1, `${entry.name}: slot stays occupied until the native result returns`);
+      worker.emit('message', { id: firstId, ...entry.message });
+      const secondResult = await second;
+      assert.equal(secondResult.ok, false, entry.name);
+      assert.equal(secondResult.error.code, 'LOGIC_DISCONNECTED', entry.name);
+      assert.equal(secondResult.error.reason, entry.expectedReason, entry.name);
+      assert.equal(secondResult.error.op, 'write', entry.name);
+      assert.equal(secondResult.error.transportBroken, true, entry.name);
+      assert.equal(secondResult.error.transportFault, true, entry.name);
+      assert.equal(secondResult.error.lateNativeFailure, true, entry.name);
+      assert.equal(errors.length, 1, entry.name);
+      assert.equal(errors[0].code, 'LOGIC_DISCONNECTED', entry.name);
+      assert.equal(errors[0].reason, entry.expectedReason, entry.name);
+      assert.equal(errors[0].op, 'write', entry.name);
+      assert.equal(errors[0].transportBroken, true, entry.name);
+      assert.equal(errors[0].transportFault, true, entry.name);
+      assert.equal(writes().length, 1, `${entry.name}: queued write never dispatched after late fault`);
+      const next = await transport.write(Uint8Array.from([5]), { timeoutMs: 50 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      assert.equal(next.ok, false, entry.name);
+      assert.equal(next.error.code, 'LOGIC_DISCONNECTED', entry.name);
+      assert.equal(next.error.reason, entry.expectedReason, entry.name);
+      assert.equal(writes().length, 1, entry.name);
+      const reopen = await transport.open().then(() => null, (error) => error);
+      assert.ok(reopen !== null, entry.name);
+      assert.equal(reopen.code, 'LOGIC_DISCONNECTED', entry.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+});
+
+test('a late native success after a short caller timeout releases the slot and dispatches the queue without faulting', async () => {
+  const worker = createManualWorker();
+  const transport = makeManualTransport(worker, {
+    writeTimeoutMs: 500,
+    writeDeadlineSlackMs: 300,
+    closeTimeoutMs: 150,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  const writes = () => worker.sent.filter((message) => message.op === 'write');
+  try {
+    await transport.open();
+    const first = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 30 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(first.ok, false);
+    assert.equal(first.error.code, 'LOGIC_WRITE_TIMEOUT');
+    const firstId = writes()[0].id;
+    const second = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await wait(10);
+    assert.equal(writes().length, 1);
+    worker.emit('message', { id: firstId, ok: true, transferred: 2 });
+    await wait(10);
+    assert.equal(writes().length, 2, 'late success releases the slot for the next queued request');
+    const secondId = writes()[1].id;
+    worker.emit('message', { id: secondId, ok: true, transferred: 2 });
+    const secondResult = await second;
+    assert.equal(secondResult.ok, true);
+    assert.equal(secondResult.bytes, 2);
+    assert.equal(errors.length, 0, 'a normal late success is not a transport fault');
+  } finally {
+    await transport.close().catch(() => {});
+  }
+});
+
+test('uncancellable or unresponsive workers report pending native handle reclaim instead of faking release', async () => {
+  const variants = [
+    {
+      name: 'unresponsive reclaim control',
+      capabilities: { reclaim: true, asyncNative: true, nativeCancel: true, reclaimStuck: true },
+      expectReclaim: true,
+    },
+    {
+      name: 'sync-only native binding',
+      capabilities: { reclaim: true, asyncNative: false, nativeCancel: false, reclaimStuck: false },
+      expectReclaim: false,
+    },
+  ];
+  for (const variant of variants) {
+    const worker = createManualWorker({ capabilities: variant.capabilities });
+    const transport = makeManualTransport(worker, {
+      writeTimeoutMs: 20,
+      writeDeadlineSlackMs: 10,
+      closeTimeoutMs: 400,
+    });
+    try {
+      await transport.open();
+      const fault = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      assert.equal(fault.ok, false, variant.name);
+      assert.equal(fault.error.code, 'LOGIC_DISCONNECTED', variant.name);
+      assert.equal(fault.error.reason, 'write-active-timeout', variant.name);
+      assert.equal(worker.sent.some((message) => message.op === 'reclaim'), variant.expectReclaim, variant.name);
+      const started = Date.now();
+      await transport.close();
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 450, `${variant.name}: close bounded in ${elapsed}ms with closeTimeoutMs 400`);
+      assert.ok(worker.terminated >= 1, variant.name);
+      assert.ok(worker.unrefCalls >= 1, `${variant.name}: terminated worker is unref'ed`);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(status.nativeHandlesReclaimed, false, variant.name);
+      assert.equal(fault.error.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(fault.error.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(fault.error.nativeHandlesReclaimed, undefined, variant.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+});
+
+test('terminateHangs on fatal, error and unexpected exit is tracked, bounded in close and unrefs the worker', async () => {
+  const modes = ['error', 'exit', 'fatal'];
+  for (const mode of modes) {
+    const worker = createManualWorker({ terminateHangs: true });
+    const transport = makeManualTransport(worker, {
+      writeTimeoutMs: 500,
+      writeDeadlineSlackMs: 300,
+      closeTimeoutMs: 150,
+    });
+    const errors = [];
+    transport.onError((error) => errors.push(error));
+    try {
+      await transport.open();
+      const pending = transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      await wait(5);
+      if (mode === 'error') worker.emit('error', new Error('native worker crashed'));
+      else if (mode === 'exit') worker.emit('exit', 17);
+      else worker.emit('message', { type: 'fatal', error: { name: 'Error', message: 'worker fatal' } });
+      const failure = await pending;
+      assert.equal(failure.ok, false, mode);
+      assert.equal(failure.error.code, 'LOGIC_DISCONNECTED', mode);
+      assert.equal(failure.error.reason, mode === 'exit' ? 'worker-exit' : 'worker-failure', mode);
+      assert.equal(failure.error.workerFailure, true, mode);
+      assert.equal(failure.error.resourceReclaim, 'requires-process-restart', mode);
+      assert.equal(failure.error.nativeHandlesReclaimPending, true, mode);
+      assert.ok(worker.terminated >= 1, `${mode}: terminate called on failure`);
+      const brokenNext = await transport.write(Uint8Array.from([3]), { timeoutMs: 50 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      assert.equal(brokenNext.ok, false, mode);
+      assert.equal(brokenNext.error.code, 'LOGIC_DISCONNECTED', mode);
+      assert.equal(brokenNext.error.reason, mode === 'exit' ? 'worker-exit' : 'worker-failure', mode);
+      assert.equal(brokenNext.error.nativeHandlesReclaimPending, true, mode);
+      const started = Date.now();
+      await transport.close({ timeoutMs: 100 });
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 260, `${mode}: close completed in ${elapsed}ms for a 100ms budget`);
+      assert.ok(worker.unrefCalls >= 1, `${mode}: last-resort unref called when terminate never resolves`);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', mode);
+      assert.equal(status.nativeHandlesReclaimPending, true, mode);
+      assert.equal(status.nativeHandlesReclaimed, false, mode);
+      const afterClose = await transport.write(Uint8Array.from([4]), { timeoutMs: 50 }).then(
+        (bytes) => ({ ok: true, bytes }),
+        (error) => ({ ok: false, error }),
+      );
+      assert.equal(afterClose.ok, false, mode);
+      assert.equal(afterClose.error.code, 'LOGIC_NOT_OPEN', mode);
+      assert.equal(afterClose.error.reason, 'closed', mode);
+      const secondCloseStart = Date.now();
+      await transport.close();
+      assert.ok(Date.now() - secondCloseStart < 100, `${mode}: close stays idempotent and bounded`);
+      assert.equal(errors.length, 1, mode);
+    } finally {
+      await transport.close().catch(() => {});
+    }
   }
 });

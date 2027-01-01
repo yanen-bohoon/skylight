@@ -14,6 +14,16 @@
  * - return codes are checked strictly, timeout codes 121/995/1460 are
  *   classified per contract, transferred counts are validated and never
  *   clamped, and partial/overflowing writes are errors.
+ *
+ * Cancellation/reclaim model: pipe calls run on koffi's async broker thread
+ * when the binding exposes `.async`, freeing this worker event loop to handle
+ * a `reclaim`/`close` control message while native I/O is pending. The worker
+ * thread then calls WinUsb_AbortPipe (CancelIoEx fallback) on the same process
+ * handle, waits for the native call to return, and only then runs
+ * WinUsb_Free/CloseHandle and acknowledges. Cross-thread cancellation relies
+ * on WinUSB's documented abort semantics; bindings without async/cancel support
+ * cannot interrupt a stuck call and are reported to the host as unconfirmed
+ * reclaim rather than a fake release.
  */
 
 export const IF5_PIPE_OUT = 0x06;
@@ -67,7 +77,7 @@ export function serializeWinUsbError(error) {
     name: typeof error.name === 'string' ? error.name : 'Error',
     message: typeof error.message === 'string' ? error.message : String(error),
   };
-  for (const key of ['code', 'reason', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
+  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
     if (error[key] !== undefined) payload[key] = error[key];
   }
   return payload;
@@ -77,7 +87,7 @@ export function deserializeWinUsbError(payload) {
   const source = payload !== null && typeof payload === 'object' ? payload : {};
   const error = new Error(typeof source.message === 'string' ? source.message : 'WinUSB worker error');
   if (typeof source.name === 'string' && source.name !== '') error.name = source.name;
-  for (const key of ['code', 'reason', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
+  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
     if (source[key] !== undefined) error[key] = source[key];
   }
   return error;
@@ -90,6 +100,47 @@ function lastErrorCode(api) {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Invoke a native pipe call. When the binding exposes koffi-style `.async`
+ * (real koffi functions do), the call runs on Koffi's async broker thread and
+ * the worker thread stays free to process cancellation while the native call
+ * is pending. Synchronous-only fakes fall back to an in-thread call.
+ *
+ * GetLastError() on Windows is thread-local and koffi restores it once the
+ * async callback returns, so failure codes are captured inside the callback.
+ */
+function invokePipe(api, name, args) {
+  const fn = api[name];
+  if (typeof fn === 'function' && typeof fn.async === 'function') {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      try {
+        fn.async(...args, (error, result) => {
+          if (settled) return;
+          settled = true;
+          if (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          const ok = result === true;
+          resolve({ ok, lastError: ok ? null : lastErrorCode(api) });
+        });
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    });
+  }
+  try {
+    const ok = fn(...args) === true;
+    return Promise.resolve({ ok, lastError: ok ? null : lastErrorCode(api) });
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
   }
 }
 
@@ -150,6 +201,17 @@ export function createWinUsbIoSession({
   let currentOutTimeoutMs = null;
   let open = false;
   let closed = false;
+  let pendingTransfer = null;
+
+  const cancelledError = (op, detail = null) => ioError(
+    `WinUsb_${op === 'read' ? 'ReadPipe' : 'WritePipe'} cancelled for resource reclamation`,
+    'LOGIC_DISCONNECTED',
+    {
+      reason: 'io-cancelled',
+      op,
+      ...(detail === null ? {} : { detail }),
+    },
+  );
 
   const setPipeTimeout = (pipeId, timeoutMs, label) => {
     const normalized = normalizePipeTimeoutMs(timeoutMs, pipeId === IF5_PIPE_IN ? initialReadTimeoutMs : initialWriteTimeoutMs);
@@ -232,7 +294,7 @@ export function createWinUsbIoSession({
       }
     },
 
-    read({ timeoutMs = initialReadTimeoutMs } = {}) {
+    async read({ timeoutMs = initialReadTimeoutMs } = {}) {
       if (!open || closed) throw ioError('logic transport is not open', 'LOGIC_NOT_OPEN');
       const timeout = normalizePipeTimeoutMs(timeoutMs, initialReadTimeoutMs);
       if (timeout !== currentInTimeoutMs) {
@@ -240,27 +302,36 @@ export function createWinUsbIoSession({
         currentInTimeoutMs = applied;
       }
       const transferred = [0];
-      let ok;
+      const pending = { pipe: IF5_PIPE_IN, cancelled: false };
+      pendingTransfer = pending;
+      let outcome;
       try {
-        ok = api.WinUsb_ReadPipe(interfaceHandle, IF5_PIPE_IN, readBuffer, readBuffer.length, transferred, null);
+        outcome = await invokePipe(api, 'WinUsb_ReadPipe', [interfaceHandle, IF5_PIPE_IN, readBuffer, readBuffer.length, transferred, null]);
       } catch (error) {
+        if (pending.cancelled) throw cancelledError('read', error instanceof Error ? error.message : String(error));
         throw ioError(`WinUsb_ReadPipe threw (${error instanceof Error ? error.message : String(error)})`, 'LOGIC_READ_FAILED', {
           reason: 'read-threw',
+          op: 'read',
         });
+      } finally {
+        if (pendingTransfer === pending) pendingTransfer = null;
       }
-      if (ok !== true) {
-        const errorCode = lastErrorCode(api);
+      if (pending.cancelled) throw cancelledError('read');
+      if (outcome.ok !== true) {
+        const errorCode = outcome.lastError;
         if (isWinUsbTimeoutCode(errorCode)) {
           return { data: new Uint8Array(0), timeout: true, win32Error: errorCode };
         }
         if (errorCode === ERROR_DEVICE_NOT_CONNECTED) {
           throw ioError(`WinUsb_ReadPipe disconnected (${errorCode})`, 'LOGIC_DISCONNECTED', {
             reason: 'device-not-connected',
+            op: 'read',
             win32Error: errorCode,
           });
         }
         throw ioError(`WinUsb_ReadPipe failed (${errorCode ?? 'unknown'})`, 'LOGIC_READ_FAILED', {
           reason: 'read-failed',
+          op: 'read',
           ...(errorCode === null ? {} : { win32Error: errorCode }),
         });
       }
@@ -268,6 +339,7 @@ export function createWinUsbIoSession({
       if (!Number.isSafeInteger(count) || count < 0 || count > readBuffer.length) {
         throw ioError(`WinUsb_ReadPipe reported invalid transferred length ${String(count)} for ${readBuffer.length}-byte request`, 'LOGIC_READ_FAILED', {
           reason: count > readBuffer.length ? 'transferred-overflow' : 'transferred-invalid',
+          op: 'read',
           transferred: count,
           requested: readBuffer.length,
         });
@@ -278,7 +350,7 @@ export function createWinUsbIoSession({
       };
     },
 
-    write(frame) {
+    async write(frame) {
       if (!open || closed) throw ioError('logic transport is not open', 'LOGIC_NOT_OPEN');
       const bytes = frame instanceof Uint8Array ? frame : Uint8Array.from(frame ?? []);
       if (bytes.length === 0) return 0;
@@ -287,19 +359,27 @@ export function createWinUsbIoSession({
         currentOutTimeoutMs = applied;
       }
       const transferred = [0];
-      let ok;
+      const pending = { pipe: IF5_PIPE_OUT, cancelled: false };
+      pendingTransfer = pending;
+      let outcome;
       try {
-        ok = api.WinUsb_WritePipe(interfaceHandle, IF5_PIPE_OUT, Buffer.from(bytes), bytes.length, transferred, null);
+        outcome = await invokePipe(api, 'WinUsb_WritePipe', [interfaceHandle, IF5_PIPE_OUT, Buffer.from(bytes), bytes.length, transferred, null]);
       } catch (error) {
+        if (pending.cancelled) throw cancelledError('write', error instanceof Error ? error.message : String(error));
         throw ioError(`WinUsb_WritePipe threw (${error instanceof Error ? error.message : String(error)})`, 'LOGIC_WRITE_FAILED', {
           reason: 'write-threw',
+          op: 'write',
         });
+      } finally {
+        if (pendingTransfer === pending) pendingTransfer = null;
       }
-      if (ok !== true) {
-        const errorCode = lastErrorCode(api);
+      if (pending.cancelled) throw cancelledError('write');
+      if (outcome.ok !== true) {
+        const errorCode = outcome.lastError;
         if (isWinUsbTimeoutCode(errorCode)) {
           throw ioError(`WinUsb_WritePipe timed out (${errorCode})`, 'LOGIC_WRITE_TIMEOUT', {
             reason: 'write-timeout',
+            op: 'write',
             timeout: true,
             win32Error: errorCode,
           });
@@ -307,11 +387,13 @@ export function createWinUsbIoSession({
         if (errorCode === ERROR_DEVICE_NOT_CONNECTED) {
           throw ioError(`WinUsb_WritePipe disconnected (${errorCode})`, 'LOGIC_DISCONNECTED', {
             reason: 'device-not-connected',
+            op: 'write',
             win32Error: errorCode,
           });
         }
         throw ioError(`WinUsb_WritePipe failed (${errorCode ?? 'unknown'})`, 'LOGIC_WRITE_FAILED', {
           reason: 'write-failed',
+          op: 'write',
           ...(errorCode === null ? {} : { win32Error: errorCode }),
         });
       }
@@ -319,6 +401,7 @@ export function createWinUsbIoSession({
       if (!Number.isSafeInteger(count) || count < 0 || count > bytes.length) {
         throw ioError(`WinUsb_WritePipe reported invalid transferred length ${String(count)} for ${bytes.length}-byte request`, 'LOGIC_WRITE_FAILED', {
           reason: count > bytes.length ? 'transferred-overflow' : 'transferred-invalid',
+          op: 'write',
           transferred: count,
           requested: bytes.length,
         });
@@ -326,11 +409,46 @@ export function createWinUsbIoSession({
       if (count !== bytes.length) {
         throw ioError(`WinUsb_WritePipe partial write ${count}/${bytes.length}`, 'LOGIC_WRITE_FAILED', {
           reason: 'partial-write',
+          op: 'write',
           transferred: count,
           requested: bytes.length,
         });
       }
       return count;
+    },
+
+    /**
+     * Cancel the in-flight pipe transfer from the worker control path so a
+     * stuck synchronous WinUSB wait returns and handles can be freed. On real
+     * Windows this calls WinUsb_AbortPipe on the same interface handle from the
+     * worker thread while the koffi async call runs on its broker thread, with
+     * CancelIoEx as the fallback; both are documented cross-thread cancel APIs.
+     */
+    cancelPending() {
+      const pending = pendingTransfer;
+      if (closed || !open || pending === null) {
+        return { aborted: false, pending: pending !== null, method: null };
+      }
+      pending.cancelled = true;
+      let aborted = false;
+      let method = null;
+      if (typeof api.WinUsb_AbortPipe === 'function') {
+        try {
+          if (api.WinUsb_AbortPipe(interfaceHandle, pending.pipe) === true) {
+            aborted = true;
+            method = 'WinUsb_AbortPipe';
+          }
+        } catch { /* fall through to CancelIoEx */ }
+      }
+      if (!aborted && typeof api.CancelIoEx === 'function') {
+        try {
+          if (api.CancelIoEx(deviceHandle, null) === true) {
+            aborted = true;
+            method = 'CancelIoEx';
+          }
+        } catch { /* best effort */ }
+      }
+      return { aborted, pending: true, method };
     },
 
     close() {
@@ -347,11 +465,65 @@ export function createWinUsbIoSession({
   };
 }
 
-/** Service worker-thread messages sequentially for one WinUSB I/O session. */
+/**
+ * Service worker-thread messages for one WinUSB I/O session.
+ *
+ * Pipe calls run asynchronously when the native binding supports it, so the
+ * worker event loop can process `cancel`/`reclaim`/`close` control messages
+ * while a native transfer is pending. Reclaim cancels the pending transfer,
+ * waits for the native call to return, and only then runs WinUsb_Free /
+ * CloseHandle before acknowledging, so the host knows whether handles were
+ * actually released. A synchronous-only binding cannot be interrupted in the
+ * middle of a call; that path is reported to the host as unconfirmed reclaim.
+ */
 export function runWinUsbIoWorker(port, api, options = {}) {
   const session = createWinUsbIoSession({ ...options, api });
+  const asyncNative = typeof api?.WinUsb_ReadPipe?.async === 'function'
+    && typeof api?.WinUsb_WritePipe?.async === 'function';
+  const nativeCancel = typeof api?.WinUsb_AbortPipe === 'function'
+    || typeof api?.CancelIoEx === 'function';
+  const capabilities = Object.freeze({
+    reclaim: true,
+    asyncNative,
+    nativeCancel,
+    reclaimStuck: asyncNative && nativeCancel,
+  });
+  let activeOp = null;
+  let portClosed = false;
   const respond = (payload) => {
     try { port.postMessage(payload); } catch { /* main thread already gone */ }
+  };
+  const closePort = () => {
+    if (portClosed) return;
+    portClosed = true;
+    setImmediate(() => { try { port.close(); } catch { /* already closed */ } });
+  };
+  const reclaim = (message) => {
+    const id = message.id;
+    const pending = activeOp;
+    let cancelResult = { aborted: false, pending: false, method: null };
+    try { cancelResult = session.cancelPending(); } catch { /* best effort */ }
+    Promise.resolve(pending).catch(() => {}).then(() => {
+      let error = null;
+      try {
+        session.close();
+      } catch (caught) {
+        error = caught;
+      }
+      if (error !== null) {
+        respond({ id, ok: false, reclaimed: false, closed: false, error: serializeWinUsbError(error) });
+        return;
+      }
+      respond({
+        id,
+        ok: true,
+        reclaimed: true,
+        closed: true,
+        aborted: cancelResult.aborted === true,
+        method: cancelResult.method ?? null,
+      });
+      closePort();
+    });
   };
   port.on('message', (message) => {
     if (message === null || typeof message !== 'object') return;
@@ -359,23 +531,42 @@ export function runWinUsbIoWorker(port, api, options = {}) {
     try {
       if (message.op === 'open') {
         session.open();
-        respond({ id, ok: true });
+        respond({ id, ok: true, capabilities });
+        return;
+      }
+      if (message.op === 'cancel') {
+        const result = session.cancelPending();
+        respond({ id, ok: true, aborted: result.aborted === true, method: result.method ?? null, pending: result.pending === true });
+        return;
+      }
+      if (message.op === 'reclaim' || message.op === 'close') {
+        reclaim(message);
         return;
       }
       if (message.op === 'read') {
-        const result = session.read({ timeoutMs: message.timeoutMs });
-        respond({ id, ok: true, data: result.data, timeout: result.timeout === true, win32Error: result.win32Error });
+        const op = (async () => {
+          try {
+            const result = await session.read({ timeoutMs: message.timeoutMs });
+            respond({ id, ok: true, data: result.data, timeout: result.timeout === true, win32Error: result.win32Error });
+          } catch (error) {
+            respond({ id, ok: false, error: serializeWinUsbError(error) });
+          }
+        })();
+        activeOp = op;
+        op.finally(() => { if (activeOp === op) activeOp = null; });
         return;
       }
       if (message.op === 'write') {
-        const transferred = session.write(message.data);
-        respond({ id, ok: true, transferred });
-        return;
-      }
-      if (message.op === 'close') {
-        session.close();
-        respond({ id, ok: true });
-        setImmediate(() => { try { port.close(); } catch { /* already closed */ } });
+        const op = (async () => {
+          try {
+            const transferred = await session.write(message.data);
+            respond({ id, ok: true, transferred });
+          } catch (error) {
+            respond({ id, ok: false, error: serializeWinUsbError(error) });
+          }
+        })();
+        activeOp = op;
+        op.finally(() => { if (activeOp === op) activeOp = null; });
         return;
       }
       respond({ id, ok: false, error: serializeWinUsbError(ioError(`unknown worker op ${String(message.op)}`, 'LOGIC_WORKER_PROTOCOL')) });
