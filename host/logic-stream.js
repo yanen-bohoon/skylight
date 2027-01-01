@@ -15,6 +15,154 @@ function copyBytes(bytes) {
   return Uint8Array.from(bytes ?? []);
 }
 
+export const MAX_STORE_BREAKS = 16384;
+export const BREAK_TABLE_OVERFLOW_REASON = 'break-table-overflow';
+
+function normalizeBreakReasons(input) {
+  const list = Array.isArray(input) ? input : [input];
+  const reasons = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || item.trim() === '') continue;
+    const reason = item.trim();
+    if (!reasons.includes(reason)) reasons.push(reason);
+  }
+  return reasons;
+}
+
+/**
+ * Continuity breaks are boundaries in the concatenated payload store where the
+ * captured device sample stream is not continuous (seq gap, bad frame, resync).
+ * Missing duration is unknown, so each entry records the byte offset of the
+ * discontinuity plus one or more reasons instead of inventing sample counts.
+ *
+ * When the bounded table is full, later break offsets cannot be stored. Instead
+ * of silently forgetting them (which would splice samples across a lost break),
+ * the tracker keeps the earliest dropped offset as a fail-closed overflow
+ * sentinel that taints the whole suffix to the end of the store.
+ */
+export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
+  const entries = [];
+  let dropped = 0;
+  let firstDroppedOffset = null;
+  const droppedReasons = [];
+
+  function isOverflowInput(normalized, meta) {
+    return meta?.overflow === true || normalized.includes(BREAK_TABLE_OVERFLOW_REASON);
+  }
+
+  function canonicalOverflowReasons(normalized) {
+    const merged = [BREAK_TABLE_OVERFLOW_REASON];
+    for (const reason of normalized) {
+      if (reason !== BREAK_TABLE_OVERFLOW_REASON && !merged.includes(reason)) merged.push(reason);
+    }
+    return merged;
+  }
+
+  function sourceDroppedBreaks(meta) {
+    return Number.isInteger(meta?.droppedBreaks) && meta.droppedBreaks > 0 ? meta.droppedBreaks : 0;
+  }
+
+  function recordDropped(offset, reasons, count) {
+    dropped += count;
+    if (firstDroppedOffset === null || offset < firstDroppedOffset) firstDroppedOffset = offset;
+    for (const reason of reasons) {
+      if (reason === BREAK_TABLE_OVERFLOW_REASON) continue;
+      if (!droppedReasons.includes(reason)) droppedReasons.push(reason);
+    }
+  }
+
+  return {
+    add(offsetBytes, reasons, meta = null) {
+      if (!Number.isFinite(offsetBytes) || offsetBytes < 0) return null;
+      const offset = Math.trunc(offsetBytes);
+      const normalized = normalizeBreakReasons(reasons);
+      if (normalized.length === 0) return null;
+      const overflowInput = isOverflowInput(normalized, meta);
+      const sourceDropped = sourceDroppedBreaks(meta);
+      const last = entries[entries.length - 1];
+      if (last !== undefined && last.offsetBytes === offset) {
+        if (overflowInput) {
+          const merged = canonicalOverflowReasons([...last.reasons, ...normalized]);
+          last.reasons = merged;
+          last.reason = merged[0];
+          last.overflow = true;
+          last.taintToEnd = true;
+          if (sourceDropped > 0) {
+            const prior = Number.isInteger(last.droppedBreaks) ? last.droppedBreaks : 0;
+            last.droppedBreaks = prior + sourceDropped;
+          }
+        } else {
+          for (const reason of normalized) {
+            if (!last.reasons.includes(reason)) last.reasons.push(reason);
+          }
+          if (meta?.taintToEnd === true) last.taintToEnd = true;
+        }
+        return last;
+      }
+      if (entries.length >= maxBreaks) {
+        if (overflowInput) {
+          // Copying an overflow sentinel from another store is not a new
+          // ordinary dropped break: merge its real dropped count, earliest
+          // dropped offset, taint-to-end and deduplicated reasons.
+          recordDropped(offset, canonicalOverflowReasons(normalized), sourceDropped > 0 ? sourceDropped : 1);
+        } else {
+          recordDropped(offset, normalized, 1);
+        }
+        return null;
+      }
+      let entry;
+      if (overflowInput) {
+        const merged = canonicalOverflowReasons(normalized);
+        entry = { offsetBytes: offset, reason: merged[0], reasons: merged };
+        entry.overflow = true;
+        entry.taintToEnd = true;
+        if (sourceDropped > 0) entry.droppedBreaks = sourceDropped;
+      } else {
+        entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
+      }
+      entries.push(entry);
+      return entry;
+    },
+    list() {
+      const result = entries.map((entry) => ({
+        offsetBytes: entry.offsetBytes,
+        reason: entry.reason,
+        reasons: [...entry.reasons],
+        ...(entry.overflow === true
+          ? {
+            overflow: true,
+            taintToEnd: entry.taintToEnd === true,
+            ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+          }
+          : {}),
+      }));
+      if (dropped > 0) {
+        const reasons = [BREAK_TABLE_OVERFLOW_REASON];
+        for (const reason of droppedReasons) {
+          if (reason !== BREAK_TABLE_OVERFLOW_REASON && !reasons.includes(reason)) reasons.push(reason);
+        }
+        result.push({
+          offsetBytes: firstDroppedOffset,
+          reason: BREAK_TABLE_OVERFLOW_REASON,
+          reasons,
+          overflow: true,
+          taintToEnd: true,
+          droppedBreaks: dropped,
+        });
+      }
+      return result;
+    },
+    stats() {
+      return {
+        breakCount: entries.length,
+        breaksDropped: dropped,
+        breaksOverflow: dropped > 0,
+        ...(firstDroppedOffset === null ? {} : { firstDroppedOffsetBytes: firstDroppedOffset }),
+      };
+    },
+  };
+}
+
 /** Linear capture store used for Mode A bursts (max 1 MiB). */
 export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {}) {
   const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : LOGIC_LIMITS.maxCaptureBytes;
@@ -23,6 +171,7 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
   let length = 0;
   let overflowBytes = 0;
   let totalReceived = 0;
+  const breakTracker = createBreakTracker();
 
   function ensure(needed) {
     if (needed <= capacity) return;
@@ -62,6 +211,15 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
         eof: offsetBytes + take >= length,
       };
     },
+    recordBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
+    },
+    addBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
+    },
+    breaks() {
+      return breakTracker.list();
+    },
     stats() {
       return {
         totalBytes: length,
@@ -72,6 +230,7 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
         overwrittenBytes: 0,
         overflowBytes,
         capacityBytes: limit,
+        ...breakTracker.stats(),
       };
     },
     allBytes() {
@@ -96,6 +255,7 @@ export function createStreamRing({
   let size = 0;
   let totalReceived = 0;
   let overwrittenBytes = 0;
+  const breakTracker = createBreakTracker();
 
   function dropFront(count) {
     const drop = Math.min(size, count);
@@ -178,6 +338,15 @@ export function createStreamRing({
         newestOffset: newest,
       };
     },
+    recordBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
+    },
+    addBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
+    },
+    breaks() {
+      return breakTracker.list();
+    },
     stats() {
       return {
         totalBytes: totalReceived,
@@ -187,6 +356,7 @@ export function createStreamRing({
         overwrittenBytes,
         overflowBytes: 0,
         capacityBytes: capacity,
+        ...breakTracker.stats(),
       };
     },
     allBytes() {

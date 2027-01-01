@@ -23,6 +23,7 @@ mod layout;
 mod logic_analyzer;
 mod observe;
 mod persistent;
+mod power;
 mod projects;
 mod rows;
 mod serial;
@@ -61,6 +62,8 @@ enum Scene {
     Flashing,
     LogLight,
     TerminalReplay,
+    PowerAnalyzer,
+    PowerAnalyzerLight,
     LogicAnalyzer,
 }
 
@@ -610,6 +613,8 @@ struct State {
     history: history::HistoryState,
     /// B6：历史/归档只读请求号。
     b6_seq: u64,
+    /// 低功耗分析仪原生视图状态（方案 2）。
+    power: power::PowerPanel,
     /// 持久化项目注册表（壳专用 `projects.list`/`projects.create`，与会话项目键解耦）。
     host_projects: Vec<host_source::ProjectInfo>,
     host_projects_requested: bool,
@@ -1191,6 +1196,7 @@ impl Default for State {
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),
             b6_seq: 0,
+            power: power::PowerPanel::default(),
             host_projects: Vec::new(),
             host_projects_requested: false,
             projects_seq: 0,
@@ -1684,6 +1690,24 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.live = false;
         s.auto_scroll = false;
         s.pin_bottom = false;
+    }),
+    ("power-analyzer", |s| {
+        s.host_mode = false;
+        s.scene = Scene::PowerAnalyzer;
+        s.dark = true;
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+    }),
+    ("power-analyzer-light", |s| {
+        s.host_mode = false;
+        s.scene = Scene::PowerAnalyzerLight;
+        s.dark = false;
+        s.appearance_choice = crate::theme::MODE_LIGHT;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
     }),
     ("r2-tabs-log", |s| {
         r2_scene_base(s);
@@ -2850,9 +2874,14 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
-    if ev.key == rune::Key::Escape && s.dropdown_open.is_some() {
-        s.dropdown_open = None;
-        return true;
+    if ev.key == rune::Key::Escape {
+        if s.dropdown_open.is_some() {
+            s.dropdown_open = None;
+            return true;
+        }
+        if s.power.cancel_pending_confirm() {
+            return true;
+        }
     }
     false
 }

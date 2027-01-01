@@ -334,3 +334,138 @@ test('u16 SKYL seq tracker accepts arbitrary start and only adjacent (prev+1)&0x
   assert.equal(fresh.observe(1234).first, true);
   assert.equal(fresh.stats().seqGaps, 0);
 });
+
+test('parser exposes per-frame loss snapshots and resync count without changing badFrames sum', () => {
+  const parser = new LogicStreamParser();
+  const good1 = encodeSkylFrame(10, Uint8Array.from([1, 2]));
+  const bad = encodeSkylFrame(11, Uint8Array.from([3]));
+  bad[8] ^= 0xff;
+  const good2 = encodeSkylFrame(12, Uint8Array.from([4]));
+  const events = parser.feed(Uint8Array.from([...good1, ...bad, ...good2]));
+  const skyl = events.filter((event) => event.type === 'skyl');
+  assert.equal(skyl.length, 2);
+  assert.equal(skyl[0].parserCounters.badFrames, 0);
+  assert.equal(skyl[0].parserCounters.resyncs, 0);
+  assert.equal(skyl[1].parserCounters.badHeaderCrc, 1);
+  assert.equal(skyl[1].parserCounters.badFrames, 1);
+  assert.equal(skyl[1].parserCounters.resyncs >= 1, true);
+  assert.equal(parser.counters.resyncs >= 1, true);
+  assert.equal(
+    parser.counters.badFrames,
+    parser.counters.badMagic + parser.counters.badLength + parser.counters.badHeaderCrc + parser.counters.shortFrames,
+  );
+  parser.resetCounters();
+  assert.equal(parser.counters.resyncs, 0);
+  assert.equal(parser.counters.badFrames, 0);
+});
+
+test('parser flush turns every truncated header/payload/prefix tail into short-frame + resync with no pending bytes', () => {
+  const frame = encodeSkylFrame(11, Uint8Array.from([1, 1, 0]));
+  const tails = [
+    ['short-header', frame.slice(0, 8)],
+    ['full-header-missing-payload', frame.slice(0, 12)],
+    ['partial-payload', frame.slice(0, frame.length - 1)],
+    ['magic-prefix', Uint8Array.from([0x53, 0x4b, 0x59])],
+  ];
+  for (const [label, tail] of tails) {
+    const parser = new LogicStreamParser();
+    const fed = parser.feed(tail);
+    assert.equal(fed.length, 0, label);
+    assert.ok(parser.pendingBytes > 0, label);
+    assert.equal(parser.flush().length, 0, label);
+    assert.equal(parser.pendingBytes, 0, label);
+    assert.equal(parser.counters.shortFrames, 1, label);
+    assert.ok(parser.counters.resyncs >= 1, label);
+    assert.equal(
+      parser.counters.badFrames,
+      parser.counters.badMagic + parser.counters.badLength + parser.counters.badHeaderCrc + parser.counters.shortFrames,
+      label,
+    );
+  }
+});
+
+test('sequence tracker counts definite missing frames only and classifies duplicate/out-of-order/forward-jump/wrap ambiguity', () => {
+  const cases = [
+    { a: 10, b: 10, classification: 'duplicate', missingFrames: null, definite: false, ambiguous: true, wrapAmbiguous: true, legacy: 65535, gapFrames: 0 },
+    { a: 10, b: 9, classification: 'out-of-order', missingFrames: null, definite: false, ambiguous: true, wrapAmbiguous: true, legacy: 65534, gapFrames: 0 },
+    { a: 10, b: 12, classification: 'forward-jump', missingFrames: 1, definite: true, ambiguous: false, wrapAmbiguous: false, legacy: 1, gapFrames: 1 },
+    { a: 10, b: 500, classification: 'forward-jump', missingFrames: 489, definite: true, ambiguous: false, wrapAmbiguous: false, legacy: 489, gapFrames: 489 },
+    { a: 10, b: 32778, classification: 'wrap-ambiguous', missingFrames: null, definite: false, ambiguous: true, wrapAmbiguous: true, legacy: 32767, gapFrames: 0 },
+  ];
+  for (const entry of cases) {
+    const tracker = createSeqTracker();
+    tracker.observe(entry.a);
+    const observed = tracker.observe(entry.b);
+    assert.equal(observed.gap, true, `${entry.a}->${entry.b}`);
+    assert.equal(observed.classification, entry.classification, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.classification, entry.classification, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.previousSeq, entry.a);
+    assert.equal(observed.event.seq, entry.b);
+    assert.equal(observed.event.expectedSeq, (entry.a + 1) & 0xffff);
+    assert.equal(observed.event.missingFrames, entry.missingFrames, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.missingFramesDefinite, entry.definite, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.wrapAmbiguous, entry.wrapAmbiguous, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.ambiguous, entry.ambiguous, `${entry.a}->${entry.b}`);
+    if (entry.ambiguous) assert.equal(typeof observed.event.ambiguity, 'string', `${entry.a}->${entry.b}`);
+    else assert.equal(observed.event.ambiguity, null, `${entry.a}->${entry.b}`);
+    assert.equal(observed.event.legacyGapFrames, entry.legacy, `${entry.a}->${entry.b}`);
+    assert.equal(typeof observed.event.legacyGapFramesMeaning, 'string', `${entry.a}->${entry.b}`);
+    const stats = tracker.stats();
+    assert.equal(stats.seqGaps, 1);
+    assert.equal(stats.gapFrames, entry.gapFrames, `${entry.a}->${entry.b}`);
+    assert.equal(stats.sequence.gapFrames, entry.gapFrames, `${entry.a}->${entry.b}`);
+    if (!entry.definite) {
+      // Duplicate/out-of-order/wrap-ambiguous have no definite missing frames and
+      // must not expose the misleading legacy 65535/65534 deltas as gapFrames.
+      assert.equal(stats.gapFrames, 0, `${entry.a}->${entry.b}`);
+      assert.notEqual(stats.gapFrames, entry.legacy, `${entry.a}->${entry.b}`);
+    }
+    assert.equal(stats.classificationCounts[entry.classification], 1);
+    assert.equal(stats.classificationCounts.duplicate + stats.classificationCounts['out-of-order']
+      + stats.classificationCounts['forward-jump'] + stats.classificationCounts['wrap-ambiguous'], 1);
+    assert.equal(stats.ambiguousCount, entry.ambiguous ? 1 : 0);
+    assert.equal(stats.events[0].classification, entry.classification);
+  }
+
+  // Outward duplicate 10->10 and out-of-order 10->9 explicitly report 0
+  // definite missing frames, while a later 10->12 forward jump still counts 1.
+  for (const [a, b, legacy] of [[10, 10, 65535], [10, 9, 65534]]) {
+    const tracker = createSeqTracker();
+    tracker.observe(a);
+    const observed = tracker.observe(b);
+    assert.equal(observed.classification, a === b ? 'duplicate' : 'out-of-order');
+    assert.equal(observed.event.missingFrames, null);
+    assert.equal(observed.event.legacyGapFrames, legacy);
+    const stats = tracker.stats();
+    assert.equal(stats.seqGaps, 1);
+    assert.equal(stats.gapFrames, 0);
+    assert.equal(stats.sequence.gapFrames, 0);
+    assert.notEqual(stats.gapFrames, 65535);
+    assert.notEqual(stats.gapFrames, 65534);
+  }
+  const mixed = createSeqTracker();
+  mixed.observe(10);
+  mixed.observe(10); // duplicate: 0 definite missing
+  mixed.observe(9); // out-of-order: 0 definite missing
+  mixed.observe(12); // forward jump 9->12: 2 definite missing
+  assert.equal(mixed.stats().seqGaps, 3);
+  assert.equal(mixed.stats().gapFrames, 2);
+
+  // Normal u16 wrap stays gap-free and contributes no classification.
+  const wrap = createSeqTracker();
+  wrap.observe(0xffff);
+  const wrapped = wrap.observe(0x0000);
+  assert.equal(wrapped.gap, false);
+  assert.equal(wrapped.classification, undefined);
+  const wrapStats = wrap.stats();
+  assert.equal(wrapStats.seqGaps, 0);
+  assert.equal(wrapStats.gapFrames, 0);
+  assert.equal(wrapStats.events.length, 0);
+  assert.equal(wrapStats.ambiguousCount, 0);
+  assert.deepEqual(wrapStats.classificationCounts, {
+    duplicate: 0,
+    'out-of-order': 0,
+    'forward-jump': 0,
+    'wrap-ambiguous': 0,
+  });
+});
