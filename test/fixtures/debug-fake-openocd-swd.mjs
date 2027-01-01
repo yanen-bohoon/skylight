@@ -16,7 +16,7 @@
  * chip-id-mismatch / chip-id-read-fail / chip-id-missing / chip-id-malformed / chip-id-zero /
  * flash-error / flash-verify-fail / flash-verify-missing / flash-verify-wrong-count /
  * flash-hang / flash-noisy / flash-stale-verify / erase-error / reset-fail /
- * fault-missing-reg / fault-partial / fault-malformed / fault-all-missing /
+ * fault-missing-reg / fault-partial / fault-partial-multi / fault-partial-overlap-last / fault-malformed / fault-all-missing /
  * fault-nonfault-reg-fail / fault-partial-mixed / fault-target-not-examined /
  * fault-partial-noisy / fault-permission / fault-timeout / fault-syntax /
  * no-shutdown / bind-fail
@@ -368,6 +368,12 @@ async function executeCommand(inner) {
       return { ok: false, error: `invalid register ${name}` };
     }
     if (mode === 'fault-partial' && name === 'hfsr') {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-partial-multi' && (name === 'hfsr' || name === 'bfar')) {
+      return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
+    }
+    if (mode === 'fault-partial-overlap-last' && (name === 'cfsr' || name === 'hfsr')) {
       return { ok: false, error: `Failed to read register ${name} (fake SWD partial)` };
     }
     if (mode === 'fault-partial-noisy' && name === 'hfsr') {

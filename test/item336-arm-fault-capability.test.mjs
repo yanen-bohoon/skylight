@@ -47,9 +47,12 @@ const U5_FAULT_VALUES = Object.freeze({
   sfsr: '0x00000000',
   sfar: '0x00000000',
 });
-const expectedFaultValuesExcept = (missing) => Object.fromEntries(
-  Object.entries(U5_FAULT_VALUES).filter(([name]) => name !== missing),
-);
+const expectedFaultValuesExcept = (...missing) => {
+  const missingSet = new Set(missing);
+  return Object.fromEntries(
+    Object.entries(U5_FAULT_VALUES).filter(([name]) => !missingSet.has(name)),
+  );
+};
 
 const adapters = new Set();
 after(async () => {
@@ -527,6 +530,135 @@ test('item 336 P2: 非 fault 寄存器失败不得被吞成 ok:true partial', as
     }
     await ctx.close();
   }
+});
+
+test('item 336 P2: fault 与普通 registers 同名重叠失败时必须保留原失败信封（ADV-001）', async (t) => {
+  const allFaultNames = [...U5_FAULT_REGISTERS];
+  const cases = [
+    {
+      label: '完全重叠：普通 registers 仅请求 hfsr',
+      mode: 'fault-partial',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['hfsr'] }],
+      missing: ['hfsr'],
+      reason: 'tcl-command-failed',
+      register: 'hfsr',
+      command: 'reg hfsr',
+    },
+    {
+      label: '完全重叠：普通 registers 请求全部 fault 寄存器名',
+      mode: 'fault-partial',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: allFaultNames }],
+      missing: ['hfsr'],
+      reason: 'tcl-command-failed',
+      register: 'hfsr',
+      command: 'reg hfsr',
+    },
+    {
+      label: '部分重叠：普通 registers 含 hfsr 与 pc',
+      mode: 'fault-partial',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['hfsr', 'pc'] }],
+      missing: ['hfsr'],
+      reason: 'tcl-command-failed',
+      register: 'hfsr',
+      command: 'reg hfsr',
+    },
+    {
+      label: '多缺失：重叠 hfsr 与 fault 独有的 bfar 同时失败',
+      mode: 'fault-partial-multi',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['hfsr', 'pc'] }],
+      missing: ['hfsr', 'bfar'],
+      reason: 'tcl-command-failed',
+      register: 'hfsr',
+      command: 'reg hfsr',
+    },
+    {
+      label: '多缺失：首个缺失 cfsr 为 fault 独有，后序 hfsr 与普通 registers 重叠',
+      mode: 'fault-partial-overlap-last',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['hfsr', 'pc'] }],
+      missing: ['cfsr', 'hfsr'],
+      reason: 'tcl-command-failed',
+      register: 'cfsr',
+      command: 'reg cfsr',
+    },
+    {
+      label: '多缺失：全部 fault 缺失且普通 registers 重叠 hfsr',
+      mode: 'fault-all-missing',
+      items: [{ kind: 'fault' }, { kind: 'registers', names: ['hfsr'] }],
+      missing: allFaultNames,
+      reason: 'register-missing',
+      register: 'cfsr',
+      command: 'reg cfsr',
+    },
+  ];
+  for (const testCase of cases) {
+    const ctx = await openU5Service(t, { mode: testCase.mode });
+    const live = await ctx.call('debug.inspect', {
+      action: 'read', devSessionId: ctx.sessionId, generation: ctx.generation,
+      items: testCase.items,
+    });
+    assert.equal(live.ok, false, `${testCase.label}: ${JSON.stringify(live)}`);
+    assert.equal(live.partial, undefined, testCase.label);
+    assert.equal(live.captureStatus, undefined, testCase.label);
+    assert.equal(live.error.code, 'state_unknown', `${testCase.label}: ${JSON.stringify(live.error)}`);
+    assert.equal(live.error.details.reason, testCase.reason, testCase.label);
+    if (testCase.reason === 'register-missing') {
+      assert.equal(live.error.details.register, testCase.register, testCase.label);
+    } else {
+      assert.equal(Object.hasOwn(live.error.details, 'register'), false, testCase.label);
+    }
+    assert.equal(live.error.details.command, testCase.command, testCase.label);
+    const missing = live.error.details.capture?.missing;
+    assert.ok(Array.isArray(missing), `${testCase.label}: ${JSON.stringify(live.error.details)}`);
+    assert.deepEqual(missing.filter((entry) => entry.kind === 'register').map((entry) => entry.name), testCase.missing, testCase.label);
+    assert.equal(Object.hasOwn(live.error.details.capture.registers, testCase.register), false, testCase.label);
+    await ctx.close();
+  }
+});
+
+test('item 336 P2: 仅 fault 请求缺项或普通寄存器读到值时可保持结构化 partial/not_captured', async (t) => {
+  const faultOnlyMulti = await openU5Service(t, { mode: 'fault-partial-multi' });
+  const multi = await faultOnlyMulti.call('debug.inspect', {
+    action: 'read', devSessionId: faultOnlyMulti.sessionId, generation: faultOnlyMulti.generation,
+    items: [{ kind: 'fault' }],
+  });
+  assert.equal(multi.ok, true, JSON.stringify(multi));
+  assert.equal(multi.value.partial, true);
+  assert.equal(multi.value.captureStatus, 'partial');
+  assert.equal(multi.value.warning, 'fault-snapshot-partial');
+  assert.equal(multi.value.items[0].status, 'partial');
+  assert.deepEqual(multi.value.items[0].missing, ['hfsr', 'bfar']);
+  assert.deepEqual(multi.value.items[0].values, expectedFaultValuesExcept('hfsr', 'bfar'));
+  assert.deepEqual(multi.value.items[0].diagnostics.map((entry) => entry.register), ['hfsr', 'bfar']);
+  await faultOnlyMulti.close();
+
+  const overlapRead = await openU5Service(t, { mode: 'fault-partial' });
+  const live = await overlapRead.call('debug.inspect', {
+    action: 'read', devSessionId: overlapRead.sessionId, generation: overlapRead.generation,
+    items: [{ kind: 'fault' }, { kind: 'registers', names: ['cfsr', 'pc'] }],
+  });
+  assert.equal(live.ok, true, JSON.stringify(live));
+  assert.equal(live.value.partial, true);
+  assert.equal(live.value.captureStatus, 'partial');
+  assert.equal(live.value.items[0].status, 'partial');
+  assert.deepEqual(live.value.items[0].missing, ['hfsr']);
+  assert.equal(live.value.items[1].status, 'ok', JSON.stringify(live.value.items[1]));
+  assert.deepEqual(live.value.items[1].values, { cfsr: '0x00000000', pc: '0x08000000' });
+  await overlapRead.close();
+
+  const allMissing = await openU5Service(t, { mode: 'fault-all-missing' });
+  const notCaptured = await allMissing.call('debug.inspect', {
+    action: 'read', devSessionId: allMissing.sessionId, generation: allMissing.generation,
+    items: [{ kind: 'fault' }, { kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(notCaptured.ok, true, JSON.stringify(notCaptured));
+  assert.equal(notCaptured.value.partial, false);
+  assert.equal(notCaptured.value.captureStatus, 'not_captured');
+  assert.equal(notCaptured.value.warning, 'fault-snapshot-not-captured');
+  assert.equal(notCaptured.value.items[0].status, 'not_captured');
+  assert.deepEqual(notCaptured.value.items[0].missing, U5_FAULT_REGISTERS);
+  assert.equal(notCaptured.value.items[1].status, 'ok', JSON.stringify(notCaptured.value.items[1]));
+  assert.deepEqual(notCaptured.value.items[1].values, { pc: '0x08000000' });
+  await allMissing.close();
 });
 
 test('item 336 P2: target-not-examined 优先于 register-missing 且不进入 fault partial', async (t) => {

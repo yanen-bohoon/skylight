@@ -7765,15 +7765,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const faultRequestedNames = new Set(normalized.items
         .filter((item) => item.kind === 'fault' && item.core === 0)
         .flatMap((item) => item.names));
+      const ordinaryRegisterRequestedNames = new Set(normalized.items
+        .filter((item) => item.kind === 'registers' && item.core === 0)
+        .flatMap((item) => item.names));
       const partialMissing = Array.isArray(partialCapture?.missing) ? partialCapture.missing : [];
-      // 只有失败项全部属于 fault 请求寄存器集合时才作为 fault partial 诊断；
-      // 普通寄存器/内存等非 fault 失败必须保留原始失败信封，不得吞成 ok:true partial。
+      // 只有失败项全部属于 fault 独有请求寄存器集合时才作为 fault partial 诊断；
+      // 普通寄存器/内存等非 fault 失败（含与 fault 寄存器同名的完全/部分重叠项）
+      // 必须保留原始失败信封，不得吞成 ok:true partial。
       const faultOnlyPartial = partialCapture !== null
         && faultRequestedNames.size > 0
         && partialMissing.length > 0
         && partialMissing.every((entry) => entry?.kind === 'register'
           && typeof entry.name === 'string'
-          && faultRequestedNames.has(entry.name))
+          && faultRequestedNames.has(entry.name)
+          && !ordinaryRegisterRequestedNames.has(entry.name))
         && ['tcl-command-failed', 'register-missing', 'register-malformed', 'register-unsupported'].includes(failureReason);
       if (!faultOnlyPartial) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
       data = partialCapture;
