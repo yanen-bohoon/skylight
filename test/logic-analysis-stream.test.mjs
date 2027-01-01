@@ -2079,3 +2079,216 @@ test('item349 round2 same-offset conflicting proofs poison build16BitPhaseRuns a
     assert.deepEqual(mixedRuns.breakInfos.map((info) => info.phaseUnknown), [false, true, false]);
   }
 });
+
+test('item349 conflict poison exported from break stores survives copy, later same-offset proofs and re-export', () => {
+  const anchor0 = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  const bytes24 = new Uint8Array(24);
+  bytes24.fill(0x5a, 10);
+  const openStore = (kind) => {
+    if (kind === 'tracker') {
+      const tracker = createBreakTracker();
+      return {
+        add: (offset, reasons, meta) => tracker.add(offset, reasons, meta),
+        list: () => tracker.list(),
+      };
+    }
+    const store = kind === 'burst'
+      ? createBurstStore({ maxBytes: 64 })
+      : createStreamRing({ capacityBytes: 64, sampleBytes: 2 });
+    return {
+      add: (offset, reasons, meta) => store.addBreak(offset, reasons, meta),
+      list: () => store.breaks(),
+    };
+  };
+  const assertPoisoned = (list, label) => {
+    assert.equal(list.length, 1, label);
+    assert.equal(list[0].offsetBytes, 10, label);
+    assert.equal(list[0].proofInvalid, true, label);
+    assert.equal(list[0].anchor, undefined, label);
+    assert.equal(list[0].lostByteCount, undefined, label);
+    const described = describeBreakPhases(list, { width: LA_WIDTH_16 });
+    assert.equal(described[0].phase, 'unknown', label);
+    assert.equal(described[0].phaseUnknown, true, label);
+    assert.equal(described[0].phaseSource, 'unproven', label);
+    assert.equal(described[0].anchor, undefined, label);
+    assert.equal(described[0].lostByteCount, undefined, label);
+    assert.deepEqual(described[0].reasons, ['phase-unknown'], label);
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: list });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 10, true],
+      [10, 24, false],
+    ], label);
+    assert.equal(runs.runs[0].sampleCount, 5, label);
+    assert.equal(runs.runs[1].sampleCount, 0, label);
+    assert.equal(runs.breakInfos.length, 1, label);
+    assert.equal(runs.breakInfos[0].phaseUnknown, true, label);
+    const measured = measureChannels({
+      bytes: bytes24,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: list,
+    });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.equal(measured.value.complete, false, label);
+    assert.notEqual(measured.value.precision, 'sample', label);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+    assert.deepEqual(
+      measured.value.segments.map((segment) => [segment.startSample, segment.endSample]),
+      [[0, 5]],
+      label,
+    );
+    for (const channel of measured.value.channels) {
+      assert.equal(channel.edgeCount, 0, label);
+      assert.equal(channel.pulseWidth.high.count, 0, label);
+      assert.notEqual(channel.precision, 'sample', label);
+    }
+    const edges = extractEdges({
+      bytes: bytes24,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: list,
+      limit: 100,
+    });
+    assert.equal(edges.ok, true, JSON.stringify(edges));
+    assert.equal(edges.value.phaseUnknown, true, label);
+    assert.notEqual(edges.value.precision, 'sample', label);
+    assert.ok(edges.value.completenessReasons.includes('phase-unknown'), label);
+    assert.deepEqual(edges.value.edges, [], label);
+  };
+
+  const proofVariants = [
+    ['lostByteCount', { lostByteCount: 1 }],
+    ['lostBytes', { lostBytes: 1 }],
+    ['anchor', { anchor: anchor0 }],
+  ];
+
+  for (const sourceKind of ['tracker', 'burst', 'stream']) {
+    const source = openStore(sourceKind);
+    assert.notEqual(source.add(10, 'seq-gap', { lostByteCount: 2 }), null, sourceKind);
+    assert.notEqual(source.add(10, 'seq-gap', { lostByteCount: 1 }), null, sourceKind);
+    const exported = source.list();
+    assert.equal(exported.length, 1, sourceKind);
+    assert.equal(exported[0].proofInvalid, true, sourceKind);
+    assert.equal(exported[0].anchor, undefined, sourceKind);
+    assert.equal(exported[0].lostByteCount, undefined, sourceKind);
+
+    for (const [proofLabel, proof] of proofVariants) {
+      for (const targetKind of ['tracker', 'burst', 'stream']) {
+        const label = `${sourceKind}->${targetKind}:${proofLabel}`;
+        const target = openStore(targetKind);
+        for (const entry of exported) target.add(entry.offsetBytes, entry.reasons, entry);
+        target.add(10, 'seq-gap', proof);
+        const once = target.list();
+        assertPoisoned(once, `${label}:after-proof`);
+
+        // Re-export the poisoned entry, copy it into a third store and write
+        // another same-offset proof there; the poison must not wear off.
+        const third = openStore(targetKind === 'tracker' ? 'burst' : 'tracker');
+        for (const entry of once) third.add(entry.offsetBytes, entry.reasons, entry);
+        third.add(10, 'seq-gap', proof);
+        const twice = third.list();
+        assertPoisoned(twice, `${label}:after-second-copy`);
+        assertPoisoned(JSON.parse(JSON.stringify(twice)), `${label}:json-roundtrip`);
+      }
+    }
+
+    // Copying the poison onto a store that already holds a valid proof still
+    // poisons it, and a later valid proof cannot clear it.
+    const seeded = openStore('tracker');
+    seeded.add(10, 'seq-gap', { lostByteCount: 1 });
+    for (const entry of exported) seeded.add(entry.offsetBytes, entry.reasons, entry);
+    seeded.add(10, 'seq-gap', { lostByteCount: 1 });
+    assertPoisoned(seeded.list(), `${sourceKind}->seeded`);
+
+    // A forged caller-supplied proof cannot override the exported marker.
+    const forged = openStore('burst');
+    for (const entry of exported) forged.add(entry.offsetBytes, entry.reasons, { ...entry, ...proofVariants[0][1] });
+    assertPoisoned(forged.list(), `${sourceKind}->forged-proof`);
+
+    // Two copies in a row before any later proof still poison the final store.
+    const hop1 = openStore('tracker');
+    for (const entry of exported) hop1.add(entry.offsetBytes, entry.reasons, entry);
+    const hop2 = openStore('stream');
+    for (const entry of hop1.list()) hop2.add(entry.offsetBytes, entry.reasons, entry);
+    hop2.add(10, 'seq-gap', { lostByteCount: 1 });
+    assertPoisoned(hop2.list(), `${sourceKind}:double-copy-before-proof`);
+  }
+
+  // Direct analysis entry points reject the sticky marker with or without a
+  // caller-supplied proof.
+  for (const forgedEntry of [
+    { offsetBytes: 10, reason: 'seq-gap', reasons: ['seq-gap'], proofInvalid: true },
+    { offsetBytes: 10, reason: 'seq-gap', reasons: ['seq-gap'], proofInvalid: true, lostByteCount: 1 },
+    { offsetBytes: 10, reason: 'seq-gap', reasons: ['seq-gap'], proofInvalid: true, anchor: anchor0 },
+    { offsetBytes: 10, reason: 'bad-frame', reasons: ['bad-frame'], proofInvalid: true, lostBytes: 1, anchor: anchor0 },
+  ]) {
+    const label = JSON.stringify(forgedEntry);
+    assert.equal(describeBreakPhases([forgedEntry], { width: LA_WIDTH_16 })[0].phaseUnknown, true, label);
+    assert.equal(normalizeBreakOffsets([forgedEntry], { width: LA_WIDTH_16 })[0].phaseUnknown, true, label);
+    const runs = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: [forgedEntry] });
+    assert.deepEqual(runs.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 10, true],
+      [10, 24, false],
+    ], label);
+    assert.equal(runs.runs[1].sampleCount, 0, label);
+    const measured = measureChannels({
+      bytes: bytes24,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: [forgedEntry],
+    });
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.equal(measured.value.complete, false, label);
+    assert.notEqual(measured.value.precision, 'sample', label);
+  }
+
+  // Positive controls: ordinary unproven breaks and single valid proofs are
+  // not permanently poisoned by copying, and overflow stays terminal.
+  {
+    const unprovenSource = openStore('tracker');
+    unprovenSource.add(10, 'seq-gap');
+    const unprovenExport = unprovenSource.list();
+    assert.equal(unprovenExport[0].proofInvalid, undefined);
+    const unprovenTarget = openStore('stream');
+    for (const entry of unprovenExport) unprovenTarget.add(entry.offsetBytes, entry.reasons, entry);
+    assert.equal(describeBreakPhases(unprovenTarget.list(), { width: LA_WIDTH_16 })[0].phaseUnknown, true);
+    unprovenTarget.add(10, 'seq-gap', { lostByteCount: 1 });
+    const unprovenRuns = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: unprovenTarget.list() });
+    assert.deepEqual(unprovenRuns.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 10, true],
+      [10, 24, true],
+    ]);
+
+    const validSource = openStore('burst');
+    validSource.add(10, 'seq-gap', { lostByteCount: 1 });
+    const validExport = validSource.list();
+    assert.equal(validExport[0].proofInvalid, undefined);
+    assert.equal(validExport[0].lostByteCount, 1);
+    const validTarget = openStore('tracker');
+    for (const entry of validExport) validTarget.add(entry.offsetBytes, entry.reasons, entry);
+    validTarget.add(10, 'seq-gap', { lostBytes: 1 });
+    const validRuns = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: validTarget.list() });
+    assert.deepEqual(validRuns.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 10, true],
+      [10, 24, true],
+    ]);
+
+    const overflowSource = openStore('tracker');
+    overflowSource.add(3, [BREAK_TABLE_OVERFLOW_REASON], { overflow: true, taintToEnd: false });
+    const overflowExport = overflowSource.list();
+    assert.equal(overflowExport[0].proofInvalid, undefined);
+    const overflowTarget = openStore('burst');
+    for (const entry of overflowExport) overflowTarget.add(entry.offsetBytes, entry.reasons, entry);
+    overflowTarget.add(3, 'seq-gap', { anchor: anchor0 });
+    const overflowRuns = build16BitPhaseRuns({ byteLength: 24, byteBase: 0, breaks: overflowTarget.list() });
+    assert.deepEqual(overflowRuns.runs.map((run) => [run.startByte, run.endByte, run.phaseKnown]), [
+      [0, 3, true],
+      [3, 24, false],
+    ]);
+    assert.equal(describeBreakPhases(overflowTarget.list(), { width: LA_WIDTH_16 })[0].phaseSource, 'break-table-overflow');
+  }
+});

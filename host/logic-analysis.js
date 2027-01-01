@@ -888,6 +888,13 @@ function normalizedProofReasons(reasons) {
 export function parsePhaseProof(source, { reasons = undefined } = {}) {
   const result = { state: 'none', anchor: null, lostByteCount: null };
   if (source === null || typeof source !== 'object' || Array.isArray(source)) return result;
+  if (source.proofInvalid === true) {
+    // Sticky conflict marker exported by the bounded break stores: once a
+    // break offset's proof has been contradicted, copying the entry must not
+    // let the target store reopen the phase with a later proof.
+    result.state = 'invalid';
+    return result;
+  }
   const hasAnchor = source.anchor !== undefined;
   const hasLostByteCount = source.lostByteCount !== undefined;
   const hasLostBytes = source.lostBytes !== undefined;

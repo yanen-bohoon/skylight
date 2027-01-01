@@ -230,12 +230,15 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
             taintToEnd: true,
             ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
           }
-          : {
-            ...(entry.proofInvalid === true || entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
-            ...(entry.proofInvalid === true || !Number.isInteger(entry.lostByteCount)
-              ? {}
-              : { lostByteCount: entry.lostByteCount }),
-          }),
+          : entry.proofInvalid === true
+            // Conflict poison is sticky: export it so copying the entry into
+            // another tracker/Burst/Stream store keeps the offset fail-closed
+            // against any later proof written at the same offset.
+            ? { proofInvalid: true }
+            : {
+              ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+              ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+            }),
       }));
       if (dropped > 0) {
         const reasons = [BREAK_TABLE_OVERFLOW_REASON];

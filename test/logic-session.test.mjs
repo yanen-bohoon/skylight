@@ -19,6 +19,7 @@ import {
 import {
   BREAK_TABLE_OVERFLOW_REASON,
   MAX_STORE_BREAKS,
+  createBreakTracker,
 } from '../host/logic-stream.js';
 import { build16BitPhaseRuns } from '../host/logic-analysis.js';
 
@@ -2577,5 +2578,165 @@ test('item349 round2 stream out-of-order conflicting proofs stay phase-unknown a
     }
   } finally {
     await session.close();
+  }
+});
+
+test('item349 round3 copied conflict poison keeps stream and burst sessions phase-unknown after later same-offset proofs', async () => {
+  const bytes = new Uint8Array(24);
+  // Non-zero suffix bytes so any sample wrongly decoded from the tainted
+  // suffix (offset 10 onward) would differ from the trusted zero prefix.
+  bytes.fill(0x5a, 10);
+  const anchor0 = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  const proofVariants = [
+    ['lostByteCount', { lostByteCount: 1 }],
+    ['lostBytes', { lostBytes: 1 }],
+    ['anchor', { anchor: anchor0 }],
+  ];
+  const poisonedExport = () => {
+    const source = createBreakTracker();
+    source.add(10, 'seq-gap', { lostByteCount: 2 });
+    source.add(10, 'seq-gap', { lostByteCount: 1 });
+    const exported = source.list();
+    assert.equal(exported.length, 1);
+    assert.equal(exported[0].proofInvalid, true);
+    assert.equal(exported[0].anchor, undefined);
+    assert.equal(exported[0].lostByteCount, undefined);
+    return exported;
+  };
+  const assertSessionFailClosed = (session, capture, integrity, label) => {
+    assert.equal(capture.complete, false, label);
+    assert.equal(capture.phaseUnknown, true, label);
+    assert.ok(Array.isArray(integrity.reasons) && integrity.reasons.includes('phase-unknown'), label);
+    assert.equal(capture.breaks.length, 1, label);
+    const breakEntry = capture.breaks[0];
+    assert.equal(breakEntry.offsetBytes, 10, label);
+    assert.equal(breakEntry.phase, 'unknown', label);
+    assert.equal(breakEntry.phaseUnknown, true, label);
+    assert.equal(breakEntry.phaseSource, 'unproven', label);
+    assert.equal(breakEntry.lostByteCount, undefined, label);
+    assert.equal(breakEntry.anchor, undefined, label);
+    assert.ok(breakEntry.reasons.includes('seq-gap'), label);
+    assert.ok(breakEntry.reasons.includes('phase-unknown'), label);
+
+    const measured = session.measure({ channels: [0, 8] });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    assert.equal(measured.value.phaseUnknown, true, label);
+    assert.equal(measured.value.complete, false, label);
+    assert.notEqual(measured.value.precision, 'sample', label);
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), label);
+    for (const channel of measured.value.channels) {
+      assert.notEqual(channel.precision, 'sample', label);
+      assert.equal(channel.edgeCount, 0, label);
+    }
+
+    const edges = session.readEdges({ channels: [0, 8], limit: 100 });
+    assert.equal(edges.ok, true, JSON.stringify(edges));
+    assert.equal(edges.value.phaseUnknown, true, label);
+    assert.notEqual(edges.value.precision, 'sample', label);
+    assert.ok(edges.value.completenessReasons.includes('phase-unknown'), label);
+    assert.equal(edges.value.edgeCount, 0, label);
+    assert.deepEqual(edges.value.edges, [], label);
+
+    const full = session.readSamples({ limit: 100 });
+    assert.equal(full.ok, true, JSON.stringify(full));
+    assert.equal(full.value.phase, 'unknown', label);
+    assert.equal(full.value.phaseUnknown, true, label);
+    assert.equal(full.value.samplesSuppressed, true, label);
+    assert.deepEqual(full.value.samples, [], label);
+    assert.equal(full.value.sampleCount, 0, label);
+    assert.equal(full.value.complete, false, label);
+    assert.ok(full.value.incompleteReasons.includes('phase-unknown'), label);
+
+    // No pagination limit may decode a sample from the tainted suffix.
+    for (let limit = 1; limit <= 8; limit += 1) {
+      const pages = paginateSamplePages(session, limit);
+      assert.equal(pages[pages.length - 1].eof, true, `${label} limit=${limit}`);
+      let offset = 0;
+      for (const page of pages) {
+        const pageLabel = `${label} limit=${limit} offset=${page.offsetBytes}`;
+        assert.equal(page.offsetBytes, offset, pageLabel);
+        offset += page.byteLength;
+        for (const sample of page.samples) assert.equal(sample, 0, pageLabel);
+        if (page.offsetBytes + page.byteLength > 10) {
+          assert.equal(page.phase, 'unknown', pageLabel);
+          assert.equal(page.phaseUnknown, true, pageLabel);
+          assert.equal(page.samplesSuppressed, true, pageLabel);
+          assert.deepEqual(page.samples, [], pageLabel);
+          assert.equal(page.sampleCount, 0, pageLabel);
+          assert.ok(page.incompleteReasons.includes('phase-unknown'), pageLabel);
+        } else {
+          assert.equal(page.phase, 'known', pageLabel);
+          assert.equal(page.phaseUnknown, false, pageLabel);
+          assert.equal(page.samplesSuppressed, undefined, pageLabel);
+        }
+      }
+      assert.equal(offset, bytes.length, `${label} limit=${limit} byte coverage`);
+    }
+  };
+
+  for (const [proofLabel, proof] of proofVariants) {
+    // Stream session: copy the exported conflict into the capture store via
+    // the same addBreak(offset, reasons, entry) shape the production copy
+    // path uses, then write a later same-offset proof before bytes arrive.
+    {
+      const { fake, session } = await makeSession();
+      try {
+        const started = await session.startStream({ config: { width: 16, clkSrc: 1, sampleCount: 32 } });
+        assert.equal(started.ok, true, JSON.stringify(started));
+        const store = session.currentCapture.store;
+        for (const entry of poisonedExport()) store.addBreak(entry.offsetBytes, entry.reasons, entry);
+        store.addBreak(10, 'seq-gap', proof);
+        fake.emitStream(bytes, { chunkSize: 500 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const stopped = await session.stop();
+        assert.equal(stopped.ok, true, JSON.stringify(stopped));
+        assertSessionFailClosed(
+          session,
+          stopped.value.capture,
+          stopped.value.integrity,
+          `stream:${proofLabel}`,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+
+    // Burst session: inject the copied conflict and later proof into the
+    // capture store during the burst readback before the data frames arrive.
+    {
+      let sessionRef = null;
+      let injected = false;
+      const { session } = await makeSession({
+        sampleData: bytes,
+        onRequest({ opcode, seq, fake: fakeApi }) {
+          if (opcode !== SKY_OPCODES.LA_READ_BURST || injected) return false;
+          injected = true;
+          const body = new Uint8Array(8);
+          body[0] = bytes.length;
+          body[1] = bytes.length >> 8;
+          fakeApi.transport.pushRaw(encodeSky1Response(opcode, seq, SKY_STATUS.OK, body));
+          const store = sessionRef.currentCapture.store;
+          for (const entry of poisonedExport()) store.addBreak(entry.offsetBytes, entry.reasons, entry);
+          store.addBreak(10, 'seq-gap', proof);
+          fakeApi.transport.pushRaw(encodeSkylFrame(10, bytes.subarray(0, 3)));
+          fakeApi.transport.pushRaw(encodeSkylFrame(11, bytes.subarray(3)));
+          return true;
+        },
+      });
+      sessionRef = session;
+      try {
+        const started = await session.startBurst({ config: { width: 16, clkSrc: 1, sampleCount: 12 } });
+        assert.equal(started.ok, true, JSON.stringify(started));
+        assert.equal(injected, true);
+        assertSessionFailClosed(
+          session,
+          started.value,
+          started.value.integrity,
+          `burst:${proofLabel}`,
+        );
+      } finally {
+        await session.close();
+      }
+    }
   }
 });
