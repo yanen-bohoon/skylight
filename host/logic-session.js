@@ -476,8 +476,15 @@ export class LogicSession {
           previousSeq: observed.event.previousSeq,
           seq: observed.event.seq,
           expectedSeq: observed.event.expectedSeq,
+          classification: observed.event.classification,
           missingFrames: observed.event.missingFrames,
+          missingFramesDefinite: observed.event.missingFramesDefinite,
           wrapAmbiguous: observed.event.wrapAmbiguous,
+          ambiguous: observed.event.ambiguous,
+          ambiguity: observed.event.ambiguity,
+          legacyGapFrames: observed.event.legacyGapFrames,
+          forwardAdvanceFrames: observed.event.forwardAdvanceFrames,
+          backwardAdvanceFrames: observed.event.backwardAdvanceFrames,
         });
       }
       if (collector.expected !== null && collector.receivedBytes >= collector.expected) {
@@ -519,8 +526,15 @@ export class LogicSession {
         previousSeq: observed.event.previousSeq,
         seq: observed.event.seq,
         expectedSeq: observed.event.expectedSeq,
+        classification: observed.event.classification,
         missingFrames: observed.event.missingFrames,
+        missingFramesDefinite: observed.event.missingFramesDefinite,
         wrapAmbiguous: observed.event.wrapAmbiguous,
+        ambiguous: observed.event.ambiguous,
+        ambiguity: observed.event.ambiguity,
+        legacyGapFrames: observed.event.legacyGapFrames,
+        forwardAdvanceFrames: observed.event.forwardAdvanceFrames,
+        backwardAdvanceFrames: observed.event.backwardAdvanceFrames,
       });
     }
   }
@@ -756,6 +770,13 @@ export class LogicSession {
       aligned: entry.offsetBytes % sampleBytes === 0,
       reason: entry.reason,
       reasons: [...entry.reasons],
+      ...(entry.overflow === true
+        ? {
+          overflow: true,
+          taintToEnd: entry.taintToEnd === true,
+          ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+        }
+        : {}),
     }));
     return {
       sessionId: this.#sessionId,
@@ -779,8 +800,10 @@ export class LogicSession {
       oldestOffset: stats.oldestOffset,
       hostRingOverwritten: stats.overwrittenBytes,
       breaks,
-      breakCount: breaks.length,
+      breakCount: stats.breakCount ?? breaks.length,
       breaksDropped: stats.breaksDropped ?? 0,
+      breaksOverflow: stats.breaksOverflow === true,
+      ...(stats.firstDroppedOffsetBytes === undefined ? {} : { firstDroppedOffsetBytes: stats.firstDroppedOffsetBytes }),
       sampleCount: capture.config.width === LA_WIDTH_16
         ? Math.floor(stats.bufferedBytes / 2)
         : stats.bufferedBytes,
@@ -1099,9 +1122,17 @@ export class LogicSession {
       ? (capture.receivedBytes % 2)
       : 0;
     const truncatedBytes = capture.readTruncatedBytes + oddSampleBytes + (storeStats.overflowBytes ?? 0);
+    const classificationCounts = seqStats.classificationCounts
+      ?? seqStats.sequence?.classificationCounts
+      ?? {};
     return {
       seqGaps: seqStats.seqGaps,
       gapFrames: seqStats.gapFrames,
+      seqDuplicate: Number(classificationCounts.duplicate ?? 0) || 0,
+      seqOutOfOrder: Number(classificationCounts['out-of-order'] ?? 0) || 0,
+      seqForwardJump: Number(classificationCounts['forward-jump'] ?? 0) || 0,
+      seqWrapAmbiguous: Number(classificationCounts['wrap-ambiguous'] ?? 0) || 0,
+      seqAmbiguousEvents: Number(seqStats.ambiguousCount ?? 0) || 0,
       badMagic: parserDiff.badMagic,
       badLength: parserDiff.badLength,
       badHeaderCrc: parserDiff.badHeaderCrc,
@@ -1118,11 +1149,25 @@ export class LogicSession {
 
   #recordTailParserBreak(capture) {
     if (capture === null || capture.store === null || typeof capture.store.addBreak !== 'function') return;
+    // A capture boundary is not a stream boundary: flush the parser so a partial
+    // trailing header or payload is counted as a short frame/resync and recorded
+    // as a tail break instead of being silently left in the parser buffer.
+    if (this.#parser.pendingBytes > 0) {
+      const flushedEvents = this.#parser.flush();
+      for (const event of flushedEvents) {
+        if (event.type === 'sky1') this.#handleControlFrame(event);
+        else if (event.type === 'skyl') this.#handleDataFrame(event);
+      }
+    }
     const current = snapshotParserCounters(this.#parserSnapshot());
     const loss = parserLossSince(capture.lastParserCounters, current);
     if (loss.reasons.length > 0) {
       const stats = capture.store.stats();
       capture.store.addBreak(stats.newestOffset, loss.reasons);
+    } else if (this.#parser.pendingBytes > 0) {
+      // Defensive fail-closed path if a parser tail could not be drained.
+      const stats = capture.store.stats();
+      capture.store.addBreak(stats.newestOffset, ['short-frame', 'resync']);
     }
     capture.lastParserCounters = current;
   }
@@ -1303,7 +1348,7 @@ export class LogicSession {
         if (readResult.bytes.length > 0) capture.store.append(readResult.bytes);
         const readBreaks = typeof readResult.store?.breaks === 'function' ? readResult.store.breaks() : [];
         for (const entry of readBreaks) {
-          capture.store.addBreak(entry.offsetBytes, entry.reasons);
+          capture.store.addBreak(entry.offsetBytes, entry.reasons, entry);
         }
         if (readResult.truncated) capture.readTruncatedBytes += readResult.truncatedBytes;
       } else {
@@ -1472,6 +1517,14 @@ export class LogicSession {
         reason: 'disconnected',
         captureState: this.#captureState,
       }), { executed: false, outcome: 'unknown' });
+    }
+    // Drain an incomplete parser tail before STOP: otherwise a partial SKYL
+    // header/payload would consume the bytes of the STOP response and stall the
+    // control handshake. The partial tail is counted (short-frame/resync) and
+    // recorded as a tail break on the active capture.
+    const tailCapture = this.#capture;
+    if (tailCapture !== null && tailCapture.final !== true && tailCapture.mode === 'stream' && this.#parser.pendingBytes > 0) {
+      this.#recordTailParserBreak(tailCapture);
     }
     const stopTimeoutMs = Math.max(1, this.#timeouts.stop);
     const stopDeadlineAt = Date.now() + stopTimeoutMs;
@@ -1973,7 +2026,7 @@ export class LogicSession {
   readEdges(params = {}) {
     const selected = this.#captureBytesForAnalysis(params.captureId, params.generation);
     if (selected.error !== undefined) return selected.error;
-    const { capture, bytes, rate, status, stats, sampleBaseOffset } = selected;
+    const { capture, bytes, rate, status, stats, sampleBaseOffset, breaks } = selected;
     const cursor = params.cursor;
     const result = extractEdges({
       bytes,
@@ -1991,6 +2044,7 @@ export class LogicSession {
       complete: capture.complete === true,
       integrity: capture.integrity,
       sampleBaseOffset,
+      breaks,
     });
     if (result.ok !== true) {
       if (result.error?.code === LOGIC_ERROR_CODES.CURSOR_EXPIRED) {

@@ -223,6 +223,11 @@ function normalizeHostCounters(host = {}) {
     receivedBytes: Number.isFinite(host.receivedBytes) ? host.receivedBytes : null,
     expectedBytes: Number.isFinite(host.expectedBytes) ? host.expectedBytes : null,
     gapFrames: Number(host.gapFrames ?? 0) || 0,
+    seqDuplicate: Number(host.seqDuplicate ?? 0) || 0,
+    seqOutOfOrder: Number(host.seqOutOfOrder ?? 0) || 0,
+    seqForwardJump: Number(host.seqForwardJump ?? 0) || 0,
+    seqWrapAmbiguous: Number(host.seqWrapAmbiguous ?? 0) || 0,
+    seqAmbiguousEvents: Number(host.seqAmbiguousEvents ?? 0) || 0,
   };
 }
 
@@ -350,6 +355,16 @@ export function buildIntegrity({
     reserved1: s.reserved1 ?? 0,
     seqGaps: counts.seqGaps,
     gapFrames: counts.gapFrames,
+    sequence: {
+      classificationCounts: {
+        duplicate: counts.seqDuplicate,
+        'out-of-order': counts.seqOutOfOrder,
+        'forward-jump': counts.seqForwardJump,
+        'wrap-ambiguous': counts.seqWrapAmbiguous,
+      },
+      ambiguousCount: counts.seqAmbiguousEvents,
+      note: 'seqGaps/gapFrames preserve the legacy u16 forward-delta accounting; duplicate/out-of-order/wrap-ambiguous gaps are not definite missing-frame counts',
+    },
     badMagic: counts.badMagic,
     badLength: counts.badLength,
     badHeaderCrc: counts.badHeaderCrc,
@@ -449,6 +464,13 @@ export function extractEdges({
   complete = null,
   integrity = null,
   sampleBaseOffset = 0,
+  breaks = undefined,
+  breakOffsets = undefined,
+  gapOffsets = undefined,
+  gaps = undefined,
+  discontinuities = undefined,
+  breakUnit = 'byte',
+  breaksUnit = undefined,
 } = {}) {
   const selection = parseChannelSelection({ channels, channelMask }, width);
   if (selection.ok !== true) {
@@ -539,18 +561,58 @@ export function extractEdges({
     }
     endRelative = Math.min(totalRelative, startRelative + sampleCount);
   }
+  const defaultUnit = (breaksUnit ?? breakUnit) === 'sample' ? 'sample' : 'byte';
+  const rawBreaks = breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [];
+  const normalizedBreaks = normalizeBreakOffsets(rawBreaks, {
+    width,
+    sampleBaseOffset: base,
+    unit: defaultUnit,
+  });
+  // Full-buffer segmentation distinguishes a true break boundary from a plain
+  // offsetSamples/cursor start inside a continuous segment.
+  const fullLayout = buildWindowSegmentation({ start: 0, end: totalRelative, base, breaks: normalizedBreaks });
+  const windowLayout = buildWindowSegmentation({ start: startRelative, end: endRelative, base, breaks: normalizedBreaks });
+  const breakReasons = [];
+  for (const entry of windowLayout.breaksInWindow) {
+    for (const reason of entry.reasons) {
+      if (!breakReasons.includes(reason)) breakReasons.push(reason);
+    }
+  }
+  const integrityReasons = Array.isArray(integrity?.reasons)
+    ? integrity.reasons.filter((reason) => typeof reason === 'string' && reason !== '')
+    : [];
+  const completenessReasons = [];
+  for (const reason of [...breakReasons, ...integrityReasons]) {
+    if (!completenessReasons.includes(reason)) completenessReasons.push(reason);
+  }
+  if (unpacked.truncatedBytes > 0 && !completenessReasons.includes('truncated')) completenessReasons.push('truncated');
+  if (complete === false && completenessReasons.length === 0) completenessReasons.push('capture-incomplete');
+  const windowHasLoss = windowLayout.breaksInWindow.length > 0 || unpacked.truncatedBytes > 0 || complete === false;
+  const resultComplete = windowHasLoss ? false : complete;
+
+  const scanSegments = [];
+  for (const segment of fullLayout.segments) {
+    const clippedStart = Math.max(startRelative, segment.start);
+    const clippedEnd = Math.min(endRelative, segment.end);
+    if (clippedEnd > clippedStart) {
+      scanSegments.push({ start: clippedStart, end: clippedEnd, segmentStart: segment.start });
+    }
+  }
   const selectionCount = selection.channels.length;
   const edges = [];
   let hasMore = false;
   let nextCursor = null;
   let scannedSamples = 0;
-  if (startRelative < endRelative) {
+  for (let segmentIndex = 0; segmentIndex < scanSegments.length && !hasMore; segmentIndex += 1) {
+    const segment = scanSegments[segmentIndex];
     const previous = new Map();
-    if (startRelative === 0) {
-      const first = unpacked.samples[0] ?? 0;
-      for (const channel of selection.channels) previous.set(channel, (first >>> channel) & 1);
-      scannedSamples = 1;
-    } else {
+    const isFirst = segmentIndex === 0;
+    // Resume inside a continuous segment (cursor/offset mid-segment) keeps the
+    // previous level from sample-1; a segment that begins at a break resets the
+    // comparison level to its first sample so no cross-break edge is emitted.
+    const continuesFromBefore = isFirst && startRelative > segment.segmentStart;
+    let scanStart;
+    if (continuesFromBefore) {
       const before = unpacked.samples[startRelative - 1] ?? 0;
       for (const channel of selection.channels) previous.set(channel, (before >>> channel) & 1);
       if (channelStart > 0) {
@@ -562,11 +624,16 @@ export function extractEdges({
           previous.set(channel, (resumeValue >>> channel) & 1);
         }
       }
+      scanStart = startRelative;
+    } else {
+      const first = unpacked.samples[segment.start] ?? 0;
+      for (const channel of selection.channels) previous.set(channel, (first >>> channel) & 1);
+      scannedSamples += 1;
+      scanStart = segment.start + 1;
     }
-    const scanStart = startRelative === 0 ? 1 : startRelative;
-    for (let relative = scanStart; relative < endRelative && !hasMore; relative += 1) {
+    for (let relative = scanStart; relative < segment.end && !hasMore; relative += 1) {
       const value = unpacked.samples[relative];
-      const firstChannelIndex = relative === startRelative && startRelative > 0 ? channelStart : 0;
+      const firstChannelIndex = continuesFromBefore && relative === startRelative ? channelStart : 0;
       for (let channelIndex = firstChannelIndex; channelIndex < selectionCount; channelIndex += 1) {
         const channel = selection.channels[channelIndex];
         const level = (value >>> channel) & 1;
@@ -600,6 +667,19 @@ export function extractEdges({
       if (!hasMore) scannedSamples += 1;
     }
   }
+  const breaksValue = normalizedBreaks.map((entry) => ({
+    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+    startSample: entry.gapStart,
+    endSample: entry.gapEnd,
+    atSample: entry.atSample,
+    aligned: entry.aligned !== false,
+    ...(entry.overflow === true ? { overflow: true } : {}),
+    ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
+    ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+    reason: entry.reasons[0],
+    reasons: [...entry.reasons],
+  }));
   return {
     ok: true,
     value: {
@@ -621,10 +701,24 @@ export function extractEdges({
       totalSamples,
       truncated: unpacked.truncatedBytes > 0,
       truncatedBytes: unpacked.truncatedBytes,
+      gapRanges: windowLayout.gapRanges,
+      gaps: windowLayout.gapRanges,
+      breaks: breaksValue,
+      complete: resultComplete,
+      completeness: {
+        complete: resultComplete,
+        reasons: completenessReasons,
+        breakReasons,
+        integrityReasons,
+        gapCount: windowLayout.gapRanges.length,
+        breakCount: windowLayout.breaksInWindow.length,
+      },
+      incompleteReasons: completenessReasons,
+      completenessReasons,
+      reasons: completenessReasons,
       rate,
       precision: 'sample',
       uncertaintySamples: 1,
-      complete,
       integrity,
     },
   };
@@ -808,6 +902,11 @@ function parseBreakEntry(item, { width, sampleBaseOffset, defaultUnit }) {
   const unit = item.unit ?? item.units ?? null;
   const extra = {};
   if (Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) extra.rawOffsetBytes = item.offsetBytes;
+  if (item.overflow === true || item.taintToEnd === true || finalReasons.includes('break-table-overflow')) {
+    extra.overflow = true;
+    extra.taintToEnd = item.taintToEnd !== false;
+    if (Number.isInteger(item.droppedBreaks) && item.droppedBreaks > 0) extra.droppedBreaks = item.droppedBreaks;
+  }
   if (item.aligned === false && Number.isInteger(item.offsetBytes) && item.offsetBytes >= 0) {
     return sampleBreakFromByteOffset(item.offsetBytes, width, finalReasons, extra);
   }
@@ -889,6 +988,11 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (Number.isInteger(parsed.rawOffsetBytes) && parsed.rawOffsetBytes >= 0 && entry.offsetBytes === undefined) {
       entry.offsetBytes = parsed.rawOffsetBytes;
     }
+    if (parsed.overflow === true || parsed.taintToEnd === true) {
+      entry.overflow = true;
+      entry.taintToEnd = parsed.taintToEnd !== false;
+      if (Number.isInteger(parsed.droppedBreaks) && parsed.droppedBreaks > 0) entry.droppedBreaks = parsed.droppedBreaks;
+    }
     const key = `${entry.gapStart}:${entry.gapEnd}`;
     const existing = merged.get(key);
     if (existing === undefined) {
@@ -901,6 +1005,9 @@ export function normalizeBreakOffsets(rawBreaks, {
     if (existing.offsetBytes === undefined && entry.offsetBytes !== undefined) existing.offsetBytes = entry.offsetBytes;
     if (existing.offsetSamples === undefined && entry.offsetSamples !== undefined) existing.offsetSamples = entry.offsetSamples;
     if (entry.aligned === false) existing.aligned = false;
+    if (entry.overflow === true) existing.overflow = true;
+    if (entry.taintToEnd === true) existing.taintToEnd = true;
+    if (existing.droppedBreaks === undefined && entry.droppedBreaks !== undefined) existing.droppedBreaks = entry.droppedBreaks;
   }
   const normalized = [...merged.values()];
   for (const entry of normalized) {
@@ -917,6 +1024,20 @@ function buildWindowSegmentation({ start, end, base, breaks }) {
   const cuts = new Set();
   const excluded = [];
   for (const entry of breaks) {
+    if (entry.taintToEnd === true) {
+      // Overflow sentinel: every sample from the earliest dropped break onward
+      // is untrusted, so fail closed by excluding the whole suffix from the window.
+      const inside = entry.gapStart < windowEndAbs
+        || (windowStartAbs === windowEndAbs && entry.gapStart <= windowStartAbs);
+      if (!inside) continue;
+      breaksInWindow.push(entry);
+      const relativeStart = Math.max(start, entry.gapStart - base);
+      if (relativeStart < end) {
+        excluded.push([relativeStart, end]);
+        cuts.add(relativeStart);
+      }
+      continue;
+    }
     const zeroWidth = entry.gapEnd <= entry.gapStart;
     const inside = zeroWidth
       ? (entry.gapStart >= windowStartAbs && entry.gapStart <= windowEndAbs)
@@ -969,16 +1090,22 @@ function buildWindowSegmentation({ start, end, base, breaks }) {
     }
     if (cursor < segmentEnd) segments.push({ start: cursor, end: segmentEnd });
   }
-  const gapRanges = breaksInWindow.map((entry) => ({
-    startSample: entry.gapStart,
-    endSample: entry.gapEnd,
-    atSample: entry.atSample,
-    ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
-    ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
-    ...(entry.aligned === false ? { aligned: false } : {}),
-    reason: entry.reasons[0],
-    reasons: [...entry.reasons],
-  }));
+  const gapRanges = breaksInWindow.map((entry) => {
+    const taintToEnd = entry.taintToEnd === true;
+    return {
+      startSample: entry.gapStart,
+      endSample: taintToEnd ? Math.max(entry.gapEnd, base + end) : entry.gapEnd,
+      atSample: entry.atSample,
+      ...(entry.offsetBytes === undefined ? {} : { offsetBytes: entry.offsetBytes }),
+      ...(entry.offsetSamples === undefined ? {} : { offsetSamples: entry.offsetSamples }),
+      ...(entry.aligned === false ? { aligned: false } : {}),
+      ...(entry.overflow === true ? { overflow: true } : {}),
+      ...(taintToEnd ? { taintToEnd: true } : {}),
+      ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+      reason: entry.reasons[0],
+      reasons: [...entry.reasons],
+    };
+  });
   return { segments, gapRanges, breaksInWindow };
 }
 
@@ -1072,7 +1199,8 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
   const truncatedEnd = lastLevel === 1 || (edges > 0 && lastEdgeDirection === 'falling');
   const truncatedAny = truncatedStart || truncatedEnd || hasBreaks;
   const dutyStat = statOfValues(duties);
-  const statMeta = { complete: !hasBreaks, reasons: reasonList };
+  const statsComplete = !hasBreaks && reasonList.length === 0;
+  const statMeta = { complete: statsComplete, reasons: reasonList };
   return {
     channel,
     samplesScanned,
@@ -1081,7 +1209,7 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
     fallingCount,
     lastEdgeSample: lastEdgeIndex === null ? null : sampleBaseOffset + lastEdgeIndex,
     flat: edges === 0,
-    complete: !hasBreaks,
+    complete: statsComplete,
     incompleteReasons: reasonList,
     truncated: { start: truncatedStart, end: truncatedEnd, any: truncatedAny, breaks: hasBreaks },
     pulseWidth: {
@@ -1098,8 +1226,8 @@ function measureChannel(samples, channel, start, end, rate, sampleBaseOffset = 0
       last: dutyStat.last,
       unit: 'ratio',
       precision: 'sample',
-      complete: !hasBreaks,
-      incomplete: hasBreaks,
+      complete: statsComplete,
+      incomplete: !statsComplete,
       reasons: reasonList,
       note: 'duty cycle is exact at sample resolution; seconds not involved',
     },
@@ -1197,6 +1325,7 @@ export function measureChannels({
   for (const reason of [...breakReasons, ...integrityReasons]) {
     if (!completenessReasons.includes(reason)) completenessReasons.push(reason);
   }
+  if (unpacked.truncatedBytes > 0 && !completenessReasons.includes('truncated')) completenessReasons.push('truncated');
   if (complete === false && completenessReasons.length === 0) completenessReasons.push('capture-incomplete');
   const windowHasLoss = layout.breaksInWindow.length > 0 || unpacked.truncatedBytes > 0 || complete === false;
   const resultComplete = windowHasLoss ? false : complete;
@@ -1226,6 +1355,9 @@ export function measureChannels({
     endSample: entry.gapEnd,
     atSample: entry.atSample,
     aligned: entry.aligned !== false,
+    ...(entry.overflow === true ? { overflow: true } : {}),
+    ...(entry.taintToEnd === true ? { taintToEnd: true } : {}),
+    ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
     reason: entry.reasons[0],
     reasons: [...entry.reasons],
   }));

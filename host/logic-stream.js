@@ -15,7 +15,8 @@ function copyBytes(bytes) {
   return Uint8Array.from(bytes ?? []);
 }
 
-const MAX_STORE_BREAKS = 16384;
+export const MAX_STORE_BREAKS = 16384;
+export const BREAK_TABLE_OVERFLOW_REASON = 'break-table-overflow';
 
 function normalizeBreakReasons(input) {
   const list = Array.isArray(input) ? input : [input];
@@ -33,12 +34,19 @@ function normalizeBreakReasons(input) {
  * captured device sample stream is not continuous (seq gap, bad frame, resync).
  * Missing duration is unknown, so each entry records the byte offset of the
  * discontinuity plus one or more reasons instead of inventing sample counts.
+ *
+ * When the bounded table is full, later break offsets cannot be stored. Instead
+ * of silently forgetting them (which would splice samples across a lost break),
+ * the tracker keeps the earliest dropped offset as a fail-closed overflow
+ * sentinel that taints the whole suffix to the end of the store.
  */
-function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
+export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
   const entries = [];
   let dropped = 0;
+  let firstDroppedOffset = null;
+  const droppedReasons = [];
   return {
-    add(offsetBytes, reasons) {
+    add(offsetBytes, reasons, meta = null) {
       if (!Number.isFinite(offsetBytes) || offsetBytes < 0) return null;
       const offset = Math.trunc(offsetBytes);
       const normalized = normalizeBreakReasons(reasons);
@@ -48,25 +56,60 @@ function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
         for (const reason of normalized) {
           if (!last.reasons.includes(reason)) last.reasons.push(reason);
         }
+        if (meta?.taintToEnd === true) last.taintToEnd = true;
         return last;
       }
       if (entries.length >= maxBreaks) {
         dropped += 1;
+        if (firstDroppedOffset === null || offset < firstDroppedOffset) firstDroppedOffset = offset;
+        for (const reason of normalized) {
+          if (!droppedReasons.includes(reason)) droppedReasons.push(reason);
+        }
         return null;
       }
       const entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
+      if (meta?.overflow === true || normalized.includes(BREAK_TABLE_OVERFLOW_REASON)) {
+        entry.overflow = true;
+        entry.taintToEnd = meta?.taintToEnd !== false;
+        if (Number.isInteger(meta?.droppedBreaks) && meta.droppedBreaks > 0) {
+          entry.droppedBreaks = meta.droppedBreaks;
+        }
+      }
       entries.push(entry);
       return entry;
     },
     list() {
-      return entries.map((entry) => ({
+      const result = entries.map((entry) => ({
         offsetBytes: entry.offsetBytes,
         reason: entry.reason,
         reasons: [...entry.reasons],
+        ...(entry.overflow === true
+          ? {
+            overflow: true,
+            taintToEnd: entry.taintToEnd === true,
+            ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
+          }
+          : {}),
       }));
+      if (dropped > 0) {
+        result.push({
+          offsetBytes: firstDroppedOffset,
+          reason: BREAK_TABLE_OVERFLOW_REASON,
+          reasons: [BREAK_TABLE_OVERFLOW_REASON, ...droppedReasons],
+          overflow: true,
+          taintToEnd: true,
+          droppedBreaks: dropped,
+        });
+      }
+      return result;
     },
     stats() {
-      return { breakCount: entries.length, breaksDropped: dropped };
+      return {
+        breakCount: entries.length,
+        breaksDropped: dropped,
+        breaksOverflow: dropped > 0,
+        ...(firstDroppedOffset === null ? {} : { firstDroppedOffsetBytes: firstDroppedOffset }),
+      };
     },
   };
 }
@@ -119,11 +162,11 @@ export function createBurstStore({ maxBytes = LOGIC_LIMITS.maxCaptureBytes } = {
         eof: offsetBytes + take >= length,
       };
     },
-    recordBreak(offsetBytes, reasons) {
-      return breakTracker.add(offsetBytes, reasons);
+    recordBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
     },
-    addBreak(offsetBytes, reasons) {
-      return breakTracker.add(offsetBytes, reasons);
+    addBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
     },
     breaks() {
       return breakTracker.list();
@@ -246,11 +289,11 @@ export function createStreamRing({
         newestOffset: newest,
       };
     },
-    recordBreak(offsetBytes, reasons) {
-      return breakTracker.add(offsetBytes, reasons);
+    recordBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
     },
-    addBreak(offsetBytes, reasons) {
-      return breakTracker.add(offsetBytes, reasons);
+    addBreak(offsetBytes, reasons, meta = null) {
+      return breakTracker.add(offsetBytes, reasons, meta);
     },
     breaks() {
       return breakTracker.list();

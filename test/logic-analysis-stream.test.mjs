@@ -11,6 +11,8 @@ import {
   unpackSamples,
 } from '../host/logic-analysis.js';
 import {
+  BREAK_TABLE_OVERFLOW_REASON,
+  MAX_STORE_BREAKS,
   createBurstStore,
   createLogicEventRing,
   createStreamRing,
@@ -539,4 +541,216 @@ test('16-bit breaks convert byte offsets to sample boundaries and exclude an una
     { startSample: 2, endSample: 4, sampleCount: 2 },
   ]);
   assert.equal(unaligned.value.channels[0].pulseWidth.high.count, 0);
+});
+
+test('break table capacity boundary keeps 16384 entries and overflow is fail-closed', () => {
+  assert.equal(MAX_STORE_BREAKS, 16384);
+  const store = createBurstStore({ maxBytes: 20000 });
+  store.append(new Uint8Array(16384));
+  for (let index = 0; index < MAX_STORE_BREAKS; index += 1) {
+    assert.notEqual(store.addBreak(index, 'synthetic'), null);
+  }
+  let stats = store.stats();
+  assert.equal(stats.breakCount, MAX_STORE_BREAKS);
+  assert.equal(stats.breaksDropped, 0);
+  assert.equal(stats.breaksOverflow, false);
+  assert.equal(stats.firstDroppedOffsetBytes, undefined);
+  assert.equal(store.breaks().length, MAX_STORE_BREAKS);
+
+  // Same-offset coalescing still works at capacity and is not a dropped break.
+  store.addBreak(MAX_STORE_BREAKS - 1, 'resync');
+  assert.equal(store.breaks().at(-1).reasons.includes('resync'), true);
+  assert.equal(store.stats().breaksDropped, 0);
+
+  // The next distinct offset cannot be stored: it becomes a taint-to-end sentinel.
+  assert.equal(store.addBreak(16388, 'seq-gap'), null);
+  stats = store.stats();
+  assert.equal(stats.breakCount, MAX_STORE_BREAKS);
+  assert.equal(stats.breaksDropped, 1);
+  assert.equal(stats.breaksOverflow, true);
+  assert.equal(stats.firstDroppedOffsetBytes, 16388);
+  const list = store.breaks();
+  assert.equal(list.length, MAX_STORE_BREAKS + 1);
+  assert.deepEqual(list.at(-1), {
+    offsetBytes: 16388,
+    reason: BREAK_TABLE_OVERFLOW_REASON,
+    reasons: [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'],
+    overflow: true,
+    taintToEnd: true,
+    droppedBreaks: 1,
+  });
+});
+
+test('overflowed break table never splices the tainted suffix into fake pulse/period/duty', () => {
+  // Same sample layout as the P1-1 reproduction: concatenating without the
+  // dropped break at offset 16388 yields highPulse=5, period=6, duty=5/6.
+  const store = createBurstStore({ maxBytes: 20000 });
+  store.append(new Uint8Array(16384));
+  for (let index = 0; index < MAX_STORE_BREAKS; index += 1) store.addBreak(index, 'synthetic');
+  store.append(Uint8Array.from([0, 1, 1, 1]));
+  assert.equal(store.addBreak(16388, 'seq-gap'), null);
+  store.append(Uint8Array.from([1, 1, 0, 1, 1, 1, 0]));
+  const result = measureChannels({
+    bytes: store.allBytes(),
+    width: 8,
+    channels: [0],
+    offsetSamples: 16384,
+    sampleCount: 11,
+    breaks: store.breaks(),
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.complete, false);
+  assert.ok(result.value.completeness.reasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+  assert.ok(result.value.completeness.reasons.includes('seq-gap'));
+  assert.deepEqual(result.value.segments, [
+    { startSample: 16384, endSample: 16388, sampleCount: 4 },
+  ]);
+  const channel = result.value.channels[0];
+  assert.equal(channel.complete, false);
+  assert.equal(channel.pulseWidth.high.complete, false);
+  assert.equal(channel.period.complete, false);
+  assert.equal(channel.dutyCycle.complete, false);
+  assert.equal(channel.pulseWidth.high.firstSamples, null);
+  assert.notEqual(channel.pulseWidth.high.firstSamples, 5);
+  assert.equal(channel.period.firstSamples, null);
+  assert.notEqual(channel.period.firstSamples, 6);
+  assert.equal(channel.dutyCycle.first, null);
+  assert.notEqual(channel.dutyCycle.first, 5 / 6);
+  const gap = result.value.gapRanges.find((entry) => entry.overflow === true);
+  assert.equal(gap.startSample, 16388);
+  assert.equal(gap.endSample, 16395);
+  assert.equal(gap.taintToEnd, true);
+  assert.equal(gap.reason, BREAK_TABLE_OVERFLOW_REASON);
+
+  // If the earliest dropped break precedes the window, the whole window is
+  // untrusted and no samples are measured.
+  const tainted = measureChannels({
+    bytes: Uint8Array.from([0, 1, 1, 0]),
+    width: 8,
+    channels: [0],
+    breaks: [{ offsetBytes: 0, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, taintToEnd: true }],
+  });
+  assert.equal(tainted.value.complete, false);
+  assert.deepEqual(tainted.value.segments, []);
+  assert.equal(tainted.value.channels[0].edgeCount, 0);
+  assert.ok(tainted.value.completeness.reasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+});
+
+test('edge extraction respects breaks and never emits a deltaSamples=1 edge across a gap', () => {
+  const gapBytes = Uint8Array.from([0, 0, 1, 1]);
+  const continuous = extractEdges({ bytes: gapBytes, width: 8, channels: [0], limit: 10 });
+  assert.deepEqual(continuous.value.edges.map((entry) => [entry.sampleIndex, entry.direction, entry.deltaSamples]), [
+    [2, 'rising', 1],
+  ]);
+
+  const broken = extractEdges({
+    bytes: gapBytes,
+    width: 8,
+    channels: [0],
+    limit: 10,
+    breaks: [{ offsetBytes: 2, reason: 'seq-gap' }],
+  });
+  assert.equal(broken.ok, true, JSON.stringify(broken));
+  assert.deepEqual(broken.value.edges, []);
+  assert.equal(broken.value.complete, false);
+  assert.ok(broken.value.completeness.reasons.includes('seq-gap'));
+  assert.ok(broken.value.incompleteReasons.includes('seq-gap'));
+  assert.deepEqual(broken.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.reasons]), [
+    [2, 2, ['seq-gap']],
+  ]);
+  assert.equal(broken.value.edges.some((edge) => edge.deltaSamples === 1 && edge.sampleIndex === 2), false);
+
+  // Edges entirely inside contiguous segments remain exact.
+  const mixed = extractEdges({
+    bytes: Uint8Array.from([0, 1, 1, 0]),
+    width: 8,
+    channels: [0],
+    limit: 10,
+    breaks: [{ offsetBytes: 2, reason: 'seq-gap' }],
+  });
+  assert.deepEqual(mixed.value.edges.map((entry) => [entry.sampleIndex, entry.direction, entry.deltaSamples]), [
+    [1, 'rising', 1],
+    [3, 'falling', 1],
+  ]);
+  assert.equal(mixed.value.complete, false);
+
+  // Pagination across a break matches the unpaginated edge list.
+  const paginatedBytes = Uint8Array.from([0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1, 0, 0]);
+  const paginatedBreaks = [
+    { offsetBytes: 4, reason: 'seq-gap' },
+    { offsetBytes: 9, reason: 'bad-frame' },
+  ];
+  const all = extractEdges({ bytes: paginatedBytes, width: 8, channels: [0, 1], breaks: paginatedBreaks, limit: 1024 });
+  const collected = [];
+  let cursor = null;
+  let guard = 0;
+  do {
+    const page = extractEdges({
+      bytes: paginatedBytes,
+      width: 8,
+      channels: [0, 1],
+      breaks: paginatedBreaks,
+      limit: 1,
+      ...(cursor === null ? {} : { cursor }),
+    });
+    assert.equal(page.ok, true, JSON.stringify(page));
+    collected.push(...page.value.edges.map((entry) => `${entry.channel}@${entry.sampleIndex}:${entry.direction}`));
+    cursor = page.value.nextCursor;
+    guard += 1;
+  } while (cursor !== null && guard < 200);
+  assert.deepEqual(
+    collected,
+    all.value.edges.map((entry) => `${entry.channel}@${entry.sampleIndex}:${entry.direction}`),
+  );
+  assert.equal(collected.some((entry) => entry.startsWith('0@4:') || entry.startsWith('0@9:')), false);
+
+  // 16-bit unaligned break excludes the straddling sample and its cross-gap edge.
+  const unaligned = extractEdges({
+    bytes: Uint8Array.from([0, 0, 0, 0, 1, 0, 0, 0]),
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
+  });
+  assert.deepEqual(unaligned.value.edges.map((entry) => entry.sampleIndex), [3]);
+  assert.equal(unaligned.value.complete, false);
+  assert.deepEqual(unaligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.aligned]), [
+    [1, 2, false],
+  ]);
+});
+
+test('16-bit odd trailing byte yields complete:false with non-empty truncated reason', () => {
+  const odd = measureChannels({
+    bytes: Uint8Array.from([0, 1, 0]),
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+  });
+  assert.equal(odd.ok, true, JSON.stringify(odd));
+  assert.equal(odd.value.complete, false);
+  assert.equal(odd.value.truncated, true);
+  assert.equal(odd.value.truncatedBytes, 1);
+  assert.ok(odd.value.completeness.reasons.includes('truncated'));
+  assert.ok(odd.value.incompleteReasons.length > 0);
+  assert.ok(odd.value.incompleteReasons.includes('truncated'));
+  assert.equal(odd.value.channels[0].complete, false);
+  assert.ok(odd.value.channels[0].incompleteReasons.includes('truncated'));
+
+  const edges = extractEdges({
+    bytes: Uint8Array.from([0, 1, 0]),
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+  });
+  assert.equal(edges.value.complete, false);
+  assert.equal(edges.value.truncatedBytes, 1);
+  assert.ok(edges.value.incompleteReasons.includes('truncated'));
+
+  const incomplete = measureChannels({
+    bytes: Uint8Array.from([0, 0]),
+    width: 8,
+    channels: [0],
+    complete: false,
+  });
+  assert.equal(incomplete.value.complete, false);
+  assert.ok(incomplete.value.incompleteReasons.includes('capture-incomplete'));
 });
