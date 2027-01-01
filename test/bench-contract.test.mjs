@@ -2930,6 +2930,235 @@ test('回归二轮 P1-1/P1-2/P2/P3：Host issuer 边界、混合身份、容器�
   assert.equal(profileCollision.reason, 'bench-id-collision');
 });
 
+test('回归 item348：identityEvidenceVerdict 仅信任 Host 证据/派生快照，createStableDeviceId 禁止调用方补 VID/PID', () => {
+  const ITEM_SERIAL = 'ITEM348-SERIAL-0001';
+  const makeSerialEvidence = (overrides = {}) => createHostEvidence({
+    role: 'serial',
+    kind: 'usb-serial',
+    identitySource: IDENTITY_SOURCE.USB_DESCRIPTOR_SERIAL,
+    serial: ITEM_SERIAL,
+    vendorId: '303A',
+    productId: '1001',
+    instanceToken: 'item348-i-1',
+    ...overrides,
+  });
+  const hostA = makeSerialEvidence();
+  const hostB = makeSerialEvidence();
+  assert.equal(hostA.ok, true, JSON.stringify(hostA));
+  assert.equal(hostB.ok, true, JSON.stringify(hostB));
+  const hostDerivedA = createStableDeviceId({ role: 'serial', hostEvidence: hostA });
+  const hostDerivedB = createStableDeviceId({ role: 'serial', hostEvidence: hostB });
+  assert.equal(hostDerivedA.ok, true, JSON.stringify(hostDerivedA));
+  assert.equal(hostDerivedB.ok, true, JSON.stringify(hostDerivedB));
+  const stableId = hostDerivedA.stableDeviceId;
+
+  // 正控 1：两份完整真 Host issuer 证据直接比对。
+  const fullHost = identityEvidenceVerdict(hostA, hostB);
+  assert.equal(fullHost.ok, true, JSON.stringify(fullHost));
+  assert.equal(fullHost.contextVerified, true);
+  assert.equal(fullHost.vidPidMatched, true);
+  assert.equal(fullHost.instanceMatched, true);
+  // 正控 2：两份真 Host 派生的稳定 ID 结果（私有 WeakSet/WeakMap 登记路径）。
+  const derivedPositive = identityEvidenceVerdict(hostDerivedA, hostDerivedB);
+  assert.equal(derivedPositive.ok, true, JSON.stringify(derivedPositive));
+  assert.equal(derivedPositive.contextVerified, true);
+  assert.equal(derivedPositive.vidPid, '303A:1001');
+
+  // 普通记录顶层自报相同 VID/PID + instanceToken：只能结构匹配，绝不可信。
+  const plainTopLevel = { stableDeviceId: stableId, vidPid: '303A:1001', instanceToken: 'item348-i-1' };
+  const plainTopVerdict = identityEvidenceVerdict(plainTopLevel, plainTopLevel);
+  assert.equal(plainTopVerdict.ok, false);
+  assert.equal(plainTopVerdict.contextVerified, false);
+  assert.equal(plainTopVerdict.details.contextVerified, false);
+  assert.equal(plainTopVerdict.reason, 'host-evidence-required');
+  assert.equal(plainTopVerdict.details.structureMatched, true);
+  assert.equal(plainTopVerdict.details.vidPidMatched, true);
+  assert.equal(plainTopVerdict.details.instanceMatched, true);
+
+  // 普通记录 auxiliary.vidPid + auxiliary.instanceContext 自报相同：不可信。
+  const plainAuxiliary = {
+    stableDeviceId: stableId,
+    auxiliary: { vidPid: '303A:1001', instanceContext: 'instance:ITEM348-I-1' },
+  };
+  const plainAuxVerdict = identityEvidenceVerdict(plainAuxiliary, plainAuxiliary);
+  assert.equal(plainAuxVerdict.ok, false);
+  assert.equal(plainAuxVerdict.contextVerified, false);
+  assert.equal(plainAuxVerdict.details.contextVerified, false);
+  assert.equal(plainAuxVerdict.reason, 'host-evidence-required');
+
+  // 普通记录任意非规范化 auxiliary.instanceContext 文本：只可结构匹配，不得升级为已验证。
+  const plainArbitrary = {
+    stableDeviceId: stableId,
+    auxiliary: { vidPid: '303A:1001', instanceContext: 'caller-declared-context' },
+  };
+  const plainArbitraryVerdict = identityEvidenceVerdict(plainArbitrary, plainArbitrary);
+  assert.equal(plainArbitraryVerdict.ok, false);
+  assert.equal(plainArbitraryVerdict.contextVerified, false);
+  assert.equal(plainArbitraryVerdict.details.contextVerified, false);
+  assert.equal(plainArbitraryVerdict.reason, 'host-evidence-required');
+  const hostVsArbitrary = identityEvidenceVerdict(hostA, plainArbitrary);
+  assert.equal(hostVsArbitrary.ok, false);
+  assert.equal(hostVsArbitrary.reason, 'instance-mismatch');
+  assert.equal(hostVsArbitrary.contextVerified, false);
+  assert.equal(hostVsArbitrary.details.contextVerified, false);
+
+  // 普通记录自报相同 container 上下文：不可信。
+  const containerHostA = makeSerialEvidence({ serial: 'ITEM348-CONTAINER-0001', containerId: CONTAINER, instanceToken: undefined });
+  const containerHostB = makeSerialEvidence({ serial: 'ITEM348-CONTAINER-0001', containerId: CONTAINER_OTHER, instanceToken: undefined });
+  assert.equal(containerHostA.ok, true, JSON.stringify(containerHostA));
+  assert.equal(containerHostB.ok, true, JSON.stringify(containerHostB));
+  const containerIdA = createStableDeviceId({ role: 'serial', hostEvidence: containerHostA });
+  assert.equal(containerIdA.ok, true);
+  const plainContainer = {
+    stableDeviceId: containerIdA.stableDeviceId,
+    auxiliary: { vidPid: '303A:1001', containerId: CONTAINER },
+  };
+  const plainContainerVerdict = identityEvidenceVerdict(plainContainer, plainContainer);
+  assert.equal(plainContainerVerdict.ok, false);
+  assert.equal(plainContainerVerdict.contextVerified, false);
+  assert.equal(plainContainerVerdict.details.contextVerified, false);
+  assert.equal(plainContainerVerdict.reason, 'host-evidence-required');
+
+  // 混合输入：Host 证据 vs 相同字段普通记录 → 拒绝可信验证（host-evidence-required）。
+  const mixedMatch = identityEvidenceVerdict(hostA, plainTopLevel);
+  assert.equal(mixedMatch.ok, false);
+  assert.equal(mixedMatch.contextVerified, false);
+  assert.equal(mixedMatch.details.contextVerified, false);
+  assert.equal(mixedMatch.reason, 'host-evidence-required');
+  assert.equal(mixedMatch.details.structureMatched, true);
+  assert.equal(mixedMatch.details.expectedProvenance, 'host-evidence');
+  assert.equal(mixedMatch.details.observedProvenance, 'plain');
+
+  // 混合输入：普通侧字段缺失/不同仍按原有明确错误码 fail-closed。
+  const mixedMissingVid = identityEvidenceVerdict(hostA, { stableDeviceId: stableId });
+  assert.equal(mixedMissingVid.ok, false);
+  assert.equal(mixedMissingVid.reason, 'vid-pid-context-unverified');
+  assert.equal(mixedMissingVid.contextVerified, false);
+  assert.equal(mixedMissingVid.details.contextVerified, false);
+  const mixedDifferentVid = identityEvidenceVerdict(hostA, {
+    stableDeviceId: stableId, vidPid: '0483:5740', instanceToken: 'item348-i-1',
+  });
+  assert.equal(mixedDifferentVid.ok, false);
+  assert.equal(mixedDifferentVid.reason, 'vid-pid-mismatch');
+  assert.equal(mixedDifferentVid.contextVerified, false);
+  assert.equal(mixedDifferentVid.details.contextVerified, false);
+
+  // 实例不相等：普通-普通、Host-普通、真 Host container A vs B，details 不得再出现 contextVerified:true。
+  const plainOtherInstance = { stableDeviceId: stableId, vidPid: '303A:1001', instanceToken: 'item348-i-2' };
+  const plainPlainInstance = identityEvidenceVerdict(plainTopLevel, plainOtherInstance);
+  assert.equal(plainPlainInstance.ok, false);
+  assert.equal(plainPlainInstance.reason, 'instance-mismatch');
+  assert.equal(plainPlainInstance.contextVerified, false);
+  assert.equal(plainPlainInstance.details.contextVerified, false);
+  const hostPlainInstance = identityEvidenceVerdict(hostA, plainOtherInstance);
+  assert.equal(hostPlainInstance.ok, false);
+  assert.equal(hostPlainInstance.reason, 'instance-mismatch');
+  assert.equal(hostPlainInstance.contextVerified, false);
+  assert.equal(hostPlainInstance.details.contextVerified, false);
+  const hostContainerInstance = identityEvidenceVerdict(containerHostA, containerHostB);
+  assert.equal(hostContainerInstance.ok, false);
+  assert.equal(hostContainerInstance.reason, 'instance-mismatch');
+  assert.equal(hostContainerInstance.contextVerified, false);
+  assert.equal(hostContainerInstance.details.contextVerified, false);
+  const hostVsPlainContainerB = identityEvidenceVerdict(containerHostA, {
+    stableDeviceId: containerIdA.stableDeviceId,
+    auxiliary: { vidPid: '303A:1001', containerId: CONTAINER_OTHER },
+  });
+  assert.equal(hostVsPlainContainerB.ok, false);
+  assert.equal(hostVsPlainContainerB.reason, 'instance-mismatch');
+  assert.equal(hostVsPlainContainerB.contextVerified, false);
+  assert.equal(hostVsPlainContainerB.details.contextVerified, false);
+
+  // 缺字段/不同 VID/PID 继续 fail-closed；两份真 Host 证据都缺 VID/PID 仍 vid-pid-context-unverified。
+  const partialHostA = makeSerialEvidence({ serial: 'ITEM348-PARTIAL-0001', vendorId: undefined, productId: undefined });
+  const partialHostB = makeSerialEvidence({ serial: 'ITEM348-PARTIAL-0001', vendorId: undefined, productId: undefined });
+  assert.equal(partialHostA.ok, true, JSON.stringify(partialHostA));
+  assert.equal(partialHostA.vidPid, null);
+  assert.equal(partialHostB.ok, true, JSON.stringify(partialHostB));
+  const partialHostVerdict = identityEvidenceVerdict(partialHostA, partialHostB);
+  assert.equal(partialHostVerdict.ok, false);
+  assert.equal(partialHostVerdict.reason, 'vid-pid-context-unverified');
+  assert.equal(partialHostVerdict.contextVerified, false);
+  assert.equal(partialHostVerdict.details.contextVerified, false);
+  const diffHostVid = identityEvidenceVerdict(
+    makeSerialEvidence({ vendorId: '303A', productId: '1001' }),
+    makeSerialEvidence({ vendorId: '0483', productId: '5740' }),
+  );
+  assert.equal(diffHostVid.ok, false);
+  assert.equal(diffHostVid.reason, 'vid-pid-mismatch');
+  assert.equal(diffHostVid.contextVerified, false);
+  const missingInstanceHost = identityEvidenceVerdict(
+    makeSerialEvidence({ instanceToken: undefined }),
+    makeSerialEvidence({ instanceToken: undefined }),
+  );
+  assert.equal(missingInstanceHost.ok, false);
+  assert.equal(missingInstanceHost.reason, 'instance-context-unverified');
+  assert.equal(missingInstanceHost.contextVerified, false);
+  assert.equal(missingInstanceHost.details.contextVerified, false);
+
+  // 调用方补值：Host 证据缺 VID/PID 时绝不用调用方值覆盖 auxiliary.vidPid。
+  const filledA = createStableDeviceId({ role: 'serial', hostEvidence: partialHostA, vendorId: '303A', productId: '1001' });
+  const filledB = createStableDeviceId({ role: 'serial', hostEvidence: partialHostB, vendorId: '303A', productId: '1001' });
+  assert.equal(filledA.ok, true, JSON.stringify(filledA));
+  assert.equal(filledB.ok, true, JSON.stringify(filledB));
+  assert.equal(filledA.auxiliary.vidPid, null);
+  assert.equal(filledA.hostEvidence.vidPid, null);
+  assert.equal(filledA.declaredAuxiliary.vidPid, '303A:1001');
+  assert.equal(filledA.declaredAuxiliary.verified, false);
+  const filledVerdict = identityEvidenceVerdict(filledA, filledB);
+  assert.equal(filledVerdict.ok, false);
+  assert.equal(filledVerdict.code, BENCH_ERROR_CODES.IDENTITY_MISMATCH);
+  assert.equal(filledVerdict.reason, 'vid-pid-context-unverified');
+  assert.equal(filledVerdict.contextVerified, false);
+  assert.equal(filledVerdict.details.contextVerified, false);
+  const filledVsPlain = identityEvidenceVerdict(filledA, {
+    stableDeviceId: filledA.stableDeviceId,
+    auxiliary: { vidPid: '303A:1001', instanceContext: 'instance:ITEM348-I-1' },
+  });
+  assert.equal(filledVsPlain.ok, false);
+  assert.equal(filledVsPlain.reason, 'vid-pid-context-unverified');
+  assert.equal(filledVsPlain.contextVerified, false);
+  assert.equal(filledVsPlain.details.contextVerified, false);
+
+  // Host 有值时可检出调用方冲突；调用方一致值不写 declaredAuxiliary。
+  const hostConflict = createStableDeviceId({ role: 'serial', hostEvidence: hostA, vendorId: '0483', productId: '5740' });
+  assert.equal(hostConflict.ok, false);
+  assert.equal(hostConflict.reason, 'vid-pid-mismatch');
+  const hostMatch = createStableDeviceId({ role: 'serial', hostEvidence: hostA, vendorId: '303A', productId: '1001' });
+  assert.equal(hostMatch.ok, true);
+  assert.equal(hostMatch.auxiliary.vidPid, '303A:1001');
+  assert.equal(hostMatch.declaredAuxiliary, undefined);
+
+  // 无 hostEvidence 只给普通字段：仍不能直接铸造稳定 ID。
+  const callerOnly = createStableDeviceId({
+    role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial',
+    serial: ITEM_SERIAL, vendorId: '303A', productId: '1001', instanceToken: 'item348-i-1',
+  });
+  assert.equal(callerOnly.ok, false);
+  assert.equal(callerOnly.code, 'bench/unstable-device-id');
+  assert.equal(callerOnly.reason, 'identity-source-not-host-evidence');
+
+  // 不可伪造派生来源：spread 副本与普通外层 hostEvidence 包装都不构成可信上下文。
+  const spreadCopy = { ...hostDerivedA };
+  const spreadVsDerived = identityEvidenceVerdict(spreadCopy, hostDerivedB);
+  assert.equal(spreadVsDerived.ok, false);
+  assert.equal(spreadVsDerived.reason, 'host-evidence-required');
+  assert.equal(spreadVsDerived.contextVerified, false);
+  assert.equal(spreadVsDerived.details.contextVerified, false);
+  const wrappedEvidence = { stableDeviceId: stableId, hostEvidence: hostA };
+  const wrappedVsHost = identityEvidenceVerdict(wrappedEvidence, hostA);
+  assert.equal(wrappedVsHost.ok, false);
+  assert.equal(wrappedVsHost.reason, 'host-evidence-required');
+  assert.equal(wrappedVsHost.contextVerified, false);
+  assert.equal(wrappedVsHost.details.contextVerified, false);
+  const wrappedMismatch = identityEvidenceVerdict(wrappedEvidence, {
+    stableDeviceId: 'bench-v1:serial:usb-serial:OTHER', hostEvidence: hostA,
+  });
+  assert.equal(wrappedMismatch.ok, false);
+  assert.equal(wrappedMismatch.code, 'bench/identity-mismatch');
+  assert.equal(wrappedMismatch.contextVerified, false);
+});
+
 /* ─────────────────────────── E01–E14 原生异常泄漏收口与全导出敌意 fuzz ─────────────────────────── */
 
 import * as benchContractExports from '../host/bench-contract.js';

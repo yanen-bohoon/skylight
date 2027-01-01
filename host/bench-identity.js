@@ -88,16 +88,23 @@ const SOURCE_TO_KIND = Object.freeze(
   ),
 );
 
-function buildStableIdResult({ role, evidence, publicEvidence, vidPid }) {
+// 真实 Host 证据派生出的稳定 ID 结果登记表：只有本模块 `buildStableIdResult` 返回并冻结的
+// 结果对象本身才在私有 WeakSet/WeakMap 中；spread 副本、JSON 恢复对象、反射拷贝与 Proxy 都
+// 不在登记表内，因此无法伪造「Host 已核实上下文」来源。
+const STABLE_ID_RESULTS = new WeakSet();
+const STABLE_ID_RESULT_DATA = new WeakMap();
+
+function buildStableIdResult({ role, evidence, publicEvidence, vidPid, declaredVidPid = null }) {
   const stableDeviceId = `${STABLE_DEVICE_ID_PREFIX}:${role}:${evidence.kind}:${evidence.canonical}`;
+  const verifiedVidPid = vidPid ?? null;
   const auxiliary = Object.freeze({
-    vidPid: vidPid ?? null,
+    vidPid: verifiedVidPid,
     instanceContext: evidence.instanceContext ?? null,
     containerId: evidence.containerId ?? null,
     instanceToken: evidence.instanceToken ?? null,
     pnpInstance: evidence.pnpInstance ?? null,
   });
-  return Object.freeze({
+  const result = Object.freeze({
     ok: true,
     stableDeviceId,
     role,
@@ -107,8 +114,26 @@ function buildStableIdResult({ role, evidence, publicEvidence, vidPid }) {
     caseSensitive: STABLE_ID_CASE_RULES[evidence.kind] === 'case-sensitive',
     identitySource: evidence.identitySource,
     auxiliary,
+    // 调用方在 Host 证据缺 VID/PID 时传入的声明值：只保留可见性，明确标为未核实，
+    // 绝不写入 auxiliary.vidPid，也绝不被一致性判定当作已核实来源读取。
+    ...(declaredVidPid === null ? {} : {
+      declaredAuxiliary: Object.freeze({ vidPid: declaredVidPid, verified: false }),
+    }),
     hostEvidence: publicEvidence ?? evidence,
   });
+  STABLE_ID_RESULTS.add(result);
+  STABLE_ID_RESULT_DATA.set(result, Object.freeze({
+    stableDeviceId,
+    role,
+    kind: evidence.kind,
+    canonical: evidence.canonical,
+    vidPid: verifiedVidPid,
+    instanceContext: auxiliary.instanceContext,
+    containerId: auxiliary.containerId,
+    instanceToken: auxiliary.instanceToken,
+    pnpInstance: auxiliary.pnpInstance,
+  }));
+  return result;
 }
 
 /**
@@ -284,23 +309,29 @@ function createStableDeviceIdCore(input = {}) {
         }
       }
     }
-    let vidPid = evidence.vidPid ?? null;
+    // Host 证据的 VID/PID 是唯一可写入 auxiliary.vidPid 的可信值；调用方提供的 VID/PID
+    // 只能与 Host 值冲突校验，缺失时绝不补齐（补值只作为未核实的 declaredAuxiliary 保留）。
+    const hostVidPid = evidence.vidPid ?? null;
+    const vidPid = hostVidPid;
+    let declaredVidPid = null;
     if (hasOwn(input, 'vendorId') || hasOwn(input, 'productId') || hasOwn(input, 'vid') || hasOwn(input, 'pid')) {
       const aux = normalizeVidPidPair(input.vendorId ?? input.vid, input.productId ?? input.pid);
       if (!aux.ok) {
         return unstableIdentity('vendorId/productId auxiliary evidence is malformed', { reason: aux.reason }, aux.reason);
       }
-      if (vidPid !== null && aux.vidPid !== null && vidPid !== aux.vidPid) {
-        return benchFailure(
-          BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-          'vendorId/productId conflicts with Host evidence VID/PID',
-          { evidenceVidPid: vidPid, inputVidPid: aux.vidPid },
-          'vid-pid-mismatch',
-        );
+      if (aux.vidPid !== null) {
+        if (hostVidPid !== null && hostVidPid !== aux.vidPid) {
+          return benchFailure(
+            BENCH_ERROR_CODES.IDENTITY_MISMATCH,
+            'vendorId/productId conflicts with Host evidence VID/PID',
+            { evidenceVidPid: hostVidPid, inputVidPid: aux.vidPid },
+            'vid-pid-mismatch',
+          );
+        }
+        if (hostVidPid === null) declaredVidPid = aux.vidPid;
       }
-      vidPid = vidPid ?? aux.vidPid;
     }
-    return buildStableIdResult({ role, evidence, publicEvidence, vidPid });
+    return buildStableIdResult({ role, evidence, publicEvidence, vidPid, declaredVidPid });
   }
 
   // 旧调用路径：保留原有失败原因（非法值/来源错误），可信自报来源一律视为未验证。
@@ -343,15 +374,45 @@ export function createStableDeviceId(...args) {
 
 /* ─────────────────────────── 身份证据一致性（克隆 serial） ─────────────────────────── */
 
+/**
+ * 解析单侧身份观测并区分来源：
+ * - `host-evidence`：直接由 `isHostEvidence` 认证的 Host issuer 证据；
+ * - `host-derived`：本模块 `buildStableIdResult` 签发并登记在私有 WeakSet/WeakMap 的冻结结果；
+ * - `host-carrier`：普通外层记录嵌套真实 Host 证据（仅用于冲突校验，不构成可信上下文来源）；
+ * - `plain`：调用方普通记录自报字段（只能做结构比较）；
+ * - `string`：裸 stableDeviceId 字符串。
+ *
+ * `verifiedVidPid` / `verifiedInstance` 只从 Host 证据 payload 派生；`structureVidPid` /
+ * `structureInstance` 汇总结构字段（含调用方自报），仅用于结构相等或明确冲突判定。
+ */
 function evidenceSideContext(item, label) {
   if (typeof item === 'string') {
-    return { ok: true, stableDeviceId: item, vidPid: null, instanceContext: null };
+    return {
+      ok: true,
+      stableDeviceId: item,
+      parsed: null,
+      provenance: 'string',
+      contextEligible: false,
+      verifiedVidPid: null,
+      verifiedInstance: null,
+      structureVidPid: null,
+      structureInstance: null,
+    };
   }
   if (!isCleanPlainObject(item)) {
     return {
       ok: false,
       failure: unstableIdentity(`${label} identity evidence must be an object or stableDeviceId string`, { label }, 'invalid-evidence'),
     };
+  }
+  // 私有登记表只认原对象（冻结 + WeakSet/WeakMap 成员）；spread 副本、JSON 恢复对象与 Proxy 都不在表内。
+  let stableData = null;
+  try {
+    if (Object.isFrozen(item) && STABLE_ID_RESULTS.has(item)) {
+      stableData = STABLE_ID_RESULT_DATA.get(item) ?? null;
+    }
+  } catch {
+    stableData = null;
   }
   const itemSnap = snapshotTopFields(item, 'reject');
   if (!itemSnap.ok) {
@@ -360,7 +421,8 @@ function evidenceSideContext(item, label) {
       failure: unstableIdentity(`${label} identity evidence cannot be read`, { label, field: itemSnap.field ?? null }, 'invalid-evidence'),
     };
   }
-  if (!isHostEvidence(item)) item = itemSnap.value;
+  const directHostEvidence = isHostEvidence(item);
+  if (!directHostEvidence) item = itemSnap.value;
   const ownEvidence = readHostEvidence(item);
   let nestedEvidence = null;
   if (hasOwn(item, 'hostEvidence') && item.hostEvidence !== undefined && item.hostEvidence !== null) {
@@ -407,6 +469,13 @@ function evidenceSideContext(item, label) {
       };
     }
   }
+  if (stableData !== null && stableData.stableDeviceId !== stableDeviceId) {
+    return {
+      ok: false,
+      failure: unstableIdentity(`${label} stableDeviceId does not match its Host-derived result`, { label }, 'invalid-evidence'),
+    };
+  }
+  // 结构 VID/PID 来源：顶层、auxiliary 与嵌套 Host 证据；declaredAuxiliary 不参与（未核实声明）。
   const vidSources = [
     item.auxiliary?.vidPid,
     item.vidPid,
@@ -432,7 +501,7 @@ function evidenceSideContext(item, label) {
       ),
     };
   }
-  const vidPid = uniqueVidPids.length === 1 ? uniqueVidPids[0] : null;
+  const structureVidPid = uniqueVidPids.length === 1 ? uniqueVidPids[0] : null;
 
   const instanceKeys = [];
   const collectInstance = (source, sourceLabel) => {
@@ -476,13 +545,64 @@ function evidenceSideContext(item, label) {
       ),
     };
   }
+  const structureInstance = uniqueInstances.length === 1 ? uniqueInstances[0] : null;
+
+  let provenance = 'plain';
+  if (stableData !== null) provenance = 'host-derived';
+  else if (directHostEvidence) provenance = 'host-evidence';
+  else if (hostEvidence !== null) provenance = 'host-carrier';
+  const contextEligible = provenance === 'host-evidence' || provenance === 'host-derived';
+  const verifiedVidPid = stableData !== null
+    ? (typeof stableData.vidPid === 'string' ? stableData.vidPid : null)
+    : (typeof hostEvidence?.vidPid === 'string' ? hostEvidence.vidPid : null);
+  const verifiedInstance = stableData !== null
+    ? (typeof stableData.instanceContext === 'string' ? stableData.instanceContext : null)
+    : (typeof hostEvidence?.instanceContext === 'string' ? hostEvidence.instanceContext : null);
   return {
     ok: true,
     stableDeviceId,
     parsed,
-    vidPid,
-    instanceContext: uniqueInstances.length === 1 ? uniqueInstances[0] : null,
+    provenance,
+    contextEligible,
+    verifiedVidPid,
+    verifiedInstance,
+    structureVidPid,
+    structureInstance,
   };
+}
+
+/** 失败分支统一补齐顶层与 details 的 contextVerified:false（不修改原冻结失败对象）。 */
+function contextUnverifiedFailure(failure) {
+  if (failure === null || typeof failure !== 'object' || failure.ok !== false) return failure;
+  const source = failure.details !== null && typeof failure.details === 'object' ? failure.details : {};
+  const details = {};
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (key === 'contextVerified') continue;
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor !== undefined && 'value' in descriptor) {
+      Object.defineProperty(details, key, {
+        value: descriptor.value,
+        enumerable: true,
+        writable: false,
+        configurable: true,
+      });
+    }
+  }
+  Object.defineProperty(details, 'contextVerified', {
+    value: false,
+    enumerable: true,
+    writable: false,
+    configurable: true,
+  });
+  Object.freeze(details);
+  return Object.freeze({
+    ok: false,
+    code: failure.code,
+    reason: failure.reason ?? null,
+    message: failure.message,
+    details,
+    contextVerified: false,
+  });
 }
 
 /**
@@ -494,87 +614,126 @@ function evidenceSideContext(item, label) {
  * - VID/PID 不同 → bench/identity-mismatch（vid-pid-mismatch）；
  * - 任一方缺实例上下文 → bench/identity-mismatch（instance-context-unverified）；
  * - 同 serial 同 VID/PID 但实例上下文不同 → bench/identity-mismatch（instance-mismatch）。
+ *
+ * 可信结论（contextVerified:true）的唯一出口：结构完全一致，且两侧上下文均来自 Host issuer
+ * 签发的证据（直接 isHostEvidence 认证）或本模块登记在私有 WeakSet/WeakMap 的 Host 派生稳定
+ * ID 结果。普通记录结构相同、混合 Host 与普通记录或调用方补值只返回结构匹配结论
+ * （ok:false、bench/unstable-device-id、reason:host-evidence-required、contextVerified:false）；
+ * 所有失败分支的顶层与 details 均显式携带 contextVerified:false。
  */
 function identityEvidenceVerdictCore(expected, observed) {
   const left = evidenceSideContext(expected, 'expected');
-  if (!left.ok) return left.failure;
+  if (!left.ok) return contextUnverifiedFailure(left.failure);
   const right = evidenceSideContext(observed, 'observed');
-  if (!right.ok) return right.failure;
+  if (!right.ok) return contextUnverifiedFailure(right.failure);
   if (left.stableDeviceId !== right.stableDeviceId) {
-    return benchFailure(
+    return contextUnverifiedFailure(benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
       'observed stableDeviceId does not match the expected identity',
-      { expected: left.stableDeviceId, observed: right.stableDeviceId },
+      { expected: left.stableDeviceId, observed: right.stableDeviceId, contextVerified: false },
       'stable-id-mismatch',
-    );
+    ));
   }
-  if (left.vidPid === null || right.vidPid === null) {
-    return benchFailure(
+  if (left.structureVidPid === null || right.structureVidPid === null) {
+    return contextUnverifiedFailure(benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
       'VID/PID context is missing on one or both identity observations; cannot confirm the same physical device',
       {
         stableDeviceId: left.stableDeviceId,
-        expectedVidPid: left.vidPid,
-        observedVidPid: right.vidPid,
+        expectedVidPid: left.structureVidPid,
+        observedVidPid: right.structureVidPid,
         vidPidMatched: false,
         contextVerified: false,
       },
       'vid-pid-context-unverified',
-    );
+    ));
   }
-  if (left.vidPid !== right.vidPid) {
-    return benchFailure(
+  if (left.structureVidPid !== right.structureVidPid) {
+    return contextUnverifiedFailure(benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
       'same serial appears under a different VID/PID context (possible cloned serial)',
       {
         stableDeviceId: left.stableDeviceId,
-        expectedVidPid: left.vidPid,
-        observedVidPid: right.vidPid,
+        expectedVidPid: left.structureVidPid,
+        observedVidPid: right.structureVidPid,
         vidPidMatched: false,
+        contextVerified: false,
       },
       'vid-pid-mismatch',
-    );
+    ));
   }
-  if (left.instanceContext === null || right.instanceContext === null) {
-    return benchFailure(
+  if (left.structureInstance === null || right.structureInstance === null) {
+    return contextUnverifiedFailure(benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
       'enumeration instance context is missing on one or both observations; cannot confirm the same physical device',
       {
         stableDeviceId: left.stableDeviceId,
-        vidPid: left.vidPid,
-        expectedInstance: left.instanceContext,
-        observedInstance: right.instanceContext,
+        vidPid: left.structureVidPid,
+        expectedInstance: left.structureInstance,
+        observedInstance: right.structureInstance,
         vidPidMatched: true,
         instanceMatched: false,
         contextVerified: false,
       },
       'instance-context-unverified',
-    );
+    ));
   }
-  if (left.instanceContext !== right.instanceContext) {
-    return benchFailure(
+  if (left.structureInstance !== right.structureInstance) {
+    return contextUnverifiedFailure(benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
       'same serial and VID/PID appear on different physical enumeration instances (possible cloned serial)',
       {
         stableDeviceId: left.stableDeviceId,
-        vidPid: left.vidPid,
-        expectedInstance: left.instanceContext,
-        observedInstance: right.instanceContext,
+        vidPid: left.structureVidPid,
+        expectedInstance: left.structureInstance,
+        observedInstance: right.structureInstance,
         vidPidMatched: true,
         instanceMatched: false,
-        contextVerified: true,
+        contextVerified: false,
       },
       'instance-mismatch',
-    );
+    ));
+  }
+  // 结构完全一致后，只有两侧上下文都来自 Host issuer 证据或其不可伪造派生快照才可信。
+  // 普通记录（即使结构相同）、混合 Host 与普通记录、调用方补值一律最多得到结构匹配结论。
+  const leftTrusted = left.contextEligible
+    && left.verifiedVidPid !== null && left.verifiedInstance !== null
+    && left.verifiedVidPid === left.structureVidPid && left.verifiedInstance === left.structureInstance;
+  const rightTrusted = right.contextEligible
+    && right.verifiedVidPid !== null && right.verifiedInstance !== null
+    && right.verifiedVidPid === right.structureVidPid && right.verifiedInstance === right.structureInstance;
+  if (!leftTrusted || !rightTrusted
+    || left.verifiedVidPid !== right.verifiedVidPid
+    || left.verifiedInstance !== right.verifiedInstance) {
+    return contextUnverifiedFailure(benchFailure(
+      BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
+      'VID/PID and instance context match structurally but are not both verified by Host-issued evidence',
+      {
+        stableDeviceId: left.stableDeviceId,
+        vidPid: left.structureVidPid,
+        expectedVidPid: left.structureVidPid,
+        observedVidPid: right.structureVidPid,
+        expectedInstance: left.structureInstance,
+        observedInstance: right.structureInstance,
+        vidPidMatched: true,
+        instanceMatched: true,
+        structureMatched: true,
+        expectedProvenance: left.provenance,
+        observedProvenance: right.provenance,
+        contextVerified: false,
+      },
+      'host-evidence-required',
+    ));
   }
   return Object.freeze({
     ok: true,
     stableDeviceId: left.stableDeviceId,
-    vidPid: left.vidPid,
+    vidPid: left.verifiedVidPid,
     vidPidMatched: true,
     instanceMatched: true,
+    structureMatched: true,
     contextVerified: true,
-    instanceContext: left.instanceContext,
+    instanceContext: left.verifiedInstance,
   });
 }
 
