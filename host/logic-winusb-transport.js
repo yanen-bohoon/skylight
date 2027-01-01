@@ -342,6 +342,28 @@ function normalizePositiveMs(value, fallback) {
   return Math.max(1, Math.min(0x7fffffff, Math.trunc(numeric)));
 }
 
+/**
+ * Default monotonic clock for duration/deadline accounting. Calendar time
+ * (Date.now) must not be used to classify timeouts because an external wall
+ * clock jump would otherwise expire requests or trigger active-timeout faults
+ * before the real native budget elapsed.
+ */
+function defaultMonotonicNow() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Number(process.hrtime.bigint()) / 1e6;
+}
+
+function releaseFailuresFromMessage(message) {
+  if (!Array.isArray(message?.failedReleases)) return [];
+  return message.failedReleases.filter((name) => name === 'WinUsb_Free' || name === 'CloseHandle');
+}
+
+function isConfirmedReleaseStatus(status) {
+  return status === undefined || status === 'released' || status === 'not-required';
+}
+
 function transportError(message, code, details = {}) {
   const error = new Error(message);
   error.code = code;
@@ -421,6 +443,7 @@ export function createWinUsbLogicTransport({
   writeDeadlineSlackMs = DEFAULT_REQUEST_SLACK_MS,
   workerFactory = null,
   nativeApiModule = null,
+  monotonicNow = null,
 } = {}) {
   if (device === null || typeof device !== 'object' || typeof device.path !== 'string') {
     throw new TypeError('createWinUsbLogicTransport requires a normalized logic device with path');
@@ -428,6 +451,8 @@ export function createWinUsbLogicTransport({
   if (api !== null || loadApi !== null) {
     throw new Error('WinUSB pipe I/O must run in a worker thread; inject workerFactory instead of a synchronous api');
   }
+  const monotonicClock = typeof monotonicNow === 'function' ? monotonicNow : defaultMonotonicNow;
+  const readMonotonicMs = () => Number(monotonicClock());
   const path = device.if5Path ?? device.path;
   const bufferBytes = resolveReadBufferBytes(maxPacketSize, readBufferBytes);
   const readTimeout = normalizePipeTimeoutMs(readTimeoutMs, DEFAULT_READ_TIMEOUT_MS);
@@ -465,6 +490,7 @@ export function createWinUsbLogicTransport({
     resourceReclaim: 'not-required',
     nativeHandlesReclaimPending: false,
     nativeHandlesReclaimed: false,
+    releaseFailures: [],
   };
 
   const setResourceState = (next) => {
@@ -477,6 +503,8 @@ export function createWinUsbLogicTransport({
     error.nativeHandlesReclaimPending = resourceState.nativeHandlesReclaimPending;
     if (resourceState.nativeHandlesReclaimed === true) error.nativeHandlesReclaimed = true;
     else delete error.nativeHandlesReclaimed;
+    if (resourceState.releaseFailures.length > 0) error.releaseFailures = [...resourceState.releaseFailures];
+    else delete error.releaseFailures;
     return error;
   };
 
@@ -545,26 +573,38 @@ export function createWinUsbLogicTransport({
     if (target === null || typeof target !== 'object') return Promise.resolve();
     const totalBudget = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget));
     const reclaimBudget = Math.max(1, Math.floor((totalBudget * 2) / 3));
-    setResourceState({ resourceReclaim: 'in-process', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+    setResourceState({ resourceReclaim: 'in-process', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false, releaseFailures: [] });
     updateFaultResourceFields();
     faultTerminateTarget = target;
     const promise = (async () => {
       const controlSupported = workerCapabilities?.reclaim === true
         && (stuck === false || workerCapabilities?.reclaimStuck === true);
-      const startedAt = Date.now();
+      const startedAt = readMonotonicMs();
       let reclaimed = false;
+      let releaseFailures = [];
       if (controlSupported) {
         const response = await awaitControlResponse(target, 'reclaim', reclaimBudget);
-        reclaimed = response.ok === true && response.reclaimed === true;
+        releaseFailures = releaseFailuresFromMessage(response.response);
+        reclaimed = response.ok === true && response.reclaimed === true && releaseFailures.length === 0;
       }
       const remaining = controlSupported
-        ? Math.max(1, totalBudget - (Date.now() - startedAt))
+        ? Math.max(1, totalBudget - (readMonotonicMs() - startedAt))
         : totalBudget;
       if (reclaimed) {
-        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
+        setResourceState({
+          resourceReclaim: 'reclaimed',
+          nativeHandlesReclaimPending: false,
+          nativeHandlesReclaimed: true,
+          releaseFailures: [],
+        });
         updateFaultResourceFields();
       } else {
-        setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+        setResourceState({
+          resourceReclaim: 'requires-process-restart',
+          nativeHandlesReclaimPending: true,
+          nativeHandlesReclaimed: false,
+          releaseFailures,
+        });
         updateFaultResourceFields();
       }
       await terminateWorker(target, remaining);
@@ -760,14 +800,14 @@ export function createWinUsbLogicTransport({
     while (queue.length > 0) {
       const entry = queue.shift();
       if (entry.settled) continue;
-      if (entry.deadlineAt <= Date.now()) {
+      if (entry.deadlineAt <= readMonotonicMs()) {
         finalizeEntry(entry, { ok: false, error: entry.timeoutError() });
         continue;
       }
       entry.sent = true;
       activeEntry = entry;
       if (entry.activeBudgetMs !== null) {
-        entry.activeDeadlineAt = Date.now() + entry.activeBudgetMs;
+        entry.activeDeadlineAt = readMonotonicMs() + entry.activeBudgetMs;
         entry.activeTimer = setTimeout(() => {
           entry.activeTimer = null;
           if (broken || closed || closing) return;
@@ -802,7 +842,12 @@ export function createWinUsbLogicTransport({
     worker = null;
     workerCapabilities = null;
     // A failed/terminated worker never confirmed WinUsb_Free/CloseHandle.
-    setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+    setResourceState({
+      resourceReclaim: 'requires-process-restart',
+      nativeHandlesReclaimPending: true,
+      nativeHandlesReclaimed: false,
+      releaseFailures: [],
+    });
     applyResourceFields(error);
     rejectAll(error);
     trackWorkerTermination(target, Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, closeBudget)));
@@ -855,13 +900,39 @@ export function createWinUsbLogicTransport({
           workerCapabilities = message.capabilities !== null && typeof message.capabilities === 'object'
             ? { ...message.capabilities }
             : null;
-          setResourceState({ resourceReclaim: 'worker-owned', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: false });
+          setResourceState({
+            resourceReclaim: 'worker-owned',
+            nativeHandlesReclaimPending: false,
+            nativeHandlesReclaimed: false,
+            releaseFailures: [],
+          });
         }
         finalizeEntry(entry, { ok: true, message });
       }
       if (entry.op === 'open' && failure !== null) {
-        // The worker's open error path closes any partially opened handles.
-        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
+        // Only an explicit confirmation that both WinUsb_Free and CloseHandle
+        // succeeded allows the host to mark partially opened handles reclaimed.
+        const releaseFailures = releaseFailuresFromMessage(message);
+        const releaseConfirmed = message?.reclaimed === true
+          && releaseFailures.length === 0
+          && isConfirmedReleaseStatus(message?.winUsbFree)
+          && isConfirmedReleaseStatus(message?.closeHandle);
+        if (releaseConfirmed) {
+          setResourceState({
+            resourceReclaim: 'reclaimed',
+            nativeHandlesReclaimPending: false,
+            nativeHandlesReclaimed: true,
+            releaseFailures: [],
+          });
+        } else {
+          setResourceState({
+            resourceReclaim: 'requires-process-restart',
+            nativeHandlesReclaimPending: true,
+            nativeHandlesReclaimed: false,
+            releaseFailures,
+          });
+        }
+        applyResourceFields(failure);
       }
       pumpQueue();
     });
@@ -949,7 +1020,7 @@ export function createWinUsbLogicTransport({
       activeBudgetMs,
       activeDeadlineAt: null,
       activeTimer: null,
-      deadlineAt: Date.now() + budget,
+      deadlineAt: readMonotonicMs() + budget,
       timer: null,
       signal,
       onAbort: null,
@@ -969,7 +1040,7 @@ export function createWinUsbLogicTransport({
     entry.timer = setTimeout(() => {
       if (entry.settled) return;
       if (entry === activeEntry && entry.sent && entry.activeDeadlineAt !== null) {
-        if (entry.activeDeadlineAt - Date.now() <= ACTIVE_DEADLINE_TOLERANCE_MS) {
+        if (entry.activeDeadlineAt - readMonotonicMs() <= ACTIVE_DEADLINE_TOLERANCE_MS) {
           faultActiveTimeout(entry);
           return;
         }
@@ -1034,10 +1105,14 @@ export function createWinUsbLogicTransport({
         opened = false;
         rejectAll(error);
         // If the open request timed out or the worker died, handle release is
-        // not confirmed; an error response from the worker already closed any
-        // partially opened handles synchronously.
+        // not confirmed; only an error response carrying explicit release
+        // confirmation marks the partially opened handles reclaimed.
         if (resourceState.resourceReclaim !== 'reclaimed') {
-          setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+          setResourceState({
+            resourceReclaim: 'requires-process-restart',
+            nativeHandlesReclaimPending: true,
+            nativeHandlesReclaimed: false,
+          });
         }
         await trackWorkerTermination(target, Math.min(DEFAULT_TERMINATE_GRACE_MS, openTimeout));
       }
@@ -1051,7 +1126,7 @@ export function createWinUsbLogicTransport({
       ? Math.max(1, Math.trunc(Number(options.timeoutMs)))
       : closeBudget;
     const budget = Math.max(1, Math.min(closeBudget, requested));
-    const closeDeadlineAt = Date.now() + budget;
+    const closeDeadlineAt = readMonotonicMs() + budget;
     closing = true;
     closed = true;
     rejectAll(transportError('logic transport is closed', 'LOGIC_NOT_OPEN', { reason: 'closed' }));
@@ -1062,24 +1137,35 @@ export function createWinUsbLogicTransport({
     faultTerminateTarget = null;
     if (pendingFaultTermination !== null) {
       worker = null;
-      const settled = await settleWithin(pendingFaultTermination, Math.max(1, closeDeadlineAt - Date.now()));
+      const settled = await settleWithin(pendingFaultTermination, Math.max(1, closeDeadlineAt - readMonotonicMs()));
       if (!settled) {
         try { pendingFaultTarget?.unref?.(); } catch { /* best effort */ }
       }
     } else if (target !== null) {
-      const remaining = Math.max(1, closeDeadlineAt - Date.now());
+      const remaining = Math.max(1, closeDeadlineAt - readMonotonicMs());
       const terminateGrace = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(remaining / 2)));
       const gracefulBudget = Math.max(1, remaining - terminateGrace);
       const control = await awaitControlResponse(target, 'close', gracefulBudget);
-      const reclaimed = control.ok === true && control.reclaimed === true;
+      const releaseFailures = releaseFailuresFromMessage(control.response);
+      const reclaimed = control.ok === true && control.reclaimed === true && releaseFailures.length === 0;
       if (reclaimed) {
-        setResourceState({ resourceReclaim: 'reclaimed', nativeHandlesReclaimPending: false, nativeHandlesReclaimed: true });
+        setResourceState({
+          resourceReclaim: 'reclaimed',
+          nativeHandlesReclaimPending: false,
+          nativeHandlesReclaimed: true,
+          releaseFailures: [],
+        });
         updateFaultResourceFields();
       } else {
-        setResourceState({ resourceReclaim: 'requires-process-restart', nativeHandlesReclaimPending: true, nativeHandlesReclaimed: false });
+        setResourceState({
+          resourceReclaim: 'requires-process-restart',
+          nativeHandlesReclaimPending: true,
+          nativeHandlesReclaimed: false,
+          releaseFailures,
+        });
         updateFaultResourceFields();
       }
-      const terminateBudget = Math.max(1, Math.min(terminateGrace, closeDeadlineAt - Date.now()));
+      const terminateBudget = Math.max(1, Math.min(terminateGrace, closeDeadlineAt - readMonotonicMs()));
       await terminateWorker(target, terminateBudget);
       if (worker === target) worker = null;
     }
@@ -1172,6 +1258,7 @@ export function createWinUsbLogicTransport({
         resourceReclaim: resourceState.resourceReclaim,
         nativeHandlesReclaimPending: resourceState.nativeHandlesReclaimPending,
         nativeHandlesReclaimed: resourceState.nativeHandlesReclaimed,
+        releaseFailures: [...resourceState.releaseFailures],
         workerCapabilities: workerCapabilities === null ? null : { ...workerCapabilities },
       };
     },

@@ -77,7 +77,7 @@ export function serializeWinUsbError(error) {
     name: typeof error.name === 'string' ? error.name : 'Error',
     message: typeof error.message === 'string' ? error.message : String(error),
   };
-  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
+  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail', 'failedReleases', 'winUsbFree', 'closeHandle']) {
     if (error[key] !== undefined) payload[key] = error[key];
   }
   return payload;
@@ -87,7 +87,7 @@ export function deserializeWinUsbError(payload) {
   const source = payload !== null && typeof payload === 'object' ? payload : {};
   const error = new Error(typeof source.message === 'string' ? source.message : 'WinUSB worker error');
   if (typeof source.name === 'string' && source.name !== '') error.name = source.name;
-  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail']) {
+  for (const key of ['code', 'reason', 'op', 'win32Error', 'timeout', 'pipe', 'transferred', 'requested', 'detail', 'failedReleases', 'winUsbFree', 'closeHandle']) {
     if (source[key] !== undefined) error[key] = source[key];
   }
   return error;
@@ -180,6 +180,82 @@ function closeQuietly(api, deviceHandle, interfaceHandle) {
   try { if (deviceHandle) api.CloseHandle(deviceHandle); } catch { /* best effort */ }
 }
 
+function hasNativeHandle(handle) {
+  return handle !== null && handle !== undefined && handle !== 0 && handle !== false;
+}
+
+function isNativeReleaseSuccess(value) {
+  // koffi declares WinUsb_Free/CloseHandle as 'bool' (JS boolean); Win32 BOOL
+  // is an int with TRUE=1. Anything else (FALSE/0/undefined/objects/strings)
+  // must not be treated as a confirmed release.
+  return value === true || value === 1;
+}
+
+function releaseOne(api, method, handle) {
+  if (!hasNativeHandle(handle)) {
+    return { status: 'not-required', ok: true, attempted: false, threw: false, detail: null };
+  }
+  if (typeof api?.[method] !== 'function') {
+    return { status: 'failed', ok: false, attempted: false, threw: false, detail: 'missing native method' };
+  }
+  try {
+    const value = api[method](handle);
+    const ok = isNativeReleaseSuccess(value);
+    return { status: ok ? 'released' : 'failed', ok, attempted: true, threw: false, detail: null };
+  } catch (error) {
+    return {
+      status: 'threw',
+      ok: false,
+      attempted: true,
+      threw: true,
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * Release both native handles and report whether each call actually
+ * succeeded. WinUsb_Free and CloseHandle are always attempted independently so
+ * a failure in one never skips the other; only an explicit success return
+ * counts as released.
+ */
+export function releaseWinUsbHandles(api, deviceHandle, interfaceHandle) {
+  const winUsbFree = releaseOne(api, 'WinUsb_Free', interfaceHandle);
+  const closeHandle = releaseOne(api, 'CloseHandle', deviceHandle);
+  const failedReleases = [];
+  if (!winUsbFree.ok) failedReleases.push('WinUsb_Free');
+  if (!closeHandle.ok) failedReleases.push('CloseHandle');
+  const ok = failedReleases.length === 0;
+  return { ok, reclaimed: ok, winUsbFree, closeHandle, failedReleases };
+}
+
+function releaseResponseFields(release) {
+  return {
+    reclaimed: release.ok === true,
+    winUsbFree: release.winUsbFree.status,
+    closeHandle: release.closeHandle.status,
+    failedReleases: [...release.failedReleases],
+    ...(release.winUsbFree.detail === null ? {} : { winUsbFreeDetail: release.winUsbFree.detail }),
+    ...(release.closeHandle.detail === null ? {} : { closeHandleDetail: release.closeHandle.detail }),
+  };
+}
+
+function releaseFailureError(release) {
+  const statuses = {
+    ...(release.winUsbFree.ok ? {} : { winUsbFree: release.winUsbFree.status }),
+    ...(release.closeHandle.ok ? {} : { closeHandle: release.closeHandle.status }),
+  };
+  return ioError(
+    `WinUSB handle release failed (${release.failedReleases.join(', ')})`,
+    'LOGIC_HANDLE_RELEASE_FAILED',
+    {
+      reason: 'handle-release-failed',
+      failedReleases: [...release.failedReleases],
+      ...statuses,
+    },
+  );
+}
+
 export function createWinUsbIoSession({
   api,
   path,
@@ -201,6 +277,7 @@ export function createWinUsbIoSession({
   let currentOutTimeoutMs = null;
   let open = false;
   let closed = false;
+  let lastRelease = null;
   let pendingTransfer = null;
 
   const cancelledError = (op, detail = null) => ioError(
@@ -242,24 +319,24 @@ export function createWinUsbIoSession({
     open() {
       if (closed) throw ioError('logic WinUSB transport is closed', 'LOGIC_NOT_OPEN');
       if (open) return;
-      const handle = api.CreateFileW(
-        path,
-        0x80000000 | 0x40000000,
-        0x00000001 | 0x00000002,
-        null,
-        3,
-        0x80,
-        null,
-      );
-      if (!handle) {
-        const errorCode = lastErrorCode(api);
-        throw ioError(`CreateFileW failed for logic interface (${errorCode ?? 'unknown'})`, 'LOGIC_OPEN_FAILED', {
-          reason: 'create-file-failed',
-          ...(errorCode === null ? {} : { win32Error: errorCode }),
-        });
-      }
-      deviceHandle = handle;
       try {
+        const handle = api.CreateFileW(
+          path,
+          0x80000000 | 0x40000000,
+          0x00000001 | 0x00000002,
+          null,
+          3,
+          0x80,
+          null,
+        );
+        if (!handle) {
+          const errorCode = lastErrorCode(api);
+          throw ioError(`CreateFileW failed for logic interface (${errorCode ?? 'unknown'})`, 'LOGIC_OPEN_FAILED', {
+            reason: 'create-file-failed',
+            ...(errorCode === null ? {} : { win32Error: errorCode }),
+          });
+        }
+        deviceHandle = handle;
         const out = [null];
         let initialized;
         try {
@@ -284,7 +361,8 @@ export function createWinUsbIoSession({
         readBuffer = createReadBuffer(maxPacketSize, readBufferBytes);
         open = true;
       } catch (error) {
-        closeQuietly(api, deviceHandle, interfaceHandle);
+        const release = releaseWinUsbHandles(api, deviceHandle, interfaceHandle);
+        if (error !== null && typeof error === 'object') error.nativeHandleRelease = release;
         deviceHandle = null;
         interfaceHandle = null;
         readBuffer = null;
@@ -452,13 +530,15 @@ export function createWinUsbIoSession({
     },
 
     close() {
-      if (closed) return;
+      if (closed) return lastRelease ?? releaseWinUsbHandles(api, null, null);
       closed = true;
       open = false;
-      closeQuietly(api, deviceHandle, interfaceHandle);
+      const release = releaseWinUsbHandles(api, deviceHandle, interfaceHandle);
+      lastRelease = release;
       deviceHandle = null;
       interfaceHandle = null;
       readBuffer = null;
+      return release;
     },
 
     get isOpen() { return open; },
@@ -504,23 +584,33 @@ export function runWinUsbIoWorker(port, api, options = {}) {
     let cancelResult = { aborted: false, pending: false, method: null };
     try { cancelResult = session.cancelPending(); } catch { /* best effort */ }
     Promise.resolve(pending).catch(() => {}).then(() => {
+      let release = null;
       let error = null;
       try {
-        session.close();
+        release = session.close();
       } catch (caught) {
         error = caught;
       }
       if (error !== null) {
         respond({ id, ok: false, reclaimed: false, closed: false, error: serializeWinUsbError(error) });
+        closePort();
         return;
       }
+      const fields = releaseResponseFields(release);
+      const confirmed = release.ok === true;
       respond({
         id,
-        ok: true,
-        reclaimed: true,
+        ok: confirmed,
+        reclaimed: confirmed,
         closed: true,
         aborted: cancelResult.aborted === true,
         method: cancelResult.method ?? null,
+        winUsbFree: fields.winUsbFree,
+        closeHandle: fields.closeHandle,
+        failedReleases: fields.failedReleases,
+        ...(fields.winUsbFreeDetail === undefined ? {} : { winUsbFreeDetail: fields.winUsbFreeDetail }),
+        ...(fields.closeHandleDetail === undefined ? {} : { closeHandleDetail: fields.closeHandleDetail }),
+        ...(confirmed ? {} : { error: serializeWinUsbError(releaseFailureError(release)) }),
       });
       closePort();
     });
@@ -530,8 +620,36 @@ export function runWinUsbIoWorker(port, api, options = {}) {
     const id = message.id;
     try {
       if (message.op === 'open') {
-        session.open();
-        respond({ id, ok: true, capabilities });
+        try {
+          session.open();
+          respond({ id, ok: true, capabilities });
+        } catch (error) {
+          const release = error !== null && typeof error === 'object' ? error.nativeHandleRelease ?? null : null;
+          if (release === null) {
+            respond({
+              id,
+              ok: false,
+              error: serializeWinUsbError(error),
+              reclaimed: false,
+              winUsbFree: 'not-attempted',
+              closeHandle: 'not-attempted',
+              failedReleases: [],
+            });
+          } else {
+            const fields = releaseResponseFields(release);
+            respond({
+              id,
+              ok: false,
+              error: serializeWinUsbError(error),
+              reclaimed: fields.reclaimed,
+              winUsbFree: fields.winUsbFree,
+              closeHandle: fields.closeHandle,
+              failedReleases: fields.failedReleases,
+              ...(fields.winUsbFreeDetail === undefined ? {} : { winUsbFreeDetail: fields.winUsbFreeDetail }),
+              ...(fields.closeHandleDetail === undefined ? {} : { closeHandleDetail: fields.closeHandleDetail }),
+            });
+          }
+        }
         return;
       }
       if (message.op === 'cancel') {

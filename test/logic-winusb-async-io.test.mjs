@@ -1555,3 +1555,269 @@ test('terminateHangs on fatal, error and unexpected exit is tracked, bounded in 
     }
   }
 });
+
+test('handle reclaim only reports success when WinUsb_Free and CloseHandle both succeed', async () => {
+  const scenarios = [
+    {
+      name: 'WinUsb_Free returns FALSE',
+      fake: { winUsbFreeOk: false },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle returns FALSE',
+      fake: { closeHandleOk: false },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'WinUsb_Free throws',
+      fake: { winUsbFreeThrows: true },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle throws',
+      fake: { closeHandleThrows: true },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'both releases return FALSE',
+      fake: { winUsbFreeOk: false, closeHandleOk: false },
+      expectedFailures: ['WinUsb_Free', 'CloseHandle'],
+    },
+  ];
+  for (const scenario of scenarios) {
+    const harness = createFakeWinUsbHarness(scenario.fake);
+    const transport = makeTransport(harness, { closeTimeoutMs: 150 });
+    try {
+      await transport.open();
+      await transport.close();
+      assert.equal(harness.slot('freeCalls'), 1, `${scenario.name}: WinUsb_Free attempted`);
+      assert.equal(harness.slot('closeHandleCalls'), 1, `${scenario.name}: CloseHandle attempted even when the other release failed`);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', scenario.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, scenario.name);
+      assert.equal(status.nativeHandlesReclaimed, false, scenario.name);
+      assert.deepEqual(status.releaseFailures, scenario.expectedFailures, scenario.name);
+      assert.equal(transport.resourceReclaim, 'requires-process-restart', scenario.name);
+      assert.equal(transport.nativeHandlesReclaimPending, true, scenario.name);
+      assert.equal(transport.nativeHandlesReclaimed, false, scenario.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+  const successHarness = createFakeWinUsbHarness();
+  const successTransport = makeTransport(successHarness, { closeTimeoutMs: 150 });
+  try {
+    await successTransport.open();
+    await successTransport.close();
+    assert.equal(successHarness.slot('freeCalls'), 1);
+    assert.equal(successHarness.slot('closeHandleCalls'), 1);
+    const status = successTransport.resourceStatus();
+    assert.equal(status.resourceReclaim, 'reclaimed');
+    assert.equal(status.nativeHandlesReclaimPending, false);
+    assert.equal(status.nativeHandlesReclaimed, true);
+    assert.deepEqual(status.releaseFailures, []);
+  } finally {
+    await successTransport.close().catch(() => {});
+  }
+});
+
+test('open failure partial handle release only reports reclaimed when both releases succeed', async () => {
+  const failureScenarios = [
+    {
+      name: 'WinUsb_Free returns FALSE during open cleanup',
+      fake: { policyFailPipes: [0x86], winUsbFreeOk: false },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle throws during open cleanup',
+      fake: { policyFailPipes: [0x86], closeHandleThrows: true },
+      expectedFailures: ['CloseHandle'],
+    },
+  ];
+  for (const scenario of failureScenarios) {
+    const harness = createFakeWinUsbHarness(scenario.fake);
+    const transport = makeTransport(harness, { closeTimeoutMs: 150 });
+    try {
+      const error = await transport.open().then(() => null, (caught) => caught);
+      assert.ok(error !== null, scenario.name);
+      assert.equal(error.code, 'LOGIC_PIPE_POLICY_FAILED', scenario.name);
+      assert.equal(harness.slot('freeCalls'), 1, scenario.name);
+      assert.equal(harness.slot('closeHandleCalls'), 1, scenario.name);
+      assert.equal(error.resourceReclaim, 'requires-process-restart', scenario.name);
+      assert.equal(error.nativeHandlesReclaimPending, true, scenario.name);
+      assert.equal(error.nativeHandlesReclaimed, undefined, scenario.name);
+      assert.deepEqual(error.releaseFailures, scenario.expectedFailures, scenario.name);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', scenario.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, scenario.name);
+      assert.equal(status.nativeHandlesReclaimed, false, scenario.name);
+      assert.deepEqual(status.releaseFailures, scenario.expectedFailures, scenario.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+  const okHarness = createFakeWinUsbHarness({ policyFailPipes: [0x86] });
+  const okTransport = makeTransport(okHarness, { closeTimeoutMs: 150 });
+  try {
+    const error = await okTransport.open().then(() => null, (caught) => caught);
+    assert.ok(error !== null);
+    assert.equal(error.code, 'LOGIC_PIPE_POLICY_FAILED');
+    assert.equal(okHarness.slot('freeCalls'), 1);
+    assert.equal(okHarness.slot('closeHandleCalls'), 1);
+    assert.equal(error.resourceReclaim, 'reclaimed');
+    assert.equal(error.nativeHandlesReclaimPending, false);
+    assert.equal(error.nativeHandlesReclaimed, true);
+    assert.equal(error.releaseFailures, undefined);
+    const status = okTransport.resourceStatus();
+    assert.equal(status.resourceReclaim, 'reclaimed');
+    assert.equal(status.nativeHandlesReclaimed, true);
+    assert.equal(status.nativeHandlesReclaimPending, false);
+  } finally {
+    await okTransport.close().catch(() => {});
+  }
+});
+
+test('active timeout fault reclaim keeps requires-process-restart when a native release fails', async () => {
+  const harness = createFakeWinUsbHarness({ closeHandleOk: false, writeResults: [{ ok: true }] });
+  const transport = makeTransport(harness, {
+    writeTimeoutMs: 20,
+    writeDeadlineSlackMs: 10,
+    closeTimeoutMs: 300,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  try {
+    await transport.open();
+    harness.blockWrite();
+    const fault = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(fault.ok, false);
+    assert.equal(fault.error.code, 'LOGIC_DISCONNECTED');
+    assert.equal(fault.error.reason, 'write-active-timeout');
+    assert.equal(fault.error.activeTimeout, true);
+    assert.equal(errors.length, 1);
+    await transport.close();
+    const status = transport.resourceStatus();
+    assert.equal(status.resourceReclaim, 'requires-process-restart');
+    assert.equal(status.nativeHandlesReclaimPending, true);
+    assert.equal(status.nativeHandlesReclaimed, false);
+    assert.deepEqual(status.releaseFailures, ['CloseHandle']);
+    assert.equal(fault.error.resourceReclaim, 'requires-process-restart');
+    assert.equal(fault.error.nativeHandlesReclaimPending, true);
+    assert.equal(fault.error.nativeHandlesReclaimed, undefined);
+    assert.deepEqual(fault.error.releaseFailures, ['CloseHandle']);
+    assert.equal(harness.slot('freeCalls'), 1);
+    assert.equal(harness.slot('closeHandleCalls'), 1);
+  } finally {
+    harness.unblockWrite();
+    await transport.close().catch(() => {});
+  }
+});
+
+test('wall clock forward jump never triggers active timeout or expires queued requests while monotonic budget remains', async () => {
+  const worker = createManualWorker();
+  let mono = 1000;
+  const realDateNow = Date.now;
+  let wallSkew = 0;
+  Date.now = () => realDateNow() + wallSkew;
+  const transport = makeManualTransport(worker, {
+    writeTimeoutMs: 500,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 40,
+    monotonicNow: () => mono,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  const writes = () => worker.sent.filter((message) => message.op === 'write');
+  try {
+    await transport.open();
+    const first = transport.write(Uint8Array.from([1, 2]), { timeoutMs: 30 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await wait(5);
+    assert.equal(writes().length, 1);
+    const firstId = writes()[0].id;
+    const second = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 500 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await wait(5);
+    assert.equal(writes().length, 1);
+    // Wall clock jumps forward 1000ms while only ~46ms of monotonic time
+    // elapsed against a 520ms active budget (500ms policy + 20ms slack).
+    wallSkew = 1000;
+    mono = 1046;
+    const firstResult = await first;
+    assert.equal(firstResult.ok, false);
+    assert.equal(firstResult.error.code, 'LOGIC_WRITE_TIMEOUT');
+    assert.equal(firstResult.error.reason, 'write-timeout');
+    assert.equal(firstResult.error.requestTimeout, true);
+    assert.equal(firstResult.error.activeTimeout, undefined, 'wall jump must not classify the short caller timeout as active timeout');
+    assert.equal(firstResult.error.transportBroken, undefined);
+    assert.equal(errors.length, 0, 'wall jump must not emit a transport fault');
+    assert.equal(writes().length, 1, 'slot stays occupied and the queued write is not expired early');
+    mono = 1100;
+    worker.emit('message', { id: firstId, ok: true, transferred: 2 });
+    await wait(10);
+    assert.equal(writes().length, 2, 'late native success releases the slot despite the wall clock skew');
+    const secondId = writes()[1].id;
+    mono = 1120;
+    worker.emit('message', { id: secondId, ok: true, transferred: 2 });
+    const secondResult = await second;
+    assert.equal(secondResult.ok, true);
+    assert.equal(secondResult.bytes, 2);
+    assert.equal(errors.length, 0);
+  } finally {
+    Date.now = realDateNow;
+    await transport.close().catch(() => {});
+  }
+});
+
+test('monotonic budget exceeding policy plus slack still triggers active timeout', async () => {
+  const worker = createManualWorker();
+  let mono = 5000;
+  const transport = makeManualTransport(worker, {
+    writeTimeoutMs: 80,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 40,
+    monotonicNow: () => mono,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  const writes = () => worker.sent.filter((message) => message.op === 'write');
+  try {
+    await transport.open();
+    const pending = transport.write(Uint8Array.from([1, 2]), { timeoutMs: 30 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    await wait(5);
+    assert.equal(writes().length, 1);
+    // 80ms policy + 20ms slack = 100ms monotonic active budget exhausted.
+    mono = 5100;
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'LOGIC_DISCONNECTED');
+    assert.equal(result.error.reason, 'write-active-timeout');
+    assert.equal(result.error.activeTimeout, true);
+    assert.equal(result.error.timeout, true);
+    assert.equal(result.error.transportBroken, true);
+    assert.equal(result.error.transportFault, true);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].reason, 'write-active-timeout');
+    const next = await transport.write(Uint8Array.from([3]), { timeoutMs: 30 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(next.ok, false);
+    assert.equal(next.error.code, 'LOGIC_DISCONNECTED');
+    assert.equal(next.error.reason, 'write-active-timeout');
+    assert.equal(next.error.transportBroken, true);
+    assert.equal(writes().length, 1, 'broken transport never dispatches later writes');
+  } finally {
+    await transport.close().catch(() => {});
+  }
+});

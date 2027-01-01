@@ -247,6 +247,10 @@ export function createFakeWinUsbApi(config = {}, counters = new Int32Array(FAKE_
     },
     CloseHandle(handle) {
       if (handle !== null && handle !== undefined) counters[FAKE_COUNTER_SLOTS.closeHandleCalls] += 1;
+      if (config.closeHandleThrows === true || config.closeThrows === true) {
+        throw new Error(config.closeHandleThrowMessage ?? 'fake CloseHandle threw');
+      }
+      if (config.closeHandleOk === false || config.closeOk === false) return false;
       return true;
     },
     GetLastError() {
@@ -265,6 +269,10 @@ export function createFakeWinUsbApi(config = {}, counters = new Int32Array(FAKE_
     },
     WinUsb_Free(handle) {
       if (handle !== null && handle !== undefined) counters[FAKE_COUNTER_SLOTS.freeCalls] += 1;
+      if (config.winUsbFreeThrows === true || config.freeThrows === true) {
+        throw new Error(config.winUsbFreeThrowMessage ?? 'fake WinUsb_Free threw');
+      }
+      if (config.winUsbFreeOk === false || config.freeOk === false) return false;
       return true;
     },
     WinUsb_SetPipePolicy(handle, pipe, type, length, policy) {
