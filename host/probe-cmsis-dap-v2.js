@@ -11,7 +11,9 @@
  *     USB 设备描述符读取且跨重新枚举稳定，禁止使用路径实例片段或动态序列号；
  *   * `speed` / `maxPacketSize` 必须匹配 profile.requiredUsbFacts（标准 1209:0001 为
  *     High Speed speed=3、MPS=512），缺失或不匹配 fail closed；
- *   * DAP_Info protocol/caps 属于后续协议层实测，不从枚举 provider 注入，能力字段一律拒绝。
+ *   * 设备已验证能力只接受受信 provider 的 DAP_Info（dapInfo）或实测（verifiedCapabilities）
+ *     证据，且不得超出 profile.protocolCapabilities 允许范围；未提供证据时描述符显式
+ *     unknown/unverified，由兼容性判定 fail-closed；capabilities/caps/features 等自报字段一律拒绝。
  * - 本模块不 import serialport、不启动子进程、不调用任何原生 USB/WinUSB 枚举入口、不创建适配器。
  *   未注入受信 provider 时 fail closed，绝不猜测或偷跑真实枚举。
  * - 路径/序列号证据按字段独立安全读取（含 getter 抛错快照）；读取异常只补对应字段错误，
@@ -22,6 +24,10 @@
 import {
   CMSIS_DAP_V2_PROBE_PROFILE,
   INJECTED_PROBE_CAPABILITY_FIELDS,
+  PROBE_CAPABILITY_SOURCES,
+  PROBE_CAPABILITY_UNKNOWN,
+  PROBE_CAPABILITY_UNVERIFIED,
+  PROBE_CAPABILITY_VERIFIED,
   assertCmsisDapV2Profile,
   cmsisDapV2ProbeRefOf,
   createProbeRegistry,
@@ -73,6 +79,10 @@ const CMSIS_CANDIDATE_ALLOWED_FIELDS = Object.freeze([
   'productId',
   'mi',
   'interfaceNumber',
+  'dapInfo',
+  'verifiedCapabilities',
+  'capabilitySource',
+  'capabilityVerification',
   'error',
   'diagnostics',
 ]);
@@ -510,6 +520,419 @@ function validateUsbFacts(readField, profile) {
   return null;
 }
 
+function allowedCapabilityMapOf(profile) {
+  const source = isPlainObject(profile?.protocolCapabilities)
+    ? profile.protocolCapabilities
+    : profile?.capabilities;
+  const result = {};
+  if (isPlainObject(source)) {
+    for (const key of Object.keys(source)) {
+      if (source[key] === true) result[key] = true;
+    }
+  }
+  return result;
+}
+
+const DAP_INFO_ALLOWED_FIELDS = Object.freeze([
+  'caps', 'capabilities', 'swd', 'jtag',
+  'protocol', 'protocolVersion', 'version', 'firmwareVersion',
+  'vendor', 'product', 'serial', 'serialNumber',
+  'targetVendor', 'targetName', 'deviceVendor', 'deviceName',
+]);
+const DAP_INFO_TEXT_FIELDS = Object.freeze([
+  'protocol', 'protocolVersion', 'version', 'firmwareVersion',
+  'vendor', 'product', 'serial', 'serialNumber', 'targetVendor', 'targetName', 'deviceVendor', 'deviceName',
+]);
+const DAP_INFO_CAPABILITY_BITS = Object.freeze({ swd: 0x01, jtag: 0x02 });
+
+function capabilityConflict(message, details = {}) {
+  return probeBindingError('probe/capability-conflict', 'probe-capability-conflict', message, details);
+}
+
+function capabilityEvidenceInvalid(reason, message, details = {}) {
+  return probeBindingError('probe/capability-evidence-invalid', reason, message, details);
+}
+
+function parseDapCapabilityObject(value, allowedMap, field) {
+  if (!isPlainObject(value)) {
+    return { ok: false, error: capabilityEvidenceInvalid('dap-info-invalid', `${field} must be a plain object`) };
+  }
+  const capabilities = {};
+  for (const key of Object.keys(allowedMap)) capabilities[key] = false;
+  for (const [key, rawValue] of Object.entries(value)) {
+    if (!hasOwn(allowedMap, key)) {
+      return {
+        ok: false,
+        error: capabilityConflict(`${field} reports capability ${key} not allowed by probe profile`, {
+          field,
+          capability: key,
+          allowedCapabilities: { ...allowedMap },
+        }),
+      };
+    }
+    if (rawValue !== true && rawValue !== false) {
+      return {
+        ok: false,
+        error: capabilityEvidenceInvalid('dap-info-invalid', `${field} capability ${key} must be a boolean`, { field, capability: key }),
+      };
+    }
+    capabilities[key] = rawValue;
+  }
+  return { ok: true, capabilities };
+}
+
+function parseDapCapabilityNameList(value, allowedMap, field) {
+  if (!Array.isArray(value)) {
+    return { ok: false, error: capabilityEvidenceInvalid('dap-info-invalid', `${field} must be an array of capability names`) };
+  }
+  const capabilities = {};
+  const seen = new Set();
+  for (const key of Object.keys(allowedMap)) capabilities[key] = false;
+  for (const rawName of value) {
+    if (typeof rawName !== 'string' || !hasOwn(allowedMap, rawName)) {
+      return {
+        ok: false,
+        error: capabilityConflict(`${field} reports capability ${String(rawName)} not allowed by probe profile`, {
+          field,
+          capability: typeof rawName === 'string' ? rawName : null,
+          allowedCapabilities: { ...allowedMap },
+        }),
+      };
+    }
+    if (seen.has(rawName)) {
+      return {
+        ok: false,
+        error: capabilityConflict(`${field} contains duplicate capability name ${rawName}`, {
+          field,
+          capability: rawName,
+        }),
+      };
+    }
+    seen.add(rawName);
+    capabilities[rawName] = true;
+  }
+  return { ok: true, capabilities };
+}
+
+function parseDapCapsByteValue(raw, allowedMap) {
+  let byte = raw;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (/^0x[0-9A-Fa-f]{1,4}$/.test(text)) {
+      byte = Number.parseInt(text.slice(2), 16);
+    } else if (/^[0-9]{1,3}$/.test(text)) {
+      byte = Number.parseInt(text, 10);
+    } else if (/^[0-9A-Fa-f]{2}$/.test(text)) {
+      byte = Number.parseInt(text, 16);
+    } else if (/^[0-9A-Fa-f]{4}$/.test(text)) {
+      // 兼容 DAP_Info 常见 2 字节十六进制回显（如 "0100"/"0001"）：取非零字节。
+      const low = Number.parseInt(text.slice(0, 2), 16);
+      const high = Number.parseInt(text.slice(2), 16);
+      if (high === 0 && low !== 0) byte = low;
+      else if (low === 0) byte = high;
+      else byte = low | (high << 8);
+    }
+  }
+  if (!Number.isInteger(byte) || byte < 0 || byte > 0xff) {
+    return {
+      ok: false,
+      error: capabilityEvidenceInvalid('dap-info-invalid', 'dapInfo caps must be a byte integer or hex string', { field: 'caps' }),
+    };
+  }
+  let allowedBits = 0;
+  for (const key of Object.keys(allowedMap)) {
+    if (hasOwn(DAP_INFO_CAPABILITY_BITS, key)) allowedBits |= DAP_INFO_CAPABILITY_BITS[key];
+  }
+  const unsupportedBits = byte & ~allowedBits;
+  if (unsupportedBits !== 0) {
+    return {
+      ok: false,
+      error: capabilityConflict('dapInfo reports capability bits not allowed by probe profile', {
+        field: 'caps',
+        caps: byte,
+        unsupportedBits,
+        allowedCapabilities: { ...allowedMap },
+      }),
+    };
+  }
+  const capabilities = {};
+  for (const key of Object.keys(allowedMap)) {
+    capabilities[key] = hasOwn(DAP_INFO_CAPABILITY_BITS, key)
+      ? (byte & DAP_INFO_CAPABILITY_BITS[key]) !== 0
+      : false;
+  }
+  return { ok: true, capabilities };
+}
+
+function parseDapInfoEvidence(value, allowedMap) {
+  if (value === undefined || value === null) return { ok: true, present: false };
+  if (!isPlainObject(value)) {
+    return { ok: false, error: capabilityEvidenceInvalid('dap-info-invalid', 'dapInfo evidence must be a plain object') };
+  }
+  const unknownFields = Object.keys(value).filter((key) => !DAP_INFO_ALLOWED_FIELDS.includes(key));
+  if (unknownFields.length > 0) {
+    return {
+      ok: false,
+      error: capabilityEvidenceInvalid('dap-info-invalid', `dapInfo contains unsupported field ${unknownFields[0]}`, {
+        field: unknownFields[0],
+        fields: unknownFields,
+      }),
+    };
+  }
+  for (const key of DAP_INFO_TEXT_FIELDS) {
+    if (!present(value, key)) continue;
+    if (typeof value[key] !== 'string' || value[key].trim() === '') {
+      return {
+        ok: false,
+        error: capabilityEvidenceInvalid('dap-info-invalid', `dapInfo ${key} must be a non-empty string`, { field: key }),
+      };
+    }
+  }
+  const candidates = [];
+  if (present(value, 'caps')) {
+    let parsedCaps;
+    if (isPlainObject(value.caps)) {
+      parsedCaps = parseDapCapabilityObject(value.caps, allowedMap, 'dapInfo.caps');
+    } else if (Array.isArray(value.caps)) {
+      parsedCaps = parseDapCapabilityNameList(value.caps, allowedMap, 'dapInfo.caps');
+    } else {
+      parsedCaps = parseDapCapsByteValue(value.caps, allowedMap);
+    }
+    if (!parsedCaps.ok) return parsedCaps;
+    candidates.push(parsedCaps.capabilities);
+  }
+  if (present(value, 'capabilities')) {
+    const parsed = isPlainObject(value.capabilities)
+      ? parseDapCapabilityObject(value.capabilities, allowedMap, 'dapInfo.capabilities')
+      : (Array.isArray(value.capabilities)
+        ? parseDapCapabilityNameList(value.capabilities, allowedMap, 'dapInfo.capabilities')
+        : parseDapCapabilityObject(value.capabilities, allowedMap, 'dapInfo.capabilities'));
+    if (!parsed.ok) return parsed;
+    candidates.push(parsed.capabilities);
+  }
+  if (present(value, 'swd') || present(value, 'jtag')) {
+    const direct = {};
+    for (const key of Object.keys(allowedMap)) {
+      if (present(value, key)) direct[key] = value[key];
+    }
+    const parsed = parseDapCapabilityObject(direct, allowedMap, 'dapInfo');
+    if (!parsed.ok) return parsed;
+    candidates.push(parsed.capabilities);
+  }
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: capabilityEvidenceInvalid('dap-info-invalid', 'dapInfo requires caps, capabilities, swd or jtag capability evidence'),
+    };
+  }
+  const merged = { ...candidates[0] };
+  for (const candidate of candidates.slice(1)) {
+    for (const key of Object.keys(merged)) {
+      if (candidate[key] !== merged[key]) {
+        return {
+          ok: false,
+          error: capabilityConflict(`dapInfo capability ${key} conflicts between evidence fields`, {
+            field: 'dapInfo',
+            capability: key,
+            values: [merged[key], candidate[key]],
+          }),
+        };
+      }
+    }
+  }
+  return { ok: true, present: true, capabilities: Object.freeze(merged) };
+}
+
+function parseVerifiedCapabilitiesEvidence(value, allowedMap) {
+  if (value === undefined || value === null) return { ok: true, present: false };
+  if (!isPlainObject(value)) {
+    return {
+      ok: false,
+      error: capabilityEvidenceInvalid('verified-capabilities-invalid', 'verifiedCapabilities evidence must be a plain object'),
+    };
+  }
+  const capabilities = {};
+  for (const key of Object.keys(allowedMap)) capabilities[key] = PROBE_CAPABILITY_UNKNOWN;
+  for (const [key, rawValue] of Object.entries(value)) {
+    if (!hasOwn(allowedMap, key)) {
+      return {
+        ok: false,
+        error: capabilityConflict(`verifiedCapabilities reports capability ${key} not allowed by probe profile`, {
+          field: 'verifiedCapabilities',
+          capability: key,
+          allowedCapabilities: { ...allowedMap },
+        }),
+      };
+    }
+    if (rawValue === true || rawValue === false) {
+      capabilities[key] = rawValue;
+    } else if (rawValue === PROBE_CAPABILITY_UNKNOWN || rawValue === PROBE_CAPABILITY_UNVERIFIED) {
+      capabilities[key] = PROBE_CAPABILITY_UNKNOWN;
+    } else {
+      return {
+        ok: false,
+        error: capabilityEvidenceInvalid('verified-capabilities-invalid',
+          `verifiedCapabilities ${key} must be true, false, unknown or unverified`, { field: 'verifiedCapabilities', capability: key }),
+      };
+    }
+  }
+  return { ok: true, present: true, capabilities: Object.freeze(capabilities) };
+}
+
+function defaultCapabilityEvidence(profile) {
+  const allowedMap = allowedCapabilityMapOf(profile);
+  const capabilities = {};
+  for (const key of Object.keys(allowedMap)) capabilities[key] = PROBE_CAPABILITY_UNKNOWN;
+  return {
+    error: null,
+    verifiedCapabilities: Object.freeze(capabilities),
+    capabilityVerification: PROBE_CAPABILITY_UNVERIFIED,
+    capabilitySource: null,
+  };
+}
+
+function applyDeclaredCapabilityVerification(result, declaredVerification) {
+  if (declaredVerification === null || result.error !== null) return result;
+  if (declaredVerification === PROBE_CAPABILITY_VERIFIED && result.capabilityVerification !== PROBE_CAPABILITY_VERIFIED) {
+    return {
+      ...result,
+      error: capabilityConflict('capabilityVerification=verified requires verified capability evidence', {
+        fields: ['capabilityVerification'],
+        capabilityVerification: declaredVerification,
+      }),
+    };
+  }
+  if (declaredVerification !== PROBE_CAPABILITY_VERIFIED && result.capabilityVerification === PROBE_CAPABILITY_VERIFIED) {
+    return {
+      ...result,
+      error: capabilityConflict(`capabilityVerification=${declaredVerification} conflicts with verified capability evidence`, {
+        fields: ['capabilityVerification'],
+        capabilityVerification: declaredVerification,
+      }),
+    };
+  }
+  if (result.capabilityVerification !== PROBE_CAPABILITY_VERIFIED
+    && declaredVerification === PROBE_CAPABILITY_UNKNOWN) {
+    return { ...result, capabilityVerification: PROBE_CAPABILITY_UNKNOWN };
+  }
+  return result;
+}
+
+function collectCapabilityEvidence(readField, profile) {
+  const state = defaultCapabilityEvidence(profile);
+  const allowedMap = allowedCapabilityMapOf(profile);
+  const dapRead = readField('dapInfo');
+  const measuredRead = readField('verifiedCapabilities');
+  const sourceRead = readField('capabilitySource');
+  const verificationRead = readField('capabilityVerification');
+  if (!dapRead.ok || !measuredRead.ok || !sourceRead.ok || !verificationRead.ok) return state;
+  let declaredSource = null;
+  if (sourceRead.present && sourceRead.value !== null && sourceRead.value !== undefined) {
+    if (typeof sourceRead.value !== 'string' || !PROBE_CAPABILITY_SOURCES.includes(sourceRead.value)) {
+      return {
+        ...state,
+        error: capabilityEvidenceInvalid('invalid-capability-source', 'capabilitySource must be dap-info or measured'),
+      };
+    }
+    declaredSource = sourceRead.value;
+  }
+  let declaredVerification = null;
+  if (verificationRead.present) {
+    if (typeof verificationRead.value !== 'string'
+      || ![PROBE_CAPABILITY_VERIFIED, PROBE_CAPABILITY_UNVERIFIED, PROBE_CAPABILITY_UNKNOWN].includes(verificationRead.value.trim().toLowerCase())) {
+      return {
+        ...state,
+        error: capabilityEvidenceInvalid('invalid-capability-verification',
+          'capabilityVerification must be verified, unverified or unknown'),
+      };
+    }
+    declaredVerification = verificationRead.value.trim().toLowerCase();
+  }
+  const finish = (result) => applyDeclaredCapabilityVerification(result, declaredVerification);
+  const dap = parseDapInfoEvidence(dapRead.present ? dapRead.value : undefined, allowedMap);
+  if (!dap.ok) return { ...state, error: dap.error };
+  if (dap.present && declaredSource !== null && declaredSource !== 'dap-info') {
+    return finish({
+      ...state,
+      error: capabilityConflict('capabilitySource conflicts with dapInfo evidence', {
+        fields: ['capabilitySource', 'dapInfo'],
+        capabilitySource: declaredSource,
+      }),
+    });
+  }
+  const measured = parseVerifiedCapabilitiesEvidence(measuredRead.present ? measuredRead.value : undefined, allowedMap);
+  if (!measured.ok) return { ...state, error: measured.error };
+  if (!dap.present && declaredSource === 'dap-info' && measured.present) {
+    return finish({
+      ...state,
+      error: capabilityConflict('capabilitySource=dap-info conflicts with measured capability evidence without dapInfo', {
+        fields: ['capabilitySource', 'dapInfo'],
+        capabilitySource: declaredSource,
+      }),
+    });
+  }
+  if (dap.present && measured.present) {
+    const merged = {};
+    for (const key of Object.keys(allowedMap)) {
+      const dapValue = dap.capabilities[key];
+      const measuredValue = measured.capabilities[key];
+      if (typeof dapValue === 'boolean' && typeof measuredValue === 'boolean' && dapValue !== measuredValue) {
+        return finish({
+          ...state,
+          error: capabilityConflict(`dapInfo and measured capability evidence conflict for ${key}`, {
+            fields: ['dapInfo', 'verifiedCapabilities'],
+            capability: key,
+            values: [dapValue, measuredValue],
+          }),
+        });
+      }
+      merged[key] = typeof dapValue === 'boolean' ? dapValue : measuredValue;
+    }
+    return finish({
+      error: null,
+      verifiedCapabilities: Object.freeze(merged),
+      capabilityVerification: PROBE_CAPABILITY_VERIFIED,
+      capabilitySource: 'dap-info',
+    });
+  }
+  if (dap.present) {
+    return finish({
+      error: null,
+      verifiedCapabilities: dap.capabilities,
+      capabilityVerification: PROBE_CAPABILITY_VERIFIED,
+      capabilitySource: 'dap-info',
+    });
+  }
+  if (measured.present) {
+    const hasBoolean = Object.values(measured.capabilities).some((value) => typeof value === 'boolean');
+    if (!hasBoolean) {
+      if (declaredSource !== null) {
+        return finish({
+          ...state,
+          error: capabilityEvidenceInvalid('capability-source-without-evidence',
+            'capabilitySource requires verified capability evidence'),
+        });
+      }
+      return finish(state);
+    }
+    return finish({
+      error: null,
+      verifiedCapabilities: measured.capabilities,
+      capabilityVerification: PROBE_CAPABILITY_VERIFIED,
+      // 仅实测证据（无 dapInfo）：上面的反向冲突检查已保证 declaredSource 只可能为 null 或 'measured'。
+      capabilitySource: 'measured',
+    });
+  }
+  if (declaredSource !== null) {
+    return finish({
+      ...state,
+      error: capabilityEvidenceInvalid('capability-source-without-evidence',
+        'capabilitySource requires dapInfo or verifiedCapabilities evidence'),
+    });
+  }
+  return finish(state);
+}
+
 function analyzeCandidate(candidate, profile) {
   const entry = {
     raw: candidate,
@@ -517,6 +940,9 @@ function analyzeCandidate(candidate, profile) {
     pathKeys: new Set(),
     serialKeys: new Set(),
     serialSource: null,
+    verifiedCapabilities: null,
+    capabilityVerification: PROBE_CAPABILITY_UNVERIFIED,
+    capabilitySource: null,
     primaryError: null,
     filtered: false,
     identity: null,
@@ -547,7 +973,9 @@ function analyzeCandidate(candidate, profile) {
     return { ok: true, present: record.value !== undefined, value: record.value };
   };
 
-  const injectedFields = source.keys.filter((key) => INJECTED_PROBE_CAPABILITY_FIELDS.includes(key));
+  // dapInfo 是受信 provider 提供的 DAP_Info 能力证据，不再按注入字段拒绝；
+  // capabilities/caps/features 等自报字段仍一律拒绝。
+  const injectedFields = source.keys.filter((key) => key !== 'dapInfo' && INJECTED_PROBE_CAPABILITY_FIELDS.includes(key));
   const unknownFields = source.keys.filter((key) => !CMSIS_CANDIDATE_ALLOWED_FIELDS.includes(key)
     && !INJECTED_PROBE_CAPABILITY_FIELDS.includes(key));
   const pathOutcome = collectPathEvidence(readField, profile);
@@ -562,6 +990,10 @@ function analyzeCandidate(candidate, profile) {
   entry.serialSource = serialMeta.serialSource;
   const readerFailure = collectReaderFailure(readField);
   const usbFactsError = validateUsbFacts(readField, profile);
+  const capabilityOutcome = collectCapabilityEvidence(readField, profile);
+  entry.verifiedCapabilities = capabilityOutcome.verifiedCapabilities;
+  entry.capabilityVerification = capabilityOutcome.capabilityVerification;
+  entry.capabilitySource = capabilityOutcome.capabilitySource;
 
   if (injectedFields.length > 0) {
     entry.primaryError = probeBindingError('probe/capability-injected', 'injected-probe-capability',
@@ -587,6 +1019,8 @@ function analyzeCandidate(candidate, profile) {
     entry.primaryError = serialOutcome.error;
   } else if (usbFactsError !== null) {
     entry.primaryError = usbFactsError;
+  } else if (capabilityOutcome.error !== null) {
+    entry.primaryError = capabilityOutcome.error;
   }
 
   if (entry.pathInfos.size > 0) {
@@ -620,6 +1054,9 @@ function safeAnalyzeCandidate(candidate, profile) {
       pathKeys: new Set(),
       serialKeys: new Set(),
       serialSource: null,
+      verifiedCapabilities: defaultCapabilityEvidence(profile).verifiedCapabilities,
+      capabilityVerification: PROBE_CAPABILITY_UNVERIFIED,
+      capabilitySource: null,
       primaryError: probeBindingError('probe/invalid', 'candidate-read-failed', `probe candidate could not be read: ${message.slice(0, 200)}`),
       filtered: false,
       identity: null,
@@ -750,6 +1187,9 @@ export function bindCmsisDapV2Candidates(candidates, options = {}) {
         locator: pathInfo.raw,
         interfaceNumber: pathInfo.interfaceNumber,
         identitySource: SERIAL_SOURCE_USB_DESCRIPTOR,
+        verifiedCapabilities: entry.verifiedCapabilities,
+        capabilityVerification: entry.capabilityVerification,
+        capabilitySource: entry.capabilitySource,
       });
     } catch (error) {
       errors.push(publicError(probeBindingError(

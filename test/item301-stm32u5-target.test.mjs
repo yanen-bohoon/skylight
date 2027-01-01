@@ -141,7 +141,9 @@ function standardU5Probe(extra = {}) {
     kind: 'winusb',
     transport: 'winusb',
     protocol: 'cmsis-dap-v2',
-    capabilities: { ...CMSIS_DAP_V2_PROBE_PROFILE.capabilities },
+    verifiedCapabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
     vid: '1209',
     pid: '0001',
     serial: U5_SERIAL,
@@ -527,13 +529,46 @@ test('Probe+TargetProfile 兼容性：CMSIS-DAP v2 可绑定 U5，ESP32-S3 探�
     probeRef: `winusb:1209:0001:${U5_SERIAL}`,
     transport: 'winusb',
     protocol: 'cmsis-dap-v2',
-    capabilities: { swd: true, jtag: true },
+    verifiedCapabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
     serial: U5_SERIAL,
   };
   assert.equal(probeTargetCompatibilityProblem(descriptor, STM32U5A5_TARGET_PROFILE), null);
+  // 仅自报旧 capabilities（或从 profile 继承的协议允许能力）不能冒充设备已验证能力。
+  const unverifiedLegacy = probeTargetCompatibilityProblem({
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    capabilities: { swd: true, jtag: true },
+    serial: U5_SERIAL,
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.equal(unverifiedLegacy.reason, 'probe-capability-missing');
+  // SWD-only 假设备：U5 只需要 swd，缺失的 jtag 不得被当作能力冲突；声称未声明的能力才是冲突。
+  const swdOnly = probeTargetCompatibilityProblem({
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+    serial: U5_SERIAL,
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.equal(swdOnly, null);
+  const conflict = probeTargetCompatibilityProblem({
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+    serial: U5_SERIAL,
+  }, STM32U5A5_TARGET_PROFILE);
+  assert.equal(conflict.reason, 'probe-capability-conflict');
   const unknown = probeTargetCompatibilityProblem({ probeRef: 'probe-x' }, STM32U5A5_TARGET_PROFILE);
   assert.equal(unknown.reason, 'probe-profile-unknown');
-  // 伪造 profileId + 错 transport/protocol/kind 必须拒绝；缺 capabilities 的 U5 探针不得由 id 合成能力。
+  // 伪造 profileId + 错 transport/protocol/kind 必须拒绝；缺已验证能力的 U5 探针不得由 id 合成能力。
   const forged = probeTargetCompatibilityProblem({
     id: 'cmsis-dap-v2-winusb',
     transport: 'usb-serial',
@@ -827,7 +862,9 @@ test('生产 debug_session.open 入口：注入 CMSIS-DAP 假枚举与 SWD 假 O
     kind: 'winusb',
     transport: 'winusb',
     protocol: 'cmsis-dap-v2',
-    capabilities: { ...CMSIS_DAP_V2_PROBE_PROFILE.capabilities },
+    verifiedCapabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
     vid: '1209',
     pid: '0001',
     serial: U5_SERIAL,
@@ -967,6 +1004,7 @@ const CMSIS_RAW_DEVICE = Object.freeze({
   serialStable: true,
   speed: 3,
   maxPacketSize: 512,
+  dapInfo: { caps: 0x03 },
 });
 
 function makeMinimalElf(machine) {
@@ -1048,7 +1086,9 @@ test('P0-1 生产默认枚举：注入受信 CMSIS-DAP v2 provider 后无需 enu
   assert.equal(probed.ok, true, JSON.stringify(probed));
   assert.equal(probed.value.probes.length, 1);
   assert.equal(probed.value.probes[0].probeRef, `winusb:1209:0001:${U5_SERIAL}`);
-  assert.equal(probed.value.probes[0].capabilities.swd, true);
+  assert.equal(probed.value.probes[0].verifiedCapabilities.swd, true);
+  assert.equal(probed.value.probes[0].capabilityVerification, 'verified');
+  assert.equal(probed.value.probes[0].capabilitySource, 'dap-info');
   assert.equal(probed.value.enumeration.errors.length, 0);
   if (process.platform === 'win32') return;
   const opened = await serviceCall(harness, token, 'debug.session', {
@@ -1224,7 +1264,9 @@ test('P1-3 U5 inspect/capture：ARM 寄存器与 U5 内存范围生效；capture
     kind: 'winusb',
     transport: 'winusb',
     protocol: 'cmsis-dap-v2',
-    capabilities: { ...CMSIS_DAP_V2_PROBE_PROFILE.capabilities },
+    verifiedCapabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
     serial: U5_SERIAL,
     serialNumber: U5_SERIAL,
     locator: `winusb://1209:0001/${U5_SERIAL}`,
@@ -1349,7 +1391,9 @@ test('P1-4 ELF/Launch 路径：ARM ELF 与 U5 架构一致才接受，Xtensa ELF
     kind: 'winusb',
     transport: 'winusb',
     protocol: 'cmsis-dap-v2',
-    capabilities: { ...CMSIS_DAP_V2_PROBE_PROFILE.capabilities },
+    verifiedCapabilities: { swd: true, jtag: true },
+    capabilityVerification: 'verified',
+    capabilitySource: 'measured',
     serial: U5_SERIAL,
     serialNumber: U5_SERIAL,
     locator: `winusb://1209:0001/${U5_SERIAL}`,
@@ -1632,6 +1676,7 @@ test('P0-1 生产默认组合 createHostServices：仅在 WinUSB PowerShell runn
   const home = mkdtempSync(join(tmpdir(), 'u5-p01-hostservices-'));
   const env = setupDefaultOpenOcdFixtureEnv(home);
   let runnerCalls = 0;
+  let adapterCreated = 0;
   let services = null;
   t.after(async () => {
     await services?.dispose?.();
@@ -1655,7 +1700,10 @@ test('P0-1 生产默认组合 createHostServices：仅在 WinUSB PowerShell runn
     debugListSerialPorts: async () => [],
     debugPnpQuery: async () => [],
     // 只替换 OpenOCD 进程边界为离线假工具；provider/reader 仍由生产默认组合装配。
-    debugAdapterFactory: (options) => makeU5Adapter({ ...options }),
+    debugAdapterFactory: (options) => {
+      adapterCreated += 1;
+      return makeU5Adapter({ ...options });
+    },
   });
   // 不向 createDebugToolService 注入 provider/reader；仅由 createHostServices 生产默认组合装配。
   const ctx = {
@@ -1675,7 +1723,11 @@ test('P0-1 生产默认组合 createHostServices：仅在 WinUSB PowerShell runn
   assert.equal(probed.value.enumeration.errors.length, 0, JSON.stringify(probed.value.enumeration.errors));
   const probe = probed.value.probes.find((entry) => entry.probeRef === `winusb:1209:0001:${U5_SERIAL}`);
   assert.ok(probe, `默认枚举应输出 U5 CMSIS-DAP v2 探针: ${JSON.stringify(probed.value.probes)}`);
-  assert.equal(probe.capabilities.swd, true);
+  // 真实 WinUSB reader 尚未读取 DAP_Info：描述符必须显式 unverified/unknown，不得自动宣称 SWD+JTAG。
+  assert.deepEqual(probe.verifiedCapabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.deepEqual(probe.capabilities, { swd: 'unknown', jtag: 'unknown' });
+  assert.equal(probe.capabilityVerification, 'unverified');
+  assert.equal(probe.capabilitySource, null);
   const beforeOpenRunnerCalls = runnerCalls;
   const opened = await call('open', {
     requestId: 'p01-default-open',
@@ -1683,28 +1735,11 @@ test('P0-1 生产默认组合 createHostServices：仅在 WinUSB PowerShell runn
     deviceRef: `stm32u5a5:${U5_UID}`,
     probeRef: probe.probeRef,
   });
-  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.ok, false, JSON.stringify(opened));
+  assert.equal(opened.error.code, 'device/unsupported', JSON.stringify(opened));
+  assert.equal(opened.error.details.reason, 'probe-capability-missing', JSON.stringify(opened));
   assert.equal(runnerCalls > beforeOpenRunnerCalls, true, 'open 预检仍应通过默认 provider 重新枚举确认物理身份');
-  assert.equal(opened.value.target.deviceId, `stm32u5a5:${U5_UID}`);
-  assert.equal(opened.value.target.uid, U5_UID);
-  assert.equal(opened.value.probe.serial, U5_SERIAL);
-  const capabilities = await call('capabilities', {
-    devSessionId: opened.value.session.sessionId,
-    generation: opened.value.session.generation,
-  });
-  assert.equal(capabilities.ok, true, JSON.stringify(capabilities));
-  const swo = capabilities.value.traceSources.find((entry) => entry.source === 'swo');
-  assert.equal(swo.status, 'unsupported');
-  assert.match(swo.reason, /STM32U5A5/);
-  assert.equal(/Xtensa/.test(swo.reason), false, 'U5 trace capability 不得残留 ESP32/Xtensa 文本');
-  assert.match(capabilities.value.cores[1].reason, /single Cortex-M core/);
-  assert.equal(capabilities.value.cores[0].breakpointSlots.note.includes('hardware breakpoints only'), true);
-  assert.equal(capabilities.value.cores[0].watchpointSlots.note.includes('hardware watchpoints only'), true);
-  const closed = await call('close', {
-    devSessionId: opened.value.session.sessionId,
-    generation: opened.value.session.generation,
-  });
-  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(adapterCreated, 0, '缺少已验证能力时必须在构造适配器前 fail-closed');
 });
 
 test('P0-1 生产默认组合不可用：非 win32 且无 runner/provider 时默认枚举结构化拒绝 provider-missing，open 零驱动拒绝', async (t) => {
@@ -2206,6 +2241,77 @@ test('P2 补强：bank 对象 selector、legacy compose 兼容校验、targetPro
   };
   assert.throws(() => new TargetProfileRegistry([genericSerial]), (error) =>
     error.code === 'target/invalid-profile' && error.reason === 'invalid-chip-description');
+});
+
+test('P2-4 OpenOCD legacy SWD 路径按新契约：接受 verified SWD-only，拒绝自报 capabilities 与非法能力状态', () => {
+  const verifiedSwdOnly = {
+    probeRef: `winusb:1209:0001:${U5_SERIAL}`,
+    transport: 'winusb',
+    protocol: 'cmsis-dap-v2',
+    verifiedCapabilities: { swd: true, jtag: false },
+    capabilityVerification: 'verified',
+    capabilitySource: 'dap-info',
+    serial: U5_SERIAL,
+  };
+  const accepted = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: verifiedSwdOnly,
+  });
+  assert.equal(accepted.profile, 'swd');
+  assert.equal(accepted.transport, 'swd');
+  const acceptedMeasured = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      ...verifiedSwdOnly,
+      capabilitySource: 'measured',
+    },
+  });
+  assert.equal(acceptedMeasured.profile, 'swd');
+  // 仅自报 legacy capabilities 不得被信任。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      transport: 'winusb',
+      protocol: 'cmsis-dap-v2',
+      capabilities: { swd: true, jtag: true },
+      serial: U5_SERIAL,
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-missing');
+  // 自报 capabilities + capabilityVerification=verified 仍 fail-closed。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      transport: 'winusb',
+      protocol: 'cmsis-dap-v2',
+      capabilities: { swd: true, jtag: true },
+      capabilityVerification: 'verified',
+      serial: U5_SERIAL,
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-conflict');
+  // 非法/空白 verification 不得当作缺省放行。
+  for (const verification of [123, '', '   ', 'bogus']) {
+    assert.throws(() => composeOpenOcdBinding({
+      profile: DEBUG_OPENOCD_PROFILE_SWD,
+      probe: {
+        ...verifiedSwdOnly,
+        capabilityVerification: verification,
+      },
+    }), (error) => error.code === 'device/unsupported' && error.reason === 'invalid-capability-verification');
+  }
+  // 未验证/无 swd 的 verified 描述符仍按缺能力拒绝。
+  assert.throws(() => composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_SWD,
+    probe: {
+      ...verifiedSwdOnly,
+      verifiedCapabilities: { swd: false, jtag: true },
+    },
+  }), (error) => error.code === 'device/unsupported' && error.reason === 'probe-capability-missing');
+  // ESP32 legacy JTAG 路径保持既有行为。
+  const espLegacy = composeOpenOcdBinding({
+    profile: DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+    probe: ESP32S3_PROBE_PROFILE,
+  });
+  assert.equal(espLegacy.profile, DEBUG_OPENOCD_PROFILE_ESP32_JTAG);
 });
 
 test('P1-4 U5 launch/attach 端到端：生产 swdRouted + 默认 SWD 后端 + 无 firmware identity reader；devSessionId 按 U5 逻辑目标比较', async (t) => {
