@@ -60,6 +60,11 @@ const BOTTOM_BAR_NARROW_W: f32 = 560.0;
 /// In wide bars below this width the full status competes with the action buttons,
 /// so the compact non-truncating lossy marker is shown alongside it.
 const BOTTOM_BAR_WIDE_MARKER_W: f32 = 800.0;
+/// Below this pane width the narrow bottom bar cannot fit the compact lossy marker
+/// (~141.5px) and the four actions (~142.9px plus 4*5px gaps) on one line together
+/// with the bar padding (20px) and main gap (8px), which needs ~317px. The marker
+/// then stacks above the action row so marker, actions and range text stay visible.
+const BOTTOM_BAR_NARROW_STACK_W: f32 = 330.0;
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4700,107 +4705,133 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         .last_status
         .as_deref()
         .filter(|status| status_reports_lossy_summary(status));
-    let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
-    if narrow {
-        // Narrow chrome drops the long status text, but CSV export remains reachable,
-        // so a lossy export keeps a compact, non-truncating marker in the bar.
+    let compact_marker = |status: &str| {
+        text(LOSSY_STATUS_COMPACT)
+            .key("la-bottom-status")
+            .font(tokens::UI_10_5)
+            .color(t.warn_ink)
+            .nowrap()
+            .help(status.to_string())
+    };
+    let cycle_btn = chip_button(
+        "la-ch-cycle",
+        format!("D{}", m.channel),
+        t,
+        false,
+        false,
+        false,
+        |s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.cycle_measure_channel();
+            }
+        },
+    );
+    let pin_btn = chip_button(
+        "la-pin-meas",
+        if narrow { "书签" } else { "记入操作流" },
+        t,
+        false,
+        false,
+        false,
+        |s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.pin_measurement();
+            }
+        },
+    );
+    let csv_btn = chip_button(
+        "la-export-csv",
+        if narrow { "CSV" } else { "生成 CSV" },
+        t,
+        false,
+        false,
+        false,
+        |s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.export_current_csv();
+            }
+        },
+    );
+    let summary_btn = row()
+        .key("la-copy-summary")
+        .h(22.0)
+        .px(7.0)
+        .radius(7.0)
+        .fill(t.accent)
+        .center()
+        .focusable(true)
+        .role("button")
+        .label("生成摘要")
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.copy_summary();
+            }
+        })
+        .child(
+            text(if narrow { "摘要" } else { "生成摘要" })
+                .font(tokens::UI_10_5)
+                .color(Color::srgb(0x0B1120))
+                .max_lines(1),
+        );
+    let narrow_stacked =
+        narrow && lossy_status.is_some() && avail_w < BOTTOM_BAR_NARROW_STACK_W;
+    let right = if narrow_stacked {
+        // At the minimum supported window with the widest sidebar and a horizontal
+        // split, one line cannot hold the compact marker and all four actions.
+        // Stack the marker above the actions so both stay fully visible and disjoint.
+        let mut stack = col().gap(0.0).items_end().min_w(0.0).shrink();
         if let Some(status) = lossy_status {
-            right = right.child(
-                text(LOSSY_STATUS_COMPACT)
-                    .key("la-bottom-status")
-                    .font(tokens::UI_10_5)
-                    .color(t.warn_ink)
-                    .nowrap()
-                    .help(status.to_string()),
-            );
+            stack = stack.child(compact_marker(status));
         }
+        stack.child(
+            row()
+                .gap(5.0)
+                .items_center()
+                .min_w(0.0)
+                .shrink()
+                .child(cycle_btn)
+                .child(pin_btn)
+                .child(csv_btn)
+                .child(summary_btn),
+        )
     } else {
-        if let Some(status) = lossy_status {
-            if avail_w < BOTTOM_BAR_WIDE_MARKER_W {
+        let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
+        if narrow {
+            // Narrow chrome drops the long status text, but CSV export remains reachable,
+            // so a lossy export keeps a compact, non-truncating marker in the bar.
+            if let Some(status) = lossy_status {
+                right = right.child(compact_marker(status));
+            }
+        } else {
+            if let Some(status) = lossy_status {
+                if avail_w < BOTTOM_BAR_WIDE_MARKER_W {
+                    right = right.child(
+                        text(LOSSY_STATUS_COMPACT)
+                            .key("la-bottom-status-marker")
+                            .font(tokens::UI_10_5)
+                            .color(t.warn_ink)
+                            .nowrap()
+                            .help(status.to_string()),
+                    );
+                }
+            }
+            if let Some(status) = la.last_status.as_deref() {
                 right = right.child(
-                    text(LOSSY_STATUS_COMPACT)
-                        .key("la-bottom-status-marker")
+                    text(status)
+                        .key("la-bottom-status")
                         .font(tokens::UI_10_5)
-                        .color(t.warn_ink)
-                        .nowrap()
-                        .help(status.to_string()),
+                        .color(t.success_ink)
+                        .max_lines(1)
+                        .truncate(),
                 );
             }
         }
-        if let Some(status) = la.last_status.as_deref() {
-            right = right.child(
-                text(status)
-                    .key("la-bottom-status")
-                    .font(tokens::UI_10_5)
-                    .color(t.success_ink)
-                    .max_lines(1)
-                    .truncate(),
-            );
-        }
-    }
-    right = right
-        .child(chip_button(
-            "la-ch-cycle",
-            format!("D{}", m.channel),
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    la.cycle_measure_channel();
-                }
-            },
-        ))
-        .child(chip_button(
-            "la-pin-meas",
-            if narrow { "书签" } else { "记入操作流" },
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    la.pin_measurement();
-                }
-            },
-        ))
-        .child(chip_button(
-            "la-export-csv",
-            if narrow { "CSV" } else { "生成 CSV" },
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    let _ = la.export_current_csv();
-                }
-            },
-        ))
-        .child(
-            row()
-                .key("la-copy-summary")
-                .h(22.0)
-                .px(7.0)
-                .radius(7.0)
-                .fill(t.accent)
-                .center()
-                .focusable(true)
-                .role("button")
-                .label("生成摘要")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(la) = s.logic_analyzer.as_mut() {
-                        let _ = la.copy_summary();
-                    }
-                })
-                .child(
-                    text(if narrow { "摘要" } else { "生成摘要" })
-                        .font(tokens::UI_10_5)
-                        .color(Color::srgb(0x0B1120))
-                        .max_lines(1),
-                ),
-        );
+        right
+            .child(cycle_btn)
+            .child(pin_btn)
+            .child(csv_btn)
+            .child(summary_btn)
+    };
 
     row()
         .key("la-bottom-bar")
@@ -5570,6 +5601,12 @@ mod tests {
                     button.rect,
                     bar.rect
                 );
+                assert!(
+                    (button.visible[2] - button.rect[2]).abs() <= 0.5,
+                    "{ctx}: {key} clipped: rect={:?} visible={:?}",
+                    button.rect,
+                    button.visible
+                );
             }
         };
         let assert_compact_marker = |marker: &rune::ElementInfo, bar: &rune::ElementInfo, ctx: &str| {
@@ -5590,6 +5627,12 @@ mod tests {
                 marker.rect
             );
             assert!(
+                (marker.visible[2] - marker.rect[2]).abs() <= 0.5,
+                "{ctx}: compact marker clipped: rect={:?} visible={:?}",
+                marker.rect,
+                marker.visible
+            );
+            assert!(
                 rect_inside(marker, bar, 1.0),
                 "{ctx}: marker outside bottom bar: {:?} vs {:?}",
                 marker.rect,
@@ -5601,6 +5644,24 @@ mod tests {
                     .as_deref()
                     .is_some_and(|h| h.contains("不能保证保留每个通道的全部短脉冲")),
                 "{ctx}: marker help must carry full short-pulse warning"
+            );
+        };
+        let short_pulse_warning = "不能保证保留每个通道的全部短脉冲";
+        // A single truncated status line keeps only a leading prefix. The short-pulse
+        // warning must stay before the "CSV 就绪…" tail that is elided first, so moving
+        // the warning after the tail must fail this assertion.
+        let assert_warning_precedes_elidable_tail = |full: &rune::ElementInfo, ctx: &str| {
+            let text = full.text.as_deref().unwrap_or("");
+            let warn_end = text
+                .find(short_pulse_warning)
+                .map(|i| i + short_pulse_warning.len())
+                .unwrap_or_else(|| panic!("{ctx}: missing short-pulse warning: {text}"));
+            let tail_start = text
+                .find("CSV 就绪")
+                .unwrap_or_else(|| panic!("{ctx}: missing CSV-ready tail: {text}"));
+            assert!(
+                warn_end <= tail_start,
+                "{ctx}: short-pulse warning must stay in the retained prefix before the elidable CSV tail: {text}"
             );
         };
 
@@ -5631,9 +5692,51 @@ mod tests {
                 assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
                 assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
                 assert!(full_text.contains("不能保证保留每个通道的全部短脉冲"), "{ctx}: {full_text}");
+                assert_warning_precedes_elidable_tail(full, &ctx);
                 // At the 560px threshold the full single-line status is cut by design; the
                 // compact non-truncating marker above must keep the warning visible anyway.
                 assert!(full.text_cut, "{ctx}: expected truncated status text at threshold");
+            }
+        }
+
+        // 799/800 threshold: bidirectionally pin the compact wide marker and whether the
+        // full status is truncated. Widening `avail_w < 800` to `<= 800` must fail here.
+        for (width, expect_compact_marker, expect_full_cut) in
+            [(799.0f32, true, true), (800.0f32, false, false)]
+        {
+            let els = render_la(lossy_state(), width, 640.0);
+            let ctx = format!("width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_bar_actions_inside(&els, bar, &ctx);
+            let full = find_el(&els, "la-bottom-status").expect("full status");
+            assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+            assert!(rect_inside(full, bar, 1.0), "{ctx}: full status outside bottom bar");
+            assert_eq!(
+                full.text_cut, expect_full_cut,
+                "{ctx}: full status text_cut={} expected {expect_full_cut}",
+                full.text_cut
+            );
+            let full_text = full.text.as_deref().unwrap_or("");
+            assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
+            assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
+            assert!(full_text.contains(short_pulse_warning), "{ctx}: {full_text}");
+            assert_warning_precedes_elidable_tail(full, &ctx);
+            let wide_marker = find_el(&els, "la-bottom-status-marker");
+            assert_eq!(
+                wide_marker.is_some(),
+                expect_compact_marker,
+                "{ctx}: compact wide marker presence"
+            );
+            if let Some(marker) = wide_marker {
+                assert_compact_marker(marker, bar, &ctx);
+                let export = find_el(&els, "la-export-csv").expect("CSV button");
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
             }
         }
 
@@ -5653,6 +5756,64 @@ mod tests {
         assert!(rect_inside(marker, pane, 1.5), "split marker outside primary pane");
         assert!(!rects_overlap(marker, export), "split marker overlaps CSV button");
 
+        // Minimum supported window (1024x640) + widest sidebar (440) + horizontal split:
+        // the primary pane is 285.5 wide and enters the compact layout. The compact lossy
+        // marker and all four actions must be fully visible (visible rect == rect) and
+        // pairwise disjoint inside the bottom bar.
+        let mut min_split = lossy_state();
+        min_split.host_split = Some("s2".into());
+        min_split.host_split_vertical = false;
+        min_split.sidebar_width = 440.0;
+        min_split.sidebar_open = true;
+        let els = render_la(min_split, 1024.0, 640.0);
+        let pane = find_el(&els, "la-primary-pane").expect("min-window split pane");
+        assert!(
+            (pane.rect[2] - 285.5).abs() < 0.5,
+            "min-window max-sidebar split pane width={}",
+            pane.rect[2]
+        );
+        let bar = find_el(&els, "la-bottom-bar").expect("min-window split bottom bar");
+        assert!(rect_inside(bar, pane, 1.5), "min-window split bar outside pane");
+        assert_bar_actions_inside(&els, bar, "1024x640 max-sidebar split");
+        let marker = find_el(&els, "la-bottom-status").expect("min-window split compact status");
+        assert_compact_marker(marker, bar, "1024x640 max-sidebar split");
+        assert!(rect_inside(marker, pane, 1.5), "min-window split marker outside primary pane");
+        let mut action_rects = Vec::new();
+        for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+            let button = find_el(&els, key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                (button.visible[2] - button.rect[2]).abs() <= 0.5,
+                "min-window split {key} clipped: rect={:?} visible={:?}",
+                button.rect,
+                button.visible
+            );
+            assert!(
+                rect_inside(button, bar, 0.5),
+                "min-window split {key} outside bar: {:?} vs {:?}",
+                button.rect,
+                bar.rect
+            );
+            assert!(
+                !rects_overlap(marker, button),
+                "min-window split marker overlaps {key}: {:?} vs {:?}",
+                marker.rect,
+                button.rect
+            );
+            action_rects.push((key, button));
+        }
+        for i in 0..action_rects.len() {
+            for j in (i + 1)..action_rects.len() {
+                assert!(
+                    !rects_overlap(action_rects[i].1, action_rects[j].1),
+                    "min-window split actions overlap: {} {:?} vs {} {:?}",
+                    action_rects[i].0,
+                    action_rects[i].1.rect,
+                    action_rects[j].0,
+                    action_rects[j].1.rect
+                );
+            }
+        }
+
         // 1280x820 wide layout above the marker threshold still shows the full status without
         // cutting the warning; no compact duplicate is needed there.
         let els = render_la(lossy_state(), 1280.0, 820.0);
@@ -5662,6 +5823,7 @@ mod tests {
         assert!(full.text.as_deref().unwrap().starts_with(LOSSY_STATUS_ZH));
         assert!(full.text.as_deref().unwrap().contains(LOSSY_STATUS_EN));
         assert!(full.text.as_deref().unwrap().contains("不能保证保留每个通道的全部短脉冲"));
+        assert_warning_precedes_elidable_tail(full, "1280x820");
     }
 
     #[test]
