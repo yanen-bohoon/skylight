@@ -47,8 +47,66 @@ const MAX_CHANNEL_NAME_CHARS: usize = 48;
 const MAX_RULER_TICKS: usize = 24;
 /// Maximum vertices emitted per channel step trace.
 const MAX_TRACE_POINTS: usize = 4096;
-/// Maximum rows emitted by CSV export (strict ceiling including envelope rows).
+/// Maximum data rows emitted by CSV export (strict ceiling including rows
+/// selected for a lossy display summary when the view span exceeds this cap).
 pub const MAX_CSV_ROWS: usize = 5000;
+/// Marker terms used by the lossy CSV status disclosure.
+const LOSSY_STATUS_ZH: &str = "有损显示摘要";
+const LOSSY_STATUS_EN: &str = "lossy display summary";
+/// Compact lossy marker kept visible in narrow bottom bars and truncated wide bars.
+const LOSSY_STATUS_COMPACT: &str = "有损摘要·短脉冲不保证(lossy)";
+/// Below this pane width the bottom measurement bar switches to compact chrome.
+const BOTTOM_BAR_NARROW_W: f32 = 560.0;
+/// In wide bars below this width the full status competes with the action buttons,
+/// so the compact non-truncating lossy marker is shown alongside it.
+const BOTTOM_BAR_WIDE_MARKER_W: f32 = 800.0;
+/// Readable minimum width reserved for the measurement range text (channel, sample
+/// span and time scale). Secondary edge stats and the truncatable lossy status give
+/// way before the range drops below this. The elided prefix `D0 [0,6000) Δt=6.00 ms…`
+/// is 23 glyphs: ~139px in Consolas (0.55em) and ~152px in Cascadia Mono / Courier
+/// New (0.6em, the Windows CI fallback). 180px leaves ~18% margin so a wider system
+/// mono font cannot elide the time scale into `Δt=…`.
+const BOTTOM_BAR_RANGE_MIN_W: f32 = 180.0;
+/// Below this pane width even a single-line narrow bar cannot keep both the compact
+/// lossy marker (~141.5px), the four compact actions (~142.9px incl. gaps) and the
+/// range minimum with bar padding/gaps (20 + 180 + 8 + 8 + 141.5 + 5 + 142.9 ≈ 506px).
+/// The bar switches to a full-width range line above a marker + actions row, so the
+/// range keeps the entire bar content width instead of only the leftover slack.
+const BOTTOM_BAR_NARROW_STACK_W: f32 = 520.0;
+/// In wide lossy bars the range, disclosure (full status and compact wide marker
+/// below 800px) and actions cannot share one line while reserving the 180px range
+/// minimum until the untruncated status (~503px), four wide actions (~219px), edge
+/// stats (~73px), range minimum, padding and gaps fit: ≈1060px (the 1080px threshold
+/// keeps a margin above that). Below this the bar stacks a range + disclosure line
+/// above the action row and drops edge stats.
+const BOTTOM_BAR_WIDE_STACK_W: f32 = 1080.0;
+/// Baseline stacking threshold for wide non-lossy bars. A status message shares the single
+/// line with the range, the secondary edge stats and the four wide actions; the 5000-row
+/// non-lossy export status `CSV 就绪 (5000 行，内存)` is ~127px, the edge stats ~73px and
+/// the four wide actions ~219px, so keeping the 180px range minimum needs
+/// 20 + 180 + 8 + 72.578 + 8 + 127.281 + 5 + 219.31 ≈ 640px. Below 700px the bar always
+/// stacks range + edge stats + status on the first line and the actions on the second.
+/// Status strings from `LogicDataSource::reconnect()` / capture errors are arbitrary and
+/// unbounded, so at or above this floor the bar does NOT assume the short CSV text: it
+/// measures the actual status, edge stats and action widths and also stacks whenever the
+/// single line would not fit them. Lossy bars keep their own wider thresholds.
+const BOTTOM_BAR_STATUS_STACK_W: f32 = 700.0;
+/// Sub-pixel guard added to the measured single-line requirement so floating-point rounding
+/// can never put the flex row at exact zero slack with a sub-pixel overlap.
+const BOTTOM_BAR_STATUS_FIT_MARGIN: f32 = 0.5;
+/// Below this reported width inside the stacked narrow bar the compact marker (~141.5px)
+/// and standard compact actions (~142.9px) leave too little room in the actions row:
+/// 12 + 141.5 + 6 + 142.9 ≈ 302px against a 285.5px pane. The display layer clamps the
+/// width it hands the pane to 320px for the minimum window, so the slim threshold sits
+/// just above that clamp. Slimmer action chips (~104.9px) restore ~21px of slack at the
+/// 285.5px minimum pane while keeping every label fully visible.
+const BOTTOM_BAR_SLIM_ACTIONS_W: f32 = 330.0;
+/// Stacked status/marker line height: 13 + 22px action row = 35px, which fits the
+/// 36px bar inside its 0.5px top border clip without a 1px top crop.
+const BOTTOM_BAR_STACK_FONT: rune::TextStyle = rune::TextStyle::new(10.5, 400.0).lh(13.0);
+/// Range text line height inside the stacked bars: 11px mono in a 13px line keeps
+/// the range line (13px) + action row (22px) = 35px within the 36px bar.
+const BOTTOM_BAR_RANGE_STACK_FONT: rune::TextStyle = rune::TextStyle::new(11.0, 400.0).lh(13.0).mono();
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1815,14 +1873,15 @@ fn push_unique_reason(list: &mut Vec<String>, reason: &str) {
     }
 }
 
-/// Replace control characters (including CR/LF/tabs) with spaces so a reason
+/// Replace control characters (including CR/LF/tabs/VT/FF/NEL) and the Unicode
+/// line/paragraph separators (U+2028, U+2029) with spaces so a reason or status
 /// always renders on exactly one physical line in UI text, summaries and
 /// bookmarks. This is a DISPLAY-only transform: it must never be applied to
-/// structured summaries or CSV metadata, which encode raw bytes losslessly.
+/// structured summaries, CSV metadata or `last_status`, which keep raw bytes.
 fn sanitize_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             out.push(' ');
         } else {
             out.push(ch);
@@ -2430,10 +2489,57 @@ fn segment_frequency_hz(seg: &SegmentMeasurement) -> Option<f64> {
     hz.is_finite().then_some(hz)
 }
 
+/// Normalized half-open sample bounds `[vs, ve)` for a CSV export request.
+fn csv_view_bounds(
+    capture: &LogicCapture,
+    view_start_idx: usize,
+    view_end_idx: usize,
+) -> (usize, usize) {
+    let len = capture.samples.len();
+    if len == 0 {
+        (0, 0)
+    } else {
+        let a = view_start_idx.min(len);
+        let b = view_end_idx.min(len);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+}
+
+/// True when CSV export would decimate the requested view into a lossy display summary.
+fn csv_export_is_lossy_summary(
+    capture: &LogicCapture,
+    view_start_idx: usize,
+    view_end_idx: usize,
+) -> bool {
+    let (vs, ve) = csv_view_bounds(capture, view_start_idx, view_end_idx);
+    ve.saturating_sub(vs) > MAX_CSV_ROWS
+}
+
+/// True when a status line carries the lossy CSV display-summary disclosure.
+fn status_reports_lossy_summary(status: &str) -> bool {
+    status.contains(LOSSY_STATUS_ZH) && status.contains(LOSSY_STATUS_EN)
+}
+
 /// Export current sample window and visible capture channels as CSV.
 /// Always includes `sample_index`; emits `time_us` ONLY when `capture.rate.is_exact()`.
-/// When `span_rows > MAX_CSV_ROWS`, decimates using glitch-preserving min/max envelope rows
-/// while strictly staying `<= MAX_CSV_ROWS` and preserving the final sample!
+///
+/// Row cap: at most `MAX_CSV_ROWS` data rows. When `span_rows > MAX_CSV_ROWS`
+/// the export becomes a **lossy display summary**: it selects genuine samples
+/// per bucket while staying `<= MAX_CSV_ROWS`. Every non-final bucket emits its
+/// first sample plus at most one differing sample (the highest-valued differing
+/// word in that bucket). The final bucket always emits the genuine final sample
+/// `ve - 1`: if a differing sample earlier than `ve - 1` exists, it emits the
+/// highest-valued such differing sample before the final sample (so the final
+/// bucket's first sample can be omitted); if the final sample is the highest
+/// differing sample, it emits the bucket's first sample before the final sample;
+/// if every sample in the bucket matches, it emits only the final sample. Every
+/// emitted row has a real `sample_index` and its unmodified sample value, but
+/// this is NOT a min/max or bitwise envelope and it does NOT guarantee
+/// preserving every short pulse on every channel; some pulses are omitted.
+///
+/// If a future requirement needs provable per-bit pulse retention, it requires
+/// paged raw-sample export or another safe lossless representation (not
+/// implemented by this preview).
 pub fn export_csv(
     capture: &LogicCapture,
     view_start_idx: usize,
@@ -2590,20 +2696,17 @@ pub fn export_csv(
         );
     }
 
-    let len = capture.samples.len();
-    let (vs, ve) = if len == 0 {
-        (0, 0)
-    } else {
-        let a = view_start_idx.min(len);
-        let b = view_end_idx.min(len);
-        if a <= b { (a, b) } else { (b, a) }
-    };
+    let (vs, ve) = csv_view_bounds(capture, view_start_idx, view_end_idx);
     let span_rows = ve.saturating_sub(vs);
     let decimated = span_rows > MAX_CSV_ROWS;
     if decimated {
         let _ = writeln!(
             out,
-            "# decimated=minmax_envelope,original_rows={span_rows},max_rows={MAX_CSV_ROWS}"
+            "# decimated=lossy_display_summary,original_rows={span_rows},max_rows={MAX_CSV_ROWS},lossless=false,all_short_pulses_preserved=false"
+        );
+        let _ = writeln!(
+            out,
+            "# lossy_summary=lossy display summary: cannot guarantee preserving every short pulse on every channel. Rows are genuine samples selected from buckets. Provable per-bit pulse retention requires paged raw samples or a safe lossless representation (not implemented in this preview)"
         );
     }
 
@@ -2645,10 +2748,18 @@ pub fn export_csv(
         return out;
     }
 
-    // Real-sample decimation: EVERY emitted row carries a genuine `sample_index` AND its
-    // exact unmodified sample value `capture.samples[idx] & mask` (never synthetic OR/AND).
-    // Preserves a differing sample inside each mixed bucket (catching glitches) and ALWAYS
-    // emits the genuine final sample `ve - 1` within `<= MAX_CSV_ROWS`.
+    // Lossy display summary (real-sample bucketed selection): EVERY emitted row carries a
+    // genuine `sample_index` AND its exact unmodified sample value `capture.samples[idx] & mask`
+    // (never synthetic OR/AND). Each non-final bucket keeps its first sample plus at most ONE
+    // differing sample (the highest-valued differing word in that bucket), so short pulses on
+    // other bits/positions inside the same bucket may be omitted; it is not a min/max or per-bit
+    // envelope. The final bucket always emits the genuine final sample `ve - 1` and at most one
+    // earlier row: when a differing sample earlier than `ve - 1` exists it emits the highest-valued
+    // such sample (omitting the final bucket's first sample); when the final sample itself is the
+    // highest differing sample it emits the bucket's first sample; when every sample in the bucket
+    // matches it emits only the final sample. All within `<= MAX_CSV_ROWS`. Provable per-bit pulse
+    // retention would require paged raw-sample export or a safe lossless representation (not
+    // implemented here).
     let max_buckets = (MAX_CSV_ROWS / 2).max(1);
     let bucket_size = (span_rows + max_buckets - 1) / max_buckets; // ceil_div
     let mut emitted = 0usize;
@@ -3443,10 +3554,21 @@ impl LogicAnalyzerState {
 
     pub fn export_current_csv(&mut self) -> String {
         let meas = self.measurement_cached();
+        let lossy = csv_export_is_lossy_summary(
+            &self.capture,
+            self.view_start_idx,
+            self.view_end_idx,
+        );
         let csv = export_csv(&self.capture, self.view_start_idx, self.view_end_idx, &meas);
         let row_count = csv.lines().filter(|l| !l.starts_with('#')).count().saturating_sub(1);
         self.last_csv = Some(csv.clone());
-        self.last_status = Some(format!("CSV 就绪 ({row_count} 行，内存)"));
+        self.last_status = Some(if lossy {
+            format!(
+                "{LOSSY_STATUS_ZH} ({LOSSY_STATUS_EN})：不能保证保留每个通道的全部短脉冲；CSV 就绪，{row_count} 行，内存"
+            )
+        } else {
+            format!("CSV 就绪 ({row_count} 行，内存)")
+        });
         csv
     }
 
@@ -3847,6 +3969,19 @@ fn chip_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    chip_button_px(key, label, t, active_accent, active_success, disabled, 6.0, on_press)
+}
+
+fn chip_button_px(
+    key: &'static str,
+    label: impl Into<String>,
+    t: &tokens::Tokens,
+    active_accent: bool,
+    active_success: bool,
+    disabled: bool,
+    pad_x: f32,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     let label_str = label.into();
     let (bg, border, fg, opacity) = if active_accent {
         (t.accent_soft, t.accent, t.accent_ink, 1.0)
@@ -3858,7 +3993,7 @@ fn chip_button(
     row()
         .key(key)
         .h(22.0)
-        .px(6.0)
+        .px(pad_x)
         .radius(7.0)
         .fill(bg)
         .border(0.5, border)
@@ -3870,6 +4005,137 @@ fn chip_button(
         .label(label_str.clone())
         .on_press(on_press)
         .child(text(label_str).font(tokens::UI_10_5).color(fg).max_lines(1).truncate())
+}
+
+/// Visible labels of the four bottom-bar measurement actions, shared by the rendered chips
+/// and the measured width used for bottom-bar fit decisions so the two can never drift.
+fn bottom_action_labels(channel: usize, narrow: bool) -> [String; 4] {
+    [
+        format!("D{channel}"),
+        if narrow { "书签" } else { "记入操作流" }.to_string(),
+        if narrow { "CSV" } else { "生成 CSV" }.to_string(),
+        if narrow { "摘要" } else { "生成摘要" }.to_string(),
+    ]
+}
+
+/// Width of `text` on one unwrapped line in `style`, as the runtime lays it out (measured
+/// against the active window text system while the view runs).
+fn measured_text_width(text: &str, style: rune::TextStyle) -> f32 {
+    rune::text::measure(text, &[], style, None).0
+}
+
+/// Exact laid-out width of the four wide action chips in the bottom bar: measured label
+/// widths plus each chip's horizontal padding (6px, 7px for the accent summary chip) and
+/// the 5px gaps between the four chips.
+fn bottom_wide_actions_width(channel: usize) -> f32 {
+    let labels = bottom_action_labels(channel, false);
+    let chip = |label: &str, pad_x: f32| measured_text_width(label, tokens::UI_10_5) + pad_x * 2.0;
+    chip(&labels[0], 6.0)
+        + chip(&labels[1], 6.0)
+        + chip(&labels[2], 6.0)
+        + chip(&labels[3], 7.0)
+        + 5.0 * 3.0
+}
+
+/// Minimum pane width at which a wide non-lossy bottom bar can keep its single line: 10px
+/// bar padding on each side, the 180px range minimum, the 8px gap and measured edge stats
+/// on the left group, the 8px group gap, the measured status width, the 5px gap and the
+/// measured four wide actions on the right group. Stacking when `avail_w` is below this
+/// keeps every item inside the bar and pairwise non-overlapping regardless of status length.
+fn bottom_status_single_line_need(status: &str, edge_text: &str, channel: usize) -> f32 {
+    let status_w = measured_text_width(status, tokens::UI_10_5);
+    let edge_w = measured_text_width(edge_text, tokens::MONO_11);
+    let actions_w = bottom_wide_actions_width(channel);
+    20.0 + BOTTOM_BAR_RANGE_MIN_W
+        + 8.0
+        + edge_w
+        + 8.0
+        + status_w
+        + 5.0
+        + actions_w
+        + BOTTOM_BAR_STATUS_FIT_MARGIN
+}
+
+/// The four bottom-bar measurement actions in one row. `pad_x: Some(px)` shrinks the
+/// chip horizontal padding for the ultra-narrow stacked bar; `None` keeps the
+/// standard 6px chip padding used everywhere else.
+fn bottom_actions(
+    t: &tokens::Tokens,
+    channel: usize,
+    narrow: bool,
+    pad_x: Option<f32>,
+    gap: f32,
+) -> El {
+    let [cycle_label, pin_label, csv_label, summary_label] = bottom_action_labels(channel, narrow);
+    let chip = |key: &'static str,
+                label: String,
+                on_press: Box<dyn Fn(&mut State, &mut rune::Tx)>|
+     -> El {
+        match pad_x {
+            Some(px) => chip_button_px(key, label, t, false, false, false, px, on_press),
+            None => chip_button(key, label, t, false, false, false, on_press),
+        }
+    };
+    let cycle_btn = chip(
+        "la-ch-cycle",
+        cycle_label,
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.cycle_measure_channel();
+            }
+        }),
+    );
+    let pin_btn = chip(
+        "la-pin-meas",
+        pin_label,
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.pin_measurement();
+            }
+        }),
+    );
+    let csv_btn = chip(
+        "la-export-csv",
+        csv_label,
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.export_current_csv();
+            }
+        }),
+    );
+    let summary_btn = row()
+        .key("la-copy-summary")
+        .h(22.0)
+        .px(match pad_x {
+            Some(px) => px + 1.0,
+            None => 7.0,
+        })
+        .radius(7.0)
+        .fill(t.accent)
+        .center()
+        .focusable(true)
+        .role("button")
+        .label("生成摘要")
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.copy_summary();
+            }
+        })
+        .child(
+            text(summary_label)
+                .font(tokens::UI_10_5)
+                .color(Color::srgb(0x0B1120))
+                .max_lines(1),
+        );
+    row()
+        .gap(gap)
+        .items_center()
+        .min_w(0.0)
+        .shrink()
+        .child(cycle_btn)
+        .child(pin_btn)
+        .child(csv_btn)
+        .child(summary_btn)
 }
 
 fn session_header(la: &LogicAnalyzerState, t: &tokens::Tokens, header_h: f32) -> El {
@@ -4515,7 +4781,7 @@ fn op_stream_panel(la: &LogicAnalyzerState, t: &tokens::Tokens, stream_h: f32) -
 }
 
 fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: f32) -> El {
-    let narrow = avail_w < 560.0;
+    let narrow = avail_w < BOTTOM_BAR_NARROW_W;
     let m = la.measurement();
     let rev = if m.reversed_selection { "⇄" } else { "" };
     let global_tag = match la.capture.integrity_status() {
@@ -4622,82 +4888,182 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         },
     };
 
-    let mut right = row().gap(5.0).items_center();
-    if !narrow {
-        if let Some(status) = la.last_status.as_deref() {
+    let lossy_status = la
+        .last_status
+        .as_deref()
+        .filter(|status| status_reports_lossy_summary(status));
+    let lossy = lossy_status.is_some();
+    // `last_status` can be an arbitrary source-provided `String` (reconnect/capture
+    // errors) containing explicit CR/LF or other single-line-unsafe controls, which
+    // Rune lays out as additional physical lines even under `max_lines(1)`. Fold the
+    // status to one line once here so the fit measurement, the drawn text and the
+    // truncation/marker help all consume the same normalized single-line text.
+    let status_text = la.last_status.as_deref().map(sanitize_single_line);
+    let lossy_status_text = lossy_status.map(sanitize_single_line);
+    let compact_marker = |status: &str, font: rune::TextStyle| {
+        text(LOSSY_STATUS_COMPACT)
+            .key("la-bottom-status")
+            .font(font)
+            .color(t.warn_ink)
+            .nowrap()
+            .help(status.to_string())
+    };
+    let narrow_stacked = narrow && avail_w < BOTTOM_BAR_NARROW_STACK_W;
+    let wide_marker = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_MARKER_W;
+    // Any wide status (lossy disclosure or the plain CSV/error/operation status) must make
+    // the bar fit-aware: below the stacking threshold the single line would overflow and
+    // push the status over the edge stats. Non-lossy bars stack at the narrower
+    // BOTTOM_BAR_STATUS_STACK_W floor and keep the edge stats on the first line; at or above
+    // the floor the decision also uses the status's actual measured width (status strings
+    // from source reconnect/capture errors are arbitrary), so a longer status stacks instead
+    // of overlapping the edge stats or clipping the actions.
+    let status_stacked = !narrow
+        && !lossy
+        && status_text.as_deref().is_some_and(|status| {
+            avail_w < BOTTOM_BAR_STATUS_STACK_W
+                || avail_w < bottom_status_single_line_need(status, &edge_text, la.measure_channel)
+        });
+    let wide_stacked =
+        !narrow && ((lossy && avail_w < BOTTOM_BAR_WIDE_STACK_W) || status_stacked);
+    // Edge stats are secondary: the roomy single-line bars keep them, while the stacked
+    // lossy bar (and every narrow bar, which uses compact chrome) gives their width to the
+    // range and the lossy disclosure. Non-lossy stacked bars keep them on the range line.
+    let show_edge = !narrow && !wide_stacked;
+
+    if narrow_stacked || wide_stacked {
+        // Two-line bar: the top line carries the range at full bar content width (plus
+        // the lossy disclosure in wide bars), the bottom line carries the compact
+        // marker (narrow lossy) and the four actions. Line heights 13 + 22 = 35 fit
+        // inside the 36px bar, and the range never competes with the marker/actions
+        // for horizontal slack.
+        let bar_pad = if wide_stacked { 10.0 } else { 6.0 };
+        let mut line1 = row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .min_w(0.0)
+            .child(
+                text(range_text.clone())
+                    .key("la-bottom-range")
+                    .font(BOTTOM_BAR_RANGE_STACK_FONT)
+                    .color(t.accent_ink)
+                    .grow(1.0)
+                    .min_w(BOTTOM_BAR_RANGE_MIN_W)
+                    .max_lines(1)
+                    .truncate(),
+            );
+        if wide_stacked {
+            // Non-lossy stacked bars keep the secondary edge stats beside the range; the
+            // status after them is shrinkable, so a long message truncates instead of
+            // overflowing the bar, while the plain CSV confirmation fits untruncated.
+            if !lossy {
+                line1 = line1.child(
+                    text(edge_text.clone())
+                        .key("la-bottom-edge")
+                        .font(BOTTOM_BAR_RANGE_STACK_FONT)
+                        .color(t.text2)
+                        .nowrap(),
+                );
+            }
+            if let Some(status) = status_text.as_deref() {
+                line1 = line1.child(
+                    text(status)
+                        .key("la-bottom-status")
+                        .font(BOTTOM_BAR_STACK_FONT)
+                        .color(t.success_ink)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate()
+                        // A truncated status (long source error) still exposes its full text
+                        // as tooltip/accessible help; untruncated status carries no tooltip.
+                        .help_when_truncated(status.to_string()),
+                );
+            }
+            if wide_marker {
+                if let Some(status) = lossy_status_text.as_deref() {
+                    line1 = line1.child(
+                        text(LOSSY_STATUS_COMPACT)
+                            .key("la-bottom-status-marker")
+                            .font(BOTTOM_BAR_STACK_FONT)
+                            .color(t.warn_ink)
+                            .nowrap()
+                            .help(status.to_string()),
+                    );
+                }
+            }
+        }
+        let slim = narrow_stacked && avail_w < BOTTOM_BAR_SLIM_ACTIONS_W;
+        let actions = bottom_actions(
+            t,
+            m.channel,
+            narrow,
+            if slim { Some(2.0) } else { None },
+            if slim { 3.0 } else { 5.0 },
+        );
+        let line2 = if narrow_stacked {
+            if let Some(status) = lossy_status_text.as_deref() {
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .justify_between()
+                    .min_w(0.0)
+                    .child(compact_marker(status, BOTTOM_BAR_STACK_FONT))
+                    .child(actions)
+            } else {
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .min_w(0.0)
+                    .child(actions)
+            }
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .justify_end()
+                .min_w(0.0)
+                .child(actions)
+        };
+        return col()
+            .key("la-bottom-bar")
+            .w_full()
+            .h(BOTTOM_BAR_H)
+            .px(bar_pad)
+            .fill(t.bg1)
+            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+            .gap(0.0)
+            .justify_center()
+            .clip_corners([0.0; 4])
+            .child(line1)
+            .child(line2);
+    }
+
+    let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
+    if narrow {
+        // Narrow chrome drops the long status text, but CSV export remains reachable,
+        // so a lossy export keeps a compact, non-truncating marker in the bar.
+        if let Some(status) = lossy_status_text.as_deref() {
+            right = right.child(compact_marker(status, tokens::UI_10_5));
+        }
+    } else {
+        // Wide single-line bars only reach here when the measured status fits beside the
+        // range, edge stats and actions; the tooltip gate still exposes the full text if a
+        // wider runtime font ever cuts it.
+        if let Some(status) = status_text.as_deref() {
             right = right.child(
                 text(status)
                     .key("la-bottom-status")
                     .font(tokens::UI_10_5)
                     .color(t.success_ink)
                     .max_lines(1)
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(status.to_string()),
             );
         }
     }
-    right = right
-        .child(chip_button(
-            "la-ch-cycle",
-            format!("D{}", m.channel),
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    la.cycle_measure_channel();
-                }
-            },
-        ))
-        .child(chip_button(
-            "la-pin-meas",
-            if narrow { "书签" } else { "记入操作流" },
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    la.pin_measurement();
-                }
-            },
-        ))
-        .child(chip_button(
-            "la-export-csv",
-            if narrow { "CSV" } else { "生成 CSV" },
-            t,
-            false,
-            false,
-            false,
-            |s, _| {
-                if let Some(la) = s.logic_analyzer.as_mut() {
-                    let _ = la.export_current_csv();
-                }
-            },
-        ))
-        .child(
-            row()
-                .key("la-copy-summary")
-                .h(22.0)
-                .px(7.0)
-                .radius(7.0)
-                .fill(t.accent)
-                .center()
-                .focusable(true)
-                .role("button")
-                .label("生成摘要")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(la) = s.logic_analyzer.as_mut() {
-                        let _ = la.copy_summary();
-                    }
-                })
-                .child(
-                    text(if narrow { "摘要" } else { "生成摘要" })
-                        .font(tokens::UI_10_5)
-                        .color(Color::srgb(0x0B1120))
-                        .max_lines(1),
-                ),
-        );
+    right = right.child(bottom_actions(t, m.channel, narrow, None, 5.0));
 
     row()
         .key("la-bottom-bar")
@@ -4710,27 +5076,35 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
         .items_center()
         .justify_between()
         .clip_corners([0.0; 4])
-        .child(
-            row()
+        .child({
+            let mut left = row()
                 .gap(8.0)
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(BOTTOM_BAR_RANGE_MIN_W)
                 .items_center()
                 .child(
                     text(range_text)
+                        .key("la-bottom-range")
                         .font(tokens::MONO_11)
                         .color(t.accent_ink)
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(BOTTOM_BAR_RANGE_MIN_W)
                         .max_lines(1)
                         .truncate(),
-                )
-                .child(if narrow {
-                    el().size(0.0, 0.0)
-                } else {
-                    text(edge_text).font(tokens::MONO_11).color(t.text2).max_lines(1)
-                }),
-        )
+                );
+            if narrow {
+                left = left.child(el().size(0.0, 0.0));
+            } else if show_edge {
+                left = left.child(
+                    text(edge_text)
+                        .key("la-bottom-edge")
+                        .font(tokens::MONO_11)
+                        .color(t.text2)
+                        .max_lines(1),
+                );
+            }
+            left
+        })
         .child(right)
 }
 
@@ -4817,13 +5191,17 @@ mod tests {
         cx >= px - tol && cy >= py - tol && cx + cw <= px + pw + tol && cy + ch <= py + ph + tol
     }
 
-    fn render_la(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+    fn render_la_rt(s: State, w: f32, h: f32) -> rune::Runtime<State> {
         let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut rt = rune::Runtime::new(s, crate::display::view, (w, h), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        rt.elements()
+        rt
+    }
+
+    fn render_la(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+        render_la_rt(s, w, h).elements()
     }
 
     fn la_state(width: LogicWidth) -> State {
@@ -5113,10 +5491,10 @@ mod tests {
     }
 
     #[test]
-    fn csv_escapes_formulas_adds_sample_index_preserves_glitches_and_caps_rows() {
+    fn csv_escapes_formulas_adds_sample_index_marks_lossy_summary_and_caps_rows() {
         let mut samples = vec![0u16; 12_000];
         for i in (1..12_000).step_by(2) {
-            samples[i] = 1; // odd-sample glitches
+            samples[i] = 1; // alternating single-sample pulses
         }
         samples[11_999] = 1;
         let cap = LogicCapture {
@@ -5149,10 +5527,16 @@ mod tests {
         let csv = export_csv(&cap, 0, 12_000, &meas);
         assert!(!csv.lines().any(|l| l.starts_with("=HYPERLINK")));
         assert!(csv.contains("sample_index,time_us,word_hex,D0"));
-        assert!(csv.contains("# decimated=minmax_envelope"));
+        assert!(csv.contains("# decimated=lossy_display_summary"));
+        assert!(csv.contains("lossy display summary"));
+        assert!(csv.contains("cannot guarantee preserving every short pulse on every channel"));
+        assert!(!csv.contains("minmax_envelope"));
         let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
         assert!(data_rows.len() <= MAX_CSV_ROWS, "got {} rows", data_rows.len());
-        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "D0 glitches must survive decimation");
+        assert!(
+            data_rows.iter().any(|r| r.contains(",0x01,1,")),
+            "selected genuine samples keep observed 0x01 values (not a per-pulse guarantee)"
+        );
         assert!(data_rows.last().unwrap().starts_with("11999,"), "last sample must be included");
     }
 
@@ -5378,11 +5762,611 @@ mod tests {
     }
 
     #[test]
+    fn csv_lossy_summary_final_bucket_matches_documented_selection() {
+        // Span 5001 with MAX_CSV_ROWS=5000 => bucket_size=3, final bucket [4998, 5001).
+        let export_rows = |samples: Vec<u16>| {
+            let cap = make_continuity_cap(samples.clone(), Vec::new());
+            let meas = measure_sample_window(&cap, 0, 0, 5001);
+            let csv = export_csv(&cap, 0, 5001, &meas);
+            let rows: Vec<String> = csv
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .skip(1)
+                .map(str::to_string)
+                .collect();
+            assert!(rows.len() <= MAX_CSV_ROWS, "got {} rows", rows.len());
+            for row in &rows {
+                let cols: Vec<&str> = row.split(',').collect();
+                let idx: usize = cols[0].parse().unwrap();
+                let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+                assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+            }
+            rows
+        };
+
+        // A differing sample earlier than the final sample exists: emit the highest-valued
+        // differing sample (4999=0x22) and the genuine final sample (5000=0x00); the final
+        // bucket's first sample (4998=0x11) is omitted, matching the documented contract.
+        let mut samples = vec![0u16; 5001];
+        samples[4998] = 0x11;
+        samples[4999] = 0x22;
+        samples[5000] = 0x00;
+        let rows = export_rows(samples);
+        assert!(rows.iter().any(|r| r.starts_with("4999,") && r.contains(",0x22,")));
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x00,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4998,")), "final bucket first sample is omitted");
+        assert!(rows.last().unwrap().starts_with("5000,"));
+
+        // The final sample is the highest differing sample: emit the bucket's first sample
+        // (4998=0x00) and the genuine final sample (5000=0x22); the earlier differing sample
+        // (4999=0x11) is not selected.
+        let mut final_highest = vec![0u16; 5001];
+        final_highest[4998] = 0x00;
+        final_highest[4999] = 0x11;
+        final_highest[5000] = 0x22;
+        let rows = export_rows(final_highest);
+        assert!(rows.iter().any(|r| r.starts_with("4998,") && r.contains(",0x00,")));
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x22,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4999,")));
+        assert!(rows.last().unwrap().starts_with("5000,"));
+
+        // Every sample in the final bucket matches: emit only the genuine final sample.
+        let rows = export_rows(vec![0u16; 5001]);
+        assert!(rows.iter().any(|r| r.starts_with("5000,") && r.contains(",0x00,")));
+        assert!(!rows.iter().any(|r| r.starts_with("4998,") || r.starts_with("4999,")));
+        assert!(rows.last().unwrap().starts_with("5000,"));
+    }
+
+    #[test]
+    fn csv_lossy_status_remains_visible_in_narrow_split_and_560_threshold_layouts() {
+        let lossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(csv.contains("# decimated=lossy_display_summary"));
+            let status = state
+                .logic_analyzer
+                .as_ref()
+                .unwrap()
+                .last_status
+                .clone()
+                .expect("lossy export status");
+            assert!(status.starts_with(LOSSY_STATUS_ZH), "{status}");
+            assert!(status.contains(LOSSY_STATUS_EN), "{status}");
+            assert!(status.contains("不能保证保留每个通道的全部短脉冲"), "{status}");
+            state
+        };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let assert_bar_actions_inside = |els: &[rune::ElementInfo], bar: &rune::ElementInfo, ctx: &str| {
+            for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+                let button = find_el(els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} overflows bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+            }
+        };
+        let assert_compact_marker = |marker: &rune::ElementInfo, bar: &rune::ElementInfo, ctx: &str| {
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            let text = marker.text.as_deref().unwrap();
+            assert!(text.contains("有损"), "{ctx}: {text}");
+            assert!(text.contains("lossy"), "{ctx}: {text}");
+            assert!(text.contains("短脉冲不保证"), "{ctx}: {text}");
+            assert!(!marker.text_cut, "{ctx}: compact lossy marker must not be truncated");
+            assert!(marker.rect[2] > 0.0 && marker.visible[2] > 0.0, "{ctx}: marker not visible");
+            let text_w = marker
+                .text_size
+                .map(|s| s[0])
+                .expect("compact marker text_size");
+            assert!(
+                marker.rect[2] + 0.5 >= text_w,
+                "{ctx}: marker clipped: rect={:?} text_w={text_w}",
+                marker.rect
+            );
+            // Fully visible in BOTH dimensions: a stacked marker must not lose its top
+            // pixel to the bottom bar's clip, so visible equals rect on every edge.
+            assert_fully_visible(marker, &format!("{ctx}: compact marker"));
+            assert!(
+                rect_inside(marker, bar, 0.5),
+                "{ctx}: marker outside bottom bar: {:?} vs {:?}",
+                marker.rect,
+                bar.rect
+            );
+            assert!(
+                marker
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains("不能保证保留每个通道的全部短脉冲")),
+                "{ctx}: marker help must carry full short-pulse warning"
+            );
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        // Compares the text Rune actually draws (ElementDetails::displayed_text) against
+        // the un-elided ElementInfo.text source: a cut element must draw a leading source
+        // prefix ending in '…', never the whole source or a bare ellipsis.
+        let assert_drawn_prefix = |rt: &rune::Runtime<State>,
+                                   el: &rune::ElementInfo,
+                                   key: &str,
+                                   ctx: &str|
+         -> String {
+            let source = el.text.as_deref().unwrap_or("");
+            let drawn = displayed(rt, key, ctx);
+            if el.text_cut {
+                let prefix = drawn.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut {key} must draw an elided prefix ending in …: {drawn:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut {key} drew only an ellipsis: {drawn:?}");
+                assert!(
+                    source.starts_with(prefix),
+                    "{ctx}: {key} drawn prefix {drawn:?} is not a leading prefix of the source {source:?}"
+                );
+                assert_ne!(drawn, source, "{ctx}: cut {key} must not draw the whole source");
+            } else {
+                assert_eq!(drawn, source, "{ctx}: uncut {key} must draw its whole source");
+            }
+            drawn
+        };
+        let short_pulse_warning = "不能保证保留每个通道的全部短脉冲";
+        // Checks the drawn text, not the un-elided source. Wherever the drawn prefix
+        // reaches the elidable "CSV 就绪…" tail, the short-pulse warning must already be
+        // complete before it, so moving the warning after the tail turns this red. A cut
+        // prefix that stops before the warning is allowed only because the compact marker
+        // drawn whole in the same bar carries the warning (asserted by the callers).
+        let assert_drawn_warning_before_csv_tail = |drawn: &str, ctx: &str| {
+            if let Some(tail_start) = drawn.find("CSV 就绪") {
+                let warn_end = drawn
+                    .find(short_pulse_warning)
+                    .map(|i| i + short_pulse_warning.len())
+                    .unwrap_or_else(|| {
+                        panic!("{ctx}: drawn CSV tail without the short-pulse warning: {drawn:?}")
+                    });
+                assert!(
+                    warn_end <= tail_start,
+                    "{ctx}: drawn short-pulse warning must precede the elidable CSV tail: {drawn:?}"
+                );
+            }
+        };
+        let assert_compact_marker_drawn = |rt: &rune::Runtime<State>, key: &str, ctx: &str| {
+            let drawn = displayed(rt, key, ctx);
+            assert!(
+                drawn.contains("短脉冲不保证"),
+                "{ctx}: compact marker drawn text lost the short-pulse warning: {drawn:?}"
+            );
+            assert!(
+                drawn.contains("有损") && drawn.contains("lossy"),
+                "{ctx}: compact marker drawn text: {drawn:?}"
+            );
+        };
+
+        for (width, narrow) in [(559.0f32, true), (560.0f32, false)] {
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_bar_actions_inside(&els, bar, &ctx);
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            if narrow {
+                let marker = find_el(&els, "la-bottom-status").expect("compact narrow status");
+                assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status", &ctx);
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+            } else {
+                let marker = find_el(&els, "la-bottom-status-marker").expect("compact wide marker");
+                assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                let full = find_el(&els, "la-bottom-status").expect("full wide status");
+                assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+                assert_fully_visible(full, &format!("{ctx}: full status"));
+                assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
+                let full_text = full.text.as_deref().unwrap_or("");
+                assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
+                assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
+                assert!(full_text.contains(short_pulse_warning), "{ctx}: {full_text}");
+                // At the 560px threshold the full single-line status is cut by design; the
+                // drawn prefix must be a real elided source prefix, and the compact
+                // non-truncating marker drawn whole beside it keeps the warning visible
+                // when the prefix stops before the warning.
+                assert!(full.text_cut, "{ctx}: expected truncated status text at threshold");
+                let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", &ctx);
+                assert_drawn_warning_before_csv_tail(&drawn, &ctx);
+                if !drawn.contains(short_pulse_warning) {
+                    assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                }
+            }
+        }
+
+        // 799/800 threshold: bidirectionally pin the compact wide marker and whether the
+        // full status is truncated. Widening `avail_w < 800` to `<= 800` must fail here.
+        for (width, expect_compact_marker, expect_full_cut) in
+            [(799.0f32, true, true), (800.0f32, false, false)]
+        {
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_bar_actions_inside(&els, bar, &ctx);
+            let full = find_el(&els, "la-bottom-status").expect("full status");
+            assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+            assert_fully_visible(full, &format!("{ctx}: full status"));
+            assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
+            assert_eq!(
+                full.text_cut, expect_full_cut,
+                "{ctx}: full status text_cut={} expected {expect_full_cut}",
+                full.text_cut
+            );
+            let full_text = full.text.as_deref().unwrap_or("");
+            assert!(full_text.starts_with(LOSSY_STATUS_ZH), "{ctx}: {full_text}");
+            assert!(full_text.contains(LOSSY_STATUS_EN), "{ctx}: {full_text}");
+            assert!(full_text.contains(short_pulse_warning), "{ctx}: {full_text}");
+            let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", &ctx);
+            assert_drawn_warning_before_csv_tail(&drawn, &ctx);
+            let wide_marker = find_el(&els, "la-bottom-status-marker");
+            assert_eq!(
+                wide_marker.is_some(),
+                expect_compact_marker,
+                "{ctx}: compact wide marker presence"
+            );
+            if let Some(marker) = wide_marker {
+                assert_compact_marker(marker, bar, &ctx);
+                assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                let export = find_el(&els, "la-export-csv").expect("CSV button");
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                if !drawn.contains(short_pulse_warning) {
+                    assert_compact_marker_drawn(&rt, "la-bottom-status-marker", &ctx);
+                }
+            } else {
+                // Untruncated full status draws its whole source, so the drawn text itself
+                // must show the short-pulse warning complete before the CSV tail.
+                assert!(
+                    drawn.contains(short_pulse_warning) && drawn.contains("CSV 就绪"),
+                    "{ctx}: uncut drawn status must carry warning and CSV tail: {drawn:?}"
+                );
+            }
+        }
+
+        // 1024x640 horizontal split: primary pane is narrower than the 560px threshold,
+        // CSV export is reachable, and the lossy marker must remain in the element tree.
+        let mut split = lossy_state();
+        split.host_split = Some("s2".into());
+        split.host_split_vertical = false;
+        let rt = render_la_rt(split, 1024.0, 640.0);
+        let els = rt.elements();
+        let pane = find_el(&els, "la-primary-pane").expect("split pane");
+        assert!(pane.rect[2] < BOTTOM_BAR_NARROW_W, "split pane width={}", pane.rect[2]);
+        let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+        assert_bar_actions_inside(&els, bar, "1024x640 split");
+        let export = find_el(&els, "la-export-csv").expect("split CSV button");
+        let marker = find_el(&els, "la-bottom-status").expect("split compact status");
+        assert_compact_marker(marker, bar, "1024x640 split");
+        assert_compact_marker_drawn(&rt, "la-bottom-status", "1024x640 split");
+        assert!(rect_inside(marker, pane, 1.5), "split marker outside primary pane");
+        assert!(!rects_overlap(marker, export), "split marker overlaps CSV button");
+
+        // Minimum supported window (1024x640) + widest sidebar (440) + horizontal split:
+        // the primary pane is 285.5 wide and enters the compact layout. The compact lossy
+        // marker and all four actions must be fully visible (visible rect == rect on every
+        // edge) and pairwise disjoint inside the bottom bar.
+        let mut min_split = lossy_state();
+        min_split.host_split = Some("s2".into());
+        min_split.host_split_vertical = false;
+        min_split.sidebar_width = 440.0;
+        min_split.sidebar_open = true;
+        let rt = render_la_rt(min_split, 1024.0, 640.0);
+        let els = rt.elements();
+        let pane = find_el(&els, "la-primary-pane").expect("min-window split pane");
+        assert!(
+            (pane.rect[2] - 285.5).abs() < 0.5,
+            "min-window max-sidebar split pane width={}",
+            pane.rect[2]
+        );
+        let bar = find_el(&els, "la-bottom-bar").expect("min-window split bottom bar");
+        assert!(rect_inside(bar, pane, 1.5), "min-window split bar outside pane");
+        assert_bar_actions_inside(&els, bar, "1024x640 max-sidebar split");
+        let marker = find_el(&els, "la-bottom-status").expect("min-window split compact status");
+        assert_compact_marker(marker, bar, "1024x640 max-sidebar split");
+        assert_compact_marker_drawn(&rt, "la-bottom-status", "1024x640 max-sidebar split");
+        assert!(rect_inside(marker, pane, 1.5), "min-window split marker outside primary pane");
+        let mut action_rects = Vec::new();
+        for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+            let button = find_el(&els, key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_fully_visible(button, &format!("min-window split {key}"));
+            assert!(
+                rect_inside(button, bar, 0.5),
+                "min-window split {key} outside bar: {:?} vs {:?}",
+                button.rect,
+                bar.rect
+            );
+            assert!(
+                !rects_overlap(marker, button),
+                "min-window split marker overlaps {key}: {:?} vs {:?}",
+                marker.rect,
+                button.rect
+            );
+            action_rects.push((key, button));
+        }
+        for i in 0..action_rects.len() {
+            for j in (i + 1)..action_rects.len() {
+                assert!(
+                    !rects_overlap(action_rects[i].1, action_rects[j].1),
+                    "min-window split actions overlap: {} {:?} vs {} {:?}",
+                    action_rects[i].0,
+                    action_rects[i].1.rect,
+                    action_rects[j].0,
+                    action_rects[j].1.rect
+                );
+            }
+        }
+
+        // 1280x820 wide layout above the marker threshold still shows the full status without
+        // cutting the warning; no compact duplicate is needed there.
+        let rt = render_la_rt(lossy_state(), 1280.0, 820.0);
+        let els = rt.elements();
+        let full = find_el(&els, "la-bottom-status").expect("wide full status");
+        assert!(!full.text_cut, "1280x820 full status should fit");
+        assert_fully_visible(full, "1280x820 full status");
+        assert!(find_el(&els, "la-bottom-status-marker").is_none());
+        assert!(full.text.as_deref().unwrap().starts_with(LOSSY_STATUS_ZH));
+        assert!(full.text.as_deref().unwrap().contains(LOSSY_STATUS_EN));
+        assert!(full.text.as_deref().unwrap().contains(short_pulse_warning));
+        let drawn = assert_drawn_prefix(&rt, full, "la-bottom-status", "1280x820");
+        assert!(
+            drawn.contains(short_pulse_warning) && drawn.contains("CSV 就绪"),
+            "1280x820 drawn status must carry warning and CSV tail: {drawn:?}"
+        );
+        assert_drawn_warning_before_csv_tail(&drawn, "1280x820");
+    }
+
+    #[test]
+    fn lossy_range_text_keeps_readable_width_and_drawn_prefix_across_layout_widths() {
+        let lossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(csv.contains("# decimated=lossy_display_summary"));
+            state
+        };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let assert_range_readable = |rt: &rune::Runtime<State>,
+                                     els: &[rune::ElementInfo],
+                                     bar: &rune::ElementInfo,
+                                     ctx: &str| {
+            let range = find_el(els, "la-bottom-range")
+                .unwrap_or_else(|| panic!("{ctx}: missing bottom range text"));
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}: rect={:?} visible={:?}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W,
+                range.rect,
+                range.visible
+            );
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            for key in [
+                "la-bottom-edge",
+                "la-bottom-status",
+                "la-bottom-status-marker",
+                "la-ch-cycle",
+                "la-pin-meas",
+                "la-export-csv",
+                "la-copy-summary",
+            ] {
+                if let Some(other) = find_el(els, key) {
+                    assert!(
+                        !rects_overlap(range, other),
+                        "{ctx}: range overlaps {key}: {:?} vs {:?}",
+                        range.rect,
+                        other.rect
+                    );
+                }
+            }
+            let source = range.text.as_deref().unwrap_or("");
+            let drawn = rt
+                .element_details("la-bottom-range")
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn range text"));
+            // The drawn prefix (not the un-elided ElementInfo.text) must keep the
+            // measurement channel, sample span and time scale with its unit visible.
+            // `D0 [0,6000) Δt=6.00 ms…` is 23 glyphs, ~152px in a 0.6em mono font;
+            // the reserved range width must exceed that with margin on every width.
+            assert!(
+                drawn.starts_with("D0 [0,6000) Δt=6.00 ms"),
+                "{ctx}: drawn range text lost channel/span/time scale: {drawn:?} (rect width {})",
+                range.rect[2]
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5
+                    && range.rect[2] >= 152.0 * 1.1,
+                "{ctx}: range rect width {} lacks margin over the 0.6em mono prefix (~152px)",
+                range.rect[2]
+            );
+            if range.text_cut {
+                let prefix = drawn.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut range must draw an elided prefix ending in …: {drawn:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: range drew only an ellipsis: {drawn:?}");
+                assert!(
+                    source.starts_with(prefix),
+                    "{ctx}: drawn range {drawn:?} is not a leading prefix of {source:?}"
+                );
+            } else {
+                assert_eq!(drawn, source, "{ctx}: uncut range must draw its whole source");
+            }
+        };
+        let assert_actions_inside = |els: &[rune::ElementInfo], bar: &rune::ElementInfo, ctx: &str| {
+            let mut rects = Vec::new();
+            for key in ["la-ch-cycle", "la-pin-meas", "la-export-csv", "la-copy-summary"] {
+                let button = find_el(els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} overflows bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                for (other_key, other) in &rects {
+                    assert!(
+                        !rects_overlap(button, other),
+                        "{ctx}: actions overlap: {key} {:?} vs {other_key} {:?}",
+                        button.rect,
+                        other.rect
+                    );
+                }
+                rects.push((key, button.clone()));
+            }
+        };
+
+        // 440px sidebar + horizontal split: primary pane widths 329.5, 330 and 330.5
+        // straddle the old 330 stacking cliff. All three must keep a readable range and a
+        // stacked compact marker that is fully visible in both dimensions.
+        for (win, pane_w) in [(1112.0f32, 329.5f32), (1113.0, 330.0), (1114.0, 330.5)] {
+            let mut st = lossy_state();
+            st.host_split = Some("s2".into());
+            st.host_split_vertical = false;
+            st.sidebar_width = 440.0;
+            st.sidebar_open = true;
+            let rt = render_la_rt(st, win, 640.0);
+            let els = rt.elements();
+            let ctx = format!("split window={win} pane={pane_w}");
+            let pane = find_el(&els, "la-primary-pane").expect("split pane");
+            assert!(
+                (pane.rect[2] - pane_w).abs() < 0.5,
+                "{ctx}: pane width={} expected {pane_w}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert_range_readable(&rt, &els, bar, &ctx);
+            assert_actions_inside(&els, bar, &ctx);
+            let marker = find_el(&els, "la-bottom-status").expect("stacked compact marker");
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            assert!(!marker.text_cut, "{ctx}: compact marker must not be truncated");
+            assert_fully_visible(marker, &format!("{ctx}: stacked compact marker"));
+            assert!(
+                rect_inside(marker, bar, 0.5),
+                "{ctx}: stacked marker outside bottom bar: {:?} vs {:?}",
+                marker.rect,
+                bar.rect
+            );
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+        }
+
+        // Single-pane pane widths across both thresholds (519.5/520 narrow stacking, 559/560
+        // narrow/wide, 799/800 marker, 939.5/940 status stacking) and the minimum 285.5 pane
+        // all keep the range readable.
+        for width in [
+            285.5f32, 329.5, 330.0, 330.5, 350.0, 400.0, 429.5, 430.0, 500.0, 519.5, 520.0,
+            559.0, 560.0, 600.0, 700.0, 799.0, 800.0, 820.0, 900.0, 939.5, 940.0, 1280.0,
+        ] {
+            let rt = render_la_rt(lossy_state(), width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            let pane_w = pane.rect[2];
+            let expected_pane = if width == 1280.0 { 960.0 } else { width };
+            let ctx = format!("window={width} pane={pane_w}");
+            assert!(
+                (pane_w - expected_pane).abs() < 0.5,
+                "{ctx}: pane width={pane_w} expected {expected_pane}"
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert_range_readable(&rt, &els, bar, &ctx);
+            assert_actions_inside(&els, bar, &ctx);
+            let export = find_el(&els, "la-export-csv").expect("CSV button");
+            if pane_w < BOTTOM_BAR_NARROW_W {
+                let marker = find_el(&els, "la-bottom-status").expect("compact narrow marker");
+                assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+                assert!(!marker.text_cut, "{ctx}: compact marker must not be truncated");
+                assert_fully_visible(marker, &format!("{ctx}: compact narrow marker"));
+                assert!(rect_inside(marker, bar, 0.5), "{ctx}: narrow marker outside bar");
+                assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                assert!(find_el(&els, "la-bottom-status-marker").is_none(), "{ctx}");
+            } else {
+                let full = find_el(&els, "la-bottom-status").expect("full status");
+                assert!(full.rect[2] > 0.0 && full.visible[2] > 0.0, "{ctx}: full status not visible");
+                assert_fully_visible(full, &format!("{ctx}: full status"));
+                assert!(rect_inside(full, bar, 0.5), "{ctx}: full status outside bottom bar");
+                let wide_marker = find_el(&els, "la-bottom-status-marker");
+                assert_eq!(
+                    wide_marker.is_some(),
+                    pane_w < BOTTOM_BAR_WIDE_MARKER_W,
+                    "{ctx}: compact wide marker presence"
+                );
+                assert_eq!(
+                    full.text_cut,
+                    wide_marker.is_some(),
+                    "{ctx}: full status cut={} with marker present={}",
+                    full.text_cut,
+                    wide_marker.is_some()
+                );
+                if let Some(marker) = wide_marker {
+                    assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+                    assert!(!marker.text_cut, "{ctx}: compact wide marker must not be truncated");
+                    assert_fully_visible(marker, &format!("{ctx}: compact wide marker"));
+                    assert!(rect_inside(marker, bar, 0.5), "{ctx}: wide marker outside bar");
+                    assert!(!rects_overlap(marker, export), "{ctx}: marker overlaps CSV button");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn csv_decimation_keeps_genuine_sample_values_and_final_sample() {
         let mut samples = vec![0u16; 6000];
         samples[5997] = 1;
         samples[5999] = 0; // final sample is 0 even though bucket contains 1
-        samples[1001] = 1; // odd glitch
+        samples[1001] = 1; // single-sample pulse selected as the bucket's differing sample
         let cap = LogicCapture {
             capture_id: 1,
             device_label: "RealIdx".to_string(),
@@ -5422,7 +6406,970 @@ mod tests {
         }
         assert!(data_rows.last().unwrap().starts_with("5999,"), "must end at real final sample");
         assert!(data_rows.last().unwrap().contains(",0x00,0,"), "final sample 5999 must be 0x00");
-        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "glitch sample must survive");
+        assert!(
+            data_rows.iter().any(|r| r.contains(",0x01,1,")),
+            "the bucket's selected differing sample must be emitted with its genuine value"
+        );
+    }
+
+    #[test]
+    fn csv_lossy_summary_cannot_guarantee_same_bucket_pulses_on_different_bits() {
+        // 6000 rows with MAX_CSV_ROWS=5000 => bucket_size = ceil(6000/2500) = 3.
+        // Bucket [0,3) has independent single-sample pulses on D0 (idx 1) and D1 (idx 2);
+        // bucket [3000,3003) has independent pulses on D2 (idx 3001) and D3 (idx 3002).
+        // The lossy display summary selects only ONE differing sample per bucket, so one
+        // pulse in each bucket is provably omitted; this test pins that real limitation.
+        let mut samples = vec![0u16; 6000];
+        samples[1] = 0x01;
+        samples[2] = 0x02;
+        samples[3001] = 0x04;
+        samples[3002] = 0x08;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS, "got {} rows", data_rows.len());
+        // Every emitted row is a genuine sample with its real index and unmodified value.
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+        }
+        // The higher-valued differing sample is kept; the other bit's short pulse is dropped.
+        assert!(
+            data_rows.iter().any(|r| r.starts_with("2,") && r.contains(",0x02,0,1,")),
+            "selected D1 pulse must be emitted: {data_rows:?}"
+        );
+        assert!(
+            !data_rows.iter().any(|r| r.starts_with("1,")),
+            "D0 pulse is not guaranteed in the lossy summary"
+        );
+        assert!(
+            data_rows.iter().any(|r| r.starts_with("3002,") && r.contains(",0x08,0,0,0,1,")),
+            "selected D3 pulse must be emitted"
+        );
+        assert!(
+            !data_rows.iter().any(|r| r.starts_with("3001,")),
+            "D2 pulse is not guaranteed in the lossy summary"
+        );
+        assert!(data_rows.last().unwrap().starts_with("5999,"));
+        assert!(csv.contains("# decimated=lossy_display_summary"));
+        assert!(csv.contains("all_short_pulses_preserved=false"));
+        assert!(csv.contains("Provable per-bit pulse retention requires paged raw samples"));
+        assert!(!csv.contains("minmax_envelope"));
+    }
+
+    #[test]
+    fn csv_lossy_summary_keeps_multiple_distinct_nonzero_word_values_genuinely() {
+        // Bucket [300,303): 0x11 (first), 0x22, 0x44 => keeps 0x11 and 0x44, omits 0x22.
+        // Bucket [600,603): 0x0F (first), 0x01, 0x03 => keeps 0x0F and 0x03, omits 0x01.
+        // Bucket [900,903): 0x5A (first), 0xA5, 0x5A => keeps both distinct non-zero values.
+        let mut samples = vec![0u16; 6000];
+        samples[300] = 0x11;
+        samples[301] = 0x22;
+        samples[302] = 0x44;
+        samples[600] = 0x0F;
+        samples[601] = 0x01;
+        samples[602] = 0x03;
+        samples[900] = 0x5A;
+        samples[901] = 0xA5;
+        samples[902] = 0x5A;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS);
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+        }
+        // Multiple distinct non-zero values survive with their genuine values.
+        for expected in ["300,", "302,", "600,", "602,", "900,", "901,"] {
+            assert!(
+                data_rows.iter().any(|r| r.starts_with(expected)),
+                "expected genuine sample row {expected}"
+            );
+        }
+        assert!(data_rows.iter().any(|r| r.starts_with("302,") && r.contains(",0x44,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("602,") && r.contains(",0x03,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("900,") && r.contains(",0x5A,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("901,") && r.contains(",0xA5,")));
+        // Values not selected as the bucket's single differing sample are omitted; the
+        // export never fabricates OR/AND/summed values such as 0x66 or 0x13.
+        assert!(!data_rows.iter().any(|r| r.starts_with("301,") || r.contains(",0x66,")));
+        assert!(!data_rows.iter().any(|r| r.starts_with("601,") || r.contains(",0x13,")));
+        assert!(!data_rows.iter().any(|r| r.contains(",0x22,") || r.contains(",0x01,")));
+    }
+
+    #[test]
+    fn csv_lossy_summary_final_sample_cap_and_threshold_boundary() {
+        // Build a capture whose final sample is a non-zero value distinct from its bucket.
+        let mut samples = vec![0u16; 6000];
+        samples[5997] = 0x01;
+        samples[5998] = 0x01;
+        samples[5999] = 0xA5;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS);
+        let last = data_rows.last().unwrap();
+        assert!(last.starts_with("5999,"), "final sample must be last: {last}");
+        assert!(last.contains(",0xA5,"), "final sample value must be genuine: {last}");
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF);
+        }
+
+        // Strict row cap across spans above and below the 5000-row threshold.
+        for span in [5000usize, 5001, 5002, 6000, 12_000, 250_000] {
+            let mut samples = vec![0u16; span];
+            if span > 0 {
+                samples[span - 1] = 0xA5;
+                if span > 10 {
+                    samples[span / 2] = 0x3C;
+                }
+            }
+            let cap = make_continuity_cap(samples, Vec::new());
+            let meas = measure_sample_window(&cap, 0, 0, span);
+            let csv = export_csv(&cap, 0, span, &meas);
+            let rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+            assert!(rows.len() <= MAX_CSV_ROWS, "span={span} produced {} rows", rows.len());
+            assert!(rows.last().unwrap().starts_with(&format!("{},", span - 1)));
+            if span <= MAX_CSV_ROWS {
+                assert_eq!(rows.len(), span, "non-decimated span must keep all rows");
+                assert!(!csv.contains("lossy_display_summary"), "span={span} must not be lossy");
+                assert!(!csv.contains("# decimated="), "span={span} must not be decimated");
+            } else {
+                assert!(csv.contains("# decimated=lossy_display_summary"), "span={span}");
+                assert!(csv.contains("lossy display summary"), "span={span}");
+                assert!(csv.contains("all_short_pulses_preserved=false"), "span={span}");
+            }
+        }
+    }
+
+    #[test]
+    fn csv_lossy_summary_is_disclosed_in_visible_status_and_csv_comment() {
+        // Decimated export (> 5000 rows): visible status + CSV comment must disclose lossiness.
+        let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+        let state = la_with_capture(cap, 0, 6000);
+        let mut state_mut = state;
+        let csv = state_mut.logic_analyzer.as_mut().unwrap().export_current_csv();
+        let status = state_mut
+            .logic_analyzer
+            .as_ref()
+            .unwrap()
+            .last_status
+            .clone()
+            .expect("visible last_status");
+        assert!(status.contains("有损显示摘要"), "{status}");
+        assert!(status.contains("lossy display summary"), "{status}");
+        assert!(status.contains("不能保证保留每个通道的全部短脉冲"), "{status}");
+        assert!(!status.contains("minmax_envelope"), "{status}");
+
+        let els = render_la(state_mut, 1280.0, 820.0);
+        let status_el = find_el(&els, "la-bottom-status").expect("visible bottom status element");
+        let visible_status = status_el.text.as_deref().unwrap_or("");
+        assert!(visible_status.contains("有损显示摘要"), "{visible_status}");
+        assert!(visible_status.contains("lossy display summary"), "{visible_status}");
+        assert!(visible_status.contains("不能保证保留每个通道的全部短脉冲"), "{visible_status}");
+        assert!(has_text(&els, "有损显示摘要"));
+        assert!(has_text(&els, "lossy display summary"));
+
+        assert!(csv.contains("# decimated=lossy_display_summary,original_rows=6000,max_rows=5000,lossless=false,all_short_pulses_preserved=false"));
+        assert!(csv.contains("# lossy_summary=lossy display summary: cannot guarantee preserving every short pulse on every channel"));
+        assert!(csv.contains("paged raw samples or a safe lossless representation (not implemented in this preview)"));
+        assert!(!csv.contains("minmax_envelope"));
+        assert!(!csv.contains("glitch"));
+
+        // Non-decimated export (<= 5000 rows): no lossy notice or decimated comment.
+        let cap_ok = make_continuity_cap(vec![0u16; 5000], Vec::new());
+        let mut state_ok = la_with_capture(cap_ok, 0, 5000);
+        let csv_ok = state_ok.logic_analyzer.as_mut().unwrap().export_current_csv();
+        let status_ok = state_ok
+            .logic_analyzer
+            .as_ref()
+            .unwrap()
+            .last_status
+            .clone()
+            .unwrap();
+        assert!(status_ok.contains("CSV 就绪 (5000 行，内存)"), "{status_ok}");
+        assert!(!status_ok.contains("有损"), "{status_ok}");
+        assert!(!status_ok.contains("lossy"), "{status_ok}");
+        assert!(!csv_ok.contains("lossy_display_summary"));
+        assert!(!csv_ok.contains("# decimated="));
+    }
+
+    #[test]
+    fn nonlossy_csv_export_status_geometry_stays_inside_bar_without_overlap() {
+        // Non-lossy 5000-row export (no decimation): last_status is the plain CSV
+        // confirmation, so none of the lossy stacking/marker rules apply. The wide bar
+        // must still be fit-aware: range, edge stats, status and the four actions stay
+        // fully visible inside the bar and pairwise non-overlapping from the 560px wide
+        // threshold up past the narrow single-line boundary.
+        let nonlossy_state = || {
+            let cap = make_continuity_cap(vec![0u16; 5000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 5000);
+            let csv = state.logic_analyzer.as_mut().unwrap().export_current_csv();
+            assert!(!csv.contains("# decimated="), "5000 rows must not be decimated");
+            assert!(!csv.contains("lossy_display_summary"));
+            let status = state
+                .logic_analyzer
+                .as_ref()
+                .unwrap()
+                .last_status
+                .clone()
+                .expect("non-lossy export status");
+            assert_eq!(status, "CSV 就绪 (5000 行，内存)");
+            assert!(!status_reports_lossy_summary(&status), "{status}");
+            state
+        };
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        for width in [559.0f32, 560.0, 600.0, 631.0, 632.0, 633.0, 699.5, 700.0, 700.5, 800.0] {
+            let rt = render_la_rt(nonlossy_state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("non-lossy width={width}");
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit threshold",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", &ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            if pane.rect[2] < BOTTOM_BAR_NARROW_W {
+                // Narrow chrome drops the edge stats and the long status text; only the
+                // range and the four compact actions remain, and the lossy compact marker
+                // is absent for a non-lossy export.
+                assert!(
+                    find_el(&els, "la-bottom-edge").is_none(),
+                    "{ctx}: narrow bar must not draw edge stats"
+                );
+                assert!(
+                    find_el(&els, "la-bottom-status").is_none(),
+                    "{ctx}: narrow bar has no status text"
+                );
+            } else {
+                let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+                assert_fully_visible(edge, &format!("{ctx}: edge"));
+                assert!(
+                    rect_inside(edge, bar, 0.5),
+                    "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                    edge.rect,
+                    bar.rect
+                );
+                assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+                let drawn_edge = displayed(&rt, "la-bottom-edge", &ctx);
+                assert!(!drawn_edge.is_empty(), "{ctx}: edge drawn text is empty");
+                items.push(("edge", edge.clone()));
+
+                let status = find_el(&els, "la-bottom-status").expect("wide status");
+                assert_eq!(status.text.as_deref(), Some("CSV 就绪 (5000 行，内存)"));
+                assert!(
+                    !status.text_cut,
+                    "{ctx}: non-lossy CSV status must stay fully drawn: rect={:?}",
+                    status.rect
+                );
+                assert_fully_visible(status, &format!("{ctx}: status"));
+                assert!(
+                    rect_inside(status, bar, 0.5),
+                    "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                    status.rect,
+                    bar.rect
+                );
+                let drawn_status = displayed(&rt, "la-bottom-status", &ctx);
+                assert_eq!(
+                    drawn_status, "CSV 就绪 (5000 行，内存)",
+                    "{ctx}: essential CSV feedback lost"
+                );
+                items.push(("status", status.clone()));
+            }
+
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                items.push((key, button.clone()));
+            }
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        }
+    }
+
+    /// Test double for the public `LogicDataSource` boundary: `reconnect()` returns the
+    /// configured error, and `capture()` fails once `fail_capture` is set, so the real
+    /// `LogicAnalyzerState::reconnect()` / `trigger_capture()` error paths can be exercised
+    /// without hand-assigning `last_status`.
+    struct ErrorPathLogicDataSource {
+        inner: MockLogicDataSource,
+        reconnect_error: Option<String>,
+        capture_error: Option<String>,
+        fail_capture: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl LogicDataSource for ErrorPathLogicDataSource {
+        fn source_label(&self) -> &str {
+            "ErrorPath 探针数据源"
+        }
+
+        fn is_mock(&self) -> bool {
+            false
+        }
+
+        fn reconnect(&mut self) -> Result<(), String> {
+            match &self.reconnect_error {
+                Some(err) => Err(err.clone()),
+                None => self.inner.reconnect(),
+            }
+        }
+
+        fn capture(&mut self, req: &LogicCaptureRequest) -> Result<LogicCapture, String> {
+            if self.fail_capture.get() {
+                if let Some(err) = &self.capture_error {
+                    return Err(err.clone());
+                }
+            }
+            self.inner.capture(req)
+        }
+    }
+
+    #[test]
+    fn nonlossy_source_error_status_fits_without_overlap_and_exposes_help() {
+        // Status strings from the replaceable data source boundary are arbitrary and
+        // unbounded: `reconnect()` and a failed `trigger_capture()` copy the source's error
+        // String into `last_status`. The wide non-lossy bar must measure the real status
+        // width and stack instead of overlapping the edge stats or clipping the actions.
+        let normal_error = "capture 失败: 无法打开 COM23，端口被占用";
+        let long_error = format!("capture 失败: {}", "详细诊断信息".repeat(12));
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let reconnect_state = |error: &str| -> State {
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: Some(error.to_string()),
+                capture_error: None,
+                fail_capture: std::rc::Rc::new(std::cell::Cell::new(false)),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            assert!(la.reconnect().is_err(), "reconnect error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let trigger_capture_state = |error: &str| -> State {
+            let fail_capture = std::rc::Rc::new(std::cell::Cell::new(false));
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: None,
+                capture_error: Some(error.to_string()),
+                fail_capture: fail_capture.clone(),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            fail_capture.set(true);
+            assert!(la.trigger_capture().is_err(), "capture error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let assert_bar = |state: State,
+                          width: f32,
+                          expected_status: &str,
+                          expect_cut: bool,
+                          ctx: &str| {
+            let rt = render_la_rt(state, width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit {width}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.visible[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range visible width {} is below the readable minimum {}",
+                range.visible[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+            assert_fully_visible(edge, &format!("{ctx}: edge"));
+            assert!(
+                rect_inside(edge, bar, 0.5),
+                "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                edge.rect,
+                bar.rect
+            );
+            assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+            let drawn_edge = displayed(&rt, "la-bottom-edge", ctx);
+            assert!(!drawn_edge.is_empty(), "{ctx}: edge drawn text is empty");
+            items.push(("edge", edge.clone()));
+
+            let status = find_el(&els, "la-bottom-status").expect("wide status");
+            assert_eq!(status.text.as_deref(), Some(expected_status));
+            assert_fully_visible(status, &format!("{ctx}: status"));
+            assert!(
+                rect_inside(status, bar, 0.5),
+                "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                status.rect,
+                bar.rect
+            );
+            assert!(
+                status.rect[2] > 0.0 && status.visible[2] > 0.0,
+                "{ctx}: status not visible: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            let drawn_status = displayed(&rt, "la-bottom-status", ctx);
+            assert_eq!(
+                status.text_cut, expect_cut,
+                "{ctx}: status text_cut={} expected {expect_cut}: rect={:?}",
+                status.text_cut, status.rect
+            );
+            if expect_cut {
+                let prefix = drawn_status.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut status must draw an elided prefix ending in …: {drawn_status:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut status drew only an ellipsis");
+                assert!(
+                    expected_status.starts_with(prefix),
+                    "{ctx}: drawn status {drawn_status:?} is not a prefix of {expected_status:?}"
+                );
+                assert_eq!(
+                    status.help.as_deref(),
+                    Some(expected_status),
+                    "{ctx}: truncated non-lossy status must expose its full text in help"
+                );
+            } else {
+                assert_eq!(
+                    drawn_status, expected_status,
+                    "{ctx}: uncut status must draw its whole source"
+                );
+            }
+            items.push(("status", status.clone()));
+
+            let mut action_rects = Vec::new();
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                action_rects.push((key, button.rect));
+                items.push((key, button.clone()));
+            }
+            for i in 0..action_rects.len() {
+                for j in (i + 1)..action_rects.len() {
+                    let (ak, ar) = &action_rects[i];
+                    let (bk, br) = &action_rects[j];
+                    assert!(
+                        ar[0] + ar[2] <= br[0] + 0.5 || br[0] + br[2] <= ar[0] + 0.5,
+                        "{ctx}: actions overlap: {ak} {ar:?} vs {bk} {br:?}"
+                    );
+                }
+            }
+            // The measured action width used for fit decisions must equal the laid-out span
+            // of the four wide action chips (the first chip starts at the group's left edge).
+            let cycle = find_el(&els, "la-ch-cycle").expect("cycle action");
+            let summary = find_el(&els, "la-copy-summary").expect("summary action");
+            let action_span = summary.rect[0] + summary.rect[2] - cycle.rect[0];
+            assert!(
+                (action_span - bottom_wide_actions_width(0)).abs() <= 0.5,
+                "{ctx}: measured action width {} does not match laid-out span {action_span}",
+                bottom_wide_actions_width(0)
+            );
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        };
+
+        // 700px with a common error and 800px/700px with a long diagnostic error, all via
+        // the real LogicDataSource::reconnect() error path.
+        assert_bar(
+            reconnect_state(normal_error),
+            700.0,
+            normal_error,
+            false,
+            "reconnect normal error width=700",
+        );
+        assert_bar(
+            reconnect_state(&long_error),
+            800.0,
+            &long_error,
+            true,
+            "reconnect long error width=800",
+        );
+        assert_bar(
+            reconnect_state(&long_error),
+            700.0,
+            &long_error,
+            true,
+            "reconnect long error width=700",
+        );
+        // Stacked-range long errors truncate the status but must expose the full text via
+        // help (same accessibility fallback as the lossy compact marker).
+        for width in [560.0f32, 699.5] {
+            assert_bar(
+                reconnect_state(&long_error),
+                width,
+                &long_error,
+                true,
+                &format!("reconnect long error width={width}"),
+            );
+        }
+        // The failed capture path (`trigger_capture()`) writes the same last_status.
+        assert_bar(
+            trigger_capture_state(normal_error),
+            700.0,
+            normal_error,
+            false,
+            "trigger_capture normal error width=700",
+        );
+        assert_bar(
+            trigger_capture_state(&long_error),
+            800.0,
+            &long_error,
+            true,
+            "trigger_capture long error width=800",
+        );
+    }
+
+    #[test]
+    fn multiline_source_error_status_folds_to_one_line_and_keeps_bar_geometry() {
+        // `LogicDataSource::reconnect()` / `trigger_capture()` return arbitrary `String`
+        // errors, and `last_status` keeps them verbatim. Explicit CR/LF and Unicode line
+        // separators must be folded before both width measurement and drawing: otherwise
+        // Rune lays the status out as 2+ physical lines inside the fixed 36px bar and the
+        // taller first line pushes the status and the four actions out of the bar's clip.
+        let counterexample = "capture 失败:\n无法打开 COM23，端口被占用";
+        let three_lines = "串口打开失败:\r\n无法配置 COM23\n端口被占用\u{2028}请关闭其他程序\u{2029}然后重试";
+        let long_multiline = format!(
+            "抓取失败:\n{}\n{}\r\n{}",
+            "详细诊断信息".repeat(6),
+            "请检查端口占用".repeat(4),
+            "然后重试"
+        );
+        for raw in [counterexample, three_lines, long_multiline.as_str()] {
+            assert!(
+                raw.chars().any(|c| c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}'),
+                "fixture must contain explicit line breaks: {raw:?}"
+            );
+            let folded = sanitize_single_line(raw);
+            assert!(
+                !folded.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "folded status must be single-line safe: {folded:?}"
+            );
+            assert!(folded.contains(' '), "line breaks must fold to spaces: {folded:?}");
+        }
+        let reconnect_state = |error: &str| -> State {
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: Some(error.to_string()),
+                capture_error: None,
+                fail_capture: std::rc::Rc::new(std::cell::Cell::new(false)),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            assert!(la.reconnect().is_err(), "reconnect error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let trigger_capture_state = |error: &str| -> State {
+            let fail_capture = std::rc::Rc::new(std::cell::Cell::new(false));
+            let source = ErrorPathLogicDataSource {
+                inner: MockLogicDataSource::default(),
+                reconnect_error: None,
+                capture_error: Some(error.to_string()),
+                fail_capture: fail_capture.clone(),
+            };
+            let mut la = LogicAnalyzerState::from_source(Box::new(source), LogicWidth::Bits8);
+            la.view_start_idx = 0;
+            la.view_end_idx = la.capture.samples.len();
+            la.cursor_a_idx = 0;
+            la.cursor_b_idx = la.capture.samples.len();
+            *la.meas_cache.borrow_mut() = None;
+            fail_capture.set(true);
+            assert!(la.trigger_capture().is_err(), "capture error must surface");
+            assert_eq!(la.last_status.as_deref(), Some(error));
+            let mut s = la_state(LogicWidth::Bits8);
+            s.logic_analyzer = Some(la);
+            s
+        };
+        let action_keys = [
+            "la-ch-cycle",
+            "la-pin-meas",
+            "la-export-csv",
+            "la-copy-summary",
+        ];
+        let assert_fully_visible = |el: &rune::ElementInfo, ctx: &str| {
+            for (axis, name) in ["x", "y", "width", "height"].iter().enumerate() {
+                assert!(
+                    (el.visible[axis] - el.rect[axis]).abs() <= 0.5,
+                    "{ctx}: {:?} clipped on {name}: rect={:?} visible={:?}",
+                    el.key,
+                    el.rect,
+                    el.visible
+                );
+            }
+        };
+        let displayed = |rt: &rune::Runtime<State>, key: &str, ctx: &str| -> String {
+            rt.element_details(key)
+                .and_then(|d| d.displayed_text().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{ctx}: missing drawn text for {key}"))
+        };
+        let assert_bar = |state: State, width: f32, raw_status: &str, ctx: &str| {
+            let expected = sanitize_single_line(raw_status);
+            let rt = render_la_rt(state, width, 640.0);
+            let els = rt.elements();
+            let pane = find_el(&els, "la-primary-pane").expect("pane");
+            assert!(
+                (pane.rect[2] - width).abs() < 0.5,
+                "{ctx}: pane width={} does not hit {width}",
+                pane.rect[2]
+            );
+            let bar = find_el(&els, "la-bottom-bar").expect("bottom bar");
+            assert!(rect_inside(bar, pane, 1.5), "{ctx}: bar outside pane");
+            assert!(
+                (bar.rect[3] - BOTTOM_BAR_H).abs() < 0.5,
+                "{ctx}: bar height={} expected {BOTTOM_BAR_H}",
+                bar.rect[3]
+            );
+            assert!(
+                find_el(&els, "la-bottom-status-marker").is_none(),
+                "{ctx}: non-lossy bar must not show the lossy compact marker"
+            );
+
+            let mut items: Vec<(&str, rune::ElementInfo)> = Vec::new();
+            let range = find_el(&els, "la-bottom-range").expect("bottom range");
+            assert_fully_visible(range, &format!("{ctx}: range"));
+            assert!(
+                rect_inside(range, bar, 0.5),
+                "{ctx}: range outside bottom bar: {:?} vs {:?}",
+                range.rect,
+                bar.rect
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5,
+                "{ctx}: range rect width {} is below the readable minimum {}",
+                range.rect[2],
+                BOTTOM_BAR_RANGE_MIN_W
+            );
+            let drawn_range = displayed(&rt, "la-bottom-range", ctx);
+            assert!(
+                drawn_range.starts_with("D0 [0,5000)"),
+                "{ctx}: drawn range lost channel/span: {drawn_range:?}"
+            );
+            items.push(("range", range.clone()));
+
+            let edge = find_el(&els, "la-bottom-edge").expect("wide edge stats");
+            assert_fully_visible(edge, &format!("{ctx}: edge"));
+            assert!(
+                rect_inside(edge, bar, 0.5),
+                "{ctx}: edge outside bottom bar: {:?} vs {:?}",
+                edge.rect,
+                bar.rect
+            );
+            assert!(!edge.text_cut, "{ctx}: edge stats must not be truncated");
+            assert!(
+                !displayed(&rt, "la-bottom-edge", ctx).is_empty(),
+                "{ctx}: edge drawn text is empty"
+            );
+            items.push(("edge", edge.clone()));
+
+            let status = find_el(&els, "la-bottom-status").expect("wide status");
+            assert_eq!(
+                status.text.as_deref(),
+                Some(expected.as_str()),
+                "{ctx}: status source must be the folded single-line text"
+            );
+            // Single-line contract: one line of 10.5-11px text is at most ~16px high;
+            // explicit line breaks previously produced 26-28px tall two-line rects.
+            assert!(
+                status.rect[3] <= 16.0 && status.visible[3] <= 16.0,
+                "{ctx}: status exceeds single-line height: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            assert_fully_visible(&status, &format!("{ctx}: status"));
+            assert!(
+                rect_inside(&status, bar, 0.5),
+                "{ctx}: status outside bottom bar: {:?} vs {:?}",
+                status.rect,
+                bar.rect
+            );
+            assert!(
+                status.rect[2] > 0.0 && status.visible[2] > 0.0,
+                "{ctx}: status not visible: rect={:?} visible={:?}",
+                status.rect,
+                status.visible
+            );
+            let drawn_status = displayed(&rt, "la-bottom-status", ctx);
+            assert!(
+                !drawn_status
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "{ctx}: drawn status must be flattened to one line: {drawn_status:?}"
+            );
+            if status.text_cut {
+                let prefix = drawn_status.strip_suffix('…').unwrap_or_else(|| {
+                    panic!("{ctx}: cut status must draw an elided prefix ending in …: {drawn_status:?}")
+                });
+                assert!(!prefix.is_empty(), "{ctx}: cut status drew only an ellipsis");
+                assert!(
+                    expected.starts_with(prefix),
+                    "{ctx}: drawn status {drawn_status:?} is not a prefix of {expected:?}"
+                );
+                assert_ne!(drawn_status, expected, "{ctx}: cut status must not draw its whole source");
+                assert_eq!(
+                    status.help.as_deref(),
+                    Some(expected.as_str()),
+                    "{ctx}: truncated status must expose the folded full text in help"
+                );
+            } else {
+                assert_eq!(
+                    drawn_status, expected,
+                    "{ctx}: uncut status must draw the whole folded source"
+                );
+                assert!(
+                    status.help.is_none(),
+                    "{ctx}: untruncated status must not carry help: {:?}",
+                    status.help
+                );
+            }
+            items.push(("status", status.clone()));
+
+            for key in action_keys {
+                let button = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+                assert_fully_visible(button, &format!("{ctx}: {key}"));
+                assert!(
+                    rect_inside(button, bar, 0.5),
+                    "{ctx}: {key} outside bottom bar: {:?} vs {:?}",
+                    button.rect,
+                    bar.rect
+                );
+                items.push((key, button.clone()));
+            }
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    assert!(
+                        !rects_overlap(&items[i].1, &items[j].1),
+                        "{ctx}: {} {:?} overlaps {} {:?}",
+                        items[i].0,
+                        items[i].1.rect,
+                        items[j].0,
+                        items[j].1.rect
+                    );
+                }
+            }
+        };
+
+        for width in [560.0f32, 699.5, 700.0, 800.0] {
+            assert_bar(
+                reconnect_state(counterexample),
+                width,
+                counterexample,
+                &format!("reconnect newline counterexample width={width}"),
+            );
+            assert_bar(
+                trigger_capture_state(three_lines),
+                width,
+                three_lines,
+                &format!("trigger_capture three-line error width={width}"),
+            );
+            assert_bar(
+                reconnect_state(&long_multiline),
+                width,
+                &long_multiline,
+                &format!("reconnect long multi-line error width={width}"),
+            );
+            assert_bar(
+                trigger_capture_state(&long_multiline),
+                width,
+                &long_multiline,
+                &format!("trigger_capture long multi-line error width={width}"),
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_lossy_status_folds_before_compact_marker_help() {
+        // The lossy compact marker is constant text; its help carries the full status and
+        // must also be folded to one line if a source-style status contains line breaks.
+        let raw = format!("{LOSSY_STATUS_ZH} ({LOSSY_STATUS_EN})：第一行\n第二行\u{2028}第三行\u{2029}第四行");
+        let expected = sanitize_single_line(&raw);
+        assert!(raw.contains('\n') && raw.contains('\u{2028}') && raw.contains('\u{2029}'));
+        assert!(
+            !expected.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "folded status must be single-line safe: {expected:?}"
+        );
+        let state = || {
+            let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+            let mut state = la_with_capture(cap, 0, 6000);
+            state.logic_analyzer.as_mut().unwrap().last_status = Some(raw.clone());
+            state
+        };
+        for (width, key) in [(500.0f32, "la-bottom-status"), (560.0, "la-bottom-status-marker")] {
+            let rt = render_la_rt(state(), width, 640.0);
+            let els = rt.elements();
+            let ctx = format!("lossy newline status width={width}");
+            let marker = find_el(&els, key).unwrap_or_else(|| panic!("{ctx}: missing {key}"));
+            assert_eq!(marker.text.as_deref(), Some(LOSSY_STATUS_COMPACT), "{ctx}");
+            assert_eq!(
+                marker.help.as_deref(),
+                Some(expected.as_str()),
+                "{ctx}: compact marker help must be the folded full status"
+            );
+            let help = marker.help.as_deref().unwrap();
+            assert!(
+                !help.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "{ctx}: compact marker help must not contain line breaks: {help:?}"
+            );
+        }
     }
 
     #[test]
