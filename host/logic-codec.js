@@ -641,6 +641,9 @@ export class LogicStreamParser {
     badHeaderCrc: 0,
     shortFrames: 0,
     badMagicBytes: 0,
+    // Resynchronization actions (discarded magic byte or skipped bad-magic
+    // prefix). Kept outside badFrames so integrity accounting is unchanged.
+    resyncs: 0,
   };
 
   get counters() {
@@ -653,7 +656,14 @@ export class LogicStreamParser {
 
   resetCounters() {
     this.#attributing = false;
-    this.#counters = { badMagic: 0, badLength: 0, badHeaderCrc: 0, shortFrames: 0, badMagicBytes: 0 };
+    this.#counters = {
+      badMagic: 0,
+      badLength: 0,
+      badHeaderCrc: 0,
+      shortFrames: 0,
+      badMagicBytes: 0,
+      resyncs: 0,
+    };
   }
 
   reset() {
@@ -668,6 +678,7 @@ export class LogicStreamParser {
 
   #discardMagicByte() {
     this.#attributing = true;
+    this.#counters.resyncs += 1;
     this.#discard(1);
   }
 
@@ -680,6 +691,7 @@ export class LogicStreamParser {
           if (!this.#attributing) {
             this.#counters.badMagic += 1;
             this.#counters.badMagicBytes += this.#buffer.length;
+            this.#counters.resyncs += 1;
           }
           this.#buffer = new Uint8Array(0);
         } else {
@@ -689,6 +701,7 @@ export class LogicStreamParser {
             if (!this.#attributing) {
               this.#counters.badMagic += 1;
               this.#counters.badMagicBytes += drop;
+              this.#counters.resyncs += 1;
             }
             this.#buffer = this.#buffer.slice(drop);
           }
@@ -707,17 +720,39 @@ export class LogicStreamParser {
             if (!this.#attributing) {
               this.#counters.badMagic += 1;
               this.#counters.badMagicBytes += drop;
+              this.#counters.resyncs += 1;
             }
             this.#buffer = this.#buffer.slice(drop);
           }
         }
         break;
       }
-      if (found.kind === 'partial') break;
+      if (found.kind === 'partial') {
+        if (!flushing) break;
+        // A dangling 1..3 byte magic prefix never became a header. Count the
+        // preceding junk as bad magic and the incomplete prefix as a short frame
+        // with resync, so nothing stays pending after flush().
+        if (found.index > 0) {
+          if (!this.#attributing) {
+            this.#counters.badMagic += 1;
+            this.#counters.badMagicBytes += found.index;
+            this.#counters.resyncs += 1;
+          }
+          this.#discard(found.index);
+        }
+        if (this.#buffer.length > 0) {
+          this.#counters.shortFrames += 1;
+          this.#counters.resyncs += 1;
+          this.#buffer = new Uint8Array(0);
+        }
+        this.#attributing = false;
+        break;
+      }
       if (found.index > 0) {
         if (!this.#attributing) {
           this.#counters.badMagic += 1;
           this.#counters.badMagicBytes += found.index;
+          this.#counters.resyncs += 1;
         }
         this.#discard(found.index);
         this.#attributing = false;
@@ -761,6 +796,9 @@ export class LogicStreamParser {
           type: 'skyl',
           ...decoded,
           frame,
+          // Snapshot at emit time so the session can attribute discarded
+          // frames/resyncs to the exact payload boundary that follows them.
+          parserCounters: this.counters,
         });
         continue;
       }
@@ -844,7 +882,14 @@ export function createSeqTracker() {
   let prev = null;
   let gaps = 0;
   let gapFrames = 0;
+  let ambiguousCount = 0;
   const gapEvents = [];
+  const classificationCounts = {
+    duplicate: 0,
+    'out-of-order': 0,
+    'forward-jump': 0,
+    'wrap-ambiguous': 0,
+  };
   return {
     observe(seq) {
       const value = seq & 0xffff;
@@ -857,27 +902,96 @@ export function createSeqTracker() {
         prev = value;
         return { first: false, gap: false, delta: 0, seq: value };
       }
+      // Legacy u16 forward delta is kept only on event.legacyGapFrames for
+      // compatibility; gapFrames counts definite forward-jump missing frames.
       const delta = (value - expected) & 0xffff;
+      // Circular distance on the u16 sequence space decides the classification:
+      // a smaller forward distance is a definite forward jump; a smaller backward
+      // distance is out-of-order but could also be a nearly-full forward wrap.
+      const forwardAdvance = (value - prev) & 0xffff;
+      const backwardAdvance = (prev - value) & 0xffff;
+      let classification;
+      let missingFrames = null;
+      let wrapAmbiguous = false;
+      let ambiguity = null;
+      if (forwardAdvance === 0) {
+        classification = 'duplicate';
+        wrapAmbiguous = true;
+        ambiguity = 'same u16 sequence repeated: duplicate/retransmit (no new frame) or a full 65536-frame wrap cannot be distinguished; legacy forward delta is not a definite missing count';
+      } else if (forwardAdvance === backwardAdvance) {
+        classification = 'wrap-ambiguous';
+        wrapAmbiguous = true;
+        ambiguity = 'opposite directions around the u16 sequence space are equidistant; whether the transmitter wrapped or reordered is ambiguous';
+      } else if (forwardAdvance < backwardAdvance) {
+        classification = 'forward-jump';
+        missingFrames = delta;
+      } else {
+        classification = 'out-of-order';
+        wrapAmbiguous = true;
+        ambiguity = 'sequence moved backward: delayed/out-of-order frame, or a forward jump across the u16 wrap with a legacy delta that is not a definite missing count';
+      }
+      const ambiguous = wrapAmbiguous === true;
+      const missingFramesDefinite = classification === 'forward-jump';
       gaps += 1;
-      gapFrames += delta === 0 ? 1 : delta;
+      // Only a definite forward jump has a known missing-frame count. Duplicate,
+      // out-of-order and wrap-ambiguous gaps are not definite missing frames and
+      // contribute 0 instead of the misleading legacy u16 forward delta.
+      if (missingFramesDefinite) gapFrames += missingFrames;
+      classificationCounts[classification] += 1;
+      if (ambiguous) ambiguousCount += 1;
       const event = {
         type: 'seq-gap',
         previousSeq: prev,
         seq: value,
         expectedSeq: expected,
-        missingFrames: delta,
-        // u16 wrap and exactly 65536 lost frames are indistinguishable.
-        wrapAmbiguous: delta === 0,
+        classification,
+        missingFrames,
+        missingFramesDefinite,
+        wrapAmbiguous,
+        ambiguous,
+        ambiguity,
+        legacyGapFrames: delta,
+        legacyGapFramesMeaning: 'legacy u16 forward delta; not a definite missing-frame count unless classification is forward-jump',
+        forwardAdvanceFrames: forwardAdvance,
+        backwardAdvanceFrames: backwardAdvance,
       };
       gapEvents.push(event);
       prev = value;
-      return { first: false, gap: true, delta, seq: value, event };
+      return {
+        first: false,
+        gap: true,
+        delta,
+        seq: value,
+        classification,
+        missingFrames,
+        wrapAmbiguous,
+        ambiguous,
+        event,
+      };
     },
     reset() {
       prev = null;
     },
     stats() {
-      return { seqGaps: gaps, gapFrames, prevSeq: prev, events: gapEvents.slice(-64) };
+      const events = gapEvents.slice(-64);
+      return {
+        seqGaps: gaps,
+        gapFrames,
+        prevSeq: prev,
+        events,
+        classificationCounts: { ...classificationCounts },
+        classifications: { ...classificationCounts },
+        ambiguousCount,
+        sequence: {
+          seqGaps: gaps,
+          gapFrames,
+          prevSeq: prev,
+          classificationCounts: { ...classificationCounts },
+          ambiguousCount,
+          events,
+          note: 'gapFrames counts only definite missing frames from forward-jump seq gaps; duplicate/out-of-order/wrap-ambiguous gaps contribute 0. event.legacyGapFrames keeps the legacy u16 forward delta for compatibility and is not a definite missing-frame count',
+        },
+      };
     },
   };
 }
