@@ -47,7 +47,8 @@ const MAX_CHANNEL_NAME_CHARS: usize = 48;
 const MAX_RULER_TICKS: usize = 24;
 /// Maximum vertices emitted per channel step trace.
 const MAX_TRACE_POINTS: usize = 4096;
-/// Maximum rows emitted by CSV export (strict ceiling including envelope rows).
+/// Maximum data rows emitted by CSV export (strict ceiling including rows
+/// selected for a lossy display summary when the view span exceeds this cap).
 pub const MAX_CSV_ROWS: usize = 5000;
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
@@ -2430,10 +2431,46 @@ fn segment_frequency_hz(seg: &SegmentMeasurement) -> Option<f64> {
     hz.is_finite().then_some(hz)
 }
 
+/// Normalized half-open sample bounds `[vs, ve)` for a CSV export request.
+fn csv_view_bounds(
+    capture: &LogicCapture,
+    view_start_idx: usize,
+    view_end_idx: usize,
+) -> (usize, usize) {
+    let len = capture.samples.len();
+    if len == 0 {
+        (0, 0)
+    } else {
+        let a = view_start_idx.min(len);
+        let b = view_end_idx.min(len);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+}
+
+/// True when CSV export would decimate the requested view into a lossy display summary.
+fn csv_export_is_lossy_summary(
+    capture: &LogicCapture,
+    view_start_idx: usize,
+    view_end_idx: usize,
+) -> bool {
+    let (vs, ve) = csv_view_bounds(capture, view_start_idx, view_end_idx);
+    ve.saturating_sub(vs) > MAX_CSV_ROWS
+}
+
 /// Export current sample window and visible capture channels as CSV.
 /// Always includes `sample_index`; emits `time_us` ONLY when `capture.rate.is_exact()`.
-/// When `span_rows > MAX_CSV_ROWS`, decimates using glitch-preserving min/max envelope rows
-/// while strictly staying `<= MAX_CSV_ROWS` and preserving the final sample!
+///
+/// Row cap: at most `MAX_CSV_ROWS` data rows. When `span_rows > MAX_CSV_ROWS`
+/// the export becomes a **lossy display summary**: it selects genuine samples
+/// per bucket (the bucket's first sample, at most one differing sample, and the
+/// genuine final sample) while staying `<= MAX_CSV_ROWS`. Every emitted row has
+/// a real `sample_index` and its unmodified sample value, but this is NOT a
+/// min/max or bitwise envelope and it does NOT guarantee preserving every short
+/// pulse on every channel; some pulses are omitted.
+///
+/// If a future requirement needs provable per-bit pulse retention, it requires
+/// paged raw-sample export or another safe lossless representation (not
+/// implemented by this preview).
 pub fn export_csv(
     capture: &LogicCapture,
     view_start_idx: usize,
@@ -2590,20 +2627,17 @@ pub fn export_csv(
         );
     }
 
-    let len = capture.samples.len();
-    let (vs, ve) = if len == 0 {
-        (0, 0)
-    } else {
-        let a = view_start_idx.min(len);
-        let b = view_end_idx.min(len);
-        if a <= b { (a, b) } else { (b, a) }
-    };
+    let (vs, ve) = csv_view_bounds(capture, view_start_idx, view_end_idx);
     let span_rows = ve.saturating_sub(vs);
     let decimated = span_rows > MAX_CSV_ROWS;
     if decimated {
         let _ = writeln!(
             out,
-            "# decimated=minmax_envelope,original_rows={span_rows},max_rows={MAX_CSV_ROWS}"
+            "# decimated=lossy_display_summary,original_rows={span_rows},max_rows={MAX_CSV_ROWS},lossless=false,all_short_pulses_preserved=false"
+        );
+        let _ = writeln!(
+            out,
+            "# lossy_summary=lossy display summary: cannot guarantee preserving every short pulse on every channel. Rows are genuine samples selected from buckets. Provable per-bit pulse retention requires paged raw samples or a safe lossless representation (not implemented in this preview)"
         );
     }
 
@@ -2645,10 +2679,13 @@ pub fn export_csv(
         return out;
     }
 
-    // Real-sample decimation: EVERY emitted row carries a genuine `sample_index` AND its
-    // exact unmodified sample value `capture.samples[idx] & mask` (never synthetic OR/AND).
-    // Preserves a differing sample inside each mixed bucket (catching glitches) and ALWAYS
-    // emits the genuine final sample `ve - 1` within `<= MAX_CSV_ROWS`.
+    // Lossy display summary (real-sample bucketed selection): EVERY emitted row carries a
+    // genuine `sample_index` AND its exact unmodified sample value `capture.samples[idx] & mask`
+    // (never synthetic OR/AND). Each bucket keeps its first sample plus at most ONE differing
+    // sample, so short pulses on other bits/positions inside the same bucket may be omitted;
+    // it is not a min/max or per-bit envelope. The genuine final sample `ve - 1` is always
+    // emitted within `<= MAX_CSV_ROWS`. Provable per-bit pulse retention would require paged
+    // raw-sample export or a safe lossless representation (not implemented here).
     let max_buckets = (MAX_CSV_ROWS / 2).max(1);
     let bucket_size = (span_rows + max_buckets - 1) / max_buckets; // ceil_div
     let mut emitted = 0usize;
@@ -3443,10 +3480,21 @@ impl LogicAnalyzerState {
 
     pub fn export_current_csv(&mut self) -> String {
         let meas = self.measurement_cached();
+        let lossy = csv_export_is_lossy_summary(
+            &self.capture,
+            self.view_start_idx,
+            self.view_end_idx,
+        );
         let csv = export_csv(&self.capture, self.view_start_idx, self.view_end_idx, &meas);
         let row_count = csv.lines().filter(|l| !l.starts_with('#')).count().saturating_sub(1);
         self.last_csv = Some(csv.clone());
-        self.last_status = Some(format!("CSV 就绪 ({row_count} 行，内存)"));
+        self.last_status = Some(if lossy {
+            format!(
+                "CSV 就绪：有损显示摘要 (lossy display summary)，{row_count} 行，内存；不能保证保留每个通道的全部短脉冲"
+            )
+        } else {
+            format!("CSV 就绪 ({row_count} 行，内存)")
+        });
         csv
     }
 
@@ -5113,10 +5161,10 @@ mod tests {
     }
 
     #[test]
-    fn csv_escapes_formulas_adds_sample_index_preserves_glitches_and_caps_rows() {
+    fn csv_escapes_formulas_adds_sample_index_marks_lossy_summary_and_caps_rows() {
         let mut samples = vec![0u16; 12_000];
         for i in (1..12_000).step_by(2) {
-            samples[i] = 1; // odd-sample glitches
+            samples[i] = 1; // alternating single-sample pulses
         }
         samples[11_999] = 1;
         let cap = LogicCapture {
@@ -5149,10 +5197,16 @@ mod tests {
         let csv = export_csv(&cap, 0, 12_000, &meas);
         assert!(!csv.lines().any(|l| l.starts_with("=HYPERLINK")));
         assert!(csv.contains("sample_index,time_us,word_hex,D0"));
-        assert!(csv.contains("# decimated=minmax_envelope"));
+        assert!(csv.contains("# decimated=lossy_display_summary"));
+        assert!(csv.contains("lossy display summary"));
+        assert!(csv.contains("cannot guarantee preserving every short pulse on every channel"));
+        assert!(!csv.contains("minmax_envelope"));
         let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
         assert!(data_rows.len() <= MAX_CSV_ROWS, "got {} rows", data_rows.len());
-        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "D0 glitches must survive decimation");
+        assert!(
+            data_rows.iter().any(|r| r.contains(",0x01,1,")),
+            "selected genuine samples keep observed 0x01 values (not a per-pulse guarantee)"
+        );
         assert!(data_rows.last().unwrap().starts_with("11999,"), "last sample must be included");
     }
 
@@ -5382,7 +5436,7 @@ mod tests {
         let mut samples = vec![0u16; 6000];
         samples[5997] = 1;
         samples[5999] = 0; // final sample is 0 even though bucket contains 1
-        samples[1001] = 1; // odd glitch
+        samples[1001] = 1; // single-sample pulse selected as the bucket's differing sample
         let cap = LogicCapture {
             capture_id: 1,
             device_label: "RealIdx".to_string(),
@@ -5422,7 +5476,203 @@ mod tests {
         }
         assert!(data_rows.last().unwrap().starts_with("5999,"), "must end at real final sample");
         assert!(data_rows.last().unwrap().contains(",0x00,0,"), "final sample 5999 must be 0x00");
-        assert!(data_rows.iter().any(|r| r.contains(",0x01,1,")), "glitch sample must survive");
+        assert!(
+            data_rows.iter().any(|r| r.contains(",0x01,1,")),
+            "the bucket's selected differing sample must be emitted with its genuine value"
+        );
+    }
+
+    #[test]
+    fn csv_lossy_summary_cannot_guarantee_same_bucket_pulses_on_different_bits() {
+        // 6000 rows with MAX_CSV_ROWS=5000 => bucket_size = ceil(6000/2500) = 3.
+        // Bucket [0,3) has independent single-sample pulses on D0 (idx 1) and D1 (idx 2);
+        // bucket [3000,3003) has independent pulses on D2 (idx 3001) and D3 (idx 3002).
+        // The lossy display summary selects only ONE differing sample per bucket, so one
+        // pulse in each bucket is provably omitted; this test pins that real limitation.
+        let mut samples = vec![0u16; 6000];
+        samples[1] = 0x01;
+        samples[2] = 0x02;
+        samples[3001] = 0x04;
+        samples[3002] = 0x08;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS, "got {} rows", data_rows.len());
+        // Every emitted row is a genuine sample with its real index and unmodified value.
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+        }
+        // The higher-valued differing sample is kept; the other bit's short pulse is dropped.
+        assert!(
+            data_rows.iter().any(|r| r.starts_with("2,") && r.contains(",0x02,0,1,")),
+            "selected D1 pulse must be emitted: {data_rows:?}"
+        );
+        assert!(
+            !data_rows.iter().any(|r| r.starts_with("1,")),
+            "D0 pulse is not guaranteed in the lossy summary"
+        );
+        assert!(
+            data_rows.iter().any(|r| r.starts_with("3002,") && r.contains(",0x08,0,0,0,1,")),
+            "selected D3 pulse must be emitted"
+        );
+        assert!(
+            !data_rows.iter().any(|r| r.starts_with("3001,")),
+            "D2 pulse is not guaranteed in the lossy summary"
+        );
+        assert!(data_rows.last().unwrap().starts_with("5999,"));
+        assert!(csv.contains("# decimated=lossy_display_summary"));
+        assert!(csv.contains("all_short_pulses_preserved=false"));
+        assert!(csv.contains("Provable per-bit pulse retention requires paged raw samples"));
+        assert!(!csv.contains("minmax_envelope"));
+    }
+
+    #[test]
+    fn csv_lossy_summary_keeps_multiple_distinct_nonzero_word_values_genuinely() {
+        // Bucket [300,303): 0x11 (first), 0x22, 0x44 => keeps 0x11 and 0x44, omits 0x22.
+        // Bucket [600,603): 0x0F (first), 0x01, 0x03 => keeps 0x0F and 0x03, omits 0x01.
+        // Bucket [900,903): 0x5A (first), 0xA5, 0x5A => keeps both distinct non-zero values.
+        let mut samples = vec![0u16; 6000];
+        samples[300] = 0x11;
+        samples[301] = 0x22;
+        samples[302] = 0x44;
+        samples[600] = 0x0F;
+        samples[601] = 0x01;
+        samples[602] = 0x03;
+        samples[900] = 0x5A;
+        samples[901] = 0xA5;
+        samples[902] = 0x5A;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS);
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF, "synthetic value at sample_index={idx}");
+        }
+        // Multiple distinct non-zero values survive with their genuine values.
+        for expected in ["300,", "302,", "600,", "602,", "900,", "901,"] {
+            assert!(
+                data_rows.iter().any(|r| r.starts_with(expected)),
+                "expected genuine sample row {expected}"
+            );
+        }
+        assert!(data_rows.iter().any(|r| r.starts_with("302,") && r.contains(",0x44,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("602,") && r.contains(",0x03,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("900,") && r.contains(",0x5A,")));
+        assert!(data_rows.iter().any(|r| r.starts_with("901,") && r.contains(",0xA5,")));
+        // Values not selected as the bucket's single differing sample are omitted; the
+        // export never fabricates OR/AND/summed values such as 0x66 or 0x13.
+        assert!(!data_rows.iter().any(|r| r.starts_with("301,") || r.contains(",0x66,")));
+        assert!(!data_rows.iter().any(|r| r.starts_with("601,") || r.contains(",0x13,")));
+        assert!(!data_rows.iter().any(|r| r.contains(",0x22,") || r.contains(",0x01,")));
+    }
+
+    #[test]
+    fn csv_lossy_summary_final_sample_cap_and_threshold_boundary() {
+        // Build a capture whose final sample is a non-zero value distinct from its bucket.
+        let mut samples = vec![0u16; 6000];
+        samples[5997] = 0x01;
+        samples[5998] = 0x01;
+        samples[5999] = 0xA5;
+        let cap = make_continuity_cap(samples.clone(), Vec::new());
+        let meas = measure_sample_window(&cap, 0, 0, 6000);
+        let csv = export_csv(&cap, 0, 6000, &meas);
+        let data_rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+        assert!(data_rows.len() <= MAX_CSV_ROWS);
+        let last = data_rows.last().unwrap();
+        assert!(last.starts_with("5999,"), "final sample must be last: {last}");
+        assert!(last.contains(",0xA5,"), "final sample value must be genuine: {last}");
+        for row in &data_rows {
+            let cols: Vec<&str> = row.split(',').collect();
+            let idx: usize = cols[0].parse().unwrap();
+            let hex_val = u16::from_str_radix(cols[2].trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(hex_val, samples[idx] & 0xFF);
+        }
+
+        // Strict row cap across spans above and below the 5000-row threshold.
+        for span in [5000usize, 5001, 5002, 6000, 12_000, 250_000] {
+            let mut samples = vec![0u16; span];
+            if span > 0 {
+                samples[span - 1] = 0xA5;
+                if span > 10 {
+                    samples[span / 2] = 0x3C;
+                }
+            }
+            let cap = make_continuity_cap(samples, Vec::new());
+            let meas = measure_sample_window(&cap, 0, 0, span);
+            let csv = export_csv(&cap, 0, span, &meas);
+            let rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).skip(1).collect();
+            assert!(rows.len() <= MAX_CSV_ROWS, "span={span} produced {} rows", rows.len());
+            assert!(rows.last().unwrap().starts_with(&format!("{},", span - 1)));
+            if span <= MAX_CSV_ROWS {
+                assert_eq!(rows.len(), span, "non-decimated span must keep all rows");
+                assert!(!csv.contains("lossy_display_summary"), "span={span} must not be lossy");
+                assert!(!csv.contains("# decimated="), "span={span} must not be decimated");
+            } else {
+                assert!(csv.contains("# decimated=lossy_display_summary"), "span={span}");
+                assert!(csv.contains("lossy display summary"), "span={span}");
+                assert!(csv.contains("all_short_pulses_preserved=false"), "span={span}");
+            }
+        }
+    }
+
+    #[test]
+    fn csv_lossy_summary_is_disclosed_in_visible_status_and_csv_comment() {
+        // Decimated export (> 5000 rows): visible status + CSV comment must disclose lossiness.
+        let cap = make_continuity_cap(vec![0u16; 6000], Vec::new());
+        let state = la_with_capture(cap, 0, 6000);
+        let mut state_mut = state;
+        let csv = state_mut.logic_analyzer.as_mut().unwrap().export_current_csv();
+        let status = state_mut
+            .logic_analyzer
+            .as_ref()
+            .unwrap()
+            .last_status
+            .clone()
+            .expect("visible last_status");
+        assert!(status.contains("有损显示摘要"), "{status}");
+        assert!(status.contains("lossy display summary"), "{status}");
+        assert!(status.contains("不能保证保留每个通道的全部短脉冲"), "{status}");
+        assert!(!status.contains("minmax_envelope"), "{status}");
+
+        let els = render_la(state_mut, 1280.0, 820.0);
+        let status_el = find_el(&els, "la-bottom-status").expect("visible bottom status element");
+        let visible_status = status_el.text.as_deref().unwrap_or("");
+        assert!(visible_status.contains("有损显示摘要"), "{visible_status}");
+        assert!(visible_status.contains("lossy display summary"), "{visible_status}");
+        assert!(visible_status.contains("不能保证保留每个通道的全部短脉冲"), "{visible_status}");
+        assert!(has_text(&els, "有损显示摘要"));
+        assert!(has_text(&els, "lossy display summary"));
+
+        assert!(csv.contains("# decimated=lossy_display_summary,original_rows=6000,max_rows=5000,lossless=false,all_short_pulses_preserved=false"));
+        assert!(csv.contains("# lossy_summary=lossy display summary: cannot guarantee preserving every short pulse on every channel"));
+        assert!(csv.contains("paged raw samples or a safe lossless representation (not implemented in this preview)"));
+        assert!(!csv.contains("minmax_envelope"));
+        assert!(!csv.contains("glitch"));
+
+        // Non-decimated export (<= 5000 rows): no lossy notice or decimated comment.
+        let cap_ok = make_continuity_cap(vec![0u16; 5000], Vec::new());
+        let mut state_ok = la_with_capture(cap_ok, 0, 5000);
+        let csv_ok = state_ok.logic_analyzer.as_mut().unwrap().export_current_csv();
+        let status_ok = state_ok
+            .logic_analyzer
+            .as_ref()
+            .unwrap()
+            .last_status
+            .clone()
+            .unwrap();
+        assert!(status_ok.contains("CSV 就绪 (5000 行，内存)"), "{status_ok}");
+        assert!(!status_ok.contains("有损"), "{status_ok}");
+        assert!(!status_ok.contains("lossy"), "{status_ok}");
+        assert!(!csv_ok.contains("lossy_display_summary"));
+        assert!(!csv_ok.contains("# decimated="));
     }
 
     #[test]
