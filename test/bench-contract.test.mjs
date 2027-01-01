@@ -38,8 +38,9 @@ import {
   checkDuplicateTarget,
   compareExpectedRevision,
   compareOptionalRevision,
-  createHostEvidence,
+  createHostEvidence as contractCreateHostEvidence,
   credentialRefProblem,
+  deriveBenchIdFromRecordFields,
   deriveRttChannel,
   deriveSshStatus,
   deviceUseVerdict,
@@ -72,6 +73,8 @@ import {
   sha256Hex,
   verifyBenchId,
 } from '../host/bench-identity.js';
+// 真实 Host 证据只能由 Host 枚举层 issuer 铸造（契约导出只返回 bench/host-issuer-required）。
+import { createHostEvidence } from '../host/bench-host-issuer.js';
 
 const MAC = 'AA:BB:CC:DD:EE:01';
 const MAC_OTHER = 'AA:BB:CC:DD:EE:02';
@@ -2158,7 +2161,11 @@ test('P1 通道卡片/发现清单模型：字段、状态枚举与静态目录/
 test('P1 歧义与占用判定：bench/device-ambiguous、bench/device-in-use', () => {
   assert.deepEqual(candidateAmbiguityVerdict(['dev-a']), { ok: true, ambiguous: false, candidate: 'dev-a' });
   assert.deepEqual(candidateAmbiguityVerdict([]), { ok: true, ambiguous: false, candidate: null });
-  assert.deepEqual(candidateAmbiguityVerdict(['dev-a', 'dev-a']), { ok: true, ambiguous: false, candidate: 'dev-a' });
+  // 纯字符串候选没有实例上下文：即使字符串相同，长度 >= 2 也按克隆歧义 fail-closed。
+  const duplicatedStrings = candidateAmbiguityVerdict(['dev-a', 'dev-a']);
+  assert.equal(duplicatedStrings.ok, false);
+  assert.equal(duplicatedStrings.code, 'bench/device-ambiguous');
+  assert.equal(duplicatedStrings.reason, 'device-ambiguous');
   const ambiguous = candidateAmbiguityVerdict(['dev-a', 'dev-b']);
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.code, 'bench/device-ambiguous');
@@ -2204,8 +2211,8 @@ test('P1 歧义与占用判定：bench/device-ambiguous、bench/device-in-use', 
   assert.equal(noInstanceProof.ok, false);
   assert.equal(noInstanceProof.code, 'bench/device-ambiguous');
   const twoStringsSameId = candidateAmbiguityVerdict(['clone-id', 'clone-id']);
-  assert.equal(twoStringsSameId.ok, true);
-  assert.equal(twoStringsSameId.candidate, 'clone-id');
+  assert.equal(twoStringsSameId.ok, false);
+  assert.equal(twoStringsSameId.code, 'bench/device-ambiguous');
   const mixedStringObject = candidateAmbiguityVerdict(['clone-id', { candidateId: 'clone-id', instanceToken: 'instance-1' }]);
   assert.equal(mixedStringObject.ok, false);
   assert.equal(mixedStringObject.code, 'bench/device-ambiguous');
@@ -2362,8 +2369,8 @@ test('回归 P1-2：克隆 serial、候选实例、冲突标识、位置父路�
   assert.equal(mergedById.ok, false);
   assert.equal(mergedById.code, 'bench/device-ambiguous');
   const unprovenById = candidateAmbiguityVerdict(cloneIds);
-  assert.equal(unprovenById.ok, true, '纯字符串同值去重仅限字符串枚举');
-  assert.equal(unprovenById.candidate, cloneIds[0]);
+  assert.equal(unprovenById.ok, false, '纯字符串候选不得按同值去重折叠为唯一候选');
+  assert.equal(unprovenById.code, 'bench/device-ambiguous');
 
   // conflicting_identifiers_bridge_aliases
   const conflictingClue = {
@@ -2682,4 +2689,243 @@ test('回归：Host 证据显式派生入口与冻结快照', () => {
   const eqFromResult = equivalenceKeys([id]);
   assert.equal(eqFromResult.ok, true);
   assert.ok(eqFromResult.keys.includes(`${EQUIVALENCE_KEY_PREFIX}:local:serial:303A:1001:${SERIAL}`));
+});
+
+test('回归二轮 P1-1/P1-2/P2/P3：Host issuer 边界、混合身份、容器与缺 VID/PID、卡片闭包与快照', () => {
+  // T10：契约导出的 createHostEvidence 不铸币，忽略任何 capability 参数。
+  const legalMintInput = {
+    role: 'serial', kind: 'usb-serial', identitySource: IDENTITY_SOURCE.USB_DESCRIPTOR_SERIAL, serial: SERIAL,
+  };
+  const contractStub = contractCreateHostEvidence(legalMintInput);
+  assert.equal(contractStub.ok, false);
+  assert.equal(contractStub.code, 'bench/host-issuer-required');
+  assert.equal(contractStub.reason, 'host-issuer-required');
+  assert.equal(isHostEvidence(contractStub), false);
+  const contractStubWithCapability = contractCreateHostEvidence(legalMintInput, { capability: 'host-enumeration' });
+  assert.equal(contractStubWithCapability.ok, false);
+  assert.equal(contractStubWithCapability.code, 'bench/host-issuer-required');
+  assert.equal(isHostEvidence(contractStubWithCapability), false);
+
+  // P1-1 品牌防复制/防 Proxy/防 JSON 恢复。
+  const genuineEvidence = serialEvidence({ serial: 'BRAND-REAL' });
+  const hostSymbol = Object.getOwnPropertySymbols(genuineEvidence).find((item) => item.description?.includes('host-evidence'));
+  assert.ok(hostSymbol);
+  const reflected = {
+    ok: true, kind: 'usb-serial', identitySource: IDENTITY_SOURCE.USB_DESCRIPTOR_SERIAL,
+    canonical: 'SPOOFED', role: 'serial', hostRef: null, fingerprintToken: null,
+    vidPid: '1111:2222', instanceContext: 'spoofed', containerId: null, instanceToken: null, pnpInstance: null,
+  };
+  Object.defineProperty(reflected, hostSymbol, { value: true });
+  Object.freeze(reflected);
+  assert.equal(isHostEvidence(reflected), false);
+  assert.equal(createStableDeviceId({ role: 'serial', hostEvidence: reflected }).ok, false);
+  const proxiedEvidence = new Proxy(genuineEvidence, {
+    get(target, key, receiver) { return Reflect.get(target, key, receiver); },
+  });
+  assert.equal(isHostEvidence(proxiedEvidence), false);
+  assert.equal(createStableDeviceId({ role: 'serial', hostEvidence: proxiedEvidence }).ok, false);
+  const jsonCloneEvidence = Object.freeze({ ...JSON.parse(JSON.stringify(genuineEvidence)) });
+  assert.equal(isHostEvidence(jsonCloneEvidence), false);
+
+  // P1-2 混合身份：stableDeviceId 不得借用另一份 Host 证据。
+  const evidenceA = serialEvidence({ serial: 'HOST-A', vendorId: '1111', productId: '2222', instanceToken: 'i-same' });
+  const idB = serialId({ serial: 'HOST-B', vendorId: '1111', productId: '2222', instanceToken: 'i-same' });
+  const mixedVerdict = identityEvidenceVerdict({ stableDeviceId: idB.stableDeviceId, hostEvidence: evidenceA }, idB);
+  assert.equal(mixedVerdict.ok, false);
+  assert.equal(mixedVerdict.code, 'bench/identity-mismatch');
+  assert.equal(mixedVerdict.reason, 'stable-id-evidence-mismatch');
+
+  // T20：同 serial 同 VID/PID 但两侧 containerId 明确不同 → 不共享别名、不判已绑定。
+  const distinctContainerVerdict = ownershipConflictVerdict({
+    existing: [{ hostEvidence: serialEvidence({ serial: 'CLONE-CTX', vendorId: '1111', productId: '2222', containerId: CONTAINER }) }],
+    candidate: [{ hostEvidence: serialEvidence({ serial: 'CLONE-CTX', vendorId: '1111', productId: '2222', containerId: CONTAINER_OTHER }) }],
+    existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(distinctContainerVerdict.ok, true);
+  assert.equal(distinctContainerVerdict.overlap, false);
+  assert.deepEqual(distinctContainerVerdict.sharedKeys, []);
+  const sameContainerVerdict = ownershipConflictVerdict({
+    existing: [{ hostEvidence: serialEvidence({ serial: 'CLONE-CTX', vendorId: '1111', productId: '2222', containerId: CONTAINER }) }],
+    candidate: [{ hostEvidence: serialEvidence({ serial: 'CLONE-CTX', vendorId: '1111', productId: '2222', containerId: CONTAINER }) }],
+    existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(sameContainerVerdict.ok, false);
+  assert.equal(sameContainerVerdict.code, 'bench/device-already-bound');
+
+  // T21/T71：同 serial 但缺 VID/PID 无法证明不同 → 跨项目不得返回安全 disjoint。
+  const missingVidVerdict = ownershipConflictVerdict({
+    existing: [{ hostEvidence: serialEvidence({ serial: 'MISSING-VID', vendorId: '1111', productId: '2222', containerId: CONTAINER }) }],
+    candidate: [{ hostEvidence: serialEvidence({ serial: 'MISSING-VID' }) }],
+    existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(missingVidVerdict.ok, false);
+  assert.equal(missingVidVerdict.code, 'bench/identity-mismatch');
+  assert.equal(missingVidVerdict.reason, 'serial-context-incomplete');
+  const pnpGapVerdict = ownershipConflictVerdict({
+    existing: [{
+      hostEvidence: createHostEvidence({
+        role: 'serial', kind: 'usb-serial', identitySource: IDENTITY_SOURCE.USB_DESCRIPTOR_SERIAL,
+        serial: 'CROSS-INTERFACE', vendorId: '1111', productId: '2222', containerId: CONTAINER,
+      }),
+    }],
+    candidate: [{
+      hostEvidence: createHostEvidence({
+        role: 'serial', kind: 'pnp-serial', identitySource: 'pnp-serial-verified', serial: 'CROSS-INTERFACE',
+      }),
+    }],
+    existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(pnpGapVerdict.ok, false);
+  assert.equal(pnpGapVerdict.reason, 'serial-context-incomplete');
+  // 两侧 VID/PID 都非空且不同 → 明确不同设备，仍返回安全 disjoint。
+  const distinctVidVerdict = ownershipConflictVerdict({
+    existing: [{ hostEvidence: serialEvidence({ serial: 'CLONE-SERIAL', vendorId: '1111', productId: '2222' }) }],
+    candidate: [{ hostEvidence: serialEvidence({ serial: 'CLONE-SERIAL', vendorId: '3333', productId: '4444' }) }],
+    existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(distinctVidVerdict.ok, true);
+  assert.equal(distinctVidVerdict.overlap, false);
+
+  // T73：反射 equivalence-result Symbol 的伪造对象与 spread 克隆都按登记表拒绝。
+  const genuineEq = equivalenceKeys([{ hostEvidence: serialEvidence() }]);
+  const eqSymbol = Object.getOwnPropertySymbols(genuineEq).find((item) => item.description?.includes('equivalence-result'));
+  assert.ok(eqSymbol);
+  const forgedEq = {
+    ok: true,
+    scope: 'local',
+    keys: Object.freeze([...genuineEq.keys]),
+    canonicalKey: genuineEq.canonicalKey,
+    ownershipKey: genuineEq.ownershipKey,
+  };
+  Object.defineProperty(forgedEq, eqSymbol, { value: true });
+  Object.freeze(forgedEq);
+  const forgedEqVerdict = ownershipConflictVerdict({
+    existing: forgedEq, candidate: forgedEq, existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(forgedEqVerdict.ok, false);
+  assert.equal(forgedEqVerdict.code, 'bench/unstable-device-id');
+  const clonedEqVerdict = ownershipConflictVerdict({
+    existing: { ...genuineEq }, candidate: { ...genuineEq }, existingProjectKey: PROJECT_A, candidateProjectKey: PROJECT_B,
+  });
+  assert.equal(clonedEqVerdict.ok, false);
+  assert.equal(clonedEqVerdict.code, 'bench/unstable-device-id');
+
+  // T54/T55/T56：details 自有 __proto__ 保持数据属性；撤销 Proxy/抛错 length 不泄漏原生异常。
+  const protoDetails = JSON.parse('{"__proto__":{"reason":"inherited","polluted":true}}');
+  const protoFailure = benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'proto', protoDetails, 'own-reason');
+  assert.equal(Object.getPrototypeOf(protoFailure.details), Object.prototype);
+  assert.equal(Object.hasOwn(protoFailure.details, '__proto__'), true);
+  assert.equal(protoFailure.details.reason, 'own-reason');
+  assert.equal(({}).polluted, undefined);
+  assert.doesNotThrow(() => JSON.stringify(protoFailure));
+  const serializedProto = JSON.parse(JSON.stringify(protoFailure));
+  assert.equal(serializedProto.details.reason, 'own-reason');
+  assert.equal(Object.hasOwn(serializedProto.details, '__proto__'), true);
+  const revocable = Proxy.revocable({}, {});
+  revocable.revoke();
+  const revokedFailure = benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'revoked', { nested: revocable.proxy });
+  assert.equal(revokedFailure.ok, false);
+  const throwingLengthArray = new Proxy([], {
+    get(target, key, receiver) {
+      if (key === 'length') throw new Error('length trap');
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const lengthFailure = benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'proxy', { nested: throwingLengthArray });
+  assert.equal(lengthFailure.ok, false);
+
+  // T58/T59/T60：公开派生入口遇抛错 getter 返回结构化失败，不抛原生异常。
+  const deriveBaseInput = {
+    projectKey: PROJECT_A, profileRef: 'esp32s3', targetId: `esp32s3:${MAC}`, roles: ['serial', 'probe'], verified: true,
+  };
+  const saltInput = { ...deriveBaseInput };
+  Object.defineProperty(saltInput, 'boom', { enumerable: true, get() { throw new Error('spread'); } });
+  const saltResult = deriveBenchIdWithSalt(saltInput, 0);
+  assert.equal(saltResult.ok, false);
+  const rttInput = {
+    debugSessionRef: 'debug-session-1', targetRef: `esp32s3:${MAC}`,
+    probeProtocolSupportsRtt: true, debugSessionActive: true, targetVerified: true, controlBlockFound: true,
+  };
+  Object.defineProperty(rttInput, 'debugSessionActive', { enumerable: true, get() { throw new Error('getter'); } });
+  const rttCard = deriveRttChannel(rttInput);
+  assert.equal(rttCard.available, false);
+  assert.equal(channelCardProblem(rttCard), null);
+  const sshInput = sshStatusInput();
+  Object.defineProperty(sshInput, 'reachable', { enumerable: true, get() { throw new Error('getter'); } });
+  const sshCard = deriveSshStatus(sshInput);
+  assert.equal(sshCard.controllable, false);
+  assert.equal(channelCardProblem(sshCard), null);
+
+  // T61/T62/T63：卡片数组方法覆盖、通道能力/动作一致性、未知字段闭包。
+  const onlineRtt = deriveRttChannel({
+    debugSessionRef: 'debug-session-1', targetRef: `esp32s3:${MAC}`,
+    probeProtocolSupportsRtt: true, debugSessionActive: true, targetVerified: true, controlBlockFound: true,
+  });
+  const overriddenCard = { ...onlineRtt, verifiedCapabilities: [...onlineRtt.verifiedCapabilities] };
+  Object.defineProperty(overriddenCard.verifiedCapabilities, 'some', { value: 1 });
+  const overriddenProblem = channelCardProblem(overriddenCard);
+  assert.equal(overriddenProblem.code, BENCH_ERROR_CODES.INVALID_CARD);
+  const sshShapedRtt = {
+    ...onlineRtt, channel: 'ssh', verifiedCapabilities: ['rtt'], unverifiedCapabilities: [],
+    availableActions: ['rtt-read', 'rtt-write'], preconditions: [],
+  };
+  assert.notEqual(channelCardProblem(sshShapedRtt), null);
+  const serialShapedBogus = {
+    ...onlineRtt, channel: 'serial', verifiedCapabilities: ['bogus'], unverifiedCapabilities: [],
+    availableActions: ['bogus-action'], preconditions: [],
+  };
+  assert.notEqual(channelCardProblem(serialShapedBogus), null);
+  const unknownFieldCard = { ...deriveRttChannel({}), unexpectedPrivilege: true };
+  assert.notEqual(channelCardProblem(unknownFieldCard), null);
+
+  // T64/T65：动态 Proxy 冻结快照不得缺必填字段。
+  for (let cut = 1; cut <= 20; cut += 1) {
+    let reads = 0;
+    const bindingProxy = new Proxy(serialBinding(), {
+      get(target, key, receiver) {
+        if (key === 'role') {
+          reads += 1;
+          if (reads === cut) throw new Error('dynamic role');
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const bindingResult = validateBinding(bindingProxy, serialEvidence());
+    assert.equal(bindingResult.ok, true);
+    assert.equal(bindingResult.binding.role, 'serial');
+    assert.equal(Object.isFrozen(bindingResult.binding), true);
+  }
+  for (let cut = 1; cut <= 40; cut += 1) {
+    let reads = 0;
+    const recordProxy = new Proxy(benchRecord(), {
+      get(target, key, receiver) {
+        if (key === 'benchId') {
+          reads += 1;
+          if (reads === cut) throw new Error('dynamic bench');
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const recordResult = validateBenchRecord(recordProxy, [serialEvidence(), macEvidence('probe')]);
+    assert.equal(recordResult.ok, true);
+    assert.equal(recordResult.bench.benchId, BASE_BENCH_ID);
+    assert.equal(Object.isFrozen(recordResult.bench), true);
+  }
+
+  // m4 变异杀点：同 benchId/projectKey/targetId/roles 仅 profileRef 不同必须命中指纹碰撞分支。
+  const collisionExisting = {
+    benchId: BASE_BENCH_ID,
+    projectKey: PROJECT_A,
+    targetId: `esp32s3:${MAC}`,
+    profileRef: 'esp32s3',
+    bindings: [{ role: 'serial' }, { role: 'probe' }],
+  };
+  const profileOnlyCandidate = { ...collisionExisting, profileRef: 'stm32u5a5' };
+  const sameDerived = deriveBenchIdFromRecordFields(profileOnlyCandidate, { allowProfileMismatch: true });
+  assert.equal(sameDerived.ok, true);
+  assert.equal(sameDerived.benchId, BASE_BENCH_ID);
+  const profileCollision = checkBenchIdCollision([collisionExisting], profileOnlyCandidate);
+  assert.equal(profileCollision.ok, false);
+  assert.equal(profileCollision.code, 'bench/id-collision');
+  assert.equal(profileCollision.reason, 'bench-id-collision');
 });

@@ -4,7 +4,7 @@
  * 这一份只定义可执行常量、封闭枚举、schema 校验与结构化冲突码：
  * - 可绑定通道角色（probe / serial / power / logic / ssh）与不可绑定通道（debug / rtt）；
  * - benchId / targetId / stableDeviceId 的形状规则与大小写语义；
- * - Host 签发的身份证据载体（createHostEvidence）与绑定记录、bench 记录校验；
+ * - Host 枚举层签发的身份证据载体（签发入口在 bench-host-issuer.js；本契约只读校验）与绑定记录、bench 记录校验；
  * - 通道能力卡片纯模型、RTT 派生规则、SSH 在线状态派生规则；
  * - 自动发现清单项状态与「静态工具目录 / 动态设备清单」分离常量；
  * - revision 比较、benchId 碰撞与重试、重复 target 与占用判定。
@@ -14,6 +14,9 @@
  */
 
 import { projectKeyProblem } from './project-scope.js';
+import { isHostEvidence, readHostEvidence } from './bench-host-evidence.js';
+
+export { isHostEvidence, readHostEvidence };
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -87,6 +90,15 @@ const SANITIZE_MAX_ARRAY = 64;
 const SANITIZE_MAX_STRING = 4096;
 const OMIT_DETAIL = Symbol('omit-detail');
 
+function defineDataProperty(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function sanitizeDetailValue(value, depth, seen) {
   if (value === null) return null;
   const type = typeof value;
@@ -105,9 +117,22 @@ function sanitizeDetailValue(value, depth, seen) {
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
   try {
-    if (Array.isArray(value)) {
+    let isArray = false;
+    try {
+      isArray = Array.isArray(value);
+    } catch {
+      return '[Unreadable]';
+    }
+    if (isArray) {
+      let length;
+      try {
+        length = value.length;
+      } catch {
+        return '[Unreadable]';
+      }
+      if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
       const out = [];
-      const limit = Math.min(value.length, SANITIZE_MAX_ARRAY);
+      const limit = Math.min(length, SANITIZE_MAX_ARRAY);
       for (let index = 0; index < limit; index += 1) {
         let item;
         try {
@@ -118,10 +143,16 @@ function sanitizeDetailValue(value, depth, seen) {
         const sanitized = sanitizeDetailValue(item, depth + 1, seen);
         out.push(sanitized === OMIT_DETAIL ? null : sanitized);
       }
-      if (value.length > SANITIZE_MAX_ARRAY) out.push('[Truncated]');
+      if (length > SANITIZE_MAX_ARRAY) out.push('[Truncated]');
       return Object.freeze(out);
     }
-    if (isCleanPlainObject(value)) {
+    let clean = false;
+    try {
+      clean = isCleanPlainObject(value);
+    } catch {
+      clean = false;
+    }
+    if (clean) {
       const out = {};
       let names;
       try {
@@ -141,7 +172,8 @@ function sanitizeDetailValue(value, depth, seen) {
         const sanitized = sanitizeDetailValue(item, depth + 1, seen);
         if (sanitized === OMIT_DETAIL) continue;
         const safeKey = key.length > 128 ? key.slice(0, 128) : key;
-        out[safeKey] = sanitized;
+        // 用自有数据属性写入：`__proto__` 等特殊键不得改写结果原型。
+        defineDataProperty(out, safeKey, sanitized);
         count += 1;
       }
       return Object.freeze(out);
@@ -183,13 +215,23 @@ export function benchFailure(code, message, details = {}, reason = null) {
   const closed = typeof code === 'string' && BENCH_CONFLICT_CODES.includes(code);
   const resolvedCode = closed ? code : BENCH_ERROR_CODES.INVALID_BINDING;
   const sanitized = sanitizeDetails(details);
-  const finalDetails = closed
-    ? sanitized
-    : Object.freeze({ ...sanitized, originalCode: safeCodeText(code) });
   const detailsReason = hasOwn(sanitized, 'reason') && typeof sanitized.reason === 'string'
     ? sanitized.reason
     : null;
   const resolvedReason = typeof reason === 'string' ? reason : detailsReason;
+  // 逐键 defineProperty 构造最终 details：保留自有 `__proto__` 数据键且不触碰原型；
+  // 显式 reason 同步为自有数据字段，details.reason 的读取永不落到继承原型。
+  const finalDetails = {};
+  for (const key of Object.getOwnPropertyNames(sanitized)) {
+    defineDataProperty(finalDetails, key, sanitized[key]);
+  }
+  if (!closed) {
+    defineDataProperty(finalDetails, 'originalCode', safeCodeText(code));
+  }
+  if (resolvedReason !== null) {
+    defineDataProperty(finalDetails, 'reason', resolvedReason);
+  }
+  Object.freeze(finalDetails);
   return Object.freeze({
     ok: false,
     code: resolvedCode,
@@ -204,6 +246,130 @@ function unstableIdentity(message, details = {}, reason = 'unstable-device-id') 
 }
 
 /* ─────────────────────────── 浅/深拷贝与冻结辅助 ─────────────────────────── */
+
+/**
+ * 从一次自有属性描述符读取建立私有纯数据快照（不重复读原输入）。
+ *
+ * - 数据描述符直接取 `descriptor.value`，不触发 Proxy `get` trap（时间可变 getter/Proxy 无法让
+ *   校验与冻结快照缺字段）；
+ * - 访问器描述符：`evaluateAccessors=false`（校验入口）一律拒绝、不执行 getter；
+ *   `evaluateAccessors=true`（纯派生入口）在 try 中安全求值，抛错则返回结构化失败；
+ * - 循环引用、过深嵌套、不可读 Proxy/撤销 Proxy 都返回结构化失败，绝不泄漏原生异常。
+ */
+function snapshotPlainInput(input, options = {}) {
+  const evaluateAccessors = options.evaluateAccessors === true;
+  const maxDepth = Number.isSafeInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : 16;
+  const active = new Set();
+  const fail = (message, field = null) => ({ ok: false, message, field });
+  const walk = (item, depth) => {
+    if (item === null) return { ok: true, value: null };
+    const type = typeof item;
+    if (type === 'string' || type === 'number' || type === 'boolean' || type === 'bigint'
+      || type === 'undefined' || type === 'function' || type === 'symbol') {
+      return { ok: true, value: item };
+    }
+    if (type !== 'object') return fail('input contains an unsupported value');
+    if (depth > maxDepth) return fail('input nesting is too deep');
+    if (active.has(item)) return fail('input contains a circular reference');
+    let isArray = false;
+    try {
+      isArray = Array.isArray(item);
+    } catch {
+      return fail('input is unreadable');
+    }
+    if (!isArray) {
+      let clean = false;
+      try {
+        clean = isCleanPlainObject(item);
+      } catch {
+        clean = false;
+      }
+      if (!clean) return fail('input must contain plain data objects only');
+    }
+    active.add(item);
+    try {
+      if (isArray) {
+        let length;
+        try {
+          const lengthDescriptor = Object.getOwnPropertyDescriptor(item, 'length');
+          length = lengthDescriptor !== undefined && 'value' in lengthDescriptor ? lengthDescriptor.value : undefined;
+        } catch {
+          return fail('input array is unreadable');
+        }
+        if (!Number.isInteger(length) || length < 0) return fail('input array length is invalid');
+        const out = [];
+        for (let index = 0; index < length; index += 1) {
+          let descriptor;
+          try {
+            descriptor = Object.getOwnPropertyDescriptor(item, String(index));
+          } catch {
+            return fail('input array is unreadable', String(index));
+          }
+          if (descriptor === undefined) {
+            out.push(undefined);
+            continue;
+          }
+          let raw;
+          if ('value' in descriptor) {
+            raw = descriptor.value;
+          } else if (evaluateAccessors) {
+            try {
+              raw = Reflect.get(item, String(index), item);
+            } catch {
+              return fail('input array item is unreadable', String(index));
+            }
+          } else {
+            return fail('input array item is an accessor', String(index));
+          }
+          const child = walk(raw, depth + 1);
+          if (!child.ok) return child;
+          out.push(child.value);
+        }
+        return { ok: true, value: out };
+      }
+      let names;
+      try {
+        names = Object.getOwnPropertyNames(item);
+      } catch {
+        return fail('input properties cannot be inspected');
+      }
+      const out = {};
+      for (const key of names) {
+        let descriptor;
+        try {
+          descriptor = Object.getOwnPropertyDescriptor(item, key);
+        } catch {
+          return fail('input property cannot be inspected', key);
+        }
+        if (descriptor === undefined) continue;
+        let raw;
+        if ('value' in descriptor) {
+          raw = descriptor.value;
+        } else if (evaluateAccessors) {
+          try {
+            raw = Reflect.get(item, key, item);
+          } catch {
+            return fail('input property cannot be read', key);
+          }
+        } else {
+          return fail('input property is an accessor', key);
+        }
+        const child = walk(raw, depth + 1);
+        if (!child.ok) return child;
+        Object.defineProperty(out, key, {
+          value: child.value,
+          enumerable: descriptor.enumerable !== false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return { ok: true, value: out };
+    } finally {
+      active.delete(item);
+    }
+  };
+  return walk(input, 0);
+}
 
 function clonePlainData(value, seen = new Map()) {
   if (value === null || typeof value !== 'object') return value;
@@ -487,7 +653,7 @@ export const isForbiddenIdentitySource = (source) => FORBIDDEN_IDENTITY_SOURCES.
 
 /**
  * 校验 identitySource 是否在允许集合内且与 kind 匹配。
- * 这只是来源枚举校验；来源值本身由调用方给出，必须由 Host 证据载体（createHostEvidence）
+ * 这只是来源枚举校验；来源值本身由调用方给出，必须由 Host 枚举层 issuer 签发的证据载体
  * 背书才会被稳定 ID / 绑定 / 线索入口接受。
  */
 export function identitySourceFailure(kind, source) {
@@ -974,128 +1140,26 @@ export function normalizeHostInstanceContext(input) {
   };
 }
 
-/* ─────────────────────────── Host 签发证据载体 ─────────────────────────── */
-
-const HOST_EVIDENCE_BRAND = Symbol('skylight-bench-host-evidence');
-const HOST_EVIDENCE_ALLOWED_FIELDS = Object.freeze([
-  'kind',
-  'identitySource',
-  'role',
-  'serial',
-  'value',
-  'mac',
-  'rawMac',
-  'uid',
-  'uid24',
-  'hostRef',
-  'hostKeyFingerprint',
-  'fingerprint',
-  'vendorId',
-  'productId',
-  'vid',
-  'pid',
-  'containerId',
-  'container',
-  'instanceToken',
-  'instanceId',
-  'enumerationInstance',
-  'enumerationToken',
-  'enumerationInstanceToken',
-  'pnpInstance',
-  'pnpInstanceId',
-  'portPath',
-  'devicePath',
-]);
-
-/** 判定对象是否为 Host 证据工厂签发且冻结的不可伪造证据载体（Symbol 品牌私有）。 */
-export function isHostEvidence(value) {
-  if (!isCleanPlainObject(value)) return false;
-  if (!Object.isFrozen(value)) return false;
-  return value[HOST_EVIDENCE_BRAND] === true;
-}
+/* ─────────────────────────── Host 证据读取侧（签发在 bench-host-issuer.js） ─────────────────────────── */
 
 /**
- * Host 枚举层专用的身份证据工厂。
+ * 兼容导出：契约为纯接收侧，不能铸造 Host 证据。
  *
- * 返回冻结对象，带模块私有 Symbol 品牌（不可枚举、不可序列化）；客户端普通 JSON 对象
- * 无法伪造品牌。只有本工厂（Host 枚举层）应调用它；对外请求仅接收这些证据对象。
+ * 真实 Host 证据只由 Host 枚举层 `host/bench-host-issuer.js` 的 `createHostEvidence` 签发
+ * （私有 WeakSet/WeakMap 登记 + 冻结快照）。本入口忽略全部参数（包括任何调用方传入的
+ * capability），一律返回结构化失败 `bench/host-issuer-required`，绝不返回可被 isHostEvidence
+ * 接受的对象。`isHostEvidence` / `readHostEvidence` 从 bench-host-evidence.js 重导出。
  */
-export function createHostEvidence(input) {
-  if (!isCleanPlainObject(input)) {
-    return unstableIdentity('host evidence input must be a plain object', {}, 'invalid-evidence-input');
-  }
-  const secretFailure = forbiddenSecretFailure(input, 'hostEvidence');
-  if (secretFailure !== null) return secretFailure;
-  for (const key of Object.getOwnPropertyNames(input)) {
-    if (!HOST_EVIDENCE_ALLOWED_FIELDS.includes(key)) {
-      return unstableIdentity(`host evidence has unknown field ${key}`, { field: key }, 'unknown-evidence-field');
-    }
-  }
-  const kind = input.kind;
-  if (!STABLE_ID_KINDS.includes(kind)) {
-    return unstableIdentity(`stable identity kind ${safeString(kind)} is not supported`, { kind: kind ?? null }, 'stable-id-kind-unknown');
-  }
-  const source = input.identitySource;
-  const sourceFailure = identitySourceFailure(kind, source);
-  if (sourceFailure !== null) return sourceFailure;
-  let role = null;
-  if (hasOwn(input, 'role') && input.role !== undefined && input.role !== null) {
-    role = input.role;
-    if (role === 'rtt') {
-      return benchFailure(
-        BENCH_ERROR_CODES.RTT_NOT_BINDABLE,
-        'RTT is derived from debug and never gets a stable device identity',
-        { role },
-        'rtt-not-bindable',
-      );
-    }
-    if (!STABLE_ID_ROLES.includes(role)) {
-      return benchFailure(
-        BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE,
-        `role ${safeString(role)} cannot own a bench stable device identity`,
-        { role, allowed: STABLE_ID_ROLES },
-        'unsupported-binding-role',
-      );
-    }
-    if (!ROLE_ALLOWED_STABLE_ID_KINDS[role].includes(kind)) {
-      return benchFailure(
-        BENCH_ERROR_CODES.IDENTITY_MISMATCH,
-        `role ${role} cannot use stable identity kind ${kind}`,
-        { role, kind, allowed: ROLE_ALLOWED_STABLE_ID_KINDS[role] },
-        'role-kind-mismatch',
-      );
-    }
-  }
-  const normalized = canonicalIdentityForKind(kind, input);
-  if (!normalized.ok) return normalized;
-  const auxiliary = normalizeVidPidPair(input.vendorId ?? input.vid, input.productId ?? input.pid);
-  if (!auxiliary.ok) {
-    return unstableIdentity('vendorId/productId auxiliary evidence is malformed', { reason: auxiliary.reason }, auxiliary.reason);
-  }
-  const instance = normalizeHostInstanceContext(input);
-  if (!instance.ok) return instance;
+export const HOST_ISSUER_REQUIRED_CODE = 'bench/host-issuer-required';
 
-  const evidence = {
-    ok: true,
-    kind,
-    identitySource: source,
-    canonical: normalized.canonical,
-    role,
-    hostRef: normalized.hostRef ?? null,
-    fingerprintToken: normalized.fingerprintToken ?? null,
-    vidPid: auxiliary.vidPid,
-    instanceContext: instance.instanceContext,
-    containerId: instance.containerId,
-    instanceToken: instance.instanceToken,
-    pnpInstance: instance.pnpInstance,
-  };
-  Object.defineProperty(evidence, HOST_EVIDENCE_BRAND, {
-    value: true,
-    enumerable: false,
-    writable: false,
-    configurable: false,
+export function createHostEvidence() {
+  return Object.freeze({
+    ok: false,
+    code: HOST_ISSUER_REQUIRED_CODE,
+    reason: 'host-issuer-required',
+    message: 'Host evidence can only be minted by the Host enumeration issuer (host/bench-host-issuer.js); the contract module never mints evidence',
+    details: Object.freeze({ reason: 'host-issuer-required' }),
   });
-  return Object.freeze(evidence);
 }
 
 /* ─────────────────────────── targetId / profileRef ─────────────────────────── */
@@ -1496,7 +1560,19 @@ export function deriveBenchIdFromRecordFields(record, options = {}) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
-  const allowProfileMismatch = isCleanPlainObject(options) && options.allowProfileMismatch === true;
+  const snapshot = snapshotPlainInput(record, { evaluateAccessors: true });
+  if (!snapshot.ok) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', { field: snapshot.field ?? null }, 'invalid-bench');
+  }
+  record = snapshot.value;
+  let allowProfileMismatch = false;
+  if (isCleanPlainObject(options)) {
+    try {
+      allowProfileMismatch = options.allowProfileMismatch === true;
+    } catch {
+      allowProfileMismatch = false;
+    }
+  }
   const secretFailure = forbiddenSecretFailure(record, 'benchRecord');
   if (secretFailure !== null) return secretFailure;
   const projectFailure = benchProjectKeyFailure(record.projectKey);
@@ -1566,6 +1642,16 @@ export function deriveBenchId(input = {}) {
   if (!isCleanPlainObject(input)) {
     return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
   }
+  const snapshot = snapshotPlainInput(input, { evaluateAccessors: true });
+  if (!snapshot.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BINDING,
+      'benchId input property cannot be read',
+      { field: snapshot.field ?? null },
+      'unreadable-input',
+    );
+  }
+  input = snapshot.value;
   const secretFailure = forbiddenSecretFailure(input, 'benchIdInput');
   if (secretFailure !== null) return secretFailure;
   const projectFailure = benchProjectKeyFailure(input.projectKey);
@@ -1629,7 +1715,16 @@ export function deriveBenchIdWithSalt(input, salt) {
   if (!isCleanPlainObject(input)) {
     return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
   }
-  const copy = { ...input };
+  const snapshot = snapshotPlainInput(input, { evaluateAccessors: true });
+  if (!snapshot.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BINDING,
+      'benchId input property cannot be read',
+      { field: snapshot.field ?? null },
+      'unreadable-input',
+    );
+  }
+  const copy = { ...snapshot.value };
   delete copy.collisionNonce;
   copy.salt = salt;
   return deriveBenchId(copy);
@@ -1640,13 +1735,18 @@ export function verifyBenchId(record) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
-  const derived = deriveBenchIdFromRecordFields(record);
+  const snapshot = snapshotPlainInput(record);
+  if (!snapshot.ok) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', { field: snapshot.field ?? null }, 'invalid-bench');
+  }
+  const data = snapshot.value;
+  const derived = deriveBenchIdFromRecordFields(data);
   if (!derived.ok) return derived;
-  if (record.benchId !== derived.benchId) {
+  if (data.benchId !== derived.benchId) {
     return benchFailure(
       BENCH_ERROR_CODES.ID_COLLISION,
       'benchId does not match the canonical derivation from projectKey/targetId/profileRef/role-set/salt',
-      { recorded: record.benchId ?? null, expected: derived.benchId },
+      { recorded: data.benchId ?? null, expected: derived.benchId },
       'bench-id-derivation-mismatch',
     );
   }
@@ -1775,24 +1875,57 @@ function collectHostEvidenceList(hostEvidence) {
   if (hostEvidence === undefined || hostEvidence === null) {
     return { ok: true, list: [] };
   }
-  if (Array.isArray(hostEvidence)) {
-    if (hostEvidence.some((entry) => !isHostEvidence(entry))) {
+  let isArray = false;
+  try {
+    isArray = Array.isArray(hostEvidence);
+  } catch {
+    isArray = false;
+  }
+  if (isArray) {
+    let length;
+    try {
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(hostEvidence, 'length');
+      length = lengthDescriptor !== undefined && 'value' in lengthDescriptor ? lengthDescriptor.value : undefined;
+    } catch {
+      length = undefined;
+    }
+    if (!Number.isInteger(length) || length < 0) {
       return {
         ok: false,
         failure: unstableIdentity(
-          'hostEvidence entries must be issued by createHostEvidence and frozen',
+          'hostEvidence entries must be issued by the Host issuer and frozen',
           { reason: 'host-evidence-invalid' },
           'identity-source-not-host-evidence',
         ),
       };
     }
-    return { ok: true, list: hostEvidence };
+    const list = [];
+    for (let index = 0; index < length; index += 1) {
+      let entry;
+      try {
+        entry = hostEvidence[index];
+      } catch {
+        entry = undefined;
+      }
+      if (!isHostEvidence(entry)) {
+        return {
+          ok: false,
+          failure: unstableIdentity(
+            'hostEvidence entries must be issued by the Host issuer and frozen',
+            { reason: 'host-evidence-invalid' },
+            'identity-source-not-host-evidence',
+          ),
+        };
+      }
+      list.push(entry);
+    }
+    return { ok: true, list };
   }
   if (isHostEvidence(hostEvidence)) return { ok: true, list: [hostEvidence] };
   return {
     ok: false,
     failure: unstableIdentity(
-      'hostEvidence must be issued by createHostEvidence (Host enumeration layer); caller-asserted sources are not accepted',
+      'hostEvidence must be issued by the Host issuer (Host enumeration layer); caller-asserted sources are not accepted',
       { reason: 'host-evidence-invalid' },
       'identity-source-not-host-evidence',
     ),
@@ -1809,12 +1942,16 @@ function bindingEvidenceFailure(record, parsed, hostEvidence) {
       'identity-source-not-host-evidence',
     );
   }
-  const match = collected.list.find((evidence) => (
-    evidence.kind === parsed.kind
-    && evidence.canonical === parsed.canonical
-    && evidence.identitySource === record.identitySource
-    && (evidence.role === null || evidence.role === record.role)
-  ));
+  const match = collected.list.find((entry) => {
+    const evidence = readHostEvidence(entry);
+    if (evidence === null) return false;
+    return (
+      evidence.kind === parsed.kind
+      && evidence.canonical === parsed.canonical
+      && evidence.identitySource === record.identitySource
+      && (evidence.role === null || evidence.role === record.role)
+    );
+  });
   if (match === undefined) {
     return benchFailure(
       BENCH_ERROR_CODES.IDENTITY_MISMATCH,
@@ -1847,6 +1984,16 @@ export function validateBinding(record, hostEvidence = undefined) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding must be a plain object', {}, 'invalid-binding');
   }
+  const snapshot = snapshotPlainInput(record);
+  if (!snapshot.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BINDING,
+      'binding cannot be read as plain data',
+      { field: snapshot.field ?? null },
+      'binding-unreadable',
+    );
+  }
+  record = snapshot.value;
   const secretFailure = forbiddenSecretFailure(record, 'binding');
   if (secretFailure !== null) return secretFailure;
   if (!hasOwn(record, 'role')) {
@@ -2083,9 +2230,25 @@ export function validateBinding(record, hostEvidence = undefined) {
 
 /** 校验 bindings 数组：每项合法，且 role 唯一、stableDeviceId 不重复。 */
 export function validateBindings(bindings, hostEvidence = undefined) {
-  if (!Array.isArray(bindings)) {
+  let isArray = false;
+  try {
+    isArray = Array.isArray(bindings);
+  } catch {
+    isArray = false;
+  }
+  if (!isArray) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'bindings must be an array', {}, 'bindings-not-array');
   }
+  const snapshot = snapshotPlainInput(bindings);
+  if (!snapshot.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BINDING,
+      'bindings cannot be read as plain data',
+      { field: snapshot.field ?? null },
+      'binding-unreadable',
+    );
+  }
+  bindings = snapshot.value;
   if (hostEvidence !== undefined && hostEvidence !== null) {
     const collected = collectHostEvidenceList(hostEvidence);
     if (!collected.ok) return collected.failure;
@@ -2185,6 +2348,16 @@ export function validateBenchRecord(record, hostEvidence = undefined) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
+  const snapshot = snapshotPlainInput(record);
+  if (!snapshot.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.INVALID_BENCH,
+      'bench record cannot be read as plain data',
+      { field: snapshot.field ?? null },
+      'bench-unreadable',
+    );
+  }
+  record = snapshot.value;
   const secretFailure = forbiddenSecretFailure(record, 'bench');
   if (secretFailure !== null) return secretFailure;
   const allowedFields = [...BENCH_RECORD_FIELDS, ...BENCH_RECORD_OPTIONAL_FIELDS];
@@ -2627,11 +2800,13 @@ export function candidateAmbiguityVerdict(candidates) {
   const usesObjects = normalized.some((entry) => entry.kind === 'object');
   if (!usesObjects) {
     const unique = [...new Set(normalized.map((entry) => entry.candidateId))];
-    if (unique.length > 1) {
+    // 纯字符串候选没有实例上下文：长度 >= 2 时无法证明多次观察来自同一物理实例，
+    // 即便字符串完全相同也按克隆歧义 fail-closed（绝不按字符串集合去重折叠）。
+    if (normalized.length > 1) {
       return benchFailure(
         BENCH_ERROR_CODES.DEVICE_AMBIGUOUS,
         'more than one physical device matches the alias clues',
-        { candidates: unique, distinctCount: unique.length },
+        { candidates: unique, distinctCount: normalized.length },
         'device-ambiguous',
       );
     }
@@ -2641,7 +2816,8 @@ export function candidateAmbiguityVerdict(candidates) {
   for (const entry of normalized) {
     let key;
     if (entry.kind === 'string') {
-      key = `string:${entry.candidateId}`;
+      // 字符串候选没有实例上下文，每个出现位置各自成组，不与任何对象候选合并。
+      key = `string-anon:${entry.index}`;
     } else if (entry.instanceContext !== null) {
       key = `object:${entry.candidateId}:${entry.instanceContext}`;
     } else {
@@ -2723,6 +2899,13 @@ export const CHANNEL_CARD_OPTIONAL_FIELDS = Object.freeze([
   'configured',
   'controllable',
   'occupied',
+  // SSH 派生的身份摘要字段（deriveSshStatus 的实际输出）。
+  'trustedDiscovery',
+  'identity',
+  'hostRef',
+  'hostKeyFingerprint',
+  'stableDeviceId',
+  'credentialRef',
 ]);
 
 export const CHANNEL_CARD_OPTIONAL_BOOLEANS = Object.freeze([
@@ -2732,7 +2915,31 @@ export const CHANNEL_CARD_OPTIONAL_BOOLEANS = Object.freeze([
   'configured',
   'controllable',
   'occupied',
+  'trustedDiscovery',
 ]);
+
+/**
+ * 按通道封闭的能力/动作词表：卡片不得把一个通道与另一通道的能力或任意 token 混搭
+ * （例如 SSH 卡片携带 rtt/rtt-read，或未知 token 'bogus'）。在线卡片的能力与动作
+ * 必须落在该通道词表内。
+ */
+export const CHANNEL_CAPABILITY_ALLOWLIST = Object.freeze({
+  serial: Object.freeze(['serial', 'uart', 'stream', 'serial-open', 'serial-read', 'serial-write', 'control']),
+  debug: Object.freeze(['debug', 'control', 'halt', 'reset', 'flash']),
+  rtt: Object.freeze(['rtt']),
+  ssh: Object.freeze(['ssh', 'shell', 'control']),
+  logic: Object.freeze(['logic', 'capture', 'stream', 'control']),
+  power: Object.freeze(['power', 'control', 'measure', 'stream']),
+});
+
+export const CHANNEL_ACTION_ALLOWLIST = Object.freeze({
+  serial: Object.freeze(['open', 'close', 'read', 'write', 'serial-open', 'serial-close', 'serial-read', 'serial-write']),
+  debug: Object.freeze(['debug-open', 'debug-close', 'halt', 'run', 'reset', 'flash']),
+  rtt: Object.freeze(['rtt-read', 'rtt-write']),
+  ssh: Object.freeze(['ssh-open', 'ssh-control']),
+  logic: Object.freeze(['logic-capture', 'logic-read', 'logic-start', 'logic-stop']),
+  power: Object.freeze(['power-read', 'power-start', 'power-stop']),
+});
 
 /** 自动发现清单项状态枚举（供 P3 bench_list / 发现卡片复用）。 */
 export const DISCOVERY_STATUSES = Object.freeze({
@@ -2791,107 +2998,177 @@ function cardFailure(message, reason, extra = {}) {
  * 并检查可选布尔字段与 dependsOn 形态。
  */
 export function channelCardProblem(card) {
-  if (!isCleanPlainObject(card)) {
-    return cardFailure('channel card must be a plain object', 'invalid-card');
-  }
-  for (const field of CHANNEL_CARD_FIELDS) {
-    if (!hasOwn(card, field)) {
-      return cardFailure(`channel card is missing ${field}`, 'missing-field', { field });
+  try {
+    if (!isCleanPlainObject(card)) {
+      return cardFailure('channel card must be a plain object', 'invalid-card');
     }
-  }
-  if (!CHANNEL_KEYS.includes(card.channel)) {
-    return cardFailure('channel card has unknown channel', 'invalid-channel', { field: 'channel' });
-  }
-  if (typeof card.bound !== 'boolean') {
-    return cardFailure('channel card bound must be boolean', 'invalid-bound', { field: 'bound' });
-  }
-  if (!IDENTITY_STATUSES.includes(card.identityStatus)) {
-    return cardFailure('channel card has invalid identityStatus', 'invalid-identity-status', { field: 'identityStatus' });
-  }
-  if (!CHANNEL_LIVE_STATES.includes(card.liveState)) {
-    return cardFailure('channel card has invalid liveState', 'invalid-live-state', { field: 'liveState' });
-  }
-  for (const field of ['verifiedCapabilities', 'unverifiedCapabilities', 'availableActions', 'preconditions']) {
-    if (!Array.isArray(card[field]) || card[field].some((item) => typeof item !== 'string')) {
-      return cardFailure(`channel card ${field} must be a string array`, `${field}-invalid`, { field });
-    }
-  }
-  if (card.reason !== null && typeof card.reason !== 'string') {
-    return cardFailure('channel card reason must be a string or null', 'invalid-reason', { field: 'reason' });
-  }
-  for (const field of CHANNEL_CARD_OPTIONAL_BOOLEANS) {
-    if (hasOwn(card, field) && typeof card[field] !== 'boolean') {
-      return cardFailure(`channel card ${field} must be boolean`, 'invalid-optional-boolean', { field });
-    }
-  }
-  if (hasOwn(card, 'status') && (typeof card.status !== 'string' || !CHANNEL_CARD_STATUSES.includes(card.status))) {
-    return cardFailure('channel card status must be one of online/offline/unverified', 'invalid-status', { field: 'status' });
-  }
-  if (hasOwn(card, 'occupiedReason') && card.occupiedReason !== null && typeof card.occupiedReason !== 'string') {
-    return cardFailure('channel card occupiedReason must be a string or null', 'invalid-occupied-reason', { field: 'occupiedReason' });
-  }
-  if (hasOwn(card, 'dependsOn')) {
-    if (!isCleanPlainObject(card.dependsOn)) {
-      return cardFailure('channel card dependsOn must be a plain object', 'invalid-depends-on', { field: 'dependsOn' });
-    }
-    for (const key of ['debugSessionRef', 'targetRef']) {
-      if (hasOwn(card.dependsOn, key) && card.dependsOn[key] !== null && typeof card.dependsOn[key] !== 'string') {
-        return cardFailure(`channel card dependsOn.${key} must be a string or null`, 'invalid-depends-on', { field: `dependsOn.${key}` });
+    for (const field of CHANNEL_CARD_FIELDS) {
+      if (!hasOwn(card, field)) {
+        return cardFailure(`channel card is missing ${field}`, 'missing-field', { field });
       }
     }
-  }
+    // 封闭 schema：除必填字段与已登记可选字段外，任何未知自有字段一律拒绝。
+    const allowedFields = [...CHANNEL_CARD_FIELDS, ...CHANNEL_CARD_OPTIONAL_FIELDS];
+    for (const key of Object.getOwnPropertyNames(card)) {
+      if (!allowedFields.includes(key)) {
+        return cardFailure(`channel card has unknown field ${key}`, 'unknown-card-field', { field: key });
+      }
+    }
+    if (!CHANNEL_KEYS.includes(card.channel)) {
+      return cardFailure('channel card has unknown channel', 'invalid-channel', { field: 'channel' });
+    }
+    if (typeof card.bound !== 'boolean') {
+      return cardFailure('channel card bound must be boolean', 'invalid-bound', { field: 'bound' });
+    }
+    if (!IDENTITY_STATUSES.includes(card.identityStatus)) {
+      return cardFailure('channel card has invalid identityStatus', 'invalid-identity-status', { field: 'identityStatus' });
+    }
+    if (!CHANNEL_LIVE_STATES.includes(card.liveState)) {
+      return cardFailure('channel card has invalid liveState', 'invalid-live-state', { field: 'liveState' });
+    }
+    for (const field of ['verifiedCapabilities', 'unverifiedCapabilities', 'availableActions', 'preconditions']) {
+      // 保留直接 `.some` 调用但由最外层 try/catch 兜底：数组方法被覆盖时返回结构化 INVALID_CARD。
+      if (!Array.isArray(card[field]) || card[field].some((item) => typeof item !== 'string')) {
+        return cardFailure(`channel card ${field} must be a string array`, `${field}-invalid`, { field });
+      }
+    }
+    if (card.reason !== null && typeof card.reason !== 'string') {
+      return cardFailure('channel card reason must be a string or null', 'invalid-reason', { field: 'reason' });
+    }
+    for (const field of CHANNEL_CARD_OPTIONAL_BOOLEANS) {
+      if (hasOwn(card, field) && typeof card[field] !== 'boolean') {
+        return cardFailure(`channel card ${field} must be boolean`, 'invalid-optional-boolean', { field });
+      }
+    }
+    if (hasOwn(card, 'status') && (typeof card.status !== 'string' || !CHANNEL_CARD_STATUSES.includes(card.status))) {
+      return cardFailure('channel card status must be one of online/offline/unverified', 'invalid-status', { field: 'status' });
+    }
+    if (hasOwn(card, 'occupiedReason') && card.occupiedReason !== null && typeof card.occupiedReason !== 'string') {
+      return cardFailure('channel card occupiedReason must be a string or null', 'invalid-occupied-reason', { field: 'occupiedReason' });
+    }
+    if (hasOwn(card, 'identity')) {
+      if (card.identity !== null && !isCleanPlainObject(card.identity)) {
+        return cardFailure('channel card identity must be a plain object or null', 'invalid-identity', { field: 'identity' });
+      }
+      if (isCleanPlainObject(card.identity)) {
+        for (const key of ['hostRef', 'hostKeyFingerprint', 'stableDeviceId', 'credentialRef']) {
+          if (hasOwn(card.identity, key) && card.identity[key] !== null && typeof card.identity[key] !== 'string') {
+            return cardFailure(`channel card identity.${key} must be a string or null`, 'invalid-identity', { field: `identity.${key}` });
+          }
+        }
+        if (hasOwn(card.identity, 'complete') && typeof card.identity.complete !== 'boolean') {
+          return cardFailure('channel card identity complete flag must be boolean', 'invalid-identity', { field: ['identity', 'complete'].join('.') });
+        }
+      }
+    }
+    for (const field of ['hostRef', 'hostKeyFingerprint', 'stableDeviceId', 'credentialRef']) {
+      if (hasOwn(card, field) && card[field] !== null && typeof card[field] !== 'string') {
+        return cardFailure(`channel card ${field} must be a string or null`, 'invalid-identity-field', { field });
+      }
+    }
+    if (hasOwn(card, 'dependsOn')) {
+      if (!isCleanPlainObject(card.dependsOn)) {
+        return cardFailure('channel card dependsOn must be a plain object', 'invalid-depends-on', { field: 'dependsOn' });
+      }
+      for (const key of ['debugSessionRef', 'targetRef']) {
+        if (hasOwn(card.dependsOn, key) && card.dependsOn[key] !== null && typeof card.dependsOn[key] !== 'string') {
+          return cardFailure(`channel card dependsOn.${key} must be a string or null`, 'invalid-depends-on', { field: `dependsOn.${key}` });
+        }
+      }
+    }
 
-  const hasAvailable = hasOwn(card, 'available');
-  const available = hasAvailable ? card.available : undefined;
-  const status = hasOwn(card, 'status') ? card.status : null;
-  if (available === true) {
-    if (status !== 'online') {
-      return cardFailure('channel card available=true requires status=online', 'inconsistent-availability', { status });
-    }
-    if (card.liveState !== 'verified-online') {
-      return cardFailure('channel card available=true requires liveState=verified-online', 'inconsistent-availability', { liveState: card.liveState });
-    }
-    if (card.verifiedCapabilities.length === 0) {
-      return cardFailure('channel card available=true requires verified capabilities', 'inconsistent-capabilities');
-    }
-    if (card.preconditions.length > 0) {
-      return cardFailure('channel card available=true must not have unmet preconditions', 'inconsistent-preconditions');
-    }
-    if (card.channel === 'rtt') {
-      if (!card.verifiedCapabilities.includes('rtt')) {
-        return cardFailure('rtt channel card available=true requires verified capability rtt', 'inconsistent-capabilities');
+    // 通道能力/动作封闭词表：不得把另一通道的能力或未知 token 挂在当前通道上。
+    const capabilityAllowlist = CHANNEL_CAPABILITY_ALLOWLIST[card.channel];
+    const actionAllowlist = CHANNEL_ACTION_ALLOWLIST[card.channel];
+    for (const field of ['verifiedCapabilities', 'unverifiedCapabilities']) {
+      const items = card[field];
+      for (let index = 0; index < items.length; index += 1) {
+        const capability = items[index];
+        if (!capabilityAllowlist.includes(capability)) {
+          return cardFailure(
+            `channel card ${field} contains capability ${capability} not allowed for channel ${card.channel}`,
+            'inconsistent-capabilities',
+            { field, channel: card.channel, capability },
+          );
+        }
       }
-      const deps = card.dependsOn;
-      const nonEmptyRef = (value) => typeof value === 'string' && value.trim().length > 0;
-      if (!isCleanPlainObject(deps) || !nonEmptyRef(deps.debugSessionRef) || !nonEmptyRef(deps.targetRef)) {
+    }
+    for (let index = 0; index < card.availableActions.length; index += 1) {
+      const action = card.availableActions[index];
+      if (!actionAllowlist.includes(action)) {
         return cardFailure(
-          'rtt channel card available=true requires non-empty debugSessionRef and targetRef',
-          'inconsistent-dependencies',
+          `channel card availableActions contains action ${action} not allowed for channel ${card.channel}`,
+          'inconsistent-actions',
+          { field: 'availableActions', channel: card.channel, action },
         );
       }
     }
-  } else if (available === false) {
-    if (status === 'online') {
-      return cardFailure('channel card available=false must not report status=online', 'contradictory-card', { status });
+
+    const hasAvailable = hasOwn(card, 'available');
+    const available = hasAvailable ? card.available : undefined;
+    const status = hasOwn(card, 'status') ? card.status : null;
+    if (available === true) {
+      if (status !== 'online') {
+        return cardFailure('channel card available=true requires status=online', 'inconsistent-availability', { status });
+      }
+      if (card.liveState !== 'verified-online') {
+        return cardFailure('channel card available=true requires liveState=verified-online', 'inconsistent-availability', { liveState: card.liveState });
+      }
+      if (card.verifiedCapabilities.length === 0) {
+        return cardFailure('channel card available=true requires verified capabilities', 'inconsistent-capabilities');
+      }
+      if (card.preconditions.length > 0) {
+        return cardFailure('channel card available=true must not have unmet preconditions', 'inconsistent-preconditions');
+      }
+      if (card.channel === 'rtt') {
+        if (!card.verifiedCapabilities.includes('rtt')) {
+          return cardFailure('rtt channel card available=true requires verified capability rtt', 'inconsistent-capabilities');
+        }
+        if (card.availableActions.length === 0) {
+          return cardFailure('rtt channel card available=true requires available actions', 'inconsistent-actions');
+        }
+        const deps = card.dependsOn;
+        const nonEmptyRef = (value) => typeof value === 'string' && value.trim().length > 0;
+        if (!isCleanPlainObject(deps) || !nonEmptyRef(deps.debugSessionRef) || !nonEmptyRef(deps.targetRef)) {
+          return cardFailure(
+            'rtt channel card available=true requires non-empty debugSessionRef and targetRef',
+            'inconsistent-dependencies',
+          );
+        }
+      }
+      if (card.channel === 'ssh') {
+        if (!card.verifiedCapabilities.includes('ssh')) {
+          return cardFailure('ssh channel card available=true requires verified capability ssh', 'inconsistent-capabilities');
+        }
+        if (card.availableActions.length === 0) {
+          return cardFailure('ssh channel card available=true requires available actions', 'inconsistent-actions');
+        }
+      }
+    } else if (available === false) {
+      if (status === 'online') {
+        return cardFailure('channel card available=false must not report status=online', 'contradictory-card', { status });
+      }
+      if (card.liveState === 'verified-online') {
+        return cardFailure('channel card available=false must not report liveState=verified-online', 'contradictory-card', { liveState: card.liveState });
+      }
+      if (card.verifiedCapabilities.length > 0) {
+        return cardFailure('channel card available=false must not claim verified capabilities', 'contradictory-card');
+      }
+      if (card.availableActions.length > 0) {
+        return cardFailure('channel card available=false must not expose available actions', 'contradictory-card');
+      }
+    } else if (available === undefined) {
+      if (status === 'online') {
+        return cardFailure('channel card claiming online must set available=true', 'inconsistent-availability');
+      }
+      if (card.liveState === 'verified-online') {
+        return cardFailure('channel card claiming verified-online must set available=true', 'inconsistent-availability');
+      }
     }
-    if (card.liveState === 'verified-online') {
-      return cardFailure('channel card available=false must not report liveState=verified-online', 'contradictory-card', { liveState: card.liveState });
-    }
-    if (card.verifiedCapabilities.length > 0) {
-      return cardFailure('channel card available=false must not claim verified capabilities', 'contradictory-card');
-    }
-    if (card.availableActions.length > 0) {
-      return cardFailure('channel card available=false must not expose available actions', 'contradictory-card');
-    }
-  } else if (available === undefined) {
-    if (status === 'online') {
-      return cardFailure('channel card claiming online must set available=true', 'inconsistent-availability');
-    }
-    if (card.liveState === 'verified-online') {
-      return cardFailure('channel card claiming verified-online must set available=true', 'inconsistent-availability');
-    }
+    return null;
+  } catch {
+    return cardFailure('channel card is unreadable', 'unreadable-card');
   }
-  return null;
 }
 
 const RTT_DERIVE_DEFAULT_DEPENDS_ON = Object.freeze({
@@ -2931,6 +3208,9 @@ export function deriveRttChannel(input = {}) {
     dependsOn: RTT_DERIVE_DEFAULT_DEPENDS_ON,
   });
   if (!isCleanPlainObject(input)) return invalidCard('invalid-input');
+  const snapshot = snapshotPlainInput(input, { evaluateAccessors: true });
+  if (!snapshot.ok) return invalidCard('unreadable-input');
+  input = snapshot.value;
   for (const field of [
     'probeProtocolSupportsRtt',
     'debugSessionActive',
@@ -3097,6 +3377,14 @@ export function deriveSshStatus(input = {}) {
       preconditions: ['valid-input', 'trusted-identity', 'host-key-verified', 'auth-ready'],
     });
   }
+  const snapshot = snapshotPlainInput(input, { evaluateAccessors: true });
+  if (!snapshot.ok) {
+    return safeCard({
+      reason: 'unreadable-input',
+      preconditions: ['valid-input', 'trusted-identity', 'host-key-verified', 'auth-ready'],
+    });
+  }
+  input = snapshot.value;
   for (const field of ['configured', 'reachable', 'hostKeyVerified', 'authReady', 'sessionOccupied', 'trustedDiscovery']) {
     if (hasOwn(input, field) && input[field] !== undefined && typeof input[field] !== 'boolean') {
       return safeCard({

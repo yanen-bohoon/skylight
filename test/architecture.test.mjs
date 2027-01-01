@@ -84,8 +84,11 @@ const L0_MODULES = Object.freeze([
   // item 178 P1/G1：统一 DevSession 七对象冻结契约（纯数据/校验，只 import protocol.js）。
   'host/devsession-contract.js',
   // 目标板卡发现与四通道统一闭环 P1：L0 契约（零依赖）与纯身份函数（只 import 本契约）。
+  // Host 证据的私有登记表（读侧被 bench-contract 引用，登记侧只被 bench-host-issuer 引用）。
   'host/bench-contract.js',
   'host/bench-identity.js',
+  'host/bench-host-evidence.js',
+  'host/bench-host-issuer.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
@@ -673,6 +676,90 @@ test('LAYERS: app/ host/ mcp/ layer boundaries are enforced', () => {
       assert.ok(edges.has(pair), `${edge} 的豁免 ${pair} 已经不存在：从 LAYER_EDGE_EXEMPTIONS 销账`);
     }
   }
+});
+
+/**
+ * Host 证据签发边界：`host/bench-host-issuer.js` 是唯一能铸造真实 Host 证据的模块。
+ * `bench-contract.js` 只读（绝不反向依赖 issuer）；底层登记表 `bench-host-evidence.js`
+ * 只允许被 contract 读侧与 issuer 登记侧引用，登记入口 `registerHostEvidenceSnapshot`
+ * 只允许 issuer 导入。生产代码除显式登记的 Host 枚举层外不得 import issuer（测试目录
+ * 允许显式 import 以便构造正控证据）。
+ */
+const HOST_EVIDENCE_ISSUER_MODULE = 'host/bench-host-issuer.js';
+const HOST_EVIDENCE_STORAGE_MODULE = 'host/bench-host-evidence.js';
+const HOST_EVIDENCE_CONTRACT_MODULE = 'host/bench-contract.js';
+/** 允许导入 issuer 的 Host 枚举层模块（尚未接线，初始为空；新增接线时在此登记）。 */
+const HOST_EVIDENCE_ISSUER_IMPORTERS = Object.freeze([]);
+const HOST_EVIDENCE_STORAGE_READERS = Object.freeze([HOST_EVIDENCE_CONTRACT_MODULE]);
+const HOST_EVIDENCE_STORAGE_WRITERS = Object.freeze([HOST_EVIDENCE_ISSUER_MODULE]);
+
+test('architecture: only registered Host enumeration modules may import the Host evidence issuer', () => {
+  const productionFiles = [...hostFiles(), ...mcpFiles(), ...appFiles(), ...scriptFiles()];
+  const issuerImporters = [];
+  const storageImporters = [];
+  const registrationImporters = [];
+  const contractIssuerImports = [];
+  for (const file of productionFiles) {
+    const relative = relOf(file);
+    const source = readFileSync(file, 'utf8');
+    for (const spec of importSpecifiers(source)) {
+      const target = resolveImportTarget(spec, relative);
+      if (target === null) continue;
+      if (target === HOST_EVIDENCE_ISSUER_MODULE) {
+        issuerImporters.push(relative);
+        if (relative === HOST_EVIDENCE_CONTRACT_MODULE) contractIssuerImports.push(`${relative} -> ${target}`);
+      }
+      if (target === HOST_EVIDENCE_STORAGE_MODULE) storageImporters.push(relative);
+    }
+    if (
+      relative !== HOST_EVIDENCE_STORAGE_MODULE
+      && relative !== HOST_EVIDENCE_ISSUER_MODULE
+      && /\bregisterHostEvidenceSnapshot\b/.test(stripJsComments(source))
+    ) {
+      registrationImporters.push(relative);
+    }
+  }
+  assert.deepEqual(
+    [...new Set(issuerImporters)].filter((file) => !HOST_EVIDENCE_ISSUER_IMPORTERS.includes(file)),
+    [],
+    '生产代码只有登记过的 Host 枚举层可以 import bench-host-issuer.js；测试目录不在此扫描范围内',
+  );
+  assert.deepEqual(
+    contractIssuerImports,
+    [],
+    'bench-contract.js 不得 import bench-host-issuer.js：L0 契约只做接收侧，依赖方向无环',
+  );
+  assert.deepEqual(
+    [...new Set(storageImporters)].filter((file) => !HOST_EVIDENCE_STORAGE_READERS.includes(file) && !HOST_EVIDENCE_STORAGE_WRITERS.includes(file)),
+    [],
+    'bench-host-evidence.js 只允许被 bench-contract.js（只读）与 bench-host-issuer.js（登记）引用',
+  );
+  assert.deepEqual(
+    [...new Set(registrationImporters)],
+    [],
+    '登记入口 registerHostEvidenceSnapshot 只能由 Host 枚举层 bench-host-issuer.js 导入/调用',
+  );
+  for (const file of HOST_EVIDENCE_ISSUER_IMPORTERS) {
+    assert.ok(productionFiles.some((candidate) => relOf(candidate) === file), `${file} 必须是真实的生产模块`);
+  }
+  // L0 纯净性（显式钉住 bench 系列四个模块）：只 import 仓库内 L0 相对模块，无 I/O/适配器。
+  for (const modulePath of [
+    HOST_EVIDENCE_CONTRACT_MODULE,
+    'host/bench-identity.js',
+    HOST_EVIDENCE_STORAGE_MODULE,
+    HOST_EVIDENCE_ISSUER_MODULE,
+  ]) {
+    const specs = importsOf(path.join(ROOT, modulePath));
+    for (const spec of specs) {
+      assert.ok(spec.startsWith('.'), `${modulePath} must not import external/builtin module ${spec}`);
+      const target = relOf(path.resolve(ROOT, path.dirname(modulePath), spec));
+      assert.ok(L0_MODULES.includes(target), `${modulePath} must only import L0 modules (got ${target})`);
+    }
+    assert.equal(specs.some((spec) => spec.includes('bench-host-issuer')), false, `${modulePath} 不依赖 issuer 模块`);
+  }
+  // 兼容入口只返回结构化失败：绝不能被 isHostEvidence 接受。
+  const contractSource = readFileSync(path.join(ROOT, HOST_EVIDENCE_CONTRACT_MODULE), 'utf8');
+  assert.ok(contractSource.includes("HOST_ISSUER_REQUIRED_CODE = 'bench/host-issuer-required'"));
 });
 
 test('architecture: every L0 core module exists and imports no I/O or adapter dependency', () => {
