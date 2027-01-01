@@ -1627,6 +1627,9 @@ test('stream: same-clock shorter and prefix frames are accepted as legal new fra
   );
   assert.equal(stream.stats().rawSize, 6);
   assert.equal(stream.stats().filtered['late-sample'], 0);
+  // Arrival-derived nominal spans overlapped consumed slots for both repeated
+  // frames (2 + 1 samples): recorded as unverified uncertainty, never dropped.
+  assert.equal(stream.stats().unverifiedReplaySuspects, 3);
   assert.deepEqual(
     stream.readRaw({ limit: 10 }).value.samples.map((sample) => sample.slot),
     [0, 1, 2, 3, 4, 5],
