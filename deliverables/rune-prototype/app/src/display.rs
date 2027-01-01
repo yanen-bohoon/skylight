@@ -5082,6 +5082,68 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
+        if s.scene == Scene::LogicAnalyzer
+            && s.logic_analyzer.is_some()
+            && s.host_selected.as_deref() == Some("la-1")
+        {
+            let (win_w, win_h) = s.layout_window.get();
+            let narrow = crate::persistent::is_narrow(win_w);
+            let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
+            let content_w = (win_w - side_w).max(320.0);
+            let content_h = (win_h - 40.0 - 40.0).max(200.0);
+            let has_split = s.host_split.is_some();
+            // Account for split-panes padding (6px*2 = 12px) and gap (1px).
+            let pane_w = if has_split {
+                if s.host_split_vertical {
+                    (content_w - 12.0).max(180.0)
+                } else {
+                    ((content_w - 13.0) * 0.5).max(180.0)
+                }
+            } else {
+                content_w
+            };
+            let pane_h = if has_split {
+                if s.host_split_vertical {
+                    ((content_h - 13.0) * 0.5).max(180.0)
+                } else {
+                    (content_h - 12.0).max(180.0)
+                }
+            } else {
+                content_h
+            };
+            let active = crate::logic_analyzer::logic_pane(s, t, pane_w, pane_h);
+            if let Some(split_id) = s.host_split.clone() {
+                page = if s.host_split_vertical {
+                    page.child(
+                        col()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                } else {
+                    page.child(
+                        row()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                };
+                return page;
+            }
+            return page.child(active);
+        }
         if crate::startup::confirmed(s) && s.ssh.id.is_some() && s.ssh.id == s.host_selected {
             let terminal = ssh_terminal(s, t);
             if let Some(id) = &s.host_split {
