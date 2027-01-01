@@ -177,11 +177,58 @@ function readIdentifier(code, start) {
   return { value, end, escaped };
 }
 
+// 花括号上下文：`closeAllowsRegex` 决定闭合 `}` 之后 `/` 是否按正则读（语句起点），
+// `openStatementStart` 决定 `{` 之后是否处于语句起点（块/函数体内是语句，对象/类体不是）。
+// 块语句与声明体的 `}` 之后可以出现正则字面量；对象/表达式（箭头函数体、函数/类表达式）
+// 的 `}` 之后 `/` 仍是除法。
+const BRACE_KINDS = Object.freeze({
+  block: Object.freeze({ openStatementStart: true, closeAllowsRegex: true }),
+  functionDeclaration: Object.freeze({ openStatementStart: true, closeAllowsRegex: true }),
+  functionExpression: Object.freeze({ openStatementStart: true, closeAllowsRegex: false }),
+  object: Object.freeze({ openStatementStart: false, closeAllowsRegex: false }),
+  classDeclaration: Object.freeze({ openStatementStart: false, closeAllowsRegex: true }),
+  classExpression: Object.freeze({ openStatementStart: false, closeAllowsRegex: false }),
+});
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+const STATEMENT_PREFIX_KEYWORDS = new Set(['else', 'do', 'try', 'finally', 'catch']);
+const CLASS_BODY_KINDS = new Set(['classDeclaration', 'classExpression']);
+const PROPERTY_MODIFIERS = new Set(['get', 'set', 'async', 'static']);
+
+/** 根据 `{` 之前的 token 与语句起点状态判断它打开的是块语句、函数体、类体还是对象字面量。 */
+function classifyBraceOpen(prev, atStatementStart) {
+  if (atStatementStart) return 'block';
+  if (prev === undefined) return 'block';
+  if (prev.type === 'keyword') {
+    if (STATEMENT_PREFIX_KEYWORDS.has(prev.value)) return 'block';
+    return 'object';
+  }
+  if (prev.type === 'punct') {
+    if (prev.value === ')') {
+      if (prev.closesControlHeader === true) return 'block';
+      if (prev.closesFunctionParams === true) {
+        return prev.functionIsDeclaration === true ? 'functionDeclaration' : 'functionExpression';
+      }
+      return 'functionExpression';
+    }
+    if (prev.value === '=>') return 'functionExpression';
+    return 'object';
+  }
+  if (prev.type === 'identifier') {
+    // 类体里的 `static { ... }` 静态初始化块。
+    if (prev.value === 'static' && CLASS_BODY_KINDS.has(prev.braceKind)) return 'block';
+    return 'object';
+  }
+  return 'object';
+}
+
 /**
  * JS 词法扫描器（守卫专用）：
  * - 注释（行/块）直接跳过，不依赖 stripJsComments（后者不认识正则与模板插值）；
- * - 字符串/数字/标点/正则按 token 输出；正则与除法的区分沿用前缀 token 判定，
- *   模板插值起点 `${` 后按表达式起点处理（允许正则字面量）；
+ * - 字符串/数字/标点/正则按 token 输出；正则与除法的判定是词法目标（lexical goal）：
+ *   前一个 token 决定下一处 `/` 是正则还是除法，`}` 之后是否允许正则取决于它配对的 `{`
+ *   是块语句/声明体（`}` 后是语句起点）还是对象/表达式（`}` 后仍继续表达式）。正则字面量
+ *   整段作为一个正则 token 消费，其中的 `}` 绝不参与模板插值深度计算；
+ * - 花括号 token 带 `braceKind`（块/函数体/类体/对象）注释，供属性名语法位置判定使用；
  * - 模板字面量用递归模式栈处理：发出一个 template token 后，`${` 进入真正的表达式
  *   扫描（嵌套字符串、注释、正则、嵌套模板都递归处理），配平 `}` 回到模板文本，
  *   插值里的标识符/成员/调用全部进入同一 token 流参与结构检查。
@@ -190,18 +237,6 @@ function tokenizeJs(source) {
   const code = source;
   const tokens = [];
   let index = 0;
-  const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
-  const regexAllowed = () => {
-    const prev = tokens[tokens.length - 1];
-    if (prev === undefined) return true;
-    if (prev.type === 'punct') {
-      // `if (x) /re/` 这类控制语句头闭合后，下一个 token 是语句起点，可以出现正则。
-      if (prev.value === ')') return prev.closesControlHeader === true;
-      return ![')', ']', '}', '++', '--'].includes(prev.value);
-    }
-    if (prev.type === 'keyword') return EXPRESSION_PREFIX_KEYWORDS.has(prev.value);
-    return false;
-  };
   const skipTrivia = () => {
     while (index < code.length) {
       const char = code[index];
@@ -231,6 +266,8 @@ function tokenizeJs(source) {
       hasInterpolation: false,
       start,
       end: code.length,
+      atStatementStart: false,
+      braceKind: null,
     };
     tokens.push(templateToken);
     let raw = '';
@@ -264,7 +301,24 @@ function tokenizeJs(source) {
   const scanSequence = (insideTemplateExpression) => {
     let braceDepth = 0;
     let atExpressionStart = insideTemplateExpression;
+    let statementStart = !insideTemplateExpression;
+    let delimiterDepth = 0;
+    const braceStack = [];
+    const pendingClasses = [];
     const parenStack = [];
+    const currentBraceKind = () => (braceStack.length > 0 ? braceStack[braceStack.length - 1] : null);
+    const regexAllowed = () => {
+      const prev = tokens[tokens.length - 1];
+      if (prev === undefined) return true;
+      if (prev.type === 'punct') {
+        // `if (x) /re/` 这类控制语句头闭合后、块语句 `}` 闭合后，下一个 token 是语句起点。
+        if (prev.value === ')') return prev.closesControlHeader === true;
+        if (prev.value === '}') return prev.closesBlock === true;
+        return ![']', '++', '--'].includes(prev.value);
+      }
+      if (prev.type === 'keyword') return EXPRESSION_PREFIX_KEYWORDS.has(prev.value);
+      return false;
+    };
     while (index < code.length) {
       skipTrivia();
       if (index >= code.length) return;
@@ -276,55 +330,226 @@ function tokenizeJs(source) {
       if (char === "'" || char === '"') {
         const end = readQuotedEnd(code, index);
         const raw = code.slice(index + 1, Math.max(index + 1, end - 1));
-        tokens.push({ type: 'string', value: decodeStringLiteral(raw), start: index, end });
+        tokens.push({
+          type: 'string',
+          value: decodeStringLiteral(raw),
+          start: index,
+          end,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        });
         index = end;
         atExpressionStart = false;
+        statementStart = false;
         continue;
       }
       if (char === '`') {
         atExpressionStart = false;
         readTemplate();
+        statementStart = false;
         continue;
       }
       if (char === '/' && (atExpressionStart || regexAllowed())) {
         const end = readRegexEnd(code, index);
-        tokens.push({ type: 'regex', value: code.slice(index, end), start: index, end });
+        tokens.push({
+          type: 'regex',
+          value: code.slice(index, end),
+          start: index,
+          end,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        });
         index = end;
         atExpressionStart = false;
+        statementStart = false;
         continue;
       }
       const identifier = readIdentifier(code, index);
       if (identifier !== null) {
-        tokens.push({
-          type: JS_KEYWORDS.has(identifier.value) ? 'keyword' : 'identifier',
+        const keyword = JS_KEYWORDS.has(identifier.value);
+        const before = tokens[tokens.length - 1];
+        const token = {
+          type: keyword ? 'keyword' : 'identifier',
           value: identifier.value,
           escaped: identifier.escaped,
           start: index,
           end: identifier.end,
-        });
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        };
+        if (keyword && identifier.value === 'function') {
+          let declaration = statementStart;
+          if (before !== undefined) {
+            if (before.type === 'keyword' && (before.value === 'export' || before.value === 'default')) {
+              declaration = true;
+            } else if (before.type === 'identifier' && before.value === 'async' && before.atStatementStart === true) {
+              declaration = true;
+            }
+          }
+          token.declaration = declaration;
+        }
+        if (keyword && identifier.value === 'class') {
+          pendingClasses.push({ depth: delimiterDepth, declaration: statementStart });
+        }
+        tokens.push(token);
         index = identifier.end;
         atExpressionStart = false;
+        if (keyword && (STATEMENT_PREFIX_KEYWORDS.has(identifier.value) || identifier.value === 'export')) {
+          statementStart = true;
+        } else if (keyword && identifier.value === 'default') {
+          statementStart = before !== undefined && before.type === 'keyword' && before.value === 'export';
+        } else {
+          statementStart = false;
+        }
         continue;
       }
       if (/[0-9]/u.test(char)) {
         let end = index + 1;
         while (end < code.length && /[\w.]/u.test(code[end])) end += 1;
-        tokens.push({ type: 'number', value: code.slice(index, end), start: index, end });
+        tokens.push({
+          type: 'number',
+          value: code.slice(index, end),
+          start: index,
+          end,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        });
         index = end;
         atExpressionStart = false;
+        statementStart = false;
         continue;
       }
-      if (char === '{') braceDepth += 1;
-      else if (char === '}') braceDepth -= 1;
+      if (char === '{') {
+        let pendingClass = null;
+        if (pendingClasses.length > 0 && pendingClasses[pendingClasses.length - 1].depth === delimiterDepth) {
+          pendingClass = pendingClasses.pop();
+        }
+        const kind = pendingClass !== null
+          ? (pendingClass.declaration ? 'classDeclaration' : 'classExpression')
+          : classifyBraceOpen(tokens[tokens.length - 1], statementStart);
+        braceStack.push(kind);
+        braceDepth += 1;
+        delimiterDepth += 1;
+        tokens.push({
+          type: 'punct',
+          value: '{',
+          start: index,
+          end: index + 1,
+          atStatementStart: statementStart,
+          braceKind: kind,
+        });
+        index += 1;
+        atExpressionStart = false;
+        statementStart = BRACE_KINDS[kind].openStatementStart;
+        continue;
+      }
+      if (char === '}') {
+        const kind = braceStack.pop() ?? 'object';
+        if (braceDepth > 0) braceDepth -= 1;
+        if (delimiterDepth > 0) delimiterDepth -= 1;
+        const definition = BRACE_KINDS[kind];
+        tokens.push({
+          type: 'punct',
+          value: '}',
+          start: index,
+          end: index + 1,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+          closedBraceKind: kind,
+          closesBlock: definition.closeAllowsRegex,
+        });
+        index += 1;
+        atExpressionStart = false;
+        statementStart = definition.closeAllowsRegex;
+        continue;
+      }
       if (char === '(') {
         const prev = tokens[tokens.length - 1];
-        parenStack.push(prev !== undefined && prev.type === 'keyword' && CONTROL_HEADER_KEYWORDS.has(prev.value));
+        const beforePrev = tokens[tokens.length - 2];
+        const prevKeyword = prev !== undefined && prev.type === 'keyword' ? prev.value : null;
+        const closesControlHeader = (prevKeyword !== null && CONTROL_HEADER_KEYWORDS.has(prevKeyword))
+          || (prevKeyword === 'await' && beforePrev !== undefined
+            && beforePrev.type === 'keyword' && beforePrev.value === 'for');
+        let functionKeyword = null;
+        if (prev !== undefined) {
+          if (prev.type === 'keyword' && prev.value === 'function') {
+            functionKeyword = prev;
+          } else if (prev.type === 'identifier' && beforePrev !== undefined
+            && beforePrev.type === 'keyword' && beforePrev.value === 'function') {
+            functionKeyword = beforePrev;
+          } else if (prev.type === 'punct' && prev.value === '*') {
+            const starPrev = beforePrev;
+            const starPrev2 = tokens[tokens.length - 3];
+            if (starPrev !== undefined && starPrev.type === 'keyword' && starPrev.value === 'function') {
+              functionKeyword = starPrev;
+            } else if (starPrev !== undefined && starPrev.type === 'identifier'
+              && starPrev2 !== undefined && starPrev2.type === 'keyword' && starPrev2.value === 'function') {
+              functionKeyword = starPrev2;
+            }
+          }
+        }
+        parenStack.push({
+          closesControlHeader,
+          functionParams: functionKeyword !== null,
+          functionIsDeclaration: functionKeyword !== null && functionKeyword.declaration === true,
+        });
+        delimiterDepth += 1;
+        tokens.push({
+          type: 'punct',
+          value: '(',
+          start: index,
+          end: index + 1,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        });
+        index += 1;
+        atExpressionStart = false;
+        statementStart = false;
+        continue;
       }
-      let closesControlHeader = false;
-      if (char === ')') closesControlHeader = parenStack.pop() === true;
+      if (char === ')') {
+        const paren = parenStack.pop();
+        if (delimiterDepth > 0) delimiterDepth -= 1;
+        const closesControlHeader = paren !== undefined && paren.closesControlHeader === true;
+        const token = {
+          type: 'punct',
+          value: ')',
+          start: index,
+          end: index + 1,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+          closesControlHeader,
+        };
+        if (paren !== undefined && paren.functionParams === true) {
+          token.closesFunctionParams = true;
+          token.functionIsDeclaration = paren.functionIsDeclaration === true;
+        }
+        tokens.push(token);
+        index += 1;
+        atExpressionStart = false;
+        statementStart = closesControlHeader;
+        continue;
+      }
+      if (char === '[') delimiterDepth += 1;
+      else if (char === ']' && delimiterDepth > 0) delimiterDepth -= 1;
+      let labelColon = false;
+      if (char === ':') {
+        const prev = tokens[tokens.length - 1];
+        labelColon = prev !== undefined && (
+          (prev.type === 'identifier' && prev.atStatementStart === true)
+          || (prev.type === 'keyword' && prev.value === 'default' && prev.atStatementStart === true)
+        );
+      }
       const multi = MULTI_PUNCTUATORS.find((punct) => code.startsWith(punct, index));
       if (multi !== undefined) {
-        tokens.push({ type: 'punct', value: multi, start: index, end: index + multi.length });
+        tokens.push({
+          type: 'punct',
+          value: multi,
+          start: index,
+          end: index + multi.length,
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
+        });
         index += multi.length;
       } else {
         tokens.push({
@@ -332,16 +557,59 @@ function tokenizeJs(source) {
           value: char,
           start: index,
           end: index + 1,
-          ...(char === ')' ? { closesControlHeader } : {}),
+          atStatementStart: statementStart,
+          braceKind: currentBraceKind(),
         });
         index += 1;
       }
       atExpressionStart = false;
+      statementStart = char === ';' || labelColon;
     }
   };
 
   scanSequence(false);
   return tokens;
+}
+
+/**
+ * 非计算属性定义位置判定：对象字面量/解构模式（`braceKind === 'object'`）与类体
+ * （`classDeclaration`/`classExpression`）里的属性名、方法名、类字段名只声明属性，不读取同名
+ * 全局或函数。判据：后继是 `:`（属性）、`(`（方法）或类体里的 `=`（字段），且位于成员起始边界
+ * （`{`、`,`、类成员 `;`/`}`、`*` 或 `get`/`set`/`async`/`static` 修饰符之后）。
+ * 对象简写 `{ process }`、解构默认值、计算键 `[process]`、成员访问/真实调用都不是该位置。
+ */
+function isPropertyDefinitionName(tokens, index) {
+  const token = tokens[index];
+  if (token === undefined || token.type !== 'identifier') return false;
+  const kind = token.braceKind;
+  const inObject = kind === 'object';
+  const inClass = CLASS_BODY_KINDS.has(kind);
+  if (!inObject && !inClass) return false;
+  const next = tokens[index + 1];
+  const nextIsPropertyOperator = isPunctToken(next, ':')
+    || isPunctToken(next, '(')
+    || (inClass && isPunctToken(next, '='));
+  if (!nextIsPropertyOperator) return false;
+  let cursor = index - 1;
+  while (cursor >= 0) {
+    const previous = tokens[cursor];
+    if (isPunctToken(previous, '{') && previous.braceKind === kind) return true;
+    if (inObject && isPunctToken(previous, ',')) return true;
+    if (inClass && (isPunctToken(previous, ';') || isPunctToken(previous, '}'))) {
+      return previous.braceKind === kind;
+    }
+    if (isPunctToken(previous, '*')) {
+      cursor -= 1;
+      continue;
+    }
+    if (previous.type === 'identifier' && PROPERTY_MODIFIERS.has(previous.value)
+      && previous.braceKind === kind) {
+      cursor -= 1;
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 const isPunctToken = (token, value) => token !== undefined && token.type === 'punct' && token.value === value;
@@ -368,6 +636,8 @@ function moduleLoadingViolationsFromTokens(tokens, modulePath = MODULE) {
       continue;
     }
     if (token.type !== 'identifier') continue;
+    // 属性名/方法名只声明属性，不是对同名加载函数的调用。
+    if (isPropertyDefinitionName(tokens, index)) continue;
     if (token.value === 'require' && isPunctToken(next, '(')) {
       offenders.push(`${modulePath}: require()`);
     } else if (token.value === 'createRequire') {
@@ -442,6 +712,8 @@ function structuralModuleLoadViolationsFromTokens(tokens, modulePath = MODULE) {
       }
       continue;
     }
+    // 对象/类定义位置的非计算属性名与方法名只创建属性，不读取同名全局、函数或 process。
+    if (isPropertyDefinitionName(tokens, index)) continue;
     if (token.value === 'constructor') {
       const definitionBoundary = isPunctToken(prev, '{') || isPunctToken(prev, ';') || isPunctToken(prev, '}');
       if (!(definitionBoundary && isPunctToken(next, '('))) {
@@ -524,6 +796,7 @@ function tokenImportSpecifiersFromTokens(tokens) {
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     const next = tokens[index + 1];
+    if (token.type === 'identifier' && isPropertyDefinitionName(tokens, index)) continue;
     if (token.type === 'keyword' && token.value === 'import') {
       if (isPunctToken(next, '(')) {
         const value = staticSpecifierTokenAt(tokens, index + 2);
@@ -989,6 +1262,177 @@ test('P2 负控：普通字符串、模板文本、正则字面量与注释里�
       [],
       `legit template expression must stay green: ${legitTemplate}`,
     );
+  }
+});
+
+test('P2 变异红证：块语句后的正则字面量不得提前结束模板插值扫描（正则里的 `}` 不调整插值深度）', () => {
+  // 复审阻断项 1 原文：块语句 `}` 后的 `/}\}/u` 若被当成除法，正则里的第一个 `}` 会减深度、
+  // 第二个 `}` 提前结束插值，后面的真实加载代码被吞成模板文本，架构测试仍全绿。
+  const blockStatementRegexMutation = [
+    'const hidden = `${(() => {',
+    '  { const marker = 1; void marker; }',
+    "  /\\}\\}/u.test('}}');",
+    "  const cp = \\u0070rocess['getBuiltin' + 'Module']('node:' + 'child_process');",
+    "  if (typeof cp.execFileSync === 'function') throw new Error('CHILD_PROCESS_LOADED');",
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  const loadTail = [
+    "  const cp = \\u0070rocess['getBuiltin' + 'Module']('node:' + 'child_process');",
+    "  if (typeof cp.execFileSync === 'function') throw new Error('CHILD_PROCESS_LOADED');",
+  ];
+  const wrapInterpolation = (body) => [
+    'const hidden = `${(() => {',
+    ...body,
+    ...loadTail,
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  const variants = [
+    ['block-statement', blockStatementRegexMutation],
+    ['if-block', wrapInterpolation([
+      '  const flag = true;',
+      '  if (flag) { const marker = 1; void marker; }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['nested-block', wrapInterpolation([
+      '  { { const marker = 1; void marker; } }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['try-catch-block', wrapInterpolation([
+      '  try { const marker = 1; void marker; } catch { /* empty */ }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['for-block', wrapInterpolation([
+      '  for (let i = 0; i < 1; i += 1) { void i; }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['switch-block', wrapInterpolation([
+      '  switch (1) { case 1: break; default: break; }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['function-declaration-block', wrapInterpolation([
+      '  function helper() { return 1; }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['class-declaration-block', wrapInterpolation([
+      '  class Helper { value() { return 1; } }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['label-block', wrapInterpolation([
+      '  label: { const marker = 1; void marker; }',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+    ['do-while-block', wrapInterpolation([
+      '  do { const marker = 1; void marker; } while (false);',
+      "  /\\}\\}/u.test('}}');",
+    ])],
+  ];
+  for (const [label, mutation] of variants) {
+    const tokens = tokenizeJs(mutation);
+    assert.ok(
+      tokens.some((token) => token.type === 'regex' && token.value === '/\\}\\}/u'),
+      `${label}: /}\\}/u after a block statement must tokenize as a regex literal`,
+    );
+    assert.ok(
+      tokens.some((token) => token.type === 'identifier' && token.value === 'process'),
+      `${label}: load code after the regex must stay in the token stream, not template text`,
+    );
+    const offenders = structuralModuleLoadViolations(mutation, MODULE);
+    assert.ok(
+      offenders.some((entry) => /process accessed indirectly/u.test(entry)),
+      `${label}: block-statement regex mutation must be rejected: ${JSON.stringify(offenders)}`,
+    );
+    assert.ok(l1GuardViolations(mutation, MODULE).length > 0, `${label}: combined L1 guard must reject the mutation`);
+    const injectedOffenders = structuralModuleLoadViolations(`${source}\n${mutation}\n`, MODULE);
+    assert.ok(
+      injectedOffenders.some((entry) => /process accessed indirectly/u.test(entry)),
+      `${label}: injected mutation into module must trip the guard: ${JSON.stringify(injectedOffenders)}`,
+    );
+    assert.ok(l1GuardViolations(`${source}\n${mutation}\n`, MODULE).length > 0, `${label}: injected mutation must fail L1`);
+  }
+  // 反向控制：对象/表达式（箭头体、函数/类表达式、方法体）的 `}` 之后 `/` 仍是除法，不能读成正则。
+  for (const divisionControl of [
+    'const ratio = { valueOf() { return 2; } } / 2;\nvoid ratio;',
+    'const half = (() => { return 4; })() / 2;\nvoid half;',
+    'const scaled = class { } / 2;\nvoid scaled;',
+    'const method = { value() { return 1; } };\nconst quotient = method.value() / 2;\nvoid quotient;',
+  ]) {
+    assert.equal(
+      tokenizeJs(divisionControl).some((token) => token.type === 'regex'),
+      false,
+      `division after an expression } must not be read as a regex literal: ${divisionControl}`,
+    );
+    assert.deepEqual(
+      structuralModuleLoadViolations(divisionControl, MODULE),
+      [],
+      `division control must stay green: ${divisionControl}`,
+    );
+    assert.deepEqual(l1GuardViolations(divisionControl, MODULE), [], `division control must pass L1: ${divisionControl}`);
+  }
+});
+
+test('P2 负控与正控：未加引号属性键/方法名不误报，简写/解构默认值/计算键/真实调用仍转红', () => {
+  const baselineSpecs = tokenImportSpecifiers(source);
+  const greenControls = [
+    ['unquoted-object-property-keys', "const keys = { constructor: 'text', getBuiltinModule: 'text', process: 'text' }; void keys;"],
+    ['quoted-object-property-keys', "const keys = { 'constructor': 'text', 'getBuiltinModule': 'text', 'process': 'text' }; void keys;"],
+    ['object-method-names', 'const keys = { constructor() { return 1; }, process() { return 2; }, getBuiltinModule() { return 3; } }; void keys;'],
+    ['object-accessor-method-names', 'const keys = { get process() { return 2; }, set process(value) { void value; }, get getBuiltinModule() { return 3; } }; void keys;'],
+    ['class-method-names', 'class Keys { constructor() {} process() { return 1; } getBuiltinModule() { return 2; } static create() { return new Keys(); } } void Keys;'],
+    ['class-field-names', "class Keys { process = 'text'; getBuiltinModule = 'text'; } void Keys;"],
+    ['destructuring-renamed-key', 'const record = {}; const { process: localProcess } = record; void localProcess;'],
+  ];
+  for (const [label, control] of greenControls) {
+    const injected = `${source}\n${control}\n`;
+    assert.deepEqual(
+      structuralModuleLoadViolations(injected, MODULE),
+      [],
+      `${label}: property/method names must not be flagged as executable references`,
+    );
+    assert.deepEqual(
+      moduleLoadingViolationsFromTokens(tokenizeJs(injected), MODULE),
+      [],
+      `${label}: property/method names must not be flagged as loading calls`,
+    );
+    assert.deepEqual(
+      tokenImportSpecifiers(injected),
+      baselineSpecs,
+      `${label}: property names must not add module specifiers`,
+    );
+    assert.deepEqual(l1GuardViolations(injected, MODULE), [], `${label}: combined L1 guard must stay green`);
+  }
+  const redControls = [
+    ['keys-then-real-getBuiltinModule-call', "const keys = { process: 1 }; process.getBuiltinModule('node:' + 'child_process');", /process accessed indirectly|forbidden member \.getBuiltinModule/u],
+    ['keys-then-real-process-reference', "const keys = { process: 'text' }; const proc = process;", /process accessed indirectly/u],
+    ['keys-then-real-loader-identifier', "const keys = { getBuiltinModule: 'text' }; const loader = getBuiltinModule;", /forbidden global\/loader identifier getBuiltinModule/u],
+    ['keys-then-real-constructor-identifier', "const keys = { constructor: 'text' }; const Ctor = constructor;", /constructor identifier outside method definition/u],
+    ['keys-then-real-require-call', "const keys = { require: 1 }; require('node:' + 'child_process');", /require/u],
+    ['object-shorthand-process', 'const keys = { process }; void keys;', /process accessed indirectly/u],
+    ['object-shorthand-getBuiltinModule', 'const keys = { getBuiltinModule }; void keys;', /forbidden global\/loader identifier getBuiltinModule/u],
+    ['object-shorthand-constructor', 'const keys = { constructor }; void keys;', /constructor identifier outside method definition/u],
+    ['destructuring-default-value', 'const record = {}; const { key = process } = record; void key;', /process accessed indirectly/u],
+    ['destructuring-shorthand', 'const record = {}; const { process } = record; void process;', /process accessed indirectly/u],
+    ['computed-key-process', 'const keys = { [process]: 1 }; void keys;', /process accessed indirectly/u],
+    ['computed-method-key-getBuiltinModule', 'const keys = { [getBuiltinModule]() {} }; void keys;', /forbidden global\/loader identifier getBuiltinModule/u],
+    ['member-access-forbidden-getBuiltinModule', 'const keys = { process: 1 }; const loader = keys.process.getBuiltinModule;', /forbidden member \.getBuiltinModule/u],
+  ];
+  for (const [label, mutation, expected] of redControls) {
+    const offenders = structuralModuleLoadViolations(mutation, MODULE);
+    assert.ok(offenders.length > 0, `${label}: same-name real reference must be rejected: ${mutation}`);
+    const combined = l1GuardViolations(mutation, MODULE);
+    assert.ok(
+      combined.some((entry) => expected.test(entry)),
+      `${label}: expected ${expected} in ${JSON.stringify(combined)}`,
+    );
+    const injectedOffenders = structuralModuleLoadViolations(`${source}\n${mutation}\n`, MODULE);
+    assert.ok(
+      injectedOffenders.some((entry) => expected.test(entry)),
+      `${label}: injected mutation into module must trip the guard: ${JSON.stringify(injectedOffenders)}`,
+    );
+    assert.ok(l1GuardViolations(`${source}\n${mutation}\n`, MODULE).length > 0, `${label}: injected mutation must fail L1`);
   }
 });
 
