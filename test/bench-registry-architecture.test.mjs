@@ -8,7 +8,6 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   decodeStringLiteral,
-  importSpecifiers,
   resolveImportTarget,
   stripJsComments,
   stringLiterals,
@@ -37,22 +36,12 @@ const ALLOWED_BUILTINS_BY_MODULE = Object.freeze({
   'host/bench-host-evidence.js': [],
   'host/project-scope.js': [],
 });
-const FORBIDDEN_MODULE_LOADING_PATTERNS = Object.freeze([
-  [/\bimport\s*\(/u, 'dynamic import()'],
-  [/\brequire\s*\(/u, 'require()'],
-  [/\bcreateRequire\b/u, 'createRequire'],
-  [/\bgetBuiltinModule\b/u, 'getBuiltinModule'],
-  [/\bprocess\s*\.\s*binding\b/u, 'process.binding'],
-  [/\beval\s*\(/u, 'eval()'],
-  [/\bnew\s+Function\b/u, 'new Function'],
-  [/\bFunction\s*\(/u, 'Function()'],
-  [/\bmodule\s*\.\s*constructor\b/u, 'module.constructor'],
-]);
-
 /* ─────────────────────────── 结构化反射/模块加载扫描（复审 P2） ───────────────────────────
  * 连续标识符正则会被拆分字符串的计算属性绕过：
  *   globalThis['pro' + 'cess']['getBuiltin' + 'Module']('node:' + 'child_process')
- * 这里按词法结构扫描（先去掉注释、解码字面量、跳过正则/模板），登记并拒绝以下反射面：
+ * 这里按词法结构扫描（跳过注释、解码字面量、跳过正则，模板插值 `${...}` 按真正的 JS
+ * 表达式递归出 token），登记并拒绝以下反射面：所有禁用词、禁用成员、模块加载调用与
+ * 说明符都只从这同一份 token 流判定，字符串/模板文本/正则字面量里的形似文本不会误报：
  * - 全局/加载入口：globalThis / global / window / self / Function / AsyncFunction /
  *   GeneratorFunction / eval / require / createRequire / getBuiltinModule / Proxy；
  * - `process` 只允许直接读取 `.platform` / `.cwd` / `.pid`；其它用法（拼接、取值、解构、
@@ -113,76 +102,6 @@ function readQuotedEnd(code, start) {
     index += 1;
   }
   return code.length;
-}
-
-function skipTemplateExpression(code, openBraceIndex) {
-  let depth = 0;
-  let index = openBraceIndex;
-  while (index < code.length) {
-    const char = code[index];
-    if (char === "'" || char === '"') {
-      index = readQuotedEnd(code, index);
-      continue;
-    }
-    if (char === '`') {
-      index = readTemplateEnd(code, index);
-      continue;
-    }
-    if (char === '{') depth += 1;
-    else if (char === '}') {
-      depth -= 1;
-      if (depth === 0) return index + 1;
-    }
-    index += 1;
-  }
-  return code.length;
-}
-
-function readTemplateEnd(code, start) {
-  let index = start + 1;
-  while (index < code.length) {
-    const char = code[index];
-    if (char === '\\') {
-      index += 2;
-      continue;
-    }
-    if (char === '`') return index + 1;
-    if (char === '$' && code[index + 1] === '{') {
-      index = skipTemplateExpression(code, index + 1);
-      continue;
-    }
-    index += 1;
-  }
-  return code.length;
-}
-
-function readTemplateToken(code, start) {
-  let index = start + 1;
-  let raw = '';
-  let hasInterpolation = false;
-  while (index < code.length) {
-    const char = code[index];
-    if (char === '\\') {
-      raw += char + (code[index + 1] ?? '');
-      index += 2;
-      continue;
-    }
-    if (char === '`') {
-      return {
-        end: index + 1,
-        hasInterpolation,
-        value: hasInterpolation ? null : decodeStringLiteral(raw),
-      };
-    }
-    if (char === '$' && code[index + 1] === '{') {
-      hasInterpolation = true;
-      index = skipTemplateExpression(code, index + 1);
-      continue;
-    }
-    raw += char;
-    index += 1;
-  }
-  return { end: code.length, hasInterpolation: true, value: null };
 }
 
 function readRegexEnd(code, start) {
@@ -258,70 +177,170 @@ function readIdentifier(code, start) {
   return { value, end, escaped };
 }
 
+/**
+ * JS 词法扫描器（守卫专用）：
+ * - 注释（行/块）直接跳过，不依赖 stripJsComments（后者不认识正则与模板插值）；
+ * - 字符串/数字/标点/正则按 token 输出；正则与除法的区分沿用前缀 token 判定，
+ *   模板插值起点 `${` 后按表达式起点处理（允许正则字面量）；
+ * - 模板字面量用递归模式栈处理：发出一个 template token 后，`${` 进入真正的表达式
+ *   扫描（嵌套字符串、注释、正则、嵌套模板都递归处理），配平 `}` 回到模板文本，
+ *   插值里的标识符/成员/调用全部进入同一 token 流参与结构检查。
+ */
 function tokenizeJs(source) {
-  const code = stripJsComments(source);
+  const code = source;
   const tokens = [];
+  let index = 0;
+  const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
   const regexAllowed = () => {
     const prev = tokens[tokens.length - 1];
     if (prev === undefined) return true;
-    if (prev.type === 'punct') return ![')', ']', '}', '++', '--'].includes(prev.value);
+    if (prev.type === 'punct') {
+      // `if (x) /re/` 这类控制语句头闭合后，下一个 token 是语句起点，可以出现正则。
+      if (prev.value === ')') return prev.closesControlHeader === true;
+      return ![')', ']', '}', '++', '--'].includes(prev.value);
+    }
     if (prev.type === 'keyword') return EXPRESSION_PREFIX_KEYWORDS.has(prev.value);
     return false;
   };
-  let index = 0;
-  while (index < code.length) {
-    const char = code[index];
-    if (/\s/u.test(char)) {
-      index += 1;
-      continue;
+  const skipTrivia = () => {
+    while (index < code.length) {
+      const char = code[index];
+      if (/\s/u.test(char)) {
+        index += 1;
+        continue;
+      }
+      if (char === '/' && code[index + 1] === '/') {
+        while (index < code.length && code[index] !== '\n') index += 1;
+        continue;
+      }
+      if (char === '/' && code[index + 1] === '*') {
+        const end = code.indexOf('*/', index + 2);
+        index = end < 0 ? code.length : end + 2;
+        continue;
+      }
+      break;
     }
-    if (char === "'" || char === '"') {
-      const end = readQuotedEnd(code, index);
-      const raw = code.slice(index + 1, Math.max(index + 1, end - 1));
-      tokens.push({ type: 'string', value: decodeStringLiteral(raw), start: index, end });
-      index = end;
-      continue;
-    }
-    if (char === '`') {
-      const template = readTemplateToken(code, index);
-      tokens.push({ type: 'template', value: template.value, hasInterpolation: template.hasInterpolation, start: index, end: template.end });
-      index = template.end;
-      continue;
-    }
-    if (char === '/' && regexAllowed()) {
-      const end = readRegexEnd(code, index);
-      tokens.push({ type: 'regex', value: code.slice(index, end), start: index, end });
-      index = end;
-      continue;
-    }
-    const identifier = readIdentifier(code, index);
-    if (identifier !== null) {
-      tokens.push({
-        type: JS_KEYWORDS.has(identifier.value) ? 'keyword' : 'identifier',
-        value: identifier.value,
-        escaped: identifier.escaped,
-        start: index,
-        end: identifier.end,
-      });
-      index = identifier.end;
-      continue;
-    }
-    if (/[0-9]/u.test(char)) {
-      let end = index + 1;
-      while (end < code.length && /[\w.]/u.test(code[end])) end += 1;
-      tokens.push({ type: 'number', value: code.slice(index, end), start: index, end });
-      index = end;
-      continue;
-    }
-    const multi = MULTI_PUNCTUATORS.find((punct) => code.startsWith(punct, index));
-    if (multi !== undefined) {
-      tokens.push({ type: 'punct', value: multi, start: index, end: index + multi.length });
-      index += multi.length;
-      continue;
-    }
-    tokens.push({ type: 'punct', value: char, start: index, end: index + 1 });
+  };
+
+  // 从反引号起读一个模板：发出一个 template token，插值表达式递归进 scanSequence(true)。
+  const readTemplate = () => {
+    const start = index;
+    const templateToken = {
+      type: 'template',
+      value: null,
+      hasInterpolation: false,
+      start,
+      end: code.length,
+    };
+    tokens.push(templateToken);
+    let raw = '';
     index += 1;
-  }
+    while (index < code.length) {
+      const char = code[index];
+      if (char === '\\') {
+        raw += char + (code[index + 1] ?? '');
+        index += 2;
+        continue;
+      }
+      if (char === '`') {
+        index += 1;
+        templateToken.end = index;
+        if (!templateToken.hasInterpolation) templateToken.value = decodeStringLiteral(raw);
+        return;
+      }
+      if (char === '$' && code[index + 1] === '{') {
+        templateToken.hasInterpolation = true;
+        index += 2;
+        scanSequence(true);
+        continue;
+      }
+      raw += char;
+      index += 1;
+    }
+    templateToken.end = code.length;
+  };
+
+  // insideTemplateExpression 为 true 时：顶层 `{`/`}` 计深度，深度 0 的 `}` 结束插值。
+  const scanSequence = (insideTemplateExpression) => {
+    let braceDepth = 0;
+    let atExpressionStart = insideTemplateExpression;
+    const parenStack = [];
+    while (index < code.length) {
+      skipTrivia();
+      if (index >= code.length) return;
+      const char = code[index];
+      if (insideTemplateExpression && char === '}' && braceDepth === 0) {
+        index += 1;
+        return;
+      }
+      if (char === "'" || char === '"') {
+        const end = readQuotedEnd(code, index);
+        const raw = code.slice(index + 1, Math.max(index + 1, end - 1));
+        tokens.push({ type: 'string', value: decodeStringLiteral(raw), start: index, end });
+        index = end;
+        atExpressionStart = false;
+        continue;
+      }
+      if (char === '`') {
+        atExpressionStart = false;
+        readTemplate();
+        continue;
+      }
+      if (char === '/' && (atExpressionStart || regexAllowed())) {
+        const end = readRegexEnd(code, index);
+        tokens.push({ type: 'regex', value: code.slice(index, end), start: index, end });
+        index = end;
+        atExpressionStart = false;
+        continue;
+      }
+      const identifier = readIdentifier(code, index);
+      if (identifier !== null) {
+        tokens.push({
+          type: JS_KEYWORDS.has(identifier.value) ? 'keyword' : 'identifier',
+          value: identifier.value,
+          escaped: identifier.escaped,
+          start: index,
+          end: identifier.end,
+        });
+        index = identifier.end;
+        atExpressionStart = false;
+        continue;
+      }
+      if (/[0-9]/u.test(char)) {
+        let end = index + 1;
+        while (end < code.length && /[\w.]/u.test(code[end])) end += 1;
+        tokens.push({ type: 'number', value: code.slice(index, end), start: index, end });
+        index = end;
+        atExpressionStart = false;
+        continue;
+      }
+      if (char === '{') braceDepth += 1;
+      else if (char === '}') braceDepth -= 1;
+      if (char === '(') {
+        const prev = tokens[tokens.length - 1];
+        parenStack.push(prev !== undefined && prev.type === 'keyword' && CONTROL_HEADER_KEYWORDS.has(prev.value));
+      }
+      let closesControlHeader = false;
+      if (char === ')') closesControlHeader = parenStack.pop() === true;
+      const multi = MULTI_PUNCTUATORS.find((punct) => code.startsWith(punct, index));
+      if (multi !== undefined) {
+        tokens.push({ type: 'punct', value: multi, start: index, end: index + multi.length });
+        index += multi.length;
+      } else {
+        tokens.push({
+          type: 'punct',
+          value: char,
+          start: index,
+          end: index + 1,
+          ...(char === ')' ? { closesControlHeader } : {}),
+        });
+        index += 1;
+      }
+      atExpressionStart = false;
+    }
+  };
+
+  scanSequence(false);
   return tokens;
 }
 
@@ -335,9 +354,51 @@ const endsExpression = (token) => token !== undefined && (
   || (token.type === 'punct' && [')', ']', '}'].includes(token.value))
 );
 
+/** 同一 token 流上的模块加载写法检查（替代旧的全源码正则）。 */
+function moduleLoadingViolationsFromTokens(tokens, modulePath = MODULE) {
+  const offenders = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    const afterDot = (cursor) => isPunctToken(tokens[cursor], '.') || isPunctToken(tokens[cursor], '?.');
+    if (token.type === 'keyword' && token.value === 'import') {
+      if (isPunctToken(next, '(') || (isPunctToken(next, '?.') && isPunctToken(tokens[index + 2], '('))) {
+        offenders.push(`${modulePath}: dynamic import()`);
+      }
+      continue;
+    }
+    if (token.type !== 'identifier') continue;
+    if (token.value === 'require' && isPunctToken(next, '(')) {
+      offenders.push(`${modulePath}: require()`);
+    } else if (token.value === 'createRequire') {
+      offenders.push(`${modulePath}: createRequire`);
+    } else if (token.value === 'getBuiltinModule') {
+      offenders.push(`${modulePath}: getBuiltinModule`);
+    } else if (token.value === 'process' && afterDot(index + 1) && isIdentifierToken(tokens[index + 2], 'binding')) {
+      offenders.push(`${modulePath}: process.binding`);
+    } else if (token.value === 'eval' && isPunctToken(next, '(')) {
+      offenders.push(`${modulePath}: eval()`);
+    } else if (token.value === 'Function' && isPunctToken(next, '(')) {
+      offenders.push(`${modulePath}: Function()`);
+    } else if (token.value === 'module' && afterDot(index + 1) && isIdentifierToken(tokens[index + 2], 'constructor')) {
+      offenders.push(`${modulePath}: module.constructor`);
+    }
+  }
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.type === 'keyword' && token.value === 'new' && isIdentifierToken(tokens[index + 1], 'Function')) {
+      offenders.push(`${modulePath}: new Function`);
+    }
+  }
+  return [...new Set(offenders)];
+}
+
 /** 返回该源码里结构化检查发现的反射/间接加载违规（空数组表示通过）。 */
 function structuralModuleLoadViolations(source, modulePath = MODULE) {
-  const tokens = tokenizeJs(source);
+  return structuralModuleLoadViolationsFromTokens(tokenizeJs(source), modulePath);
+}
+
+function structuralModuleLoadViolationsFromTokens(tokens, modulePath = MODULE) {
   const offenders = [];
   const reflectAllowed = REFLECT_ALLOWED_MEMBERS[modulePath] ?? [];
   for (let index = 0; index < tokens.length; index += 1) {
@@ -413,8 +474,114 @@ function structuralModuleLoadViolations(source, modulePath = MODULE) {
   return [...new Set(offenders)];
 }
 
+const isStaticLiteralToken = (token) => token !== undefined && (
+  token.type === 'string' || (token.type === 'template' && token.value !== null)
+);
+
+function matchingParenToken(tokens, openIndex) {
+  if (!isPunctToken(tokens[openIndex], '(')) return -1;
+  let depth = 0;
+  for (let cursor = openIndex; cursor < tokens.length; cursor += 1) {
+    if (isPunctToken(tokens[cursor], '(')) depth += 1;
+    else if (isPunctToken(tokens[cursor], ')')) {
+      depth -= 1;
+      if (depth === 0) return cursor;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 调用/声明的说明符实参（token 级）：跳过 `new URL(` 与外层括号，接受相邻字面量拼接。
+ * 只认真正的字面量 token；普通字符串/模板文本/正则里的形似文本不是 token，不会被误判。
+ */
+function staticSpecifierTokenAt(tokens, start) {
+  let cursor = start;
+  if (tokens[cursor] !== undefined && tokens[cursor].type === 'keyword' && tokens[cursor].value === 'new'
+    && isIdentifierToken(tokens[cursor + 1], 'URL') && isPunctToken(tokens[cursor + 2], '(')) {
+    cursor += 3;
+  }
+  while (isPunctToken(tokens[cursor], '(')) cursor += 1;
+  if (!isStaticLiteralToken(tokens[cursor])) return null;
+  let value = tokens[cursor].value;
+  let last = cursor;
+  while (isPunctToken(tokens[last + 1], '+') && isStaticLiteralToken(tokens[last + 2])) {
+    value += tokens[last + 2].value;
+    last += 2;
+  }
+  return value;
+}
+
+/**
+ * 真正会加载模块的说明符（token 流）：
+ * - 静态 `import … from 'x'` / `export … from 'x'` / 裸 `import 'x'`；
+ * - 动态 `import('x')`（含 `import?.('x')`）；
+ * - `require('x')` / `getBuiltinModule('x')` / `createRequire(… )('x')` 调用节点。
+ * 与旧 importSpecifiers 不同：不扫描字符串/模板文本/正则字面量里的形似调用文本。
+ */
+function tokenImportSpecifiersFromTokens(tokens) {
+  const specs = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    if (token.type === 'keyword' && token.value === 'import') {
+      if (isPunctToken(next, '(')) {
+        const value = staticSpecifierTokenAt(tokens, index + 2);
+        if (value !== null) specs.push(value);
+      } else if (isPunctToken(next, '?.') && isPunctToken(tokens[index + 2], '(')) {
+        const value = staticSpecifierTokenAt(tokens, index + 3);
+        if (value !== null) specs.push(value);
+      } else if (isStaticLiteralToken(next)) {
+        specs.push(next.value);
+      }
+      continue;
+    }
+    if (token.type === 'identifier' && token.value === 'from') {
+      if (isStaticLiteralToken(next)) specs.push(next.value);
+      continue;
+    }
+    if (token.type === 'identifier' && (token.value === 'require' || token.value === 'getBuiltinModule')) {
+      if (isPunctToken(next, '(')) {
+        const value = staticSpecifierTokenAt(tokens, index + 2);
+        if (value !== null) specs.push(value);
+      }
+      continue;
+    }
+    if (token.type === 'identifier' && token.value === 'createRequire' && isPunctToken(next, '(')) {
+      const close = matchingParenToken(tokens, index + 1);
+      if (close >= 0 && isPunctToken(tokens[close + 1], '(')) {
+        const value = staticSpecifierTokenAt(tokens, close + 2);
+        if (value !== null) specs.push(value);
+      }
+    }
+  }
+  return specs;
+}
+
+const tokenImportSpecifiers = (source) => tokenImportSpecifiersFromTokens(tokenizeJs(source));
+
+/** 合并 L1 全部静态检查（加载写法 + 结构反射 + 说明符白名单），供变异/负控回归使用。 */
+function l1GuardViolations(source, modulePath = MODULE) {
+  const tokens = tokenizeJs(source);
+  const offenders = [
+    ...moduleLoadingViolationsFromTokens(tokens, modulePath),
+    ...structuralModuleLoadViolationsFromTokens(tokens, modulePath),
+  ];
+  const allowedBuiltins = ALLOWED_BUILTINS_BY_MODULE[modulePath] ?? ALLOWED_BUILTINS;
+  const allowedRelative = modulePath === MODULE ? ALLOWED_RELATIVE_TARGETS : ALLOWED_IMPORT_GRAPH;
+  for (const spec of tokenImportSpecifiersFromTokens(tokens)) {
+    if (spec.startsWith('.')) {
+      const target = resolveImportTarget(spec, modulePath);
+      if (target === null || !allowedRelative.includes(target)) offenders.push(`${modulePath} -> ${target ?? spec}`);
+      continue;
+    }
+    if (!allowedBuiltins.includes(spec)) offenders.push(`${modulePath} -> ${spec}`);
+  }
+  return [...new Set(offenders)];
+}
+
 test('architecture: bench registry imports only node fs/path and P1 bench-contract', () => {
-  const specs = importSpecifiers(source);
+  const specs = tokenImportSpecifiers(source);
   assert.ok(specs.length > 0, 'bench registry should import its explicit dependencies');
   const offenders = [];
   for (const spec of specs) {
@@ -432,7 +599,7 @@ test('architecture: bench registry imports only node fs/path and P1 bench-contra
 });
 
 test('architecture: bench registry never imports MCP face, device adapters, native modules or Rune', () => {
-  const specs = importSpecifiers(source);
+  const specs = tokenImportSpecifiers(source);
   const forbiddenPatterns = [
     [/^\.\/mcp-face\.js$/u, 'MCP face'],
     [/^mcp\//u, 'MCP proxy'],
@@ -460,25 +627,50 @@ test('architecture: bench registry never imports MCP face, device adapters, nati
     assert.equal(code.includes(token), false, `${MODULE} must not reference ${token}`);
   }
   // 'serialport' appears only as a rejected persisted runtime field name; it must
-  // never be loaded as a dependency through require()/dynamic import().
-  assert.equal(/\brequire\s*\(\s*['"]serialport['"]/u.test(code), false);
-  assert.equal(/\bimport\s*\(\s*['"]serialport['"]/u.test(code), false);
+  // never be loaded as a dependency through require()/dynamic import()/getBuiltinModule().
+  assert.equal(
+    tokenImportSpecifiers(source).includes('serialport'),
+    false,
+    `${MODULE} must never load serialport through require()/import()/getBuiltinModule()`,
+  );
 });
 
 test('architecture: bench registry path is injected only; no hidden default root, SSH storage or claims coupling', () => {
   assert.equal(code.includes("'benches.json'"), true, 'the document filename is owned by this module');
-  const forbiddenTokens = [
-    'createSshStorage', 'JsonFileDocumentStore', 'resolveStorageRoot', 'resolveHostDirectory',
-    'storage-paths', 'device-claims', 'projects.json', 'homedir', 'process.env', 'localStorage',
-    'dataDir', 'createSshStorage',
-  ];
-  for (const token of forbiddenTokens) {
+  // 模块路径/文件名类引用本来就以字符串出现，按注释剥离后的源码查。
+  for (const token of ['storage-paths', 'device-claims', 'projects.json']) {
     assert.equal(code.includes(token), false, `${MODULE} must not depend on ${token}`);
   }
+  // 标识符/成员/调用只按 token 流判：普通字符串、模板文本与正则字面量里的同名单词不算依赖。
+  const tokens = tokenizeJs(source);
+  const identifiers = new Set(
+    tokens.filter((token) => token.type === 'identifier').map((token) => token.value),
+  );
+  for (const name of [
+    'createSshStorage', 'JsonFileDocumentStore', 'resolveStorageRoot', 'resolveHostDirectory',
+    'homedir', 'localStorage', 'dataDir',
+  ]) {
+    assert.equal(identifiers.has(name), false, `${MODULE} must not depend on ${name}`);
+  }
   // 中文注释可能提概念；代码区必须没有隐式根目录/旧存储调用。
-  assert.equal(/\bprocess\s*\.\s*env\b/u.test(code), false);
-  assert.equal(/\bhomedir\s*\(/u.test(code), false);
-  assert.equal(/\bnew\s+JsonFileDocumentStore\b/u.test(code), false);
+  assert.equal(
+    tokens.some((token, index) => isIdentifierToken(token, 'process')
+      && (isPunctToken(tokens[index + 1], '.') || isPunctToken(tokens[index + 1], '?.'))
+      && isIdentifierToken(tokens[index + 2], 'env')),
+    false,
+    `${MODULE} must not read process.env`,
+  );
+  assert.equal(
+    tokens.some((token, index) => isIdentifierToken(token, 'homedir') && isPunctToken(tokens[index + 1], '(')),
+    false,
+    `${MODULE} must not call homedir()`,
+  );
+  assert.equal(
+    tokens.some((token, index) => token.type === 'keyword' && token.value === 'new'
+      && isIdentifierToken(tokens[index + 1], 'JsonFileDocumentStore')),
+    false,
+    `${MODULE} must not construct JsonFileDocumentStore`,
+  );
 });
 
 test('architecture: bench registry exposes no MCP tool surface or dotted action literals', () => {
@@ -495,26 +687,31 @@ test('architecture: bench registry exposes no MCP tool surface or dotted action 
 
 
 /**
- * L1 静态边界说明：上面的 importSpecifiers 只能看静态可提取说明符；本测试额外禁止所有
- * 动态/间接模块加载写法（import()/require()/createRequire/getBuiltinModule/process.binding/
- * eval/Function/module.constructor），并用传递静态导入闭包钉住运行时依赖集合。
+ * L1 静态边界说明：说明符、禁用词、禁用成员与加载调用全部从同一份 token 流判定（模板插值
+ * 按真正的表达式出 token；普通字符串、模板文本、正则字面量与注释里的形似文本不算代码）；
+ * 本测试额外禁止所有动态/间接模块加载写法（import()/require()/createRequire/
+ * getBuiltinModule/process.binding/eval/Function/module.constructor），并用传递静态导入闭包
+ * 钉住运行时依赖集合。
  * 仍未覆盖的边界：原生扩展加载、外部进程/宿主注入模块或在字符串里拼装后交给未列入
  * 检查的反射入口（当前模块没有这类入口）——出现新反射面时必须先在此登记。
  */
 test('architecture: bench registry forbids computed or dynamic module loading', () => {
-  const offenders = [];
-  for (const [pattern, label] of FORBIDDEN_MODULE_LOADING_PATTERNS) {
-    if (pattern.test(code)) offenders.push(`${MODULE}: ${label}`);
-  }
-  assert.deepEqual(offenders, [], 'bench registry must not load modules dynamically or indirectly');
+  assert.deepEqual(
+    moduleLoadingViolationsFromTokens(tokenizeJs(source), MODULE),
+    [],
+    'bench registry must not load modules dynamically or indirectly',
+  );
   assert.deepEqual(
     structuralModuleLoadViolations(source, MODULE),
     [],
     'bench registry must not reach reflection/loaded-entry surfaces (computed members, Reflect.get, globalThis process access, function constructors)',
   );
-  // 变异红证：数组拼接出的动态 import 也必须被守卫识别。
+  // 变异红证：数组拼接出的动态 import 也必须从 token 流被守卫识别。
   const mutation = "const name = ['node', 'child_process'].join(':');\nconst mod = await import(name);";
-  assert.equal(/\bimport\s*\(/u.test(stripJsComments(mutation)), true);
+  assert.ok(
+    moduleLoadingViolationsFromTokens(tokenizeJs(mutation), MODULE).includes(`${MODULE}: dynamic import()`),
+    'dynamic import() must be detected from the token stream',
+  );
 });
 
 test('P2 变异红证：拆分字符串计算属性/Reflect/globalThis/函数构造器加载必须转红，正常写法不误伤', () => {
@@ -563,11 +760,11 @@ test('P2 变异红证：拆分字符串计算属性/Reflect/globalThis/函数构
     injectedOffenders.some((entry) => /globalThis|computed member access with string\/template key/u.test(entry)),
     `injected reviewer mutation must trip the guard: ${JSON.stringify(injectedOffenders)}`,
   );
-  // 旧正则本身看不到该拆分写法（证明必须靠结构化扫描而不是碰巧命中）。
-  const regexOffenders = FORBIDDEN_MODULE_LOADING_PATTERNS
-    .filter(([pattern]) => pattern.test(stripJsComments(reviewerMutation)))
-    .map(([, label]) => label);
-  assert.deepEqual(regexOffenders, [], 'split-string computed mutation has no contiguous forbidden identifier');
+  // 反例本身没有连续的禁用加载标识符（证明必须靠结构扫描而不是碰巧命中）。
+  const contiguousForbiddenNames = new Set(['require', 'createRequire', 'getBuiltinModule', 'eval', 'Function']);
+  const contiguousOffenders = tokenizeJs(reviewerMutation)
+    .filter((token) => token.type === 'identifier' && contiguousForbiddenNames.has(token.value));
+  assert.deepEqual(contiguousOffenders, [], 'split-string computed mutation has no contiguous forbidden identifier');
 
   // 同模块传递闭包中的每个文件都过结构化扫描（bench-contract 只登记 Reflect.get/ownKeys）。
   for (const modulePath of ALLOWED_IMPORT_GRAPH) {
@@ -577,6 +774,7 @@ test('P2 变异红证：拆分字符串计算属性/Reflect/globalThis/函数构
       [],
       `${modulePath} must stay free of reflection/indirect loading`,
     );
+    assert.deepEqual(l1GuardViolations(fileSource, modulePath), [], `${modulePath} must pass the L1 token guard`);
   }
 
   // 不误伤：当前模块合法的写法（process.platform/cwd/pid、方法定义 constructor、动态键下标）。
@@ -654,6 +852,146 @@ test('P2 变异红证：Unicode 标识符转义必须先解码再分类（转义
   assert.deepEqual(structuralModuleLoadViolations(legitEscaped, MODULE), []);
 });
 
+test('P2 变异红证：模板插值 ${…} 里的转义/拆分/可选链/计算属性加载必须被扫描（不得整体跳过）', () => {
+  // 评审反例 1：评审在模块末尾注入的真实加载片段，插值里是 `\u0070rocess`（实际加载 node:child_process）。
+  const interpolationProcessMutation = [
+    "const loaderProperty = ['getBuiltin', 'Module'].join('');",
+    'const hidden = `${(() => {',
+    "  const cp = \\u0070rocess[loaderProperty]('node:' + 'child_process');",
+    "  if (typeof cp.execFileSync === 'function') throw new Error('CHILD_PROCESS_LOADED');",
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  // 评审反例 2：`\u{67}lobalThis` + 拆分计算属性藏在插值里。
+  const interpolationGlobalThisMutation = [
+    'const hidden = `${(() => {',
+    "  const cp = \\u{67}lobalThis['pro' + 'cess']['getBuiltin' + 'Module']('node:' + 'child_process');",
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  // 评审反例 3：可选链 + 计算属性藏在插值里。
+  const interpolationOptionalMutation = [
+    'const hidden = `${(() => {',
+    "  const cp = globalThis?.['pro' + 'cess']?.['getBuiltin' + 'Module']?.('node:' + 'child_process');",
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  // 括号包裹的 process + 计算属性藏在插值里。
+  const interpolationParenMutation = [
+    'const hidden = `${(() => {',
+    "  const cp = (\\u0070rocess)['getBuiltin' + 'Module']('node:' + 'child_process');",
+    "  return 'ok';",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  // 插值内嵌套字符串、注释、正则与嵌套模板（含 `}`），扫描器不得提前结束插值。
+  const interpolationNestedLexicalMutation = [
+    'const hidden = `${(() => {',
+    '  const text = "} not the end";',
+    '  // } still a line comment',
+    '  /* } still a block comment */',
+    '  const re = /}/u;',
+    '  if (text) /}/u.test(text);',
+    "  const nested = `inner ${'}'}`;",
+    "  const cp = \\u0070rocess['getBuiltin' + 'Module']('node:' + 'child_process');",
+    "  return `${text}${re.source}${nested}${cp ? 'ok' : ''}`;",
+    '})()}`;',
+    'void hidden;',
+  ].join('\n');
+  const templateMutations = [
+    ['interpolation-process', interpolationProcessMutation, /process accessed indirectly/u],
+    ['interpolation-globalThis', interpolationGlobalThisMutation, /forbidden global\/loader identifier globalThis/u],
+    ['interpolation-optional-computed', interpolationOptionalMutation, /forbidden global\/loader identifier globalThis|computed member access with string\/template key/u],
+    ['interpolation-paren-process', interpolationParenMutation, /process accessed indirectly/u],
+    ['interpolation-nested-lexical', interpolationNestedLexicalMutation, /process accessed indirectly/u],
+  ];
+  for (const [label, mutation, expected] of templateMutations) {
+    const offenders = structuralModuleLoadViolations(mutation, MODULE);
+    assert.ok(offenders.length > 0, `${label}: template interpolation mutation must be rejected: ${mutation}`);
+    assert.ok(
+      offenders.some((entry) => expected.test(entry)),
+      `${label}: expected ${expected} in ${JSON.stringify(offenders)}`,
+    );
+    assert.ok(l1GuardViolations(mutation, MODULE).length > 0, `${label}: combined L1 guard must reject the mutation`);
+    // 整段注入真实模块源码后同样转红。
+    const injectedOffenders = structuralModuleLoadViolations(`${source}\n${mutation}\n`, MODULE);
+    assert.ok(
+      injectedOffenders.some((entry) => expected.test(entry)),
+      `${label}: injected mutation into module must trip the guard: ${JSON.stringify(injectedOffenders)}`,
+    );
+    assert.ok(l1GuardViolations(`${source}\n${mutation}\n`, MODULE).length > 0, `${label}: injected mutation must fail L1`);
+  }
+  // 插值表达式 token 真正进入同一 token 流：转义已被解码为 process。
+  const interpolationTokens = tokenizeJs(interpolationProcessMutation);
+  assert.ok(
+    interpolationTokens.some((token) => token.type === 'identifier' && token.value === 'process'),
+    'template interpolation tokens must be emitted as normal identifiers',
+  );
+  // 正控：同一段转义写在模板外仍然是红的（不能靠放宽模板外规则换取通过）。
+  for (const outsideMutation of [
+    'const proc = \\u0070rocess;',
+    'const loader = \\u0070rocess.getBuiltinModule;',
+    "const loader = \\u{67}lobalThis['pro' + 'cess']['getBuiltin' + 'Module'];",
+  ]) {
+    assert.ok(
+      structuralModuleLoadViolations(outsideMutation, MODULE).length > 0,
+      `outside-template escape control must stay red: ${outsideMutation}`,
+    );
+  }
+});
+
+test('P2 负控：普通字符串、模板文本、正则字面量与注释里的形似加载文本不得误报', () => {
+  const baselineSpecs = tokenImportSpecifiers(source);
+  assert.deepEqual(
+    baselineSpecs,
+    ['node:fs/promises', 'node:path', './bench-contract.js'],
+    'bench registry static specifiers come from real import declarations only',
+  );
+  const negativeControls = [
+    [
+      'comment-only',
+      "// process.getBuiltinModule('node:child_process') and constructor\n/* \\u0070rocess.getBuiltinModule('node:child_process') */",
+    ],
+    ['string-only', "const note = \"process.getBuiltinModule('node:child_process')\";"],
+    ['template-text-only', 'const note = `process.getBuiltinModule and constructor are text`;'],
+    ['regex-only', 'const pattern = /\\u0070rocess\\.getBuiltinModule|constructor/u;'],
+  ];
+  for (const [label, control] of negativeControls) {
+    const injected = `${source}\n${control}\n`;
+    assert.deepEqual(
+      structuralModuleLoadViolations(injected, MODULE),
+      [],
+      `${label}: string/template-text/regex/comment text must not be flagged as reflection or loading code`,
+    );
+    assert.deepEqual(
+      moduleLoadingViolationsFromTokens(tokenizeJs(injected), MODULE),
+      [],
+      `${label}: lookalike text must not be flagged as a module loading call`,
+    );
+    assert.deepEqual(
+      tokenImportSpecifiers(injected),
+      baselineSpecs,
+      `${label}: lookalike text must not add module specifiers`,
+    );
+    assert.deepEqual(l1GuardViolations(injected, MODULE), [], `${label}: combined L1 guard must stay green`);
+  }
+  // 合法模板插值表达式不误伤：允许的 process 成员照常通过。
+  for (const legitTemplate of [
+    'const label = `${process.platform}:${process.pid}`;',
+    'const cwd = `${process.cwd()}`;',
+    'const text = `${entries.map(([key, child]) => `${key}:${child}`).join("\\n")}`;',
+  ]) {
+    assert.deepEqual(
+      structuralModuleLoadViolations(legitTemplate, MODULE),
+      [],
+      `legit template expression must stay green: ${legitTemplate}`,
+    );
+  }
+});
+
 test('architecture: transitive static import graph stays inside the bench storage closure', () => {
   const allowedSet = new Set(ALLOWED_IMPORT_GRAPH);
   const seen = new Set();
@@ -668,15 +1006,15 @@ test('architecture: transitive static import graph stays inside the bench storag
       continue;
     }
     const fileSource = readFileSync(path.join(ROOT, modulePath), 'utf8');
-    const fileCode = stripJsComments(fileSource);
-    for (const [pattern, label] of FORBIDDEN_MODULE_LOADING_PATTERNS) {
-      if (pattern.test(fileCode)) offenders.push(`${modulePath}: ${label}`);
+    const fileTokens = tokenizeJs(fileSource);
+    for (const violation of moduleLoadingViolationsFromTokens(fileTokens, modulePath)) {
+      offenders.push(violation);
     }
-    for (const violation of structuralModuleLoadViolations(fileSource, modulePath)) {
+    for (const violation of structuralModuleLoadViolationsFromTokens(fileTokens, modulePath)) {
       offenders.push(violation);
     }
     const allowedBuiltins = ALLOWED_BUILTINS_BY_MODULE[modulePath] ?? [];
-    for (const spec of importSpecifiers(fileSource)) {
+    for (const spec of tokenImportSpecifiersFromTokens(fileTokens)) {
       if (spec.startsWith('.')) {
         const target = resolveImportTarget(spec, modulePath);
         if (target === null || !allowedSet.has(target)) offenders.push(`${modulePath} -> ${target ?? spec}`);
