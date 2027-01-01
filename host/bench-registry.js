@@ -50,11 +50,12 @@
  * 单队列事务与 revision
  * - 所有公开读/写都进入按规范化绝对路径共享的串行事务资源。路径键在构造时固化绝对路径，
  *   每个事务通过必需的注入能力 `realpath` 解析符号链接（文件不存在时解析最近存在的祖先
- *   再拼回余段），Windows 路径折叠大小写；`realpath` 缺失、返回值无效或抛出非 `ENOENT`
- *   错误时返回稳定 `bench-registry/storage-unavailable`（reason `canonicalize-failed`），
- *   绝不退回未规范化路径进入共享队列。同进程内不同实例/相对路径/大小写/符号链接别名都
- *   落到同一条队列。跨进程并发不由本模块串行化，组合根必须保证单一写入 Host 进程或在外层
- *   加文件锁。
+ *   再拼回余段），返回值再按平台规范化（点段、重复分隔符、尾部分隔符、Windows 混合分隔符），
+ *   规范化结果同时用于 I/O 与共享队列键，Windows 路径折叠大小写；`realpath` 缺失、返回值
+ *   无效或抛出非 `ENOENT` 错误时返回稳定 `bench-registry/storage-unavailable`（reason
+ *   `canonicalize-failed`），绝不退回未规范化路径进入共享队列。同进程内不同实例/相对路径/
+ *   大小写/符号链接别名都落到同一条队列。跨进程并发不由本模块串行化，组合根必须保证单一
+ *   写入 Host 进程或在外层加文件锁。
  * - 每个事务都在队列内重新读取磁盘文本、严格解析、校验、比较 revision、检查冲突、构造私有
  *   副本、原子写入；只有写入成功后才把结果返回给调用方。本模块不保留跨事务的权威内存副本，
  *   因此失败事务不可能留下“内存已变、磁盘未变”的状态；同实例/冷启动读取都只能看到完整的
@@ -169,8 +170,8 @@ export const BENCH_REGISTRY_SECURITY_CONTRACT = Object.freeze({
   powerLossDurability: 'posix-file-and-created-directory-chain-fsync; windows-file-only-no-directory-guarantee',
   persistedSecretFields: 'forbidden-by-P1-contract',
   concurrencyScope: 'single-process-shared-queue-by-canonical-path; cross-process-lock-not-provided',
-  pathCanonicalization: 'required-realpath; failure-returns-storage-unavailable-never-unresolved-key',
-  readFileResult: 'buffer-or-uint8array-only; string-or-other-results-rejected-as-adapter-error',
+  pathCanonicalization: 'required-realpath; realpath-result-platform-normalized-for-io-and-queue-key; failure-returns-storage-unavailable-never-unresolved-key',
+  readFileResult: 'buffer-or-uint8array-only; verified-bytes-copied-before-fatal-decode; string-or-other-results-rejected-as-adapter-error',
 });
 
 const DOCUMENT_FIELD_SET = new Set(BENCH_REGISTRY_DOCUMENT_FIELDS);
@@ -1078,6 +1079,27 @@ function assertNonEmptyString(value, name) {
   return value;
 }
 
+/**
+ * 按平台规则规范化绝对路径：解析点段、折叠重复分隔符、去掉非根路径的尾部分隔符
+ * （Windows 统一为 `\` 并识别 UNC/盘符根）。返回 null 表示不是可用的绝对路径。
+ * realpath 的返回值必须经过这里，规范结果同时用于文件 I/O 与共享队列键，避免同一物理
+ * 文件的 `./`、`//`、尾斜杠或 Windows 混合分隔符别名被分进不同队列。
+ */
+function canonicalizeAbsolutePath(value, pathOps) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  if (value.includes('\0')) return null;
+  if (!pathOps.isAbsolute(value)) return null;
+  let normalized = pathOps.normalize(value);
+  if (!pathOps.isAbsolute(normalized)) return null;
+  const root = pathOps.parse(normalized).root;
+  if (normalized !== root) {
+    const trailing = pathOps === pathModule.win32 ? /[\\/]+$/u : /\/+$/u;
+    const trimmed = normalized.replace(trailing, '');
+    if (trimmed.length > 0 && pathOps.isAbsolute(trimmed)) normalized = trimmed;
+  }
+  return normalized;
+}
+
 let fallbackTmpCounter = 0;
 
 /**
@@ -1100,6 +1122,44 @@ function enqueueSharedPath(key, operation) {
 }
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+// %TypedArray% 原型上的内建 getter：读的是内部槽，不触发 Proxy trap，也不会被
+// `Object.setPrototypeOf({}, Uint8Array.prototype)` 或子类覆盖的属性骗过。
+const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype);
+const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, Symbol.toStringTag)?.get;
+const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, 'buffer')?.get;
+const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, 'byteOffset')?.get;
+const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, 'byteLength')?.get;
+
+/**
+ * 验证 `readFile` 结果并复制出自有字节数组：只有带真实 [[ViewedArrayBuffer]] 内部槽、
+ * `[[TypedArrayName]] === 'Uint8Array'`（含 Buffer 与真实子类）、且未脱离的视图才通过。
+ * 品牌判断、detached 检查和字节复制全部收在本函数的 try/catch 内：Proxy、伪原型对象、
+ * getPrototypeOf 抛错的 Proxy、detached view 或复制失败都返回 null，由调用方统一映射为
+ * `bench-registry/storage-unavailable` / `invalid-read-result`，绝不进入 fatal decoder。
+ */
+function copyVerifiedReadBytes(raw) {
+  try {
+    if (!ArrayBuffer.isView(raw)) return null;
+    if (typeof TYPED_ARRAY_TAG_GETTER !== 'function'
+      || typeof TYPED_ARRAY_BUFFER_GETTER !== 'function'
+      || typeof TYPED_ARRAY_BYTE_OFFSET_GETTER !== 'function'
+      || typeof TYPED_ARRAY_BYTE_LENGTH_GETTER !== 'function') {
+      return null;
+    }
+    if (TYPED_ARRAY_TAG_GETTER.call(raw) !== 'Uint8Array') return null;
+    const buffer = TYPED_ARRAY_BUFFER_GETTER.call(raw);
+    const byteOffset = TYPED_ARRAY_BYTE_OFFSET_GETTER.call(raw);
+    const byteLength = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(raw);
+    // detached ArrayBuffer 在这里构造视图会抛 TypeError/RangeError；不能当成零字节日志。
+    const view = new Uint8Array(buffer, byteOffset, byteLength);
+    const copy = new Uint8Array(byteLength);
+    copy.set(view);
+    return copy;
+  } catch {
+    return null;
+  }
+}
 
 /* ─────────────────────────── 事务式注册表 ─────────────────────────── */
 
@@ -1205,13 +1265,16 @@ export class BenchRegistry {
         probe = parent;
         continue;
       }
-      if (typeof real !== 'string' || real.length === 0 || !pathOps.isAbsolute(real)) {
+      const normalizedReal = canonicalizeAbsolutePath(real, pathOps);
+      if (normalizedReal === null) {
         return { ok: false, failure: this.#canonicalizeFailure('invalid-realpath') };
       }
-      return {
-        ok: true,
-        path: suffix.length === 0 ? real : pathOps.join(real, ...suffix),
-      };
+      const joined = suffix.length === 0 ? normalizedReal : pathOps.join(normalizedReal, ...suffix);
+      const canonical = canonicalizeAbsolutePath(joined, pathOps);
+      if (canonical === null) {
+        return { ok: false, failure: this.#canonicalizeFailure('invalid-realpath') };
+      }
+      return { ok: true, path: canonical };
     }
     return { ok: false, failure: this.#canonicalizeFailure('realpath-depth-exceeded') };
   }
@@ -1257,10 +1320,11 @@ export class BenchRegistry {
       };
     }
     let text;
-    if (raw instanceof Uint8Array) {
-      // Buffer 是 Uint8Array 子类；只有字节结果能走 fatal UTF-8 解码。
+    const verifiedBytes = copyVerifiedReadBytes(raw);
+    if (verifiedBytes !== null) {
+      // 只有已验证的真实 Buffer/Uint8Array 字节副本进入 fatal 解码，解码异常只代表非法 UTF-8。
       try {
-        text = UTF8_DECODER.decode(raw);
+        text = UTF8_DECODER.decode(verifiedBytes);
       } catch {
         return {
           ok: false,
@@ -1273,7 +1337,8 @@ export class BenchRegistry {
         };
       }
     } else {
-      // 字符串结果可能已在上游被非 fatal 解码，无法区分真实 U+FFFD 与替换字符，
+      // 字符串结果可能已在上游被非 fatal 解码，无法区分真实 U+FFFD 与替换字符；
+      // 伪原型/Proxy/detached view 等畸形对象同样按不支持的适配器结果拒绝，
       // 因此严格入口只接受字节，不提供隐式文本入口。
       const cause = typeof raw === 'string' ? 'string-read-result' : 'unsupported-read-result';
       return {

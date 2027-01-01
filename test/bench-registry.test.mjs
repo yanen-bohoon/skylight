@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod as realChmod, mkdtemp, rm, stat, writeFile as realWriteFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix as pathPosix, win32 as pathWin32 } from 'node:path';
 
 import {
   BENCH_ERROR_CODES,
@@ -2312,8 +2312,10 @@ test('复审 P1(1)：realpath 是必需注入能力；缺失/无效/出错返回
     assert.equal(base.hasFile(real), false);
   }
 
-  // 返回值无效（空串/非字符串/相对路径）→ 稳定存储错误，不继续使用未规范化键。
-  for (const [label, badValue] of [['empty', ''], ['non-string', 42], ['relative', 'relative/benches.json']]) {
+  // 返回值无效（空串/非字符串/相对路径/含 NUL）→ 稳定存储错误，不继续使用未规范化键。
+  for (const [label, badValue] of [
+    ['empty', ''], ['non-string', 42], ['relative', 'relative/benches.json'], ['nul', '/physical/benches\u0000.json'],
+  ]) {
     const base = createFakeFileSystem();
     const fs = { ...base, async realpath() { return badValue; } };
     const store = makeStore(fs);
@@ -2477,4 +2479,232 @@ test('复审 P1(2)：readFile 只接受 Buffer/Uint8Array，字符串结果返�
   }
 
   assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.readFileResult, /buffer-or-uint8array-only/u);
+});
+
+/* ─────────────────────────── 10. 复审增量 P1/P2 回归（realpath 规范化 / 畸形字节结果） ─────────────────────────── */
+
+// 适配器内部把多种拼写映射到同一物理文件；rawPaths 记录注册表实际传入 I/O 的路径。
+const makeMappedAliasFs = (base, { mapPath, realpathFor, rawPaths, renameDelayMs = 25 }) => {
+  const record = (value) => {
+    if (rawPaths !== undefined) rawPaths.push(value);
+    return value;
+  };
+  return {
+    readFile: (value, ...rest) => base.readFile(mapPath(record(value)), ...rest),
+    writeFile: (value, data, ...rest) => base.writeFile(mapPath(record(value)), data, ...rest),
+    async rename(from, to) {
+      record(from);
+      record(to);
+      if (renameDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, renameDelayMs));
+      return base.rename(mapPath(from), mapPath(to));
+    },
+    mkdir: (value, ...rest) => base.mkdir(mapPath(record(value)), ...rest),
+    chmod: (value, ...rest) => base.chmod(mapPath(record(value)), ...rest),
+    unlink: (value, ...rest) => base.unlink(mapPath(record(value)), ...rest),
+    fsyncFile: (value, ...rest) => base.fsyncFile(mapPath(record(value)), ...rest),
+    fsyncDirectory: (value, ...rest) => base.fsyncDirectory(mapPath(record(value)), ...rest),
+    realpath: async (value) => realpathFor(String(value)),
+  };
+};
+
+const posixMapToPhysical = (value) => {
+  const text = pathPosix.normalize(String(value)).replace(/(.)\/+$/u, '$1');
+  if (text === '/entry/benches.json') return '/physical/benches.json';
+  if (text === '/entry') return '/physical';
+  return text;
+};
+
+const putBench = (registry, bench) => registry.put({
+  projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench),
+});
+
+const assertConcurrentPutsPreserveBoth = async (results, base, physicalPath, projects) => {
+  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+  assert.equal(results[1].ok, true, JSON.stringify(results[1]));
+  assert.deepEqual(results.map((result) => result.revision).sort(), [1, 2]);
+  const disk = JSON.parse(base.readText(physicalPath));
+  assert.equal(disk.revision, 2, 'both records retained in one shared queue');
+  assert.deepEqual(Object.keys(disk.projects).sort(), [...projects].sort());
+};
+
+const assertPosixIoPathsNormalized = (rawPaths) => {
+  assert.ok(rawPaths.length > 0, 'adapter must see the registry I/O');
+  for (const raw of rawPaths) {
+    assert.equal(typeof raw, 'string');
+    assert.equal(raw, pathPosix.normalize(raw), `I/O must use the normalized realpath: ${raw}`);
+    if (raw.length > 1) {
+      assert.equal(raw.endsWith('/'), false, `I/O must not use a trailing separator: ${raw}`);
+    }
+  }
+};
+
+test('复审 P1(3)：realpath 返回值按平台规范化后同时用于 I/O 与共享队列键，绝不双成功丢记录', async () => {
+  // 专家反例原文：一个适配器对两个别名分别返回 /physical/./benches.json 与 /physical//benches.json。
+  {
+    const base = createFakeFileSystem();
+    const rawPaths = [];
+    const fs = makeMappedAliasFs(base, {
+      mapPath: posixMapToPhysical,
+      rawPaths,
+      realpathFor: async (value) => {
+        if (value === '/physical/benches.json') return '/physical/./benches.json';
+        if (value === '/entry/benches.json') return '/physical//benches.json';
+        if (value === '/physical' || value === '/entry' || value === '/') return value;
+        const error = new Error(`ENOENT: ${value}`);
+        error.code = 'ENOENT';
+        throw error;
+      },
+    });
+    const [benchA, benchB] = [
+      makeBench({ projectKey: 'project-a-mixed', mac: 'AA:BB:CC:DD:EE:81', serial: 'MIXED-A' }),
+      makeBench({ projectKey: 'project-b-mixed', mac: 'AA:BB:CC:DD:EE:82', serial: 'MIXED-B' }),
+    ];
+    const results = await Promise.all([
+      putBench(createBenchRegistry({ path: '/physical/benches.json', fs, platform: 'linux', tmpIdFactory: () => 'mixed-a' }), benchA),
+      putBench(createBenchRegistry({ path: '/entry/benches.json', fs, platform: 'linux', tmpIdFactory: () => 'mixed-b' }), benchB),
+    ]);
+    await assertConcurrentPutsPreserveBoth(results, base, '/physical/benches.json', [benchA.projectKey, benchB.projectKey]);
+    assertPosixIoPathsNormalized(rawPaths);
+  }
+
+  // 点段、重复分隔符、尾部分隔符、.. 段别名：同一物理文件必须共享队列。
+  for (const [label, leftReal, rightReal] of [
+    ['dot', '/physical/./benches.json', '/physical/benches.json'],
+    ['double-slash', '/physical//benches.json', '/physical/benches.json'],
+    ['trailing-slash', '/physical/benches.json/', '/physical/benches.json'],
+    ['dotdot', '/physical/../physical/benches.json', '/physical/benches.json'],
+  ]) {
+    const base = createFakeFileSystem();
+    const rawPaths = [];
+    const returns = new Map([
+      ['/physical/benches.json', leftReal],
+      ['/entry/benches.json', rightReal],
+    ]);
+    const fs = makeMappedAliasFs(base, {
+      mapPath: posixMapToPhysical,
+      rawPaths,
+      realpathFor: async (value) => {
+        if (returns.has(value)) return returns.get(value);
+        const normalized = pathPosix.normalize(value).replace(/(.)\/+$/u, '$1');
+        if (normalized === '/physical' || normalized === '/entry' || normalized === '/') return normalized;
+        const error = new Error(`ENOENT: ${value}`);
+        error.code = 'ENOENT';
+        throw error;
+      },
+    });
+    const benchA = makeBench({ projectKey: `project-a-${label}`, mac: 'AA:BB:CC:DD:EE:83', serial: `ALIAS-A-${label}` });
+    const benchB = makeBench({ projectKey: `project-b-${label}`, mac: 'AA:BB:CC:DD:EE:84', serial: `ALIAS-B-${label}` });
+    const results = await Promise.all([
+      putBench(createBenchRegistry({ path: '/physical/benches.json', fs, platform: 'linux', tmpIdFactory: () => `${label}-a` }), benchA),
+      putBench(createBenchRegistry({ path: '/entry/benches.json', fs, platform: 'linux', tmpIdFactory: () => `${label}-b` }), benchB),
+    ]);
+    await assertConcurrentPutsPreserveBoth(results, base, '/physical/benches.json', [benchA.projectKey, benchB.projectKey]);
+    assertPosixIoPathsNormalized(rawPaths);
+  }
+
+  // Windows 混合分隔符 + 大小写 + 点段 + 尾斜杠别名：规范化后 I/O 与队列键一致。
+  {
+    const base = createFakeFileSystem({}, { caseInsensitive: true });
+    const rawPaths = [];
+    const upper = 'C:\\Probe\\Benches.JSON';
+    const lower = 'c:/probe/./benches.json';
+    const norm = (value) => pathWin32.normalize(String(value)).toLowerCase();
+    const physicalWin = (value) => {
+      const normalized = pathWin32.normalize(String(value));
+      const root = pathWin32.parse(normalized).root;
+      return normalized === root ? normalized : normalized.replace(/[\\/]+$/u, '');
+    };
+    const fs = makeMappedAliasFs(base, {
+      mapPath: physicalWin,
+      rawPaths,
+      realpathFor: async (value) => {
+        if (norm(value) === norm(upper)) return 'C:/Probe//./Benches.JSON';
+        if (norm(value) === norm(lower)) return 'c:\\PROBE\\benches.json\\';
+        if (norm(value) === norm('C:\\Probe') || norm(value) === norm('C:\\')) return value;
+        const error = new Error(`ENOENT: ${value}`);
+        error.code = 'ENOENT';
+        throw error;
+      },
+    });
+    const benchA = makeBench({ projectKey: 'project-a-winmix', mac: 'AA:BB:CC:DD:EE:85', serial: 'WIN-A' });
+    const benchB = makeBench({ projectKey: 'project-b-winmix', mac: 'AA:BB:CC:DD:EE:86', serial: 'WIN-B' });
+    const results = await Promise.all([
+      putBench(createBenchRegistry({ path: upper, fs, platform: 'win32', tmpIdFactory: () => 'win-a' }), benchA),
+      putBench(createBenchRegistry({ path: lower, fs, platform: 'win32', tmpIdFactory: () => 'win-b' }), benchB),
+    ]);
+    await assertConcurrentPutsPreserveBoth(results, base, upper, [benchA.projectKey, benchB.projectKey]);
+    assert.ok(rawPaths.length > 0);
+    for (const raw of rawPaths) {
+      assert.equal(raw, pathWin32.normalize(raw), `Windows I/O must use the normalized realpath: ${raw}`);
+      assert.equal(raw.includes('/'), false, `Windows I/O must not keep mixed '/' separators: ${raw}`);
+      const root = pathWin32.parse(raw).root;
+      if (raw !== root) {
+        assert.equal(/[\\/]$/u.test(raw), false, `Windows I/O must not keep a trailing separator: ${raw}`);
+      }
+    }
+  }
+
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.pathCanonicalization, /required-realpath/u);
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.pathCanonicalization, /platform-normalized/u);
+});
+
+test('复审 P2(3)：伪原型/Proxy/抛错 Proxy/detached view 统一返回适配器错误；真实 Buffer/offset view/子类继续通过', async () => {
+  const bench = makeBench({ projectKey: PROJECT_A, mac: 'AA:BB:CC:DD:EE:87', serial: 'MALFORMED-1', alias: 'café' });
+  const payload = Buffer.from(`${JSON.stringify({
+    version: 1,
+    revision: 1,
+    projects: { [bench.projectKey]: { [bench.benchId]: bench } },
+  }, null, 2)}\n`, 'utf8');
+  const emptyJson = new Uint8Array([0x7b, 0x7d]);
+  const spoofPrototype = Object.setPrototypeOf({}, Uint8Array.prototype);
+  const spoofCreate = Object.create(Uint8Array.prototype);
+  const proxy = new Proxy(new Uint8Array(payload), {});
+  const proxyThrows = new Proxy(new Uint8Array(payload), {
+    getPrototypeOf() { throw new TypeError('proxy getPrototypeOf'); },
+  });
+  const detached = new Uint8Array(emptyJson);
+  structuredClone(detached, { transfer: [detached.buffer] });
+  assert.equal(detached.byteLength, 0, 'fixture view is really detached');
+
+  const malformed = [
+    ['spoof-prototype', spoofPrototype],
+    ['spoof-prototype-create', spoofCreate],
+    ['proxy-empty-handler', proxy],
+    ['proxy-getPrototypeOf-throws', proxyThrows],
+    ['detached-view', detached],
+  ];
+  for (const [label, value] of malformed) {
+    const base = createFakeFileSystem();
+    base.setFileBytes(PATH, payload); // 磁盘上是合法文档，畸形读取结果不能退化成空文件或正常加载
+    const fs = { ...base, async readFile() { return value; } };
+    const listed = await makeStore(fs).list(bench.projectKey);
+    assertFailure(listed, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(listed.details.cause, 'unsupported-read-result', label);
+    assert.equal(listed.benches, undefined, label);
+    assert.equal(base.writes.length, 0, label);
+    const putFailure = await makeStore(fs).put({
+      projectKey: bench.projectKey, bench, expectedRevision: 0, hostEvidence: hostEvidenceFor(bench),
+    });
+    assertFailure(putFailure, BENCH_REGISTRY_ERROR_CODES.STORAGE_UNAVAILABLE, 'invalid-read-result');
+    assert.equal(putFailure.details.cause, 'unsupported-read-result', label);
+    assert.equal(base.writes.length, 0, label);
+  }
+
+  // 正控：真实 Buffer、带 byteOffset 的 Uint8Array view、Uint8Array 子类继续通过。
+  class BytesSubclass extends Uint8Array {}
+  const padded = Buffer.concat([Buffer.from([0x00, 0x01]), payload, Buffer.from([0x02])]);
+  const positives = [
+    ['buffer', Buffer.from(payload)],
+    ['uint8-offset-view', new Uint8Array(padded.buffer, padded.byteOffset + 2, payload.length)],
+    ['uint8-subclass', new BytesSubclass(payload)],
+  ];
+  for (const [label, value] of positives) {
+    const base = createFakeFileSystem();
+    const fs = { ...base, async readFile() { return value; } };
+    const listed = await makeStore(fs).list(bench.projectKey);
+    assert.equal(listed.ok, true, `${label}: ${JSON.stringify(listed)}`);
+    assert.equal(listed.benches[0].alias, 'café', label);
+  }
+
+  assert.match(BENCH_REGISTRY_SECURITY_CONTRACT.readFileResult, /verified-bytes-copied-before-fatal-decode/u);
 });

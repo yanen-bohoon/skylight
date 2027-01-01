@@ -74,6 +74,10 @@ const JS_KEYWORDS = new Set([
   'import', 'in', 'instanceof', 'let', 'new', 'null', 'of', 'return', 'super', 'switch', 'this',
   'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
 ]);
+// ECMAScript IdentifierStart / IdentifierPart（含 `$`、`_` 与 ZWNJ/ZWJ）。
+const IDENTIFIER_START = /[\p{ID_Start}_$]/u;
+const IDENTIFIER_PART = /[\p{ID_Continue}$\u200c\u200d]/u;
+const HEX_ESCAPE = /^[0-9A-Fa-f]+$/u;
 const EXPRESSION_PREFIX_KEYWORDS = new Set([
   'return', 'typeof', 'void', 'delete', 'in', 'instanceof', 'new', 'throw', 'case', 'do',
   'else', 'yield', 'await', 'of', 'extends', 'default',
@@ -203,6 +207,57 @@ function readRegexEnd(code, start) {
   return index;
 }
 
+/**
+ * 解码标识符位置上的 Unicode 转义（`\uXXXX` 与 `\u{...}`）；返回 null 表示不是合法转义。
+ * ECMAScript 允许标识符里出现转义，`\u0070rocess` 在运行期就是 `process`，tokenizer 必须
+ * 先解码再分类，否则转义写法可以绕过所有按标识符名匹配的守卫。
+ */
+function readIdentifierEscape(code, start) {
+  if (code[start] !== '\\' || code[start + 1] !== 'u') return null;
+  if (code[start + 2] === '{') {
+    const close = code.indexOf('}', start + 3);
+    if (close < 0) return null;
+    const hex = code.slice(start + 3, close);
+    if (hex.length === 0 || hex.length > 6 || !HEX_ESCAPE.test(hex)) return null;
+    const codePoint = Number.parseInt(hex, 16);
+    if (codePoint > 0x10ffff) return null;
+    return { value: String.fromCodePoint(codePoint), end: close + 1 };
+  }
+  const hex = code.slice(start + 2, start + 6);
+  if (hex.length !== 4 || !HEX_ESCAPE.test(hex)) return null;
+  return { value: String.fromCharCode(Number.parseInt(hex, 16)), end: start + 6 };
+}
+
+/** 读取一个 IdentifierName（含转义），返回解码后的名字与原始跨度；不是标识符返回 null。 */
+function readIdentifier(code, start) {
+  let end = start;
+  let value = '';
+  let escaped = false;
+  let first = true;
+  while (end < code.length) {
+    const char = code[end];
+    if (char === '\\') {
+      const escape = readIdentifierEscape(code, end);
+      if (escape === null) return null;
+      if (first ? !IDENTIFIER_START.test(escape.value) : !IDENTIFIER_PART.test(escape.value)) return null;
+      value += escape.value;
+      escaped = true;
+      end = escape.end;
+      first = false;
+      continue;
+    }
+    if (first ? IDENTIFIER_START.test(char) : IDENTIFIER_PART.test(char)) {
+      value += char;
+      end += 1;
+      first = false;
+      continue;
+    }
+    break;
+  }
+  if (first) return null;
+  return { value, end, escaped };
+}
+
 function tokenizeJs(source) {
   const code = stripJsComments(source);
   const tokens = [];
@@ -239,12 +294,16 @@ function tokenizeJs(source) {
       index = end;
       continue;
     }
-    if (/[A-Za-z_$]/u.test(char)) {
-      let end = index + 1;
-      while (end < code.length && /[\w$]/u.test(code[end])) end += 1;
-      const word = code.slice(index, end);
-      tokens.push({ type: JS_KEYWORDS.has(word) ? 'keyword' : 'identifier', value: word, start: index, end });
-      index = end;
+    const identifier = readIdentifier(code, index);
+    if (identifier !== null) {
+      tokens.push({
+        type: JS_KEYWORDS.has(identifier.value) ? 'keyword' : 'identifier',
+        value: identifier.value,
+        escaped: identifier.escaped,
+        start: index,
+        end: identifier.end,
+      });
+      index = identifier.end;
       continue;
     }
     if (/[0-9]/u.test(char)) {
@@ -541,6 +600,58 @@ test('P2 变异红证：拆分字符串计算属性/Reflect/globalThis/函数构
     structuralModuleLoadViolations(legit, MODULE).some((entry) => entry.includes('Reflect.get')),
     'bench-registry has no Reflect allowlist entry',
   );
+});
+
+test('P2 变异红证：Unicode 标识符转义必须先解码再分类（转义 process/globalThis/getBuiltinModule/constructor）', () => {
+  const escapedCases = [
+    // 评审反例：`\u0070rocess` 在运行期就是 `process`，配合拼接属性名真实加载 node:child_process。
+    ['escaped-process-computed', 'const indirectBuiltinLoader = \\u0070rocess[loaderProperty];', /process accessed indirectly/u],
+    ['escaped-process-brace', 'const proc = \\u{70}rocess;', /process accessed indirectly/u],
+    ['escaped-process-non-direct', 'const loader = \\u0070rocess.getBuiltinModule;', /process accessed indirectly|getBuiltinModule/u],
+    ['escaped-globalThis', 'const loader = \\u0067lobalThis;', /forbidden global\/loader identifier globalThis/u],
+    ['escaped-globalThis-mixed', "const loader = gl\\u006fbalThis['process'];", /forbidden global\/loader identifier globalThis/u],
+    ['escaped-globalThis-brace', 'const loader = \\u{67}lobalThis;', /forbidden global\/loader identifier globalThis/u],
+    ['escaped-getBuiltinModule-identifier', 'const loader = \\u0067etBuiltinModule;', /forbidden global\/loader identifier getBuiltinModule/u],
+    ['escaped-getBuiltinModule-member', 'const loader = process.getBuiltin\\u004dodule;', /forbidden member \.getBuiltinModule/u],
+    ['escaped-getBuiltinModule-brace', 'const loader = process.getBuiltin\\u{4d}odule;', /forbidden member \.getBuiltinModule/u],
+    ['escaped-constructor-identifier', 'const ctor = \\u0063onstructor;', /constructor identifier outside method definition/u],
+    ['escaped-constructor-member', "const load = [].c\\u006fnstructor('return process')();", /forbidden member \.constructor/u],
+    ['escaped-constructor-brace', 'const load = \\u{63}onstructor;', /constructor identifier outside method definition/u],
+  ];
+  for (const [label, mutation, expected] of escapedCases) {
+    const offenders = structuralModuleLoadViolations(mutation, MODULE);
+    assert.ok(offenders.length > 0, `${label}: escaped identifier mutation must be rejected: ${mutation}`);
+    assert.ok(
+      offenders.some((entry) => expected.test(entry)),
+      `${label}: expected ${expected} in ${JSON.stringify(offenders)}`,
+    );
+  }
+
+  // 评审原文整段注入真实模块源码后必须转红，且真实模块本身保持零违规。
+  const reportMutation = [
+    "const loaderProperty = ['getBuiltin', 'Module'].join('');",
+    'const indirectBuiltinLoader = \\u0070rocess[loaderProperty];',
+    'const forbiddenBuiltin = typeof indirectBuiltinLoader === \'function\'',
+    "  ? indirectBuiltinLoader('node:' + 'child_process')",
+    '  : null;',
+    'if (forbiddenBuiltin && typeof forbiddenBuiltin.execFileSync === \'function\') {',
+    "  throw new Error('CHILD_PROCESS_LOADED');",
+    '}',
+  ].join('\n');
+  assert.deepEqual(structuralModuleLoadViolations(source, MODULE), []);
+  const injectedOffenders = structuralModuleLoadViolations(`${source}\n${reportMutation}\n`, MODULE);
+  assert.ok(
+    injectedOffenders.some((entry) => /process accessed indirectly/u.test(entry)),
+    `injected escaped-process mutation must trip the guard: ${JSON.stringify(injectedOffenders)}`,
+  );
+
+  // 不误伤：转义后是普通名字、或转义的方法名仍处于方法定义位置时保持通过。
+  const legitEscaped = [
+    'const gr\\u006fup = 1;',
+    'const \\u0070latform = process.platform;',
+    'class Demo { c\\u006fnstructor(options) { this.#fs = options.fs; } }',
+  ].join('\n');
+  assert.deepEqual(structuralModuleLoadViolations(legitEscaped, MODULE), []);
 });
 
 test('architecture: transitive static import graph stays inside the bench storage closure', () => {
