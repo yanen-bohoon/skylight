@@ -355,13 +355,43 @@ function defaultMonotonicNow() {
   return Number(process.hrtime.bigint()) / 1e6;
 }
 
+const HANDLE_RELEASE_NAMES = Object.freeze(['WinUsb_Free', 'CloseHandle']);
+
 function releaseFailuresFromMessage(message) {
   if (!Array.isArray(message?.failedReleases)) return [];
-  return message.failedReleases.filter((name) => name === 'WinUsb_Free' || name === 'CloseHandle');
+  return HANDLE_RELEASE_NAMES.filter((name) => message.failedReleases.includes(name));
 }
 
 function isConfirmedReleaseStatus(status) {
-  return status === undefined || status === 'released' || status === 'not-required';
+  return status === 'released' || status === 'not-required';
+}
+
+/**
+ * Fail-closed confirmation of native handle release shared by fault reclaim,
+ * normal close and open-failure cleanup. Only a response that explicitly
+ * claims `reclaimed: true`, carries an empty `failedReleases` array and names
+ * each individual handle as `released` or `not-required` may be reported as
+ * reclaimed. Missing, unknown, failed or throwing individual statuses keep the
+ * handles pending and name the unconfirmed handle(s) in releaseFailures.
+ */
+function confirmedHandleRelease(message) {
+  const record = message !== null && typeof message === 'object' ? message : null;
+  const reportedFailures = releaseFailuresFromMessage(record);
+  const winUsbFreeConfirmed = isConfirmedReleaseStatus(record?.winUsbFree);
+  const closeHandleConfirmed = isConfirmedReleaseStatus(record?.closeHandle);
+  const unconfirmed = [];
+  if (!winUsbFreeConfirmed) unconfirmed.push('WinUsb_Free');
+  if (!closeHandleConfirmed) unconfirmed.push('CloseHandle');
+  const releaseFailures = HANDLE_RELEASE_NAMES.filter(
+    (name) => reportedFailures.includes(name) || unconfirmed.includes(name),
+  );
+  const failedReleasesEmpty = Array.isArray(record?.failedReleases) && record.failedReleases.length === 0;
+  const confirmed = record !== null
+    && record.reclaimed === true
+    && failedReleasesEmpty
+    && winUsbFreeConfirmed
+    && closeHandleConfirmed;
+  return { confirmed, releaseFailures };
 }
 
 function transportError(message, code, details = {}) {
@@ -584,8 +614,9 @@ export function createWinUsbLogicTransport({
       let releaseFailures = [];
       if (controlSupported) {
         const response = await awaitControlResponse(target, 'reclaim', reclaimBudget);
-        releaseFailures = releaseFailuresFromMessage(response.response);
-        reclaimed = response.ok === true && response.reclaimed === true && releaseFailures.length === 0;
+        const release = confirmedHandleRelease(response.response);
+        releaseFailures = release.releaseFailures;
+        reclaimed = response.ok === true && release.confirmed;
       }
       const remaining = controlSupported
         ? Math.max(1, totalBudget - (readMonotonicMs() - startedAt))
@@ -912,12 +943,8 @@ export function createWinUsbLogicTransport({
       if (entry.op === 'open' && failure !== null) {
         // Only an explicit confirmation that both WinUsb_Free and CloseHandle
         // succeeded allows the host to mark partially opened handles reclaimed.
-        const releaseFailures = releaseFailuresFromMessage(message);
-        const releaseConfirmed = message?.reclaimed === true
-          && releaseFailures.length === 0
-          && isConfirmedReleaseStatus(message?.winUsbFree)
-          && isConfirmedReleaseStatus(message?.closeHandle);
-        if (releaseConfirmed) {
+        const release = confirmedHandleRelease(message);
+        if (release.confirmed) {
           setResourceState({
             resourceReclaim: 'reclaimed',
             nativeHandlesReclaimPending: false,
@@ -929,7 +956,7 @@ export function createWinUsbLogicTransport({
             resourceReclaim: 'requires-process-restart',
             nativeHandlesReclaimPending: true,
             nativeHandlesReclaimed: false,
-            releaseFailures,
+            releaseFailures: release.releaseFailures,
           });
         }
         applyResourceFields(failure);
@@ -1146,8 +1173,8 @@ export function createWinUsbLogicTransport({
       const terminateGrace = Math.max(1, Math.min(DEFAULT_TERMINATE_GRACE_MS, Math.floor(remaining / 2)));
       const gracefulBudget = Math.max(1, remaining - terminateGrace);
       const control = await awaitControlResponse(target, 'close', gracefulBudget);
-      const releaseFailures = releaseFailuresFromMessage(control.response);
-      const reclaimed = control.ok === true && control.reclaimed === true && releaseFailures.length === 0;
+      const release = confirmedHandleRelease(control.response);
+      const reclaimed = control.ok === true && release.confirmed;
       if (reclaimed) {
         setResourceState({
           resourceReclaim: 'reclaimed',
@@ -1161,7 +1188,7 @@ export function createWinUsbLogicTransport({
           resourceReclaim: 'requires-process-restart',
           nativeHandlesReclaimPending: true,
           nativeHandlesReclaimed: false,
-          releaseFailures,
+          releaseFailures: release.releaseFailures,
         });
         updateFaultResourceFields();
       }

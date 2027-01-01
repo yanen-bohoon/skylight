@@ -1821,3 +1821,403 @@ test('monotonic budget exceeding policy plus slack still triggers active timeout
     await transport.close().catch(() => {});
   }
 });
+
+function createReplyWorker(handler) {
+  const worker = new EventEmitter();
+  worker.sent = [];
+  worker.terminated = 0;
+  worker.unrefCalls = 0;
+  worker.postMessage = (message) => {
+    worker.sent.push(message);
+    const reply = handler(message);
+    if (reply !== null && reply !== undefined) {
+      queueMicrotask(() => worker.emit('message', { id: message.id, ...reply }));
+    }
+  };
+  worker.terminate = () => {
+    worker.terminated += 1;
+    return Promise.resolve(1);
+  };
+  worker.unref = () => {
+    worker.unrefCalls += 1;
+  };
+  return worker;
+}
+
+async function waitForResourceSettled(transport, budgetMs = 1000) {
+  const started = Date.now();
+  while (transport.resourceStatus().resourceReclaim === 'in-process') {
+    if (Date.now() - started > budgetMs) throw new Error('timed out waiting for fault reclaim to settle');
+    await wait(5);
+  }
+}
+
+test('close only reports reclaimed when both per-handle release statuses are explicitly confirmed', async () => {
+  const variants = [
+    {
+      name: 'WinUsb_Free failed with empty failedReleases',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'failed', closeHandle: 'released', failedReleases: [] },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle failed',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'failed', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'CloseHandle threw',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'threw', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'CloseHandle unknown status',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'not-attempted', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'CloseHandle null',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: null, failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'CloseHandle missing',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'WinUsb_Free missing',
+      reply: { ok: true, reclaimed: true, closed: true, closeHandle: 'released', failedReleases: [] },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'both statuses missing',
+      reply: { ok: true, reclaimed: true, closed: true, failedReleases: [] },
+      expectedFailures: ['WinUsb_Free', 'CloseHandle'],
+    },
+    {
+      name: 'failedReleases missing',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'released' },
+      expectedFailures: [],
+    },
+    {
+      name: 'failedReleases non-empty despite released statuses',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'released', failedReleases: ['WinUsb_Free'] },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'reclaimed false despite released statuses',
+      reply: { ok: true, reclaimed: false, closed: true, winUsbFree: 'released', closeHandle: 'released', failedReleases: [] },
+      expectedFailures: [],
+    },
+  ];
+  for (const variant of variants) {
+    const worker = createReplyWorker((message) => {
+      if (message.op === 'open') return { ok: true };
+      if (message.op === 'close') return variant.reply;
+      return null;
+    });
+    const transport = makeManualTransport(worker, { closeTimeoutMs: 150 });
+    try {
+      await transport.open();
+      await transport.close();
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(status.nativeHandlesReclaimed, false, variant.name);
+      assert.deepEqual(status.releaseFailures, variant.expectedFailures, variant.name);
+      assert.equal(transport.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(transport.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(transport.nativeHandlesReclaimed, false, variant.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+  for (const [name, reply] of [
+    ['both released', { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'released', failedReleases: [] }],
+    ['one not-required', { ok: true, reclaimed: true, closed: true, winUsbFree: 'not-required', closeHandle: 'released', failedReleases: [] }],
+    ['both not-required', { ok: true, reclaimed: true, closed: true, winUsbFree: 'not-required', closeHandle: 'not-required', failedReleases: [] }],
+  ]) {
+    const worker = createReplyWorker((message) => {
+      if (message.op === 'open') return { ok: true };
+      if (message.op === 'close') return reply;
+      return null;
+    });
+    const transport = makeManualTransport(worker, { closeTimeoutMs: 150 });
+    try {
+      await transport.open();
+      await transport.close();
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'reclaimed', name);
+      assert.equal(status.nativeHandlesReclaimPending, false, name);
+      assert.equal(status.nativeHandlesReclaimed, true, name);
+      assert.deepEqual(status.releaseFailures, [], name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+});
+
+test('fault reclaim only reports reclaimed when both per-handle release statuses are explicitly confirmed', async () => {
+  const capabilities = { reclaim: true, asyncNative: true, nativeCancel: true, reclaimStuck: true };
+  const variants = [
+    {
+      name: 'WinUsb_Free failed with empty failedReleases',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'failed', closeHandle: 'released', failedReleases: [] },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle threw',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'threw', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'statuses missing from reclaimed response',
+      reply: { ok: true, reclaimed: true, closed: true, failedReleases: [] },
+      expectedFailures: ['WinUsb_Free', 'CloseHandle'],
+    },
+    {
+      name: 'WinUsb_Free missing',
+      reply: { ok: true, reclaimed: true, closed: true, closeHandle: 'released', failedReleases: [] },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle unknown status',
+      reply: { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'weird', failedReleases: [] },
+      expectedFailures: ['CloseHandle'],
+    },
+  ];
+  for (const variant of variants) {
+    const worker = createReplyWorker((message) => {
+      if (message.op === 'open') return { ok: true, capabilities };
+      if (message.op === 'reclaim') return variant.reply;
+      return null;
+    });
+    const transport = makeManualTransport(worker, {
+      writeTimeoutMs: 10,
+      writeDeadlineSlackMs: 5,
+      closeTimeoutMs: 300,
+    });
+    const errors = [];
+    transport.onError((error) => errors.push(error));
+    try {
+      await transport.open();
+      const fault = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+        () => null,
+        (error) => error,
+      );
+      assert.ok(fault !== null, variant.name);
+      assert.equal(fault.code, 'LOGIC_DISCONNECTED', variant.name);
+      assert.equal(fault.reason, 'write-active-timeout', variant.name);
+      assert.equal(errors.length, 1, variant.name);
+      await waitForResourceSettled(transport);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(status.nativeHandlesReclaimed, false, variant.name);
+      assert.deepEqual(status.releaseFailures, variant.expectedFailures, variant.name);
+      assert.equal(fault.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(fault.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(fault.nativeHandlesReclaimed, undefined, variant.name);
+      assert.deepEqual(fault.releaseFailures, variant.expectedFailures, variant.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+  for (const [name, reply] of [
+    ['both released', { ok: true, reclaimed: true, closed: true, winUsbFree: 'released', closeHandle: 'released', failedReleases: [] }],
+    ['one not-required', { ok: true, reclaimed: true, closed: true, winUsbFree: 'not-required', closeHandle: 'released', failedReleases: [] }],
+  ]) {
+    const worker = createReplyWorker((message) => {
+      if (message.op === 'open') return { ok: true, capabilities };
+      if (message.op === 'reclaim') return reply;
+      return null;
+    });
+    const transport = makeManualTransport(worker, {
+      writeTimeoutMs: 10,
+      writeDeadlineSlackMs: 5,
+      closeTimeoutMs: 300,
+    });
+    try {
+      await transport.open();
+      const fault = await transport.write(Uint8Array.from([1, 2]), { timeoutMs: 500 }).then(
+        () => null,
+        (error) => error,
+      );
+      assert.ok(fault !== null, name);
+      await waitForResourceSettled(transport);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'reclaimed', name);
+      assert.equal(status.nativeHandlesReclaimPending, false, name);
+      assert.equal(status.nativeHandlesReclaimed, true, name);
+      assert.deepEqual(status.releaseFailures, [], name);
+      assert.equal(fault.resourceReclaim, 'reclaimed', name);
+      assert.equal(fault.nativeHandlesReclaimed, true, name);
+      assert.equal(fault.releaseFailures, undefined, name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+});
+
+test('open failure only reports reclaimed when both per-handle release statuses are explicitly confirmed', async () => {
+  const openError = { name: 'Error', message: 'partial open failed', code: 'LOGIC_OPEN_FAILED', reason: 'winusb-init-failed' };
+  const variants = [
+    {
+      name: 'reclaimed true without per-handle statuses',
+      reply: { ok: false, reclaimed: true, failedReleases: [], error: openError },
+      expectedFailures: ['WinUsb_Free', 'CloseHandle'],
+    },
+    {
+      name: 'WinUsb_Free failed with empty failedReleases',
+      reply: { ok: false, reclaimed: true, winUsbFree: 'failed', closeHandle: 'released', failedReleases: [], error: openError },
+      expectedFailures: ['WinUsb_Free'],
+    },
+    {
+      name: 'CloseHandle threw',
+      reply: { ok: false, reclaimed: true, winUsbFree: 'released', closeHandle: 'threw', failedReleases: [], error: openError },
+      expectedFailures: ['CloseHandle'],
+    },
+    {
+      name: 'not-attempted statuses',
+      reply: { ok: false, reclaimed: true, winUsbFree: 'not-attempted', closeHandle: 'not-attempted', failedReleases: [], error: openError },
+      expectedFailures: ['WinUsb_Free', 'CloseHandle'],
+    },
+    {
+      name: 'failedReleases missing',
+      reply: { ok: false, reclaimed: true, winUsbFree: 'released', closeHandle: 'released', error: openError },
+      expectedFailures: [],
+    },
+    {
+      name: 'reclaimed false despite released statuses',
+      reply: { ok: false, reclaimed: false, winUsbFree: 'released', closeHandle: 'released', failedReleases: [], error: openError },
+      expectedFailures: [],
+    },
+  ];
+  for (const variant of variants) {
+    const worker = createReplyWorker((message) => (message.op === 'open' ? variant.reply : null));
+    const transport = makeManualTransport(worker, { closeTimeoutMs: 150 });
+    try {
+      const error = await transport.open().then(() => null, (caught) => caught);
+      assert.ok(error !== null, variant.name);
+      assert.equal(error.code, 'LOGIC_OPEN_FAILED', variant.name);
+      assert.equal(error.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(error.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(error.nativeHandlesReclaimed, undefined, variant.name);
+      if (variant.expectedFailures.length > 0) {
+        assert.deepEqual(error.releaseFailures, variant.expectedFailures, variant.name);
+      } else {
+        assert.equal(error.releaseFailures, undefined, variant.name);
+      }
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'requires-process-restart', variant.name);
+      assert.equal(status.nativeHandlesReclaimPending, true, variant.name);
+      assert.equal(status.nativeHandlesReclaimed, false, variant.name);
+      assert.deepEqual(status.releaseFailures, variant.expectedFailures, variant.name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+  for (const [name, reply] of [
+    ['both released', { ok: false, reclaimed: true, winUsbFree: 'released', closeHandle: 'released', failedReleases: [], error: openError }],
+    ['one not-required', { ok: false, reclaimed: true, winUsbFree: 'not-required', closeHandle: 'released', failedReleases: [], error: openError }],
+    ['both not-required', { ok: false, reclaimed: true, winUsbFree: 'not-required', closeHandle: 'not-required', failedReleases: [], error: openError }],
+  ]) {
+    const worker = createReplyWorker((message) => (message.op === 'open' ? reply : null));
+    const transport = makeManualTransport(worker, { closeTimeoutMs: 150 });
+    try {
+      const error = await transport.open().then(() => null, (caught) => caught);
+      assert.ok(error !== null, name);
+      assert.equal(error.code, 'LOGIC_OPEN_FAILED', name);
+      assert.equal(error.resourceReclaim, 'reclaimed', name);
+      assert.equal(error.nativeHandlesReclaimPending, false, name);
+      assert.equal(error.nativeHandlesReclaimed, true, name);
+      assert.equal(error.releaseFailures, undefined, name);
+      const status = transport.resourceStatus();
+      assert.equal(status.resourceReclaim, 'reclaimed', name);
+      assert.equal(status.nativeHandlesReclaimPending, false, name);
+      assert.equal(status.nativeHandlesReclaimed, true, name);
+      assert.deepEqual(status.releaseFailures, [], name);
+    } finally {
+      await transport.close().catch(() => {});
+    }
+  }
+});
+
+test('pumpQueue rejects a queued request that passed its monotonic deadline without dispatching it', async () => {
+  const worker = createManualWorker();
+  let mono = 1000;
+  const transport = makeManualTransport(worker, {
+    writeTimeoutMs: 5000,
+    writeDeadlineSlackMs: 20,
+    closeTimeoutMs: 40,
+    monotonicNow: () => mono,
+  });
+  const errors = [];
+  transport.onError((error) => errors.push(error));
+  const writes = () => worker.sent.filter((message) => message.op === 'write');
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let nextTimerId = 1;
+  const scheduled = new Map();
+  const withRealTimeout = (promise, label) => new Promise((resolve, reject) => {
+    const timer = realSetTimeout(() => reject(new Error(`${label} did not settle within 500ms`)), 500);
+    Promise.resolve(promise).then((value) => {
+      realClearTimeout(timer);
+      resolve(value);
+    }, (error) => {
+      realClearTimeout(timer);
+      reject(error);
+    });
+  });
+  try {
+    await transport.open();
+    // Intercept entry timers so the queued request stays in the queue even
+    // after its nominal delay has passed; only pumpQueue's monotonic deadline
+    // check can expire it.
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const id = nextTimerId++;
+      scheduled.set(id, { fn, ms, args });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      scheduled.delete(id);
+    };
+    mono = 1000;
+    const first = transport.write(Uint8Array.from([1, 2]), { timeoutMs: 5000 });
+    assert.equal(writes().length, 1, 'first write occupies the active slot');
+    const firstId = writes()[0].id;
+    mono = 1010;
+    const second = transport.write(Uint8Array.from([3, 4]), { timeoutMs: 50 }).then(
+      (bytes) => ({ ok: true, bytes }),
+      (error) => ({ ok: false, error }),
+    );
+    assert.equal(writes().length, 1, 'second write is queued behind the active slot');
+    // second.deadlineAt = 1010 + 50 = 1060; advance monotonic time past it but
+    // never fire its own queued entry timer.
+    mono = 1070;
+    worker.emit('message', { id: firstId, ok: true, transferred: 2 });
+    assert.equal(writes().length, 1, 'expired queued request is never dispatched to the native worker');
+    assert.equal(await withRealTimeout(first, 'first write'), 2);
+    const secondResult = await withRealTimeout(second, 'expired queued write');
+    assert.equal(secondResult.ok, false);
+    assert.equal(secondResult.error.code, 'LOGIC_WRITE_TIMEOUT');
+    assert.equal(secondResult.error.reason, 'write-timeout');
+    assert.equal(secondResult.error.timeout, true);
+    assert.equal(secondResult.error.requestTimeout, true);
+    assert.equal(secondResult.error.activeTimeout, undefined);
+    assert.equal(secondResult.error.transportBroken, undefined);
+    assert.equal(errors.length, 0, 'queued expiry is not a native active timeout fault');
+    // Transport remains healthy after the queued expiry.
+    mono = 1080;
+    const third = transport.write(Uint8Array.from([5]), { timeoutMs: 50 });
+    assert.equal(writes().length, 2, 'next healthy request is dispatched');
+    const thirdId = writes()[1].id;
+    worker.emit('message', { id: thirdId, ok: true, transferred: 1 });
+    assert.equal(await withRealTimeout(third, 'third write'), 1);
+    assert.equal(errors.length, 0);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    await transport.close().catch(() => {});
+  }
+});
