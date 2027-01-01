@@ -62,25 +62,37 @@ const BOTTOM_BAR_NARROW_W: f32 = 560.0;
 const BOTTOM_BAR_WIDE_MARKER_W: f32 = 800.0;
 /// Readable minimum width reserved for the measurement range text (channel, sample
 /// span and time scale). Secondary edge stats and the truncatable lossy status give
-/// way before the range drops below this; `D0 [0,6000) Δt=6…` needs ~103px.
-const BOTTOM_BAR_RANGE_MIN_W: f32 = 104.0;
-/// Below this pane width the narrow bottom bar cannot fit the compact lossy marker
-/// (~141.5px plus a 5px gap), the four compact actions (~142.9px including their
-/// 3*5px gaps) and the range minimum on one line together with the bar padding
-/// (20px), main gap (8px) and the left row's hidden-edge gap (8px): 20 + 104 + 8 +
-/// 8 + 141.5 + 5 + 142.9 ≈ 430px. The marker then stacks above the action row so
-/// marker, actions and a readable range text stay visible.
-const BOTTOM_BAR_NARROW_STACK_W: f32 = 430.0;
-/// Above the wide marker threshold, wide lossy bars below this width cannot keep
-/// the untruncated full status (~503px), the four wide actions (~219px), the edge
-/// stats (~73px) and the range minimum on one line with padding and gaps
-/// (20 + 104 + 8 + 73 + 8 + 5 + 219 + 503 ≈ 940px). The full status stacks above
-/// the action row until a single line can reserve the range minimum with the edge
-/// stats.
-const BOTTOM_BAR_WIDE_STACK_W: f32 = 940.0;
+/// way before the range drops below this. The elided prefix `D0 [0,6000) Δt=6.00 ms…`
+/// is 23 glyphs: ~139px in Consolas (0.55em) and ~152px in Cascadia Mono / Courier
+/// New (0.6em, the Windows CI fallback). 180px leaves ~18% margin so a wider system
+/// mono font cannot elide the time scale into `Δt=…`.
+const BOTTOM_BAR_RANGE_MIN_W: f32 = 180.0;
+/// Below this pane width even a single-line narrow bar cannot keep both the compact
+/// lossy marker (~141.5px), the four compact actions (~142.9px incl. gaps) and the
+/// range minimum with bar padding/gaps (20 + 180 + 8 + 8 + 141.5 + 5 + 142.9 ≈ 506px).
+/// The bar switches to a full-width range line above a marker + actions row, so the
+/// range keeps the entire bar content width instead of only the leftover slack.
+const BOTTOM_BAR_NARROW_STACK_W: f32 = 520.0;
+/// In wide lossy bars the range, disclosure (full status and compact wide marker
+/// below 800px) and actions cannot share one line while reserving the 180px range
+/// minimum until the untruncated status (~503px), four wide actions (~219px), edge
+/// stats (~73px), range minimum, padding and gaps fit: ≈1060px (the 1080px threshold
+/// keeps a margin above that). Below this the bar stacks a range + disclosure line
+/// above the action row and drops edge stats.
+const BOTTOM_BAR_WIDE_STACK_W: f32 = 1080.0;
+/// Below this reported width inside the stacked narrow bar the compact marker (~141.5px)
+/// and standard compact actions (~142.9px) leave too little room in the actions row:
+/// 12 + 141.5 + 6 + 142.9 ≈ 302px against a 285.5px pane. The display layer clamps the
+/// width it hands the pane to 320px for the minimum window, so the slim threshold sits
+/// just above that clamp. Slimmer action chips (~104.9px) restore ~21px of slack at the
+/// 285.5px minimum pane while keeping every label fully visible.
+const BOTTOM_BAR_SLIM_ACTIONS_W: f32 = 330.0;
 /// Stacked status/marker line height: 13 + 22px action row = 35px, which fits the
 /// 36px bar inside its 0.5px top border clip without a 1px top crop.
 const BOTTOM_BAR_STACK_FONT: rune::TextStyle = rune::TextStyle::new(10.5, 400.0).lh(13.0);
+/// Range text line height inside the stacked bars: 11px mono in a 13px line keeps
+/// the range line (13px) + action row (22px) = 35px within the 36px bar.
+const BOTTOM_BAR_RANGE_STACK_FONT: rune::TextStyle = rune::TextStyle::new(11.0, 400.0).lh(13.0).mono();
 /// Legacy free-text CSV metadata field cap retained for tests; the CSV metadata
 /// encoder itself is lossless and never truncates.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3942,6 +3954,19 @@ fn chip_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    chip_button_px(key, label, t, active_accent, active_success, disabled, 6.0, on_press)
+}
+
+fn chip_button_px(
+    key: &'static str,
+    label: impl Into<String>,
+    t: &tokens::Tokens,
+    active_accent: bool,
+    active_success: bool,
+    disabled: bool,
+    pad_x: f32,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     let label_str = label.into();
     let (bg, border, fg, opacity) = if active_accent {
         (t.accent_soft, t.accent, t.accent_ink, 1.0)
@@ -3953,7 +3978,7 @@ fn chip_button(
     row()
         .key(key)
         .h(22.0)
-        .px(6.0)
+        .px(pad_x)
         .radius(7.0)
         .fill(bg)
         .border(0.5, border)
@@ -3965,6 +3990,87 @@ fn chip_button(
         .label(label_str.clone())
         .on_press(on_press)
         .child(text(label_str).font(tokens::UI_10_5).color(fg).max_lines(1).truncate())
+}
+
+/// The four bottom-bar measurement actions in one row. `pad_x: Some(px)` shrinks the
+/// chip horizontal padding for the ultra-narrow stacked bar; `None` keeps the
+/// standard 6px chip padding used everywhere else.
+fn bottom_actions(
+    t: &tokens::Tokens,
+    channel: usize,
+    narrow: bool,
+    pad_x: Option<f32>,
+    gap: f32,
+) -> El {
+    let chip = |key: &'static str,
+                label: String,
+                on_press: Box<dyn Fn(&mut State, &mut rune::Tx)>|
+     -> El {
+        match pad_x {
+            Some(px) => chip_button_px(key, label, t, false, false, false, px, on_press),
+            None => chip_button(key, label, t, false, false, false, on_press),
+        }
+    };
+    let cycle_btn = chip(
+        "la-ch-cycle",
+        format!("D{channel}"),
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.cycle_measure_channel();
+            }
+        }),
+    );
+    let pin_btn = chip(
+        "la-pin-meas",
+        if narrow { "书签" } else { "记入操作流" }.to_string(),
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                la.pin_measurement();
+            }
+        }),
+    );
+    let csv_btn = chip(
+        "la-export-csv",
+        if narrow { "CSV" } else { "生成 CSV" }.to_string(),
+        Box::new(|s, _| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.export_current_csv();
+            }
+        }),
+    );
+    let summary_btn = row()
+        .key("la-copy-summary")
+        .h(22.0)
+        .px(match pad_x {
+            Some(px) => px + 1.0,
+            None => 7.0,
+        })
+        .radius(7.0)
+        .fill(t.accent)
+        .center()
+        .focusable(true)
+        .role("button")
+        .label("生成摘要")
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            if let Some(la) = s.logic_analyzer.as_mut() {
+                let _ = la.copy_summary();
+            }
+        })
+        .child(
+            text(if narrow { "摘要" } else { "生成摘要" })
+                .font(tokens::UI_10_5)
+                .color(Color::srgb(0x0B1120))
+                .max_lines(1),
+        );
+    row()
+        .gap(gap)
+        .items_center()
+        .min_w(0.0)
+        .shrink()
+        .child(cycle_btn)
+        .child(pin_btn)
+        .child(csv_btn)
+        .child(summary_btn)
 }
 
 fn session_header(la: &LogicAnalyzerState, t: &tokens::Tokens, header_h: f32) -> El {
@@ -4730,147 +4836,131 @@ fn bottom_measurement_bar(la: &LogicAnalyzerState, t: &tokens::Tokens, avail_w: 
             .nowrap()
             .help(status.to_string())
     };
-    let cycle_btn = chip_button(
-        "la-ch-cycle",
-        format!("D{}", m.channel),
-        t,
-        false,
-        false,
-        false,
-        |s, _| {
-            if let Some(la) = s.logic_analyzer.as_mut() {
-                la.cycle_measure_channel();
-            }
-        },
-    );
-    let pin_btn = chip_button(
-        "la-pin-meas",
-        if narrow { "书签" } else { "记入操作流" },
-        t,
-        false,
-        false,
-        false,
-        |s, _| {
-            if let Some(la) = s.logic_analyzer.as_mut() {
-                la.pin_measurement();
-            }
-        },
-    );
-    let csv_btn = chip_button(
-        "la-export-csv",
-        if narrow { "CSV" } else { "生成 CSV" },
-        t,
-        false,
-        false,
-        false,
-        |s, _| {
-            if let Some(la) = s.logic_analyzer.as_mut() {
-                let _ = la.export_current_csv();
-            }
-        },
-    );
-    let summary_btn = row()
-        .key("la-copy-summary")
-        .h(22.0)
-        .px(7.0)
-        .radius(7.0)
-        .fill(t.accent)
-        .center()
-        .focusable(true)
-        .role("button")
-        .label("生成摘要")
-        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-            if let Some(la) = s.logic_analyzer.as_mut() {
-                let _ = la.copy_summary();
-            }
-        })
-        .child(
-            text(if narrow { "摘要" } else { "生成摘要" })
-                .font(tokens::UI_10_5)
-                .color(Color::srgb(0x0B1120))
-                .max_lines(1),
-        );
-    let narrow_stacked = narrow && lossy && avail_w < BOTTOM_BAR_NARROW_STACK_W;
+    let narrow_stacked = narrow && avail_w < BOTTOM_BAR_NARROW_STACK_W;
     let wide_marker = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_MARKER_W;
-    let wide_stacked =
-        !narrow && lossy && !wide_marker && avail_w < BOTTOM_BAR_WIDE_STACK_W;
-    // Edge stats are secondary: below the wide marker threshold the lossy marker and
-    // full status compete for the same line, so only the range keeps its width there.
-    let show_edge = !narrow && (!lossy || !wide_marker);
-    let right = if narrow_stacked || wide_stacked {
-        // One line cannot hold both the lossy disclosure (compact marker in narrow,
-        // full status in wide) and all four actions plus a readable range.
-        // Stack the disclosure above the actions so everything stays fully visible
-        // and disjoint inside the bar.
-        let mut stack = col()
-            .gap(0.0)
-            .items_end()
+    let wide_stacked = !narrow && lossy && avail_w < BOTTOM_BAR_WIDE_STACK_W;
+    // Edge stats are secondary: the roomy single-line lossy bar keeps them, while the
+    // stacked lossy bar (and every narrow bar, which uses compact chrome) gives their
+    // width to the range and the lossy disclosure.
+    let show_edge = !narrow && (!lossy || !wide_stacked);
+
+    if narrow_stacked || wide_stacked {
+        // Two-line bar: the top line carries the range at full bar content width (plus
+        // the lossy disclosure in wide bars), the bottom line carries the compact
+        // marker (narrow lossy) and the four actions. Line heights 13 + 22 = 35 fit
+        // inside the 36px bar, and the range never competes with the marker/actions
+        // for horizontal slack.
+        let bar_pad = if wide_stacked { 10.0 } else { 6.0 };
+        let mut line1 = row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
             .min_w(0.0)
-            .shrink()
-            .self_end();
-        if narrow_stacked {
-            if let Some(status) = lossy_status {
-                stack = stack.child(compact_marker(status, BOTTOM_BAR_STACK_FONT));
-            }
-        } else if let Some(status) = la.last_status.as_deref() {
-            stack = stack.child(
-                text(status)
-                    .key("la-bottom-status")
-                    .font(BOTTOM_BAR_STACK_FONT)
-                    .color(t.success_ink)
+            .child(
+                text(range_text.clone())
+                    .key("la-bottom-range")
+                    .font(BOTTOM_BAR_RANGE_STACK_FONT)
+                    .color(t.accent_ink)
+                    .grow(1.0)
+                    .min_w(BOTTOM_BAR_RANGE_MIN_W)
                     .max_lines(1)
                     .truncate(),
             );
-        }
-        stack.child(
-            row()
-                .gap(5.0)
-                .items_center()
-                .min_w(0.0)
-                .shrink()
-                .child(cycle_btn)
-                .child(pin_btn)
-                .child(csv_btn)
-                .child(summary_btn),
-        )
-    } else {
-        let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
-        if narrow {
-            // Narrow chrome drops the long status text, but CSV export remains reachable,
-            // so a lossy export keeps a compact, non-truncating marker in the bar.
-            if let Some(status) = lossy_status {
-                right = right.child(compact_marker(status, tokens::UI_10_5));
+        if wide_stacked {
+            if let Some(status) = la.last_status.as_deref() {
+                line1 = line1.child(
+                    text(status)
+                        .key("la-bottom-status")
+                        .font(BOTTOM_BAR_STACK_FONT)
+                        .color(t.success_ink)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                );
             }
-        } else {
-            if let Some(status) = lossy_status {
-                if avail_w < BOTTOM_BAR_WIDE_MARKER_W {
-                    right = right.child(
+            if wide_marker {
+                if let Some(status) = lossy_status {
+                    line1 = line1.child(
                         text(LOSSY_STATUS_COMPACT)
                             .key("la-bottom-status-marker")
-                            .font(tokens::UI_10_5)
+                            .font(BOTTOM_BAR_STACK_FONT)
                             .color(t.warn_ink)
                             .nowrap()
                             .help(status.to_string()),
                     );
                 }
             }
-            if let Some(status) = la.last_status.as_deref() {
-                right = right.child(
-                    text(status)
-                        .key("la-bottom-status")
-                        .font(tokens::UI_10_5)
-                        .color(t.success_ink)
-                        .max_lines(1)
-                        .truncate(),
-                );
-            }
         }
-        right
-            .child(cycle_btn)
-            .child(pin_btn)
-            .child(csv_btn)
-            .child(summary_btn)
-    };
+        let slim = narrow_stacked && avail_w < BOTTOM_BAR_SLIM_ACTIONS_W;
+        let actions = bottom_actions(
+            t,
+            m.channel,
+            narrow,
+            if slim { Some(2.0) } else { None },
+            if slim { 3.0 } else { 5.0 },
+        );
+        let line2 = if narrow_stacked {
+            if let Some(status) = lossy_status {
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .justify_between()
+                    .min_w(0.0)
+                    .child(compact_marker(status, BOTTOM_BAR_STACK_FONT))
+                    .child(actions)
+            } else {
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .min_w(0.0)
+                    .child(actions)
+            }
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .justify_end()
+                .min_w(0.0)
+                .child(actions)
+        };
+        return col()
+            .key("la-bottom-bar")
+            .w_full()
+            .h(BOTTOM_BAR_H)
+            .px(bar_pad)
+            .fill(t.bg1)
+            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+            .gap(0.0)
+            .justify_center()
+            .clip_corners([0.0; 4])
+            .child(line1)
+            .child(line2);
+    }
+
+    let mut right = row().gap(5.0).items_center().min_w(0.0).shrink();
+    if narrow {
+        // Narrow chrome drops the long status text, but CSV export remains reachable,
+        // so a lossy export keeps a compact, non-truncating marker in the bar.
+        if let Some(status) = lossy_status {
+            right = right.child(compact_marker(status, tokens::UI_10_5));
+        }
+    } else {
+        // Wide single-line bars only reach here above the wide stack threshold, where
+        // the full status fits untruncated beside the range and actions.
+        if let Some(status) = la.last_status.as_deref() {
+            right = right.child(
+                text(status)
+                    .key("la-bottom-status")
+                    .font(tokens::UI_10_5)
+                    .color(t.success_ink)
+                    .max_lines(1)
+                    .truncate(),
+            );
+        }
+    }
+    right = right.child(bottom_actions(t, m.channel, narrow, None, 5.0));
 
     row()
         .key("la-bottom-bar")
@@ -6024,10 +6114,18 @@ mod tests {
                 .and_then(|d| d.displayed_text().map(str::to_owned))
                 .unwrap_or_else(|| panic!("{ctx}: missing drawn range text"));
             // The drawn prefix (not the un-elided ElementInfo.text) must keep the
-            // measurement channel, sample span and time scale visible.
+            // measurement channel, sample span and time scale with its unit visible.
+            // `D0 [0,6000) Δt=6.00 ms…` is 23 glyphs, ~152px in a 0.6em mono font;
+            // the reserved range width must exceed that with margin on every width.
             assert!(
-                drawn.starts_with("D0 [0,6000) Δt=6"),
+                drawn.starts_with("D0 [0,6000) Δt=6.00 ms"),
                 "{ctx}: drawn range text lost channel/span/time scale: {drawn:?} (rect width {})",
+                range.rect[2]
+            );
+            assert!(
+                range.rect[2] >= BOTTOM_BAR_RANGE_MIN_W - 0.5
+                    && range.rect[2] >= 152.0 * 1.1,
+                "{ctx}: range rect width {} lacks margin over the 0.6em mono prefix (~152px)",
                 range.rect[2]
             );
             if range.text_cut {
