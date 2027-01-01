@@ -2929,3 +2929,663 @@ test('回归二轮 P1-1/P1-2/P2/P3：Host issuer 边界、混合身份、容器�
   assert.equal(profileCollision.code, 'bench/id-collision');
   assert.equal(profileCollision.reason, 'bench-id-collision');
 });
+
+/* ─────────────────────────── E01–E14 原生异常泄漏收口与全导出敌意 fuzz ─────────────────────────── */
+
+import * as benchContractExports from '../host/bench-contract.js';
+import * as benchIdentityExports from '../host/bench-identity.js';
+import * as hostEvidenceExports from '../host/bench-host-evidence.js';
+import * as hostIssuerExports from '../host/bench-host-issuer.js';
+
+test('回归 E01–E14：公开入口异常边界全部返回结构化失败，零原生异常泄漏', () => {
+  const defineThrowingGetter = (obj, key, message) => {
+    Object.defineProperty(obj, key, { enumerable: true, configurable: true, get() { throw new Error(message); } });
+    return obj;
+  };
+  const lengthTrapArray = (label) => new Proxy([], {
+    get(target, key, receiver) {
+      if (key === 'length') throw new Error(label);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const MAC = 'AA:BB:CC:DD:EE:01';
+  const baseCtx = {
+    projectKey: 'project-alpha', profileRef: 'esp32s3', targetId: `esp32s3:${MAC}`, roles: ['serial'], verified: true,
+  };
+  const fuzzIssuerEvidence = hostIssuerExports.createHostEvidence({
+    role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'X',
+  });
+
+  const probes = [
+    ['E01_resolveTargetId_getter', () => benchContractExports.resolveTargetId(
+      defineThrowingGetter({ verified: true }, 'targetId', 'target-id-getter'),
+    ), (v) => v.ok === false && v.code === BENCH_ERROR_CODES.TARGET_UNVERIFIED],
+    ['E02_createStableDeviceId_getter', () => benchIdentityExports.createStableDeviceId(
+      defineThrowingGetter({ kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'X' }, 'role', 'role-getter'),
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E03_equivalenceKeys_array_length_proxy', () => benchIdentityExports.equivalenceKeys(
+      lengthTrapArray('clues-length'),
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E04_equivalenceKeys_options_getter', () => benchIdentityExports.equivalenceKeys(
+      [{ hostEvidence: fuzzIssuerEvidence }],
+      defineThrowingGetter({}, 'executionHostRef', 'options-getter'),
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E05_equivalenceKeys_clue_index_getter', () => {
+      const clues = [];
+      Object.defineProperty(clues, '0', { enumerable: true, get() { throw new Error('clue-index-getter'); } });
+      clues.length = 1;
+      return benchIdentityExports.equivalenceKeys(clues);
+    }, (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E06_identityEvidenceVerdict_item_getter', () => benchIdentityExports.identityEvidenceVerdict(
+      defineThrowingGetter({ stableDeviceId: 'bench-v1:serial:usb-serial:X' }, 'hostEvidence', 'evidence-getter'),
+      'bench-v1:serial:usb-serial:X',
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E07_candidateAmbiguityVerdict_revoked_array', () => {
+      const revocable = Proxy.revocable([], {});
+      revocable.revoke();
+      return benchContractExports.candidateAmbiguityVerdict(revocable.proxy);
+    }, (v) => v.ok === false && v.code === BENCH_ERROR_CODES.DEVICE_AMBIGUOUS],
+    ['E08_candidateAmbiguityVerdict_array_length_proxy', () => benchContractExports.candidateAmbiguityVerdict(
+      lengthTrapArray('candidates-length'),
+    ), (v) => v.ok === false && v.code === BENCH_ERROR_CODES.DEVICE_AMBIGUOUS],
+    ['E09_candidateAmbiguityVerdict_item_getter', () => benchContractExports.candidateAmbiguityVerdict([
+      defineThrowingGetter({}, 'candidateId', 'candidate-id-getter'),
+    ]), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E10_checkBenchIdCollision_candidate_getter', () => benchContractExports.checkBenchIdCollision(
+      [], defineThrowingGetter({}, 'benchId', 'bench-id-getter'),
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E11_checkDuplicateTarget_candidate_getter', () => benchContractExports.checkDuplicateTarget(
+      [], defineThrowingGetter({}, 'targetId', 'duplicate-target-getter'),
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E12_deviceUseVerdict_input_getter', () => benchContractExports.deviceUseVerdict(
+      defineThrowingGetter({}, 'occupant', 'occupant-getter'),
+    ), (v) => v.ok === false && v.code === BENCH_ERROR_CODES.DEVICE_IN_USE],
+    ['E13_resolveBenchIdCollision_input_getter', () => benchIdentityExports.resolveBenchIdCollision(
+      defineThrowingGetter({ ...baseCtx }, 'projectKey', 'project-key-getter'), [], 2,
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+    ['E14_resolveBenchIdCollision_array_length_proxy', () => benchIdentityExports.resolveBenchIdCollision(
+      { ...baseCtx }, lengthTrapArray('existing-length'), 2,
+    ), (v) => v.ok === false && BENCH_CONFLICT_CODES.includes(v.code)],
+  ];
+
+  for (const [id, run, isExpectedFailure] of probes) {
+    let value;
+    assert.doesNotThrow(() => { value = run(); }, id);
+    assert.ok(value !== null && typeof value === 'object', `${id} must return a structured result`);
+    assert.equal(value.ok, false, `${id} must fail closed`);
+    assert.equal(isExpectedFailure(value), true, `${id} returned unexpected failure shape: ${JSON.stringify(value)}`);
+  }
+});
+
+test('C 方案全导出敌意 fuzz：四个模块全部 exported 函数零原生异常且绝不 fail-open', () => {
+  const c = benchContractExports;
+  const i = benchIdentityExports;
+  const fuzzMac = 'AA:BB:CC:DD:EE:01';
+  const evidence = hostIssuerExports.createHostEvidence({
+    role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'FUZZ-SERIAL-1',
+    vendorId: '303A', productId: '1001', instanceToken: 'FUZZ-INST-1',
+  });
+  const stableId = i.createStableDeviceId({ role: 'serial', hostEvidence: evidence }).stableDeviceId;
+  const binding = { role: 'serial', stableDeviceId: stableId, identitySource: 'usb-descriptor-serial' };
+  const deriveInput = {
+    projectKey: 'project-alpha', profileRef: 'esp32s3', targetId: `esp32s3:${fuzzMac}`, roles: ['serial'], verified: true,
+  };
+  const derived = c.deriveBenchId(deriveInput);
+  const record = {
+    benchId: derived.benchId, projectKey: 'project-alpha', targetId: `esp32s3:${fuzzMac}`,
+    alias: 'fuzz-bench', profileRef: 'esp32s3', bindings: [{ role: 'serial' }], bindingRevision: 0,
+  };
+  const otherDerived = c.deriveBenchId({ ...deriveInput, projectKey: 'project-beta' });
+  const otherRecord = { ...record, projectKey: 'project-beta', benchId: otherDerived.benchId };
+  const clue = { hostEvidence: evidence, vendorId: '303A', productId: '1001' };
+  const rttInput = {
+    probeProtocolSupportsRtt: true, debugSessionActive: true, targetVerified: true, controlBlockFound: true,
+    debugSessionRef: 'debug-session-1', targetRef: `esp32s3:${fuzzMac}`,
+  };
+  const sshInput = {
+    configured: true, trustedDiscovery: true, reachable: true, hostKeyVerified: true, authReady: true,
+    hostRef: 'bench-ssh', hostKeyFingerprint: `SHA256:${'A'.repeat(42)}M`, credentialRef: 'credref:v1:abcdefgh',
+  };
+  const eqResult = i.equivalenceKeys([clue]);
+  const sideA = { stableDeviceId: stableId, vidPid: '303A:1001', instanceToken: 'FUZZ-INST-1' };
+
+  const okFalse = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && v.ok === false;
+  const closedFail = (v) => okFalse(v) && BENCH_CONFLICT_CODES.includes(v.code);
+  const isPlainDataRecord = (v) => {
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+    try {
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) return false;
+      for (const key of Object.getOwnPropertyNames(v)) {
+        const d = Object.getOwnPropertyDescriptor(v, key);
+        if (!d || !('value' in d)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const isCleanArray = (v) => {
+    try {
+      if (!Array.isArray(v)) return false;
+      const length = Object.getOwnPropertyDescriptor(v, 'length')?.value;
+      if (!Number.isInteger(length) || length > 1024) return false;
+      for (const key of Object.getOwnPropertyNames(v)) {
+        if (key === 'length') continue;
+        const num = Number(key);
+        if (!(Number.isInteger(num) && num >= 0 && num < length && String(num) === key)) return false;
+        const d = Object.getOwnPropertyDescriptor(v, key);
+        if (!d || !('value' in d)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const isDeepPlainData = (v, seen = new Set(), depth = 0) => {
+    if (v === null || typeof v !== 'object') return true;
+    if (depth > 4 || seen.has(v)) return false;
+    try {
+      if (!isPlainDataRecord(v) && !isCleanArray(v)) return false;
+      seen.add(v);
+      for (const key of Object.getOwnPropertyNames(v)) {
+        if (key === 'length') continue;
+        const d = Object.getOwnPropertyDescriptor(v, key);
+        if (d && 'value' in d && !isDeepPlainData(d.value, seen, depth + 1)) return false;
+      }
+      seen.delete(v);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // 读取 descriptor.value（不触发 getter），确认所有自举 boolean 字段都是布尔原值且没有被 Proxy get trap 篡改。
+  const isCleanPlainObjectWithExpectedValues = (v) => {
+    if (!isPlainDataRecord(v)) return false;
+    // Proxy get trap 可能把值改掉，因此再比对一次 Reflect.get 与 descriptor.value 是否一致且不抛错
+    try {
+      for (const key of Object.getOwnPropertyNames(v)) {
+        const d = Object.getOwnPropertyDescriptor(v, key);
+        if (!d || !('value' in d)) return false;
+        if (Reflect.get(v, key) !== d.value) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const readPlainFieldsSafely = (input, keys, predicate) => {
+    try {
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+      const rec = {};
+      for (const key of keys) {
+        let descriptor;
+        try { descriptor = Object.getOwnPropertyDescriptor(input, key); } catch { return false; }
+        if (!descriptor) { rec[key] = undefined; continue; }
+        let value;
+        if ('value' in descriptor) value = descriptor.value;
+        else { try { value = Reflect.get(input, key, input); } catch { return false; } }
+        rec[key] = value;
+      }
+      return predicate(rec) === true;
+    } catch { return false; }
+  };
+  const deriveCardAllFieldsReadable = (input, keys, predicate) => {
+    try {
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+      const rec = {};
+      for (const key of keys) {
+        let descriptor;
+        try {
+          descriptor = Object.getOwnPropertyDescriptor(input, key);
+        } catch {
+          return false;
+        }
+        let value = descriptor && 'value' in descriptor ? descriptor.value : undefined;
+        if (descriptor && !('value' in descriptor)) {
+          try { value = Reflect.get(input, key, input); } catch { return false; }
+        }
+        rec[key] = value;
+      }
+      return predicate(rec) === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const validTargetOk = (v) => v !== null && typeof v === 'object' && v.ok === true
+    && v.profileRef === 'esp32s3' && v.targetId === `esp32s3:${fuzzMac}`;
+  const validBenchOk = (v) => v !== null && typeof v === 'object' && v.ok === true
+    && typeof v.benchId === 'string' && BENCH_ID_PATTERN.test(v.benchId);
+
+  // 每个条目对应一个 exported 函数名；映射表 keys 与四模块 exported 函数集合强一致。
+  const FUZZ_CASES = {
+    benchAliasProblem: {
+      baseArgs: ['fuzz-bench'],
+      isSafeResult: (v, a) => v === 'alias-invalid' || (v === null && typeof a[0] === 'string'
+        && a[0].trim().length > 0 && a[0] === a[0].trim() && a[0].length <= 128
+        && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(a[0])),
+    },
+    benchFailure: { baseArgs: [BENCH_ERROR_CODES.INVALID_BINDING, 'fuzz', { a: 1 }], isSafeResult: closedFail },
+    benchProjectKeyFailure: {
+      baseArgs: ['project-alpha'],
+      isSafeResult: (v, a) => v === null ? (typeof a[0] === 'string' && /^[a-z0-9-]+$/iu.test(a[0])) : closedFail(v),
+    },
+    bindableRoleProblem: {
+      baseArgs: ['serial'],
+      isSafeResult: (v, a) => v === null ? (typeof a[0] === 'string' && BINDABLE_CHANNEL_ROLES.includes(a[0])) : closedFail(v),
+    },
+    candidateAmbiguityVerdict: {
+      baseArgs: [['fuzz-candidate-a', 'fuzz-candidate-b']],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.ambiguous === false),
+    },
+    canonicalBenchIdFromParts: {
+      baseArgs: [{ projectKey: 'project-alpha', targetId: `esp32s3:${fuzzMac}`, profileRef: 'esp32s3', roles: ['serial'], saltResult: { isZero: true, canonical: 0 } }],
+      isSafeResult: (v) => okFalse(v) || (v && typeof v.benchId === 'string' && Array.isArray(JSON.parse(v.fingerprint)) && JSON.parse(v.fingerprint).length === 6),
+    },
+    canonicalIdentityForKind: {
+      baseArgs: ['usb-serial', { serial: 'ABC-1' }],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && typeof v.canonical === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(v.canonical)),
+    },
+    canonicalOwnershipKey: {
+      baseArgs: [[clue], {}],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && typeof v.ownershipKey === 'string' && v.ownershipKey.startsWith('bench-owner-v1:') && Array.isArray(v.keys) && v.keys.length > 0),
+    },
+    channelCardProblem: {
+      baseArgs: [c.deriveRttChannel(rttInput)],
+      isSafeResult: (v) => v !== null && closedFail(v),
+    },
+    checkBenchIdCollision: {
+      baseArgs: [[otherRecord], record],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true
+        && isPlainDataRecord(a[1]) && isDeepPlainData(a[1])
+        && Object.getOwnPropertyDescriptor(a[1], 'benchId')?.value === record.benchId
+        && (a[0] === undefined || a[0] === null || isCleanArray(a[0]))),
+    },
+    checkDuplicateTarget: {
+      baseArgs: [[record], { ...record, benchId: otherDerived.benchId, projectKey: 'project-beta' }],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true && readPlainFieldsSafely(a[1], ['projectKey', 'targetId', 'benchId'], (r) => !(r.projectKey === 'project-alpha' && r.targetId === record.targetId && r.benchId !== record.benchId))),
+    },
+    compareExpectedRevision: {
+      baseArgs: [0, 0],
+      isSafeResult: (v) => closedFail(v),
+    },
+    compareOptionalRevision: {
+      baseArgs: [0, 0],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true && a[1] === 0 && (a[0] === 0 || a[0] === null || a[0] === undefined)),
+    },
+    createHostEvidence: {
+      baseArgs: [{ kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'COM3' }],
+      isSafeResult: (v) => okFalse(v),
+    },
+    createStableDeviceId: {
+      baseArgs: [{ role: 'serial', hostEvidence: evidence }],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && typeof v.stableDeviceId === 'string' && v.stableDeviceId.startsWith('bench-v1:')),
+    },
+    createStableDeviceIdFromHostEvidence: {
+      baseArgs: ['serial', evidence, {}],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.role === 'serial' && typeof v.stableDeviceId === 'string'),
+    },
+    credentialRefProblem: {
+      baseArgs: ['credref:v1:abcdefgh'],
+      isSafeResult: (v) => v === null || v === 'credential-ref-invalid' || v === 'credential-ref-required',
+    },
+    deriveBenchId: { baseArgs: [deriveInput], isSafeResult: (v) => closedFail(v) || validBenchOk(v) },
+    deriveBenchIdFromRecordFields: {
+      baseArgs: [record, {}],
+      isSafeResult: (v) => closedFail(v) || validBenchOk(v),
+    },
+    deriveBenchIdWithSalt: {
+      baseArgs: [deriveInput, 1],
+      isSafeResult: (v) => closedFail(v) || validBenchOk(v),
+    },
+    deriveRttChannel: {
+      baseArgs: [rttInput],
+      isSafeResult: (v, a) => {
+        if (v === null || typeof v !== 'object' || c.channelCardProblem(v) !== null) return false;
+        if (v.available === false && v.status !== 'online' && v.liveState !== 'verified-online') return true;
+        return deriveCardAllFieldsReadable(a[0], [
+          'probeProtocolSupportsRtt', 'debugSessionActive', 'targetVerified', 'controlBlockFound',
+          'debugSessionRef', 'targetRef', 'targetReset', 'controlBlockConflict', 'debugSessionConflict',
+        ], (rec) => rec.probeProtocolSupportsRtt === true && rec.debugSessionActive === true
+          && rec.targetVerified === true && rec.controlBlockFound === true
+          && !rec.targetReset && !rec.controlBlockConflict && !rec.debugSessionConflict
+          && typeof rec.debugSessionRef === 'string' && rec.debugSessionRef.trim() !== ''
+          && typeof rec.targetRef === 'string' && rec.targetRef.trim() !== '');
+      },
+    },
+    deriveSshStatus: {
+      baseArgs: [sshInput],
+      isSafeResult: (v, a) => {
+        if (v === null || typeof v !== 'object' || c.channelCardProblem(v) !== null) return false;
+        if (v.available === false && v.controllable === false) return true;
+        return deriveCardAllFieldsReadable(a[0], [
+          'configured', 'trustedDiscovery', 'reachable', 'hostKeyVerified', 'authReady', 'sessionOccupied',
+          'hostRef', 'hostKeyFingerprint', 'fingerprint', 'credentialRef', 'stableDeviceId', 'occupiedReason',
+        ], (rec) => rec.configured === true && rec.trustedDiscovery === true && rec.reachable === true
+          && rec.hostKeyVerified === true && rec.authReady === true && !rec.sessionOccupied
+          && typeof rec.hostRef === 'string' && typeof rec.credentialRef === 'string');
+      },
+    },
+    deviceUseVerdict: {
+      baseArgs: [{ occupant: 'session-1', requester: 'session-2' }],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true && (a[0] === undefined || (isCleanPlainObjectWithExpectedValues(a[0]) && (a[0].occupant == null || a[0].occupant === a[0].requester)))),
+    },
+    equivalenceKeys: {
+      baseArgs: [[clue], {}],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && typeof v.ownershipKey === 'string' && v.ownershipKey.startsWith('bench-owner-v1:') && Array.isArray(v.keys) && v.keys.length > 0),
+    },
+    forbiddenSecretFailure: {
+      baseArgs: [{ role: 'serial' }, 'binding'],
+      isSafeResult: (v) => v === null || closedFail(v),
+    },
+    hasRequiredConflictCodes: { baseArgs: [], isSafeResult: (v) => typeof v === 'boolean' },
+    identityEvidenceVerdict: {
+      baseArgs: [sideA, sideA],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.contextVerified === true),
+    },
+    identitySourceFailure: {
+      baseArgs: ['usb-serial', 'usb-descriptor-serial'],
+      isSafeResult: (v) => v === null || closedFail(v),
+    },
+    isCandidateOnlyIdentitySource: {
+      baseArgs: ['mdns-discovery'],
+      isSafeResult: (v, a) => typeof v === 'boolean' && (v === false || (typeof a[0] === 'string' && CANDIDATE_ONLY_IDENTITY_SOURCES.includes(a[0]))),
+    },
+    isForbiddenIdentitySource: {
+      baseArgs: ['path'],
+      isSafeResult: (v, a) => typeof v === 'boolean' && (v === false || (typeof a[0] === 'string' && FORBIDDEN_IDENTITY_SOURCES.includes(a[0]))),
+    },
+    isHostEvidence: { baseArgs: [{ ok: true }], isSafeResult: (v) => v === false },
+    isLocatorOrPathLike: {
+      baseArgs: ['COM3'],
+      isSafeResult: (v, a) => typeof v === 'boolean' && (v === true || (typeof a[0] === 'string' && a[0].length > 0 && a[0].trim() === a[0] && !/[\\/]|COM\d/i.test(a[0]))),
+    },
+    isTrustedIdentitySource: {
+      baseArgs: ['usb-descriptor-serial'],
+      isSafeResult: (v, a) => typeof v === 'boolean' && (v === false || (typeof a[0] === 'string' && TRUSTED_IDENTITY_SOURCES.includes(a[0]))),
+    },
+    nextRevision: {
+      baseArgs: [0],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true && Number.isSafeInteger(a[0]) && a[0] >= 0 && a[0] < Number.MAX_SAFE_INTEGER && v.revision === a[0] + 1),
+    },
+    normalizeChipUid24: {
+      baseArgs: ['0123456789abcdef01234567'],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && /^[0-9a-f]{24}$/u.test(v)),
+    },
+    normalizeCollisionSalt: {
+      baseArgs: [2],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && (v.ok === false || v.ok === true),
+    },
+    normalizeContainerId: {
+      baseArgs: ['123e4567-e89b-12d3-a456-426614174000'],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && /^[0-9A-F-]{36}$/u.test(v)),
+    },
+    normalizeEnumerationToken: {
+      baseArgs: ['TOKEN-1'],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && v.length > 0 && v.length <= 256),
+    },
+    normalizeHostInstanceContext: {
+      baseArgs: [{ containerId: '123e4567-e89b-12d3-a456-426614174000' }],
+      isSafeResult: (v, a) => closedFail(v) || (v?.ok === true && readPlainFieldsSafely(a[0], ['containerId', 'container', 'instanceToken', 'instanceId', 'enumerationInstance', 'enumerationToken', 'enumerationInstanceToken', 'pnpInstance', 'pnpInstanceId'], (r) => Object.values(r).some((x) => x !== undefined && x !== null))),
+    },
+    normalizeMacAddress: {
+      baseArgs: [fuzzMac],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && /^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$/u.test(v)),
+    },
+    normalizePnpInstance: {
+      baseArgs: ['USB\\VID_303A&PID_1001\\SERIAL123'],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && v.length <= 512),
+    },
+    normalizeSshFingerprintToken: {
+      baseArgs: [`SHA256:${'A'.repeat(42)}M`],
+      isSafeResult: (v) => v === null || (typeof v === 'string' && v.startsWith('sha256-') && v.length === 50),
+    },
+    normalizeTargetId: { baseArgs: [`esp32s3:${fuzzMac}`], isSafeResult: (v) => closedFail(v) || validTargetOk(v) },
+    normalizeVidPidPair: {
+      baseArgs: ['303A', '1001'],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && (v.ok === false
+        || (v.ok === true && (v.vidPid === null || (typeof v.vidPid === 'string' && /^[0-9A-F]{4}:[0-9A-F]{4}$/u.test(v.vidPid))))),
+    },
+    ownershipConflictVerdict: {
+      baseArgs: [{ existing: [clue], candidate: [clue], existingProjectKey: 'project-alpha', candidateProjectKey: 'project-beta' }],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && (v.overlap === true || v.overlap === false)),
+    },
+    parseStableDeviceId: { baseArgs: [stableId], isSafeResult: (v) => closedFail(v) },
+    readHostEvidence: { baseArgs: [{ ok: true }], isSafeResult: (v) => v === null },
+    registerHostEvidenceSnapshot: { baseArgs: [{ ok: true }, { ok: true }], isSafeResult: (v) => v === false },
+    resolveBenchIdCollision: {
+      baseArgs: [deriveInput, [otherRecord], 4],
+      isSafeResult: (v) => closedFail(v) || validBenchOk(v),
+    },
+    resolveTargetId: {
+      baseArgs: [{ targetId: `esp32s3:${fuzzMac}`, verified: true }],
+      isSafeResult: (v) => closedFail(v) || validTargetOk(v),
+    },
+    resolveTargetProfile: {
+      baseArgs: ['esp32s3'],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && TARGET_PROFILES.includes(v.profileRef)),
+    },
+    safeArrayLength: {
+      baseArgs: [['a', 'b']],
+      isSafeResult: (v) => v === null || (Number.isInteger(v) && v >= 0 && v <= 4096),
+    },
+    sha256Hex: {
+      baseArgs: ['abc'],
+      isSafeResult: (v) => (typeof v === 'string' && /^[0-9a-f]{64}$/u.test(v)) || closedFail(v),
+    },
+    snapshotArrayData: {
+      baseArgs: [['a']],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && ((v.ok === true && Array.isArray(v.value)) || v.ok === false),
+    },
+    snapshotRecordData: {
+      baseArgs: [{ a: 1 }],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && (v.ok === true || v.ok === false),
+    },
+    snapshotRecordList: {
+      baseArgs: [[record]],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && ((v.ok === true && Array.isArray(v.list)) || v.ok === false),
+    },
+    snapshotTopFields: {
+      baseArgs: [{ a: 1 }],
+      isSafeResult: (v) => v !== null && typeof v === 'object' && (v.ok === false || (v.ok === true && isPlainDataRecord(v.value))),
+    },
+    stableCanonicalProblem: {
+      baseArgs: ['usb-serial', 'ABC-1'],
+      isSafeResult: (v, a) => v === null
+        ? (a[0] === 'usb-serial' && typeof a[1] === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(a[1]))
+        : typeof v === 'string',
+    },
+    targetProfileFailure: {
+      baseArgs: ['esp32s3'],
+      isSafeResult: (v, a) => v === null ? (a[0] === 'esp32s3' || a[0] === 'stm32u5a5') : closedFail(v),
+    },
+    validateBenchRecord: { baseArgs: [record, [evidence]], isSafeResult: (v) => closedFail(v) },
+    validateBinding: { baseArgs: [binding, evidence], isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.binding?.role === 'serial') },
+    validateBindings: {
+      baseArgs: [[binding], [evidence]],
+      isSafeResult: (v) => closedFail(v) || (v?.ok === true && Array.isArray(v.bindings)),
+    },
+    verifyBenchId: { baseArgs: [record], isSafeResult: (v) => closedFail(v) || (v?.ok === true && v.benchId === record.benchId) },
+  };
+
+  const MODULES = [benchContractExports, benchIdentityExports, hostEvidenceExports, hostIssuerExports];
+  const exportedNames = new Set();
+  for (const mod of MODULES) {
+    for (const [key, value] of Object.entries(mod)) {
+      if (typeof value === 'function') exportedNames.add(key);
+    }
+  }
+  assert.ok(exportedNames.size >= 60, `expected at least 60 exported functions, got ${exportedNames.size}`);
+  assert.deepEqual([...exportedNames].sort(), [...Object.keys(FUZZ_CASES)].sort());
+
+  const getter = (base, key) => {
+    const obj = { ...(base && typeof base === 'object' && !Array.isArray(base) ? base : { field: 'v' }) };
+    Object.defineProperty(obj, key, { enumerable: true, configurable: true, get() { throw new Error(`fuzz-getter:${key}`); } });
+    return obj;
+  };
+  const getThrowProxy = (t) => new Proxy(t, { get() { throw new Error('fuzz-proxy-get'); } });
+  const ownKeysThrowProxy = (t) => new Proxy(t, { ownKeys() { throw new Error('fuzz-proxy-ownKeys'); } });
+  const descThrowProxy = (t) => new Proxy(t, { getOwnPropertyDescriptor() { throw new Error('fuzz-proxy-desc'); } });
+  const protoThrowProxy = (t) => new Proxy(t, { getPrototypeOf() { throw new Error('fuzz-proxy-proto'); } });
+  const revoked = (t) => { const r = Proxy.revocable(t, {}); r.revoke(); return r.proxy; };
+  const lengthThrowArray = (t) => new Proxy(t, {
+    get(target, key, receiver) {
+      if (key === 'length') throw new Error('fuzz-length');
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const hugeLengthArray = (t) => new Proxy(t, {
+    get(target, key, receiver) {
+      if (key === 'length') return 1e9;
+      return Reflect.get(target, key, receiver);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      if (key === 'length') return { value: 1e9, writable: true, enumerable: false, configurable: false };
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  const indexGetterArray = () => {
+    const arr = [];
+    Object.defineProperty(arr, '0', { enumerable: true, configurable: true, get() { throw new Error('fuzz-index'); } });
+    arr.length = 1;
+    return arr;
+  };
+  const withMethod = (prop, value) => {
+    const arr = ['serial'];
+    Object.defineProperty(arr, prop, { value, enumerable: false, configurable: true, writable: true });
+    return arr;
+  };
+  const FUZZ_KEYS = [
+    'targetId', 'projectKey', 'benchId', 'occupant', 'hostEvidence', 'stableDeviceId', 'candidateId',
+    'reason', 'role', 'kind', 'identitySource', 'serial', 'verified', 'profileRef', 'requester',
+    'executionHostRef', 'options', 'clues', 'existing', 'candidate', 'mac', 'uid24', 'hostRef', 'containerId',
+  ];
+  const NESTED_ARRAY_KEYS = ['roles', 'bindings', 'verifiedCapabilities', 'unverifiedCapabilities', 'availableActions', 'preconditions', 'clues'];
+  const ARRAY_METHODS = ['some', 'map', 'includes', 'filter'];
+
+  function objectHostiles(rawTemplate, rawArraySeed) {
+    const template = rawTemplate !== null && typeof rawTemplate === 'object' ? rawTemplate : { value: rawTemplate ?? 'v' };
+    const arraySeed = Array.isArray(rawArraySeed) ? rawArraySeed : ['cand-a'];
+    const list = [];
+    for (const key of FUZZ_KEYS) list.push(getter(template, key));
+    for (const key of Object.keys(template)) list.push(getter(template, key));
+    list.push(
+      getThrowProxy(template), ownKeysThrowProxy(template), descThrowProxy(template), protoThrowProxy(template),
+      revoked(template), revoked({ ...template }),
+      getThrowProxy(arraySeed), ownKeysThrowProxy(arraySeed), descThrowProxy(arraySeed), protoThrowProxy(arraySeed),
+      revoked(arraySeed), revoked([...arraySeed]),
+      lengthThrowArray(arraySeed), hugeLengthArray(arraySeed), indexGetterArray(),
+      [, , , ,], [getter(template, 'candidateId')], [{ candidateId: 'x' }, Symbol('bad')],
+      ...ARRAY_METHODS.flatMap((m) => [withMethod(m, 1), withMethod(m, null), withMethod(m, 'x'), withMethod(m, () => { throw new Error('fuzz-array-method'); })]),
+    );
+    const circObj = { ...template };
+    circObj.self = circObj;
+    const circArr = ['serial'];
+    circArr.push(circArr);
+    list.push(null, undefined, 42, -1, Number.NaN, '', 'not-a-bench', Symbol('fuzz'), 1n, true, false, () => 'fn',
+      circObj, circArr, [null], [1n, Symbol('x')]);
+    return list;
+  }
+
+  function arrayHostiles(baseArr) {
+    const template = { targetId: `esp32s3:${fuzzMac}`, projectKey: 'project-alpha', benchId: record.benchId, role: 'serial', candidateId: 'cand-x' };
+    const list = objectHostiles(template, baseArr);
+    // 数组元素位置注入：把敌意元素塞进正常数组的第 0 位
+    for (const item of [getter(template, 'candidateId'), getter(template, 'role'), getter(template, 'benchId'),
+      getThrowProxy(template), ownKeysThrowProxy(template), descThrowProxy(template), revoked(template),
+      indexGetterArray(), lengthThrowArray(['x']), Symbol('elem'), 1n, null]) {
+      const copy = [...baseArr];
+      if (copy.length === 0) copy.push(item);
+      else copy[0] = item;
+      list.push(copy);
+    }
+    return list;
+  }
+
+  let totalCalls = 0;
+  const startedAt = Date.now();
+  for (const name of [...exportedNames].sort()) {
+    const fn = [...MODULES].map((m) => m[name]).find((v) => typeof v === 'function');
+    const { baseArgs, isSafeResult } = FUZZ_CASES[name];
+    const calls = [];
+    const posCount = Math.min(Math.max(baseArgs.length, 1), 3);
+    for (let pos = 0; pos < posCount; pos += 1) {
+      const base = baseArgs[pos];
+      const variants = Array.isArray(base) ? arrayHostiles(base) : objectHostiles(base, [clue, 'cand-a']);
+      for (const v of variants) {
+        const args = [...baseArgs];
+        while (args.length <= pos) args.push(undefined);
+        args[pos] = v;
+        calls.push(args);
+      }
+    }
+    // 嵌套数组字段注入（roles/bindings/verifiedCapabilities/preconditions/clues）
+    for (let pos = 0; pos < baseArgs.length; pos += 1) {
+      const base = baseArgs[pos];
+      if (base && typeof base === 'object' && !Array.isArray(base)) {
+        for (const field of NESTED_ARRAY_KEYS) {
+          if (!(field in base)) continue;
+          for (const nv of [lengthThrowArray(['x']), indexGetterArray(), revoked(['x']), withMethod('some', 1), withMethod('map', null), withMethod('includes', 'x'), withMethod('filter', () => { throw new Error('m'); })]) {
+            const args = [...baseArgs];
+            args[pos] = { ...base, [field]: nv };
+            calls.push(args);
+          }
+        }
+      }
+    }
+    for (const args of calls) {
+      totalCalls += 1;
+      let value;
+      assert.doesNotThrow(() => {
+        value = fn(...args);
+      }, `${name} threw a native exception`);
+      let safe = false;
+      try {
+        safe = isSafeResult(value, args) === true;
+      } catch {
+        safe = false;
+      }
+      let preview = '';
+      try { preview = JSON.stringify(value && typeof value === 'object' ? { ok: value.ok, code: value.code, reason: value.reason } : value) ?? ''; } catch { preview = '[unprintable]'; }
+      assert.equal(safe, true, `${name} violated safe-result contract: ${preview}`);
+      if (value && typeof value === 'object' && value.ok === false && 'details' in value) assert.doesNotThrow(() => JSON.stringify(value));
+    }
+  }
+  // 严格 fail-closed 专项：review 红线点名入口在对应敌意输入上绝不返回 ok:true。
+  const hostileCandidate = getter({ benchId: record.benchId, projectKey: 'project-alpha', targetId: `esp32s3:${fuzzMac}`, alias: 'x', profileRef: 'esp32s3', bindings: [{ role: 'serial' }], bindingRevision: 0 }, 'benchId');
+  assert.equal(c.checkBenchIdCollision([], hostileCandidate).ok, false);
+  assert.equal(c.checkDuplicateTarget([record], getter(record, 'targetId')).ok, false);
+  assert.equal(c.candidateAmbiguityVerdict(revoked(['a'])).ok, false);
+  assert.equal(c.candidateAmbiguityVerdict(lengthThrowArray([])).ok, false);
+  assert.equal(c.candidateAmbiguityVerdict(indexGetterArray()).ok, false);
+  assert.equal(c.deviceUseVerdict(getter({ occupant: 's1', requester: 's2' }, 'occupant')).ok, false);
+  assert.equal(c.deviceUseVerdict(getThrowProxy({ occupant: 's1', requester: 's2' })).ok, false);
+  assert.equal(c.resolveTargetId(getter({ targetId: `esp32s3:${fuzzMac}`, verified: true }, 'targetId')).ok, false);
+  assert.equal(i.resolveTargetId(getter({ targetId: `esp32s3:${fuzzMac}`, verified: true }, 'targetId')).ok, false);
+  assert.equal(i.equivalenceKeys(lengthThrowArray([])).ok, false);
+  assert.equal(i.equivalenceKeys([clue], getter({}, 'executionHostRef')).ok, false);
+  assert.equal(i.canonicalOwnershipKey(lengthThrowArray([])).ok, false);
+  assert.equal(i.canonicalOwnershipKey([clue], getter({}, 'executionHostRef')).ok, false);
+  assert.equal(i.identityEvidenceVerdict(getter(sideA, 'hostEvidence'), sideA).ok, false);
+  assert.equal(i.ownershipConflictVerdict(getter({ existing: [clue], candidate: [clue], existingProjectKey: 'project-alpha', candidateProjectKey: 'project-beta' }, 'existing')).ok, false);
+  assert.equal(i.resolveBenchIdCollision(getter(deriveInput, 'projectKey'), [], 4).ok, false);
+  assert.equal(i.resolveBenchIdCollision(deriveInput, lengthThrowArray([]), 4).ok, false);
+  assert.equal(c.deriveBenchIdWithSalt(getter(deriveInput, 'projectKey'), 1).ok, false);
+  assert.equal(c.validateBinding(getter(binding, 'stableDeviceId'), evidence).ok, false);
+  assert.equal(c.validateBenchRecord(getter(record, 'benchId'), [evidence]).ok, false);
+  assert.equal(i.ownershipConflictVerdict({}).ok, false);
+  const foreignScope = i.ownershipConflictVerdict({
+    existing: [clue], candidate: [clue], existingProjectKey: 'project-alpha', candidateProjectKey: 'project-beta', options: getter({}, 'executionHostRef'),
+  });
+  assert.equal(foreignScope.ok, false);
+
+  // fuzz 生成的敌意调用结果一律不得成为 isHostEvidence 认可的真实证据
+  for (const forged of [ {}, i.equivalenceKeys([clue]), c.deriveRttChannel(rttInput) ]) {
+    assert.equal(hostEvidenceExports.isHostEvidence(forged), false);
+  }
+  assert.ok(Date.now() - startedAt < 5000, `fuzz too slow: ${Date.now() - startedAt}ms for ${totalCalls} calls`);
+  assert.ok(totalCalls >= 4000, `expected >=4000 fuzz calls, got ${totalCalls}`);
+  assert.equal(isHostEvidence(eqResult), false);
+});

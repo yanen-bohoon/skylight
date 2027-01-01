@@ -22,6 +22,7 @@ import {
   identitySourceFailure,
   normalizeHostInstanceContext,
   normalizeVidPidPair,
+  snapshotTopFields,
 } from './bench-contract.js';
 import { registerHostEvidenceSnapshot } from './bench-host-evidence.js';
 
@@ -88,9 +89,22 @@ function isCleanPlainObject(value) {
  * 只有本工厂（Host 枚举层）能签发真实证据；客户端普通 JSON 对象与反射 Symbol 副本无法伪造。
  */
 export function createHostEvidence(input) {
+  try {
+    return createHostEvidenceCore(input);
+  } catch {
+    return unstableIdentity('host evidence input cannot be read', {}, 'invalid-evidence-input');
+  }
+}
+
+function createHostEvidenceCore(input) {
   if (!isCleanPlainObject(input)) {
     return unstableIdentity('host evidence input must be a plain object', {}, 'invalid-evidence-input');
   }
+  const inputSnap = snapshotTopFields(input, 'reject');
+  if (!inputSnap.ok) {
+    return unstableIdentity('host evidence input cannot be read as plain data', {}, 'invalid-evidence-input');
+  }
+  input = inputSnap.value;
   const secretFailure = forbiddenSecretFailure(input, 'hostEvidence');
   if (secretFailure !== null) return secretFailure;
   for (const key of Object.getOwnPropertyNames(input)) {

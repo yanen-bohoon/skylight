@@ -38,7 +38,13 @@ const hasAliasUnsafeControlChars = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u20
 
 function safeString(value, fallback = '[unprintable]') {
   try {
-    return typeof value === 'string' ? value : String(value);
+    if (typeof value === 'string') return value;
+    if (value === null || typeof value !== 'object') return String(value);
+    if (Array.isArray(value)) {
+      const length = safeArrayLength(value, BENCH_SNAPSHOT_MAX_LENGTH);
+      return length === null ? fallback : `[Array(${length})]`;
+    }
+    return String(value);
   } catch {
     return fallback;
   }
@@ -211,7 +217,7 @@ function safeCodeText(code) {
  * details.originalCode；details 递归净化为 JSON 安全、有界、可冻结的纯数据，保证
  * `JSON.stringify(benchFailure(...))` 对任意输入都不抛错。
  */
-export function benchFailure(code, message, details = {}, reason = null) {
+function benchFailureCore(code, message, details = {}, reason = null) {
   const closed = typeof code === 'string' && BENCH_CONFLICT_CODES.includes(code);
   const resolvedCode = closed ? code : BENCH_ERROR_CODES.INVALID_BINDING;
   const sanitized = sanitizeDetails(details);
@@ -239,6 +245,14 @@ export function benchFailure(code, message, details = {}, reason = null) {
     message: safeString(message, 'bench failure'),
     details: finalDetails,
   });
+}
+
+export function benchFailure(...args) {
+  try {
+    return benchFailureCore(...args);
+  } catch {
+    return Object.freeze({ ok: false, code: 'bench/invalid-binding', reason: 'invalid-input', message: 'bench failure', details: Object.freeze({}) });
+  }
 }
 
 function unstableIdentity(message, details = {}, reason = 'unstable-device-id') {
@@ -296,7 +310,12 @@ function snapshotPlainInput(input, options = {}) {
         } catch {
           return fail('input array is unreadable');
         }
-        if (!Number.isInteger(length) || length < 0) return fail('input array length is invalid');
+        if (!Number.isInteger(length) || length < 0 || length > BENCH_SNAPSHOT_MAX_LENGTH) return fail('input array length is invalid');
+        try {
+          if (Reflect.get(item, 'length') !== length) return fail('input array length is invalid');
+        } catch {
+          return fail('input array is unreadable');
+        }
         const out = [];
         for (let index = 0; index < length; index += 1) {
           let descriptor;
@@ -369,6 +388,232 @@ function snapshotPlainInput(input, options = {}) {
     }
   };
   return walk(input, 0);
+}
+
+export const BENCH_SNAPSHOT_MAX_LENGTH = 4096;
+
+export function safeArrayLength(value, maxLength = BENCH_SNAPSHOT_MAX_LENGTH) {
+  try {
+    if (!Array.isArray(value)) return null;
+    const descriptor = Object.getOwnPropertyDescriptor(value, 'length');
+    const length = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+    if (!Number.isInteger(length) || length < 0 || length > maxLength) return null;
+    if (Reflect.get(value, 'length') !== length) return null;
+    if (!Array.isArray(Reflect.ownKeys(value))) return null;
+    return length;
+  } catch {
+    return null;
+  }
+}
+
+export function snapshotArrayData(value, options = {}) {
+  try {
+    const maxLength = Number.isSafeInteger(options?.maxLength) && options.maxLength >= 0
+      ? options.maxLength
+      : BENCH_SNAPSHOT_MAX_LENGTH;
+    const accessors = options?.accessors ?? 'reject';
+    const length = safeArrayLength(value, maxLength);
+    if (length === null) return { ok: false, field: 'length' };
+    const out = [];
+    for (let index = 0; index < length; index += 1) {
+      let descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+      } catch {
+        return { ok: false, field: String(index) };
+      }
+      if (descriptor === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      let raw;
+      if ('value' in descriptor) {
+        raw = descriptor.value;
+      } else if (accessors === 'skip') {
+        out.push(undefined);
+        continue;
+      } else if (accessors === 'reject') {
+        return { ok: false, field: String(index) };
+      } else {
+        try {
+          raw = Reflect.get(value, String(index), value);
+        } catch {
+          return { ok: false, field: String(index) };
+        }
+      }
+      out.push(raw);
+    }
+    return { ok: true, value: out };
+  } catch {
+    return { ok: false, field: 'input' };
+  }
+}
+
+export function snapshotRecordData(input, options = {}) {
+  try {
+    const maxLength = Number.isSafeInteger(options?.maxLength) && options.maxLength >= 0
+      ? options.maxLength
+      : BENCH_SNAPSHOT_MAX_LENGTH;
+    const accessors = options?.accessors ?? 'reject';
+    const maxDepth = Number.isSafeInteger(options?.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : 8;
+    const active = new Set();
+    const fail = (field = null) => ({ ok: false, field });
+    const walk = (item, depth, keyHint) => {
+      if (item === null || typeof item !== 'object') return { ok: true, value: item };
+      if (keyHint === 'hostEvidence') return { ok: true, value: item };
+      if (depth > maxDepth) return fail(keyHint);
+      if (active.has(item)) return fail(keyHint);
+      let isArray = false;
+      try {
+        isArray = Array.isArray(item);
+      } catch {
+        return fail(keyHint);
+      }
+      active.add(item);
+      try {
+        if (isArray) {
+          const length = safeArrayLength(item, maxLength);
+          if (length === null) return fail('length');
+          const out = [];
+          for (let index = 0; index < length; index += 1) {
+            let descriptor;
+            try {
+              descriptor = Object.getOwnPropertyDescriptor(item, String(index));
+            } catch {
+              return fail(String(index));
+            }
+            if (descriptor === undefined) {
+              out.push(undefined);
+              continue;
+            }
+            let raw;
+            if ('value' in descriptor) {
+              raw = descriptor.value;
+            } else if (accessors === 'skip') {
+              out.push(undefined);
+              continue;
+            } else if (accessors === 'reject') {
+              return fail(String(index));
+            } else {
+              try {
+                raw = Reflect.get(item, String(index), item);
+              } catch {
+                return fail(String(index));
+              }
+            }
+            const child = walk(raw, depth + 1, null);
+            if (!child.ok) return child;
+            out.push(child.value);
+          }
+          return { ok: true, value: out };
+        }
+        let clean = false;
+        try {
+          clean = isCleanPlainObject(item);
+        } catch {
+          clean = false;
+        }
+        if (!clean) return fail(keyHint);
+        let names;
+        try {
+          names = Object.getOwnPropertyNames(item);
+        } catch {
+          return fail(keyHint);
+        }
+        const out = {};
+        for (const key of names) {
+          let descriptor;
+          try {
+            descriptor = Object.getOwnPropertyDescriptor(item, key);
+          } catch {
+            return fail(key);
+          }
+          if (descriptor === undefined) continue;
+          let raw;
+          if ('value' in descriptor) {
+            raw = descriptor.value;
+          } else {
+            if (accessors === 'skip') continue;
+            try {
+              raw = Reflect.get(item, key, item);
+            } catch {
+              return fail(key);
+            }
+          }
+          const child = walk(raw, depth + 1, key);
+          if (!child.ok) return child;
+          defineDataProperty(out, key, child.value);
+        }
+        return { ok: true, value: out };
+      } finally {
+        active.delete(item);
+      }
+    };
+    return walk(input, 0, null);
+  } catch {
+    return { ok: false, field: null };
+  }
+}
+
+export function snapshotTopFields(input, accessors = 'reject') {
+  try {
+    if (!isCleanPlainObject(input)) return { ok: false, field: null };
+    const names = Object.getOwnPropertyNames(input);
+    const out = {};
+    for (const key of names) {
+      let descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(input, key);
+      } catch {
+        return { ok: false, field: key };
+      }
+      if (descriptor === undefined) continue;
+      let raw;
+      if ('value' in descriptor) {
+        raw = descriptor.value;
+      } else {
+        try {
+          if (accessors === 'reject') return { ok: false, field: key };
+          if (accessors === 'skip') continue;
+          raw = Reflect.get(input, key, input);
+        } catch {
+          return { ok: false, field: key };
+        }
+      }
+      defineDataProperty(out, key, raw);
+    }
+    return { ok: true, value: out };
+  } catch {
+    return { ok: false, field: null };
+  }
+}
+
+export function snapshotRecordList(records, options = {}) {
+  try {
+    const accessors = options?.accessors ?? 'skip';
+    if (records === undefined || records === null) return { ok: true, list: [] };
+    let isArr = false;
+    try {
+      isArr = Array.isArray(records);
+    } catch {
+      return { ok: false };
+    }
+    if (!isArr) return { ok: true, list: [records] };
+    const snap = snapshotArrayData(records, { accessors });
+    if (!snap.ok) return { ok: false };
+    const out = [];
+    for (const item of snap.value) {
+      if (isCleanPlainObject(item)) {
+        const recordSnap = snapshotRecordData(item, { accessors, maxDepth: 6 });
+        out.push(recordSnap.ok ? recordSnap.value : null);
+      } else {
+        out.push(item);
+      }
+    }
+    return { ok: true, list: out };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function clonePlainData(value, seen = new Map()) {
@@ -471,8 +716,8 @@ function utf8Bytes(text) {
 }
 
 /** 纯 JS SHA-256（返回 64 位小写十六进制）；L0 禁止 import node:crypto。 */
-export function sha256Hex(text) {
-  const bytes = utf8Bytes(String(text));
+function sha256HexCore(text) {
+  const bytes = utf8Bytes(safeString(text));
   const bitLength = bytes.length * 8;
   const padded = bytes.slice();
   padded.push(0x80);
@@ -530,6 +775,15 @@ export function sha256Hex(text) {
   return hash.map((word) => word.toString(16).padStart(8, '0')).join('');
 }
 
+export function sha256Hex(...args) {
+  try {
+    return sha256HexCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'hash input cannot be read', {}, 'invalid-input');
+  }
+}
+
+
 /* ─────────────────────────── 通道与角色 ─────────────────────────── */
 
 /** 通道键（bench_list / 通道卡片视图）：RTT 是 debug 的派生能力，不是 bindable 角色。 */
@@ -585,7 +839,7 @@ export const ROLE_ALLOWED_STABLE_ID_KINDS = Object.freeze({
  * - binding.role === 'rtt' 一律返回 bench/rtt-not-bindable（不生成独立稳定 ID）；
  * - debug 或未知角色返回 bench/unsupported-binding-role。
  */
-export function bindableRoleProblem(role) {
+function bindableRoleProblemCore(role) {
   if (role === 'rtt') {
     return benchFailure(
       BENCH_ERROR_CODES.RTT_NOT_BINDABLE,
@@ -604,6 +858,15 @@ export function bindableRoleProblem(role) {
   }
   return null;
 }
+
+export function bindableRoleProblem(...args) {
+  try {
+    return bindableRoleProblemCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'role cannot be read', {}, 'unsupported-binding-role');
+  }
+}
+
 
 /* ─────────────────────────── 身份来源枚举 ─────────────────────────── */
 
@@ -647,16 +910,16 @@ export const KIND_ALLOWED_IDENTITY_SOURCES = Object.freeze({
   'ssh-host': Object.freeze(['ssh-configured-host-key']),
 });
 
-export const isTrustedIdentitySource = (source) => TRUSTED_IDENTITY_SOURCES.includes(source);
-export const isCandidateOnlyIdentitySource = (source) => CANDIDATE_ONLY_IDENTITY_SOURCES.includes(source);
-export const isForbiddenIdentitySource = (source) => FORBIDDEN_IDENTITY_SOURCES.includes(source);
+export const isTrustedIdentitySource = (source) => { try { return TRUSTED_IDENTITY_SOURCES.includes(source);; } catch { return false; } };
+export const isCandidateOnlyIdentitySource = (source) => { try { return CANDIDATE_ONLY_IDENTITY_SOURCES.includes(source);; } catch { return false; } };
+export const isForbiddenIdentitySource = (source) => { try { return FORBIDDEN_IDENTITY_SOURCES.includes(source);; } catch { return false; } };
 
 /**
  * 校验 identitySource 是否在允许集合内且与 kind 匹配。
  * 这只是来源枚举校验；来源值本身由调用方给出，必须由 Host 枚举层 issuer 签发的证据载体
  * 背书才会被稳定 ID / 绑定 / 线索入口接受。
  */
-export function identitySourceFailure(kind, source) {
+function identitySourceFailureCore(kind, source) {
   if (source === null || source === undefined || source === '') {
     return benchFailure(
       BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
@@ -716,6 +979,15 @@ export function identitySourceFailure(kind, source) {
   return null;
 }
 
+export function identitySourceFailure(...args) {
+  try {
+    return identitySourceFailureCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'identitySource cannot be read', {}, 'identity-source-invalid');
+  }
+}
+
+
 /* ─────────────────────────── 稳定 ID 形状与归一化辅助 ─────────────────────────── */
 
 export const STABLE_DEVICE_ID_PATTERN = /^bench-v1:([a-z0-9-]+):([a-z0-9-]+):(.+)$/;
@@ -739,7 +1011,7 @@ const LOCATOR_OR_PATH_PATTERNS = Object.freeze([
 ]);
 
 /** 拒绝 COM 号/路径、设备或接口路径、位置型 PnP 实例与 EMK850 路径回退。 */
-export function isLocatorOrPathLike(value) {
+function isLocatorOrPathLikeCore(value) {
   if (typeof value !== 'string') return true;
   if (value.length === 0) return true;
   if (value !== value.trim()) return true;
@@ -748,8 +1020,17 @@ export function isLocatorOrPathLike(value) {
   return LOCATOR_OR_PATH_PATTERNS.some((pattern) => pattern.test(value));
 }
 
+export function isLocatorOrPathLike(...args) {
+  try {
+    return isLocatorOrPathLikeCore(...args);
+  } catch {
+    return true;
+  }
+}
+
+
 /** 归一化 MAC：接受冒号/连字符/12 位连续十六进制，输出大写冒号六段；非法返回 null。 */
-export function normalizeMacAddress(value) {
+function normalizeMacAddressCore(value) {
   if (typeof value !== 'string' || value !== value.trim() || hasControlChars(value)) return null;
   if (isLocatorOrPathLike(value)) return null;
   const compact = value.replace(/[:-]/gu, '');
@@ -758,8 +1039,17 @@ export function normalizeMacAddress(value) {
   return upper.match(/../gu).join(':');
 }
 
+export function normalizeMacAddress(...args) {
+  try {
+    return normalizeMacAddressCore(...args);
+  } catch {
+    return null;
+  }
+}
+
+
 /** 归一化 24-hex UID（小写）；可选前缀 `stm32u5a5:` / `chip-uid24:`。 */
-export function normalizeChipUid24(value) {
+function normalizeChipUid24Core(value) {
   if (typeof value !== 'string' || value !== value.trim() || hasControlChars(value)) return null;
   if (isLocatorOrPathLike(value)) return null;
   const lowered = value.toLowerCase();
@@ -770,6 +1060,15 @@ export function normalizeChipUid24(value) {
       : lowered;
   return /^[0-9a-f]{24}$/u.test(token) ? token : null;
 }
+
+export function normalizeChipUid24(...args) {
+  try {
+    return normalizeChipUid24Core(...args);
+  } catch {
+    return null;
+  }
+}
+
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -827,7 +1126,7 @@ function encodeBase64Url(bytes) {
  * 输入接受 `SHA256:<43 base64/base64url>`（前缀大小写不敏感）；载荷大小写敏感。
  * 必须解码为 32 字节且最后一个字符的低 2 位为 0（规范编码），否则返回 null。
  */
-export function normalizeSshFingerprintToken(value) {
+function normalizeSshFingerprintTokenCore(value) {
   if (typeof value !== 'string') return null;
   const match = FINGERPRINT_INPUT_PATTERN.exec(value);
   if (match === null) return null;
@@ -840,8 +1139,17 @@ export function normalizeSshFingerprintToken(value) {
   return `sha256-${canonical}`;
 }
 
+export function normalizeSshFingerprintToken(...args) {
+  try {
+    return normalizeSshFingerprintTokenCore(...args);
+  } catch {
+    return null;
+  }
+}
+
+
 /** 校验已规范化的 stableDeviceId canonical 段；不合法返回原因字符串。 */
-export function stableCanonicalProblem(kind, canonical) {
+function stableCanonicalProblemCore(kind, canonical) {
   if (typeof canonical !== 'string' || canonical.length === 0) return 'canonical-required';
   switch (kind) {
     case 'usb-serial':
@@ -861,8 +1169,17 @@ export function stableCanonicalProblem(kind, canonical) {
   }
 }
 
+export function stableCanonicalProblem(...args) {
+  try {
+    return stableCanonicalProblemCore(...args);
+  } catch {
+    return 'invalid-canonical';
+  }
+}
+
+
 /** 解析类型化 v1 稳定设备 ID；非法返回 bench/unstable-device-id。 */
-export function parseStableDeviceId(value) {
+function parseStableDeviceIdCore(value) {
   if (typeof value !== 'string' || value.length === 0 || isLocatorOrPathLike(value)) {
     return benchFailure(
       BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID,
@@ -924,10 +1241,19 @@ export function parseStableDeviceId(value) {
   };
 }
 
+export function parseStableDeviceId(...args) {
+  try {
+    return parseStableDeviceIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'stableDeviceId cannot be parsed', {}, 'stable-id-malformed');
+  }
+}
+
+
 /* ─────────────────────────── 身份规范值与 Host 证据载体 ─────────────────────────── */
 
 /** 归一化 vendorId/productId 辅助证据；只有一对都缺失时返回 null。 */
-export function normalizeVidPidPair(vendorValue, productValue) {
+function normalizeVidPidPairCore(vendorValue, productValue) {
   const vendorMissing = vendorValue === undefined || vendorValue === null;
   const productMissing = productValue === undefined || productValue === null;
   if (vendorMissing && productMissing) return { ok: true, vidPid: null };
@@ -943,11 +1269,25 @@ export function normalizeVidPidPair(vendorValue, productValue) {
   return { ok: true, vidPid: `${vendor}:${product}` };
 }
 
+export function normalizeVidPidPair(...args) {
+  try {
+    return normalizeVidPidPairCore(...args);
+  } catch {
+    return { ok: false, reason: 'vid-pid-invalid' };
+  }
+}
+
+
 /** 按 kind 规范化身份值（不检查来源枚举；来源检查在 identitySourceFailure）。 */
-export function canonicalIdentityForKind(kind, input) {
+function canonicalIdentityForKindCore(kind, input) {
   if (!isCleanPlainObject(input)) {
     return unstableIdentity('identity input must be a plain object', {}, 'invalid-identity-input');
   }
+  const inputSnap = snapshotTopFields(input, 'reject');
+  if (!inputSnap.ok) {
+    return unstableIdentity('identity input cannot be read as plain data', { field: inputSnap.field ?? null }, 'invalid-identity-input');
+  }
+  input = inputSnap.value;
   if (!STABLE_ID_KINDS.includes(kind)) {
     return unstableIdentity(`unsupported stable identity kind ${safeString(kind)}`, { kind: kind === undefined ? null : kind }, 'stable-id-kind-unknown');
   }
@@ -1039,6 +1379,15 @@ export function canonicalIdentityForKind(kind, input) {
   }
 }
 
+export function canonicalIdentityForKind(...args) {
+  try {
+    return canonicalIdentityForKindCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'identity input cannot be read', {}, 'invalid-identity-input');
+  }
+}
+
+
 /* ─────────────────────────── 实例上下文与容器标识 ─────────────────────────── */
 
 export const CONTAINER_ID_PATTERN = /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})$/u;
@@ -1046,15 +1395,24 @@ const UUID_BARE_PATTERN = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-F
 const POSITIONAL_INSTANCE_SEGMENT = /^\d+&[0-9A-Fa-f]+&\d+&\d+$/u;
 
 /** 归一化容器 GUID（可带花括号）为大写裸 GUID；非法返回 null。 */
-export function normalizeContainerId(raw) {
+function normalizeContainerIdCore(raw) {
   if (typeof raw !== 'string' || raw !== raw.trim() || hasControlChars(raw)) return null;
   const bare = raw.startsWith('{') && raw.endsWith('}') ? raw.slice(1, -1) : raw;
   if (!CONTAINER_ID_PATTERN.test(raw) || !UUID_BARE_PATTERN.test(bare)) return null;
   return bare.toUpperCase();
 }
 
+export function normalizeContainerId(...args) {
+  try {
+    return normalizeContainerIdCore(...args);
+  } catch {
+    return null;
+  }
+}
+
+
 /** 非位置型枚举实例 token；拒绝路径/根集线器/位置段。 */
-export function normalizeEnumerationToken(raw) {
+function normalizeEnumerationTokenCore(raw) {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 256 || raw !== raw.trim() || hasControlChars(raw)) {
     return null;
   }
@@ -1065,8 +1423,17 @@ export function normalizeEnumerationToken(raw) {
   return upper;
 }
 
+export function normalizeEnumerationToken(...args) {
+  try {
+    return normalizeEnumerationTokenCore(...args);
+  } catch {
+    return null;
+  }
+}
+
+
 /** 非位置型 PnP 设备实例（如 USB\VID_303A&PID_1001\SERIAL123）；位置型/根集线器路径返回 null。 */
-export function normalizePnpInstance(raw) {
+function normalizePnpInstanceCore(raw) {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512 || raw !== raw.trim() || hasControlChars(raw)) {
     return null;
   }
@@ -1080,14 +1447,28 @@ export function normalizePnpInstance(raw) {
   return raw.toUpperCase();
 }
 
+export function normalizePnpInstance(...args) {
+  try {
+    return normalizePnpInstanceCore(...args);
+  } catch {
+    return null;
+  }
+}
+
+
 /**
  * 归一化一组实例上下文（containerId / 非位置 PnP instance / 枚举实例 token）。
  * 多个字段同时提供时必须指向同一个实例，否则返回 bench/identity-mismatch。
  */
-export function normalizeHostInstanceContext(input) {
+function normalizeHostInstanceContextCore(input) {
   if (!isCleanPlainObject(input)) {
     return unstableIdentity('instance context input must be a plain object', {}, 'invalid-instance-context');
   }
+  const inputSnap = snapshotRecordData(input, { accessors: 'reject' });
+  if (!inputSnap.ok) {
+    return unstableIdentity('instance context input cannot be read as plain data', { field: inputSnap.field ?? null }, 'invalid-instance-context');
+  }
+  input = inputSnap.value;
   const entries = [];
   const containerRaw = hasOwn(input, 'containerId') && input.containerId !== undefined && input.containerId !== null
     ? input.containerId
@@ -1140,6 +1521,15 @@ export function normalizeHostInstanceContext(input) {
   };
 }
 
+export function normalizeHostInstanceContext(...args) {
+  try {
+    return normalizeHostInstanceContextCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'instance context cannot be read', {}, 'invalid-instance-context');
+  }
+}
+
+
 /* ─────────────────────────── Host 证据读取侧（签发在 bench-host-issuer.js） ─────────────────────────── */
 
 /**
@@ -1183,7 +1573,7 @@ export const TARGET_PROFILE_FORMATS = Object.freeze({
 });
 export const TARGET_ID_PATTERN = /^(esp32s3|stm32u5a5):(.+)$/;
 
-export function targetProfileFailure(profileRef) {
+function targetProfileFailureCore(profileRef) {
   if (typeof profileRef !== 'string' || !TARGET_PROFILES.includes(profileRef)) {
     return benchFailure(
       BENCH_ERROR_CODES.TARGET_PROFILE_UNSUPPORTED,
@@ -1195,13 +1585,22 @@ export function targetProfileFailure(profileRef) {
   return null;
 }
 
+export function targetProfileFailure(...args) {
+  try {
+    return targetProfileFailureCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.TARGET_PROFILE_UNSUPPORTED, 'target profile is not supported', {}, 'target-profile-unsupported');
+  }
+}
+
+
 /**
  * 归一化 targetId（复用既有 deviceRef 形态）：
  * - `esp32s3:<大写 MAC>`；
  * - `stm32u5a5:<24-hex 小写>`。
  * 未确认/非法身份返回 bench/target-unverified；通用/未知 profile 前缀返回 bench/target-profile-unsupported。
  */
-export function normalizeTargetId(value) {
+function normalizeTargetIdCore(value) {
   if (typeof value !== 'string' || value.length === 0 || value !== value.trim() || hasControlChars(value)) {
     return benchFailure(
       BENCH_ERROR_CODES.TARGET_UNVERIFIED,
@@ -1273,6 +1672,14 @@ export function normalizeTargetId(value) {
   });
 }
 
+export function normalizeTargetId(...args) {
+  try {
+    return normalizeTargetIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'targetId cannot be read', {}, 'target-id-required');
+  }
+}
+
 function confirmationFailure(details = {}) {
   return benchFailure(
     BENCH_ERROR_CODES.TARGET_UNVERIFIED,
@@ -1290,12 +1697,14 @@ function confirmationFailure(details = {}) {
  * 标识（targetId/deviceRef/mac/uid24…）时必须规范化后完全一致，冲突返回
  * bench/identity-mismatch。
  */
-export function resolveTargetId(input = {}) {
+function resolveTargetIdCore(input = {}) {
   let source;
   if (typeof input === 'string') {
     source = { targetId: input };
   } else if (isCleanPlainObject(input)) {
-    source = input;
+    const inputSnapshot = snapshotRecordData(input, { accessors: 'reject' });
+    if (!inputSnapshot.ok) return benchmarkTargetInputFailure('target identity input cannot be read as plain data');
+    source = inputSnapshot.value;
   } else {
     return benchmarkTargetInputFailure('target identity input must be an object or targetId string');
   }
@@ -1435,6 +1844,14 @@ export function resolveTargetId(input = {}) {
   });
 }
 
+export function resolveTargetId(...args) {
+  try {
+    return resolveTargetIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'target identity input cannot be read', {}, 'target-unverified');
+  }
+}
+
 function benchmarkTargetInputFailure(message) {
   return benchFailure(
     BENCH_ERROR_CODES.TARGET_UNVERIFIED,
@@ -1462,7 +1879,7 @@ export const BENCH_ID_FIELDS = Object.freeze([
 ]);
 
 /** 归一化碰撞 salt：undefined/null → 0；非负安全整数 → 整数；短 hex → 去前导零小写。 */
-export function normalizeCollisionSalt(value) {
+function normalizeCollisionSaltCore(value) {
   if (value === undefined || value === null) {
     return { ok: true, kind: 'zero', salt: 0, canonical: 0, isZero: true };
   }
@@ -1482,12 +1899,39 @@ export function normalizeCollisionSalt(value) {
   return { ok: false, reason: 'collision-salt-invalid' };
 }
 
+export function normalizeCollisionSalt(...args) {
+  try {
+    return normalizeCollisionSaltCore(...args);
+  } catch {
+    return { ok: false, reason: 'collision-salt-invalid' };
+  }
+}
+
+
 /**
  * 计算域分隔、版本化的 benchId 与完整输入指纹。
  * salt 为零时 canonical 输入保持原始五项结构 `[domain, version, projectKey, targetId, roles]`，
  * 因而默认向量（salt=0）与既有独立复算保持完全一致。
  */
-export function canonicalBenchIdFromParts({ projectKey, targetId, profileRef, roles, saltResult }) {
+function canonicalBenchIdFromPartsCore(parts) {
+  const partsSnap = snapshotTopFields(parts, 'reject');
+  if (!partsSnap.ok) return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId parts cannot be read', {}, 'invalid-bench');
+  const { projectKey, targetId, profileRef } = partsSnap.value;
+  let roles = partsSnap.value.roles;
+  let saltResult = partsSnap.value.saltResult;
+  if (!Array.isArray(roles) || safeArrayLength(roles, 64) === null) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId roles must be a small array', {}, 'roles-not-array');
+  }
+  const rolesSnap = snapshotArrayData(roles, { accessors: 'reject' });
+  if (!rolesSnap.ok || saltResult === null || typeof saltResult !== 'object') {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId parts are invalid', {}, 'invalid-bench');
+  }
+  const saltSnap = snapshotTopFields(saltResult, 'reject');
+  if (!saltSnap.ok || typeof saltSnap.value.isZero !== 'boolean') {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'saltResult cannot be read', {}, 'invalid-bench');
+  }
+  saltResult = saltSnap.value;
+  roles = rolesSnap.value;
   const sortedRoles = [...new Set(roles)].sort();
   const material = [BENCH_ID_DOMAIN, BENCH_ID_INPUT_VERSION, projectKey, targetId, sortedRoles];
   if (!saltResult.isZero) material.push(saltResult.canonical);
@@ -1518,6 +1962,14 @@ export function canonicalBenchIdFromParts({ projectKey, targetId, profileRef, ro
     roles: sortedRoles,
     salt,
   };
+}
+
+export function canonicalBenchIdFromParts(...args) {
+  try {
+    return canonicalBenchIdFromPartsCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId parts cannot be read', {}, 'invalid-bench');
+  }
 }
 
 function collectRecordRoles(record) {
@@ -1556,7 +2008,7 @@ function resolveRecordSalt(record) {
  * 从持久记录 / 候选记录字段重新派生 benchId（不要求 live 目标确认证据）。
  * 用于 verifyBenchId / checkBenchIdCollision 对存储 benchId 的反向校验。
  */
-export function deriveBenchIdFromRecordFields(record, options = {}) {
+function deriveBenchIdFromRecordFieldsCore(record, options = {}) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
@@ -1567,11 +2019,11 @@ export function deriveBenchIdFromRecordFields(record, options = {}) {
   record = snapshot.value;
   let allowProfileMismatch = false;
   if (isCleanPlainObject(options)) {
-    try {
-      allowProfileMismatch = options.allowProfileMismatch === true;
-    } catch {
-      allowProfileMismatch = false;
+    const optionSnap = snapshotTopFields(options, 'reject');
+    if (!optionSnap.ok) {
+      return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record options cannot be read', {}, 'invalid-bench');
     }
+    allowProfileMismatch = optionSnap.value.allowProfileMismatch === true;
   }
   const secretFailure = forbiddenSecretFailure(record, 'benchRecord');
   if (secretFailure !== null) return secretFailure;
@@ -1600,6 +2052,15 @@ export function deriveBenchIdFromRecordFields(record, options = {}) {
   const rolesCollected = collectRecordRoles(record);
   if (!rolesCollected.ok) return rolesCollected;
   const roleSet = new Set();
+  if (Array.isArray(rolesCollected.rolesInput)) {
+    for (const prop of Object.getOwnPropertyNames(rolesCollected.rolesInput)) {
+      if (prop === 'length') continue;
+      const numeric = Number(prop);
+      if (!(Number.isInteger(numeric) && numeric >= 0 && numeric < rolesCollected.rolesInput.length && String(numeric) === prop)) {
+        return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'roles array carries non-index properties', { field: prop }, 'roles-not-array');
+      }
+    }
+  }
   for (const role of rolesCollected.rolesInput) {
     const roleFailure = bindableRoleProblem(role);
     if (roleFailure !== null) return roleFailure;
@@ -1632,13 +2093,22 @@ export function deriveBenchIdFromRecordFields(record, options = {}) {
   });
 }
 
+export function deriveBenchIdFromRecordFields(...args) {
+  try {
+    return deriveBenchIdFromRecordFieldsCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', {}, 'invalid-bench');
+  }
+}
+
+
 /**
  * 派生 benchId：`bench-<32-hex>`（128 bit）。
  *
  * 域分隔 `skylight-bench-v1` + 输入版本 + 规范编码的 projectKey / targetId / 排序去重 role-set。
  * 目标确认证据必须严格为 true；可选 salt/collisionNonce 纳入 canonical 输入（默认 0）。
  */
-export function deriveBenchId(input = {}) {
+function deriveBenchIdCore(input = {}) {
   if (!isCleanPlainObject(input)) {
     return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
   }
@@ -1679,6 +2149,15 @@ export function deriveBenchId(input = {}) {
   if (!Array.isArray(rolesInput)) {
     return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'benchId roles must be an array', {}, 'roles-not-array');
   }
+  if (Array.isArray(rolesInput)) {
+    for (const prop of Object.getOwnPropertyNames(rolesInput)) {
+      if (prop === 'length') continue;
+      const numeric = Number(prop);
+      if (!(Number.isInteger(numeric) && numeric >= 0 && numeric < rolesInput.length && String(numeric) === prop)) {
+        return benchFailure(BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE, 'roles array carries non-index properties', { field: prop }, 'roles-not-array');
+      }
+    }
+  }
   const roleSet = new Set();
   for (const role of rolesInput) {
     const roleFailure = bindableRoleProblem(role);
@@ -1710,8 +2189,17 @@ export function deriveBenchId(input = {}) {
   });
 }
 
+export function deriveBenchId(...args) {
+  try {
+    return deriveBenchIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId input cannot be read', {}, 'invalid-bench');
+  }
+}
+
+
 /** 显式带 salt 的 benchId 派生入口；salt 覆盖输入中的 collisionNonce/salt。 */
-export function deriveBenchIdWithSalt(input, salt) {
+function deriveBenchIdWithSaltCore(input, salt) {
   if (!isCleanPlainObject(input)) {
     return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'benchId input must be an object with projectKey/targetId/roles', {}, 'scope-required');
   }
@@ -1730,8 +2218,17 @@ export function deriveBenchIdWithSalt(input, salt) {
   return deriveBenchId(copy);
 }
 
+export function deriveBenchIdWithSalt(...args) {
+  try {
+    return deriveBenchIdWithSaltCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'benchId input cannot be read', {}, 'invalid-bench');
+  }
+}
+
+
 /** 校验记录里的 benchId 是否确实由记录内容派生（防止静默换身份或伪造存储 ID）。 */
-export function verifyBenchId(record) {
+function verifyBenchIdCore(record) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
@@ -1752,6 +2249,15 @@ export function verifyBenchId(record) {
   }
   return Object.freeze({ ok: true, benchId: derived.benchId, salt: derived.salt });
 }
+
+export function verifyBenchId(...args) {
+  try {
+    return verifyBenchIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', {}, 'invalid-bench');
+  }
+}
+
 
 /* ─────────────────────────── 绑定记录 schema ─────────────────────────── */
 
@@ -1787,7 +2293,9 @@ const FORBIDDEN_SECRET_KEYS = new Set(
  * 递归拒绝私钥/口令字段与私钥块值；SSH 绑定只允许 credentialRef 字符串引用。
  * 递归检查所有自有键（含非可枚举属性与嵌套数组/对象）。
  */
-export function forbiddenSecretFailure(value, path = 'record', seen = new Set()) {
+function forbiddenSecretFailureCore(value, path = 'record', seen = new Set()) {
+  if (typeof path !== 'string') path = safeString(path, 'record').slice(0, 128);
+  if (!(seen instanceof Set)) seen = new Set();
   if (value === null || value === undefined) return null;
   if (typeof value === 'string') {
     if (value.includes('PRIVATE KEY-----') && value.includes('-----BEGIN')) {
@@ -1804,16 +2312,29 @@ export function forbiddenSecretFailure(value, path = 'record', seen = new Set())
   if (seen.has(value)) return null;
   seen.add(value);
   if (Array.isArray(value)) {
-    let length;
-    try {
-      length = value.length;
-    } catch {
-      return null;
+    const length = safeArrayLength(value, 1024);
+    if (length === null) {
+      return benchFailure(
+        BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
+        'array length cannot be read reliably',
+        { path },
+        'secret-field-forbidden',
+      );
     }
     for (let index = 0; index < length; index += 1) {
       let item;
       try {
-        item = value[index];
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        if (descriptor === undefined) continue;
+        if (!('value' in descriptor)) {
+          return benchFailure(
+            BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
+            `array item at ${path}[${index}] is an accessor`,
+            { path: `${path}[${index}]` },
+            'secret-field-forbidden',
+          );
+        }
+        item = descriptor.value;
       } catch {
         return benchFailure(
           BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN,
@@ -1863,6 +2384,14 @@ export function forbiddenSecretFailure(value, path = 'record', seen = new Set())
     if (nested !== null) return nested;
   }
   return null;
+}
+
+export function forbiddenSecretFailure(...args) {
+  try {
+    return forbiddenSecretFailureCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.SECRET_FIELD_FORBIDDEN, 'record secret fields cannot be inspected', {}, 'secret-field-forbidden');
+  }
 }
 
 function parseSshCanonical(canonical) {
@@ -1980,7 +2509,7 @@ function bindingEvidenceFailure(record, parsed, hostEvidence) {
  *   并要求命名空间格式的 credentialRef；
  * - 输入必须是原型干净的普通对象；继承属性不参与字段检查；返回深拷贝冻结快照。
  */
-export function validateBinding(record, hostEvidence = undefined) {
+function validateBindingCore(record, hostEvidence = undefined) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding must be a plain object', {}, 'invalid-binding');
   }
@@ -2228,8 +2757,17 @@ export function validateBinding(record, hostEvidence = undefined) {
   return Object.freeze({ ok: true, binding: frozenBinding, parsedStableId: frozenParsed });
 }
 
+export function validateBinding(...args) {
+  try {
+    return validateBindingCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'binding cannot be read', {}, 'binding-unreadable');
+  }
+}
+
+
 /** 校验 bindings 数组：每项合法，且 role 唯一、stableDeviceId 不重复。 */
-export function validateBindings(bindings, hostEvidence = undefined) {
+function validateBindingsCore(bindings, hostEvidence = undefined) {
   let isArray = false;
   try {
     isArray = Array.isArray(bindings);
@@ -2290,6 +2828,15 @@ export function validateBindings(bindings, hostEvidence = undefined) {
   return Object.freeze({ ok: true, bindings: Object.freeze(cloned) });
 }
 
+export function validateBindings(...args) {
+  try {
+    return validateBindingsCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'bindings cannot be read', {}, 'binding-unreadable');
+  }
+}
+
+
 /* ─────────────────────────── bench 记录 schema ─────────────────────────── */
 
 export const BENCH_RECORD_FIELDS = Object.freeze([
@@ -2304,7 +2851,7 @@ export const BENCH_RECORD_FIELDS = Object.freeze([
 
 export const BENCH_RECORD_OPTIONAL_FIELDS = Object.freeze(['collisionNonce', 'salt']);
 
-export function benchProjectKeyFailure(projectKey) {
+function benchProjectKeyFailureCore(projectKey) {
   if (typeof projectKey !== 'string') {
     return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'projectKey is required for bench records', {}, 'project-key-required');
   }
@@ -2329,10 +2876,26 @@ export function benchProjectKeyFailure(projectKey) {
   return null;
 }
 
-export function benchAliasProblem(alias) {
+export function benchProjectKeyFailure(...args) {
+  try {
+    return benchProjectKeyFailureCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.SCOPE_REQUIRED, 'projectKey cannot be read', {}, 'project-key-required');
+  }
+}
+
+function benchAliasProblemCore(alias) {
   if (typeof alias !== 'string' || alias.trim().length === 0 || alias !== alias.trim()) return 'alias-invalid';
   if (alias.length > 128 || hasAliasUnsafeControlChars.test(alias)) return 'alias-invalid';
   return null;
+}
+
+export function benchAliasProblem(...args) {
+  try {
+    return benchAliasProblemCore(...args);
+  } catch {
+    return 'alias-invalid';
+  }
 }
 
 function isSafeNonNegativeInteger(value) {
@@ -2344,7 +2907,7 @@ function isSafeNonNegativeInteger(value) {
  * 注意 bindings 每个 role 唯一、stableDeviceId 不重复；bindingRevision 必须为非负安全整数
  * （拒绝 -0）；返回深拷贝冻结快照。
  */
-export function validateBenchRecord(record, hostEvidence = undefined) {
+function validateBenchRecordCore(record, hostEvidence = undefined) {
   if (!isCleanPlainObject(record)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record must be a plain object', {}, 'invalid-bench');
   }
@@ -2437,6 +3000,15 @@ export function validateBenchRecord(record, hostEvidence = undefined) {
   return Object.freeze({ ok: true, bench: freezeDeep(clone), target: freezeDeep({ ...target }) });
 }
 
+export function validateBenchRecord(...args) {
+  try {
+    return validateBenchRecordCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'bench record cannot be read', {}, 'bench-unreadable');
+  }
+}
+
+
 /* ─────────────────────────── 修订比较与递增 ─────────────────────────── */
 
 function revisionFieldFailure(details, reason) {
@@ -2452,7 +3024,7 @@ function revisionFieldFailure(details, reason) {
  * 写事务 / 门禁使用的强制 revision 比较：expectedRevision 必须存在且为安全非负整数；
  * 缺失、undefined、null 一律返回 bench/revision-conflict，绝不关闭保护。
  */
-export function compareExpectedRevision(expectedRevision, actualRevision) {
+function compareExpectedRevisionCore(expectedRevision, actualRevision) {
   if (!isSafeNonNegativeInteger(actualRevision)) {
     return revisionFieldFailure({ expectedRevision, actualRevision, field: 'actualRevision' }, 'invalid-revision');
   }
@@ -2478,11 +3050,20 @@ export function compareExpectedRevision(expectedRevision, actualRevision) {
   return Object.freeze({ ok: true, enforced: true, revision: actualRevision });
 }
 
+export function compareExpectedRevision(...args) {
+  try {
+    return compareExpectedRevisionCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision input cannot be read', {}, 'invalid-revision');
+  }
+}
+
+
 /**
  * 读路径可选比较：expectedRevision 为 undefined/null 时显式返回 enforced:false，
  * 但仍严格校验 actualRevision 为安全非负整数（拒绝 -0）。
  */
-export function compareOptionalRevision(expectedRevision, actualRevision) {
+function compareOptionalRevisionCore(expectedRevision, actualRevision) {
   if (!isSafeNonNegativeInteger(actualRevision)) {
     return revisionFieldFailure({ expectedRevision, actualRevision, field: 'actualRevision' }, 'invalid-actual-revision');
   }
@@ -2503,8 +3084,17 @@ export function compareOptionalRevision(expectedRevision, actualRevision) {
   return Object.freeze({ ok: true, enforced: true, revision: actualRevision });
 }
 
+export function compareOptionalRevision(...args) {
+  try {
+    return compareOptionalRevisionCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision input cannot be read', {}, 'invalid-revision');
+  }
+}
+
+
 /** 安全递增 revision；超过 MAX_SAFE_INTEGER 返回溢出错误。 */
-export function nextRevision(actualRevision) {
+function nextRevisionCore(actualRevision) {
   if (!isSafeNonNegativeInteger(actualRevision)) {
     return revisionFieldFailure({ actualRevision }, 'invalid-revision');
   }
@@ -2519,6 +3109,15 @@ export function nextRevision(actualRevision) {
   return Object.freeze({ ok: true, revision: actualRevision + 1 });
 }
 
+export function nextRevision(...args) {
+  try {
+    return nextRevisionCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.REVISION_CONFLICT, 'revision input cannot be read', {}, 'invalid-revision');
+  }
+}
+
+
 /* ─────────────────────────── benchId 碰撞与重试 ─────────────────────────── */
 
 /**
@@ -2528,10 +3127,20 @@ export function nextRevision(actualRevision) {
  * - 同 benchId 但 projectKey / targetId / profileRef / 排序 role-set / 版本 / salt 任一不同
  *   都视为截断碰撞 → bench/id-collision，绝不静默覆盖。
  */
-export function checkBenchIdCollision(existingRecords, candidate) {
+function checkBenchIdCollisionCore(existingRecords, candidate) {
   if (!isCleanPlainObject(candidate)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'candidate bench record is required', {}, 'invalid-candidate');
   }
+  const candidateSnap = snapshotTopFields(candidate, 'reject');
+  if (!candidateSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'candidate bench record cannot be read', {}, 'invalid-candidate');
+  }
+  candidate = candidateSnap.value;
+  const existingSnap = snapshotRecordList(existingRecords, { accessors: 'reject' });
+  if (!existingSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.ID_COLLISION, 'existing bench records cannot be read reliably', {}, 'existing-bench-id-unverified');
+  }
+  existingRecords = existingSnap.list;
   if (typeof candidate.benchId !== 'string' || !BENCH_ID_PATTERN.test(candidate.benchId)) {
     return benchFailure(
       BENCH_ERROR_CODES.INVALID_BENCH,
@@ -2604,14 +3213,33 @@ export function checkBenchIdCollision(existingRecords, candidate) {
   return Object.freeze({ ok: true });
 }
 
+export function checkBenchIdCollision(...args) {
+  try {
+    return checkBenchIdCollisionCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.ID_COLLISION, 'benchId collision check input cannot be read', {}, 'existing-bench-id-unverified');
+  }
+}
+
+
 /**
  * 解决 benchId 截断碰撞：从 salt=0 开始，若与现有不同逻辑条目撞 benchId 则递增 salt 重试；
  * 若同一 salt 仍撞不同身份（或现有记录不可验证）在 maxAttempts 后/立即 fail-closed。
  */
-export function resolveBenchIdCollision(deriveInput, existingRecords, maxAttempts = 32) {
+function resolveBenchIdCollisionCore(deriveInput, existingRecords, maxAttempts = 32) {
   if (!isCleanPlainObject(deriveInput)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'derive input must be a plain object', {}, 'invalid-candidate');
   }
+  const deriveInputSnap = snapshotRecordData(deriveInput, { accessors: 'reject' });
+  if (!deriveInputSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'derive input cannot be read as plain data', {}, 'invalid-candidate');
+  }
+  deriveInput = deriveInputSnap.value;
+  const existingSnap = snapshotRecordList(existingRecords, { accessors: 'reject' });
+  if (!existingSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'existing bench records cannot be read reliably', {}, 'existing-records-unreadable');
+  }
+  existingRecords = existingSnap.list;
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1024) {
     return benchFailure(
       BENCH_ERROR_CODES.INVALID_BENCH,
@@ -2683,21 +3311,53 @@ export function resolveBenchIdCollision(deriveInput, existingRecords, maxAttempt
   );
 }
 
+export function resolveBenchIdCollision(...args) {
+  try {
+    return resolveBenchIdCollisionCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_BENCH, 'collision resolution input cannot be read', {}, 'invalid-candidate');
+  }
+}
+
+
 /**
  * targetId 在项目内唯一：同项目同 targetId 绑定到不同 benchId → bench/duplicate-target。
  * 同一 benchId 的更新不算重复；不同项目的物理冲突由等价组准入（device-already-bound）判定。
  */
-export function checkDuplicateTarget(existingRecords, candidate) {
-  if (!isCleanPlainObject(candidate) || typeof candidate.targetId !== 'string' || typeof candidate.projectKey !== 'string') {
+function checkDuplicateTargetCore(existingRecords, candidate) {
+  if (isCleanPlainObject(candidate)) {
+    try {
+      for (const key of ['projectKey', 'targetId', 'benchId']) {
+        if (!Object.hasOwn(candidate, key)) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(candidate, key);
+        if (descriptor && Reflect.get(candidate, key) !== descriptor.value) {
+          return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'candidate target fields cannot be read reliably', { field: key }, 'duplicate-target-unverified');
+        }
+      }
+    } catch {
+      return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'candidate target fields cannot be read reliably', {}, 'duplicate-target-unverified');
+    }
+  }
+  const candidateSnap = isCleanPlainObject(candidate) ? snapshotTopFields(candidate, 'reject') : { ok: false };
+  if (!candidateSnap.ok || typeof candidateSnap.value.targetId !== 'string' || typeof candidateSnap.value.projectKey !== 'string') {
     return benchFailure(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'candidate bench target is required', {}, 'invalid-candidate');
   }
-  const existingList = Array.isArray(existingRecords)
-    ? existingRecords
-    : existingRecords === null || existingRecords === undefined
-      ? []
-      : [existingRecords];
-  for (const existing of existingList) {
-    if (!isPlainObject(existing)) continue;
+  candidate = candidateSnap.value;
+  if (existingRecords !== undefined && existingRecords !== null) {
+    let isArr = false;
+    try { isArr = Array.isArray(existingRecords); } catch { isArr = true; }
+    if (!isArr && !isCleanPlainObject(existingRecords)) {
+      return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'existingRecords must be an array of records or a record', {}, 'duplicate-target-unverified');
+    }
+  }
+  const existingSnap = snapshotRecordList(existingRecords, { accessors: 'reject' });
+  if (!existingSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'existing records cannot be read reliably', {}, 'duplicate-target-unverified');
+  }
+  for (const existing of existingSnap.list) {
+    if (!isCleanPlainObject(existing)) {
+      return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'an existing record cannot be read reliably', {}, 'duplicate-target-unverified');
+    }
     if (existing.projectKey !== candidate.projectKey) continue;
     if (existing.targetId !== candidate.targetId) continue;
     if (existing.benchId !== candidate.benchId) {
@@ -2712,11 +3372,25 @@ export function checkDuplicateTarget(existingRecords, candidate) {
   return Object.freeze({ ok: true });
 }
 
+export function checkDuplicateTarget(...args) {
+  try {
+    return checkDuplicateTargetCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.DUPLICATE_TARGET, 'duplicate target check input cannot be read', {}, 'duplicate-target-unverified');
+  }
+}
+
+
 /** 占用判定：被其他占用者持有 → bench/device-in-use；非法输入返回结构化失败（不抛错）。 */
-export function deviceUseVerdict(input = {}) {
+function deviceUseVerdictCore(input = {}) {
   if (!isCleanPlainObject(input)) {
     return benchFailure(BENCH_ERROR_CODES.INVALID_BINDING, 'device use input must be a plain object', {}, 'invalid-input');
   }
+  const inputSnap = snapshotRecordData(input, { accessors: 'reject' });
+  if (!inputSnap.ok) {
+    return benchFailure(BENCH_ERROR_CODES.DEVICE_IN_USE, 'device use input cannot be read reliably', {}, 'device-in-use-unverified');
+  }
+  input = inputSnap.value;
   const occupant = hasOwn(input, 'occupant') ? input.occupant : null;
   const requester = hasOwn(input, 'requester') ? input.requester : null;
   if (occupant === null || occupant === undefined) {
@@ -2733,12 +3407,21 @@ export function deviceUseVerdict(input = {}) {
   );
 }
 
+export function deviceUseVerdict(...args) {
+  try {
+    return deviceUseVerdictCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.DEVICE_IN_USE, 'device use input cannot be read', {}, 'device-in-use-unverified');
+  }
+}
+
+
 /**
  * 候选歧义判定：多个不同候选 / 多个未证明同一实例的对象候选 → bench/device-ambiguous。
  * 任何损坏候选都会使整次判定失败关闭（绝不丢弃坏项后宣称唯一）。
  * 支持字符串候选与 `{ candidateId, instanceToken/containerId/pnpInstance }` 对象候选。
  */
-export function candidateAmbiguityVerdict(candidates) {
+function candidateAmbiguityVerdictCore(candidates) {
   if (!Array.isArray(candidates)) {
     return benchFailure(
       BENCH_ERROR_CODES.INVALID_BINDING,
@@ -2747,9 +3430,26 @@ export function candidateAmbiguityVerdict(candidates) {
       'candidates-not-array',
     );
   }
+  const arraySnap = snapshotArrayData(candidates, { accessors: 'reject' });
+  if (!arraySnap.ok) {
+    return benchFailure(
+      BENCH_ERROR_CODES.DEVICE_AMBIGUOUS,
+      'candidates cannot be read reliably',
+      { field: arraySnap.field ?? null },
+      'device-ambiguous-unverified',
+    );
+  }
+  const rawProps = Object.getOwnPropertyNames(candidates);
+  for (const prop of rawProps) {
+    if (prop === 'length') continue;
+    const numeric = Number(prop);
+    if (Number.isInteger(numeric) && numeric >= 0 && numeric < arraySnap.value.length && String(numeric) === prop) continue;
+    return benchFailure(BENCH_ERROR_CODES.DEVICE_AMBIGUOUS, 'candidates array carries non-index properties', { field: prop }, 'candidates-non-index-property');
+  }
+  candidates = arraySnap.value;
   const normalized = [];
   for (let index = 0; index < candidates.length; index += 1) {
-    const item = candidates[index];
+    let item = candidates[index];
     if (typeof item === 'string') {
       if (item.length === 0 || item !== item.trim() || hasControlChars(item)) {
         return benchFailure(
@@ -2770,6 +3470,16 @@ export function candidateAmbiguityVerdict(candidates) {
         'candidate-invalid',
       );
     }
+    const itemSnap = snapshotTopFields(item, 'reject');
+    if (!itemSnap.ok) {
+      return benchFailure(
+        BENCH_ERROR_CODES.INVALID_BINDING,
+        `candidate at index ${index} cannot be read`,
+        { index },
+        'candidate-unreadable',
+      );
+    }
+    item = itemSnap.value;
     const candidateId = typeof item.candidateId === 'string'
       ? item.candidateId
       : typeof item.stableDeviceId === 'string'
@@ -2850,6 +3560,15 @@ export function candidateAmbiguityVerdict(candidates) {
     }),
   });
 }
+
+export function candidateAmbiguityVerdict(...args) {
+  try {
+    return candidateAmbiguityVerdictCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.DEVICE_AMBIGUOUS, 'candidates cannot be read reliably', {}, 'device-ambiguous-unverified');
+  }
+}
+
 
 /* ─────────────────────────── 通道卡片纯模型 ─────────────────────────── */
 
@@ -2997,7 +3716,7 @@ function cardFailure(message, reason, extra = {}) {
  * 校验 available/status/liveState/verifiedCapabilities/availableActions/preconditions 互相一致，
  * 并检查可选布尔字段与 dependsOn 形态。
  */
-export function channelCardProblem(card) {
+function channelCardProblemCore(card) {
   try {
     if (!isCleanPlainObject(card)) {
       return cardFailure('channel card must be a plain object', 'invalid-card');
@@ -3171,6 +3890,15 @@ export function channelCardProblem(card) {
   }
 }
 
+export function channelCardProblem(...args) {
+  try {
+    return channelCardProblemCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.INVALID_CARD, 'channel card cannot be read', {}, 'unreadable-card');
+  }
+}
+
+
 const RTT_DERIVE_DEFAULT_DEPENDS_ON = Object.freeze({
   debugSessionRef: null,
   targetRef: null,
@@ -3182,7 +3910,7 @@ const RTT_DERIVE_DEFAULT_DEPENDS_ON = Object.freeze({
  * 全为严格 true，debugSessionRef/targetRef 为非空字符串，且没有 targetReset/控制块冲突/
  * 调试会话冲突时才 online/available；其余一律 fail-closed 回落。
  */
-export function deriveRttChannel(input = {}) {
+function deriveRttChannelCore(input = {}) {
   const preconditionsAll = Object.freeze([
     'probe-protocol-rtt',
     'debug-session-active',
@@ -3314,6 +4042,15 @@ export function deriveRttChannel(input = {}) {
   });
 }
 
+export function deriveRttChannel(...args) {
+  try {
+    return deriveRttChannelCore(...args);
+  } catch {
+    return deriveRttChannelCore({});
+  }
+}
+
+
 /**
  * SSH 在线状态纯函数。
  *
@@ -3324,7 +4061,7 @@ export function deriveRttChannel(input = {}) {
  *   + hostKeyVerified===true + authReady===true + 未占用；
  * - reachable===false 优先于残留占用标记（返回不可达离线状态并提示清理残留占用）。
  */
-export function deriveSshStatus(input = {}) {
+function deriveSshStatusCore(input = {}) {
   const defaultIdentity = Object.freeze({
     hostRef: null,
     hostKeyFingerprint: null,
@@ -3602,12 +4339,30 @@ export function deriveSshStatus(input = {}) {
   });
 }
 
+export function deriveSshStatus(...args) {
+  try {
+    return deriveSshStatusCore(...args);
+  } catch {
+    return deriveSshStatusCore({});
+  }
+}
+
+
 /** 绑定输入里允许的 credentialRef 形态；专用 Host 引用命名空间，仅引用不承载密钥/口令。 */
-export function credentialRefProblem(value) {
+function credentialRefProblemCore(value) {
   if (value === undefined || value === null || value === '') return 'credential-ref-required';
   if (typeof value !== 'string' || !CREDENTIAL_REF_PATTERN.test(value)) return 'credential-ref-invalid';
   return null;
 }
+
+export function credentialRefProblem(...args) {
+  try {
+    return credentialRefProblemCore(...args);
+  } catch {
+    return 'credential-ref-invalid';
+  }
+}
+
 
 /** 供外部做常量一致性检查：确保任务要求的稳定冲突码全部在枚举内。 */
 export const REQUIRED_CONFLICT_CODES = Object.freeze([
@@ -3627,9 +4382,18 @@ export const REQUIRED_CONFLICT_CODES = Object.freeze([
 ]);
 
 /** 仅用于内部常量集合的确定性校验辅助。 */
-export function hasRequiredConflictCodes() {
+function hasRequiredConflictCodesCore() {
   return REQUIRED_CONFLICT_CODES.every((code) => BENCH_CONFLICT_CODES.includes(code));
 }
+
+export function hasRequiredConflictCodes(...args) {
+  try {
+    return hasRequiredConflictCodesCore(...args);
+  } catch {
+    return false;
+  }
+}
+
 
 /** 供 bench-identity 的 deriveBenchId/stabilize 使用；避免重复导入内部常量。 */
 export const BENCH_INTERNAL_TARGET_CONFIRMATION_FIELDS = Object.freeze(['verified', 'identityVerified', 'confirmed']);

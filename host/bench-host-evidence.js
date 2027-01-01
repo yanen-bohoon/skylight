@@ -17,8 +17,8 @@ const HOST_EVIDENCE_PAYLOAD = new WeakMap();
 
 /** 是否为真实签发且冻结的 Host 证据快照（私有 WeakSet/WeakMap 成员身份 + 自洽校验）。 */
 export function isHostEvidence(value) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   try {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     if (!Object.isFrozen(value)) return false;
     if (!HOST_EVIDENCE_REGISTRY.has(value)) return false;
     const payload = HOST_EVIDENCE_PAYLOAD.get(value);
@@ -34,8 +34,12 @@ export function isHostEvidence(value) {
 
 /** 读取真实 Host 证据的私有不可变 payload；非真实证据返回 null。 */
 export function readHostEvidence(value) {
-  if (!isHostEvidence(value)) return null;
-  return HOST_EVIDENCE_PAYLOAD.get(value) ?? null;
+  try {
+    if (!isHostEvidence(value)) return null;
+    return HOST_EVIDENCE_PAYLOAD.get(value) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -43,11 +47,21 @@ export function readHostEvidence(value) {
  * 仅 Host 枚举层（`host/bench-host-issuer.js`）应调用；其它生产模块导入会被架构测试拒绝。
  */
 export function registerHostEvidenceSnapshot(evidence, payload) {
-  if (evidence === null || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  if (!Object.isFrozen(evidence) || !Object.isFrozen(payload)) return false;
-  if (HOST_EVIDENCE_REGISTRY.has(evidence)) return false;
-  HOST_EVIDENCE_REGISTRY.add(evidence);
-  HOST_EVIDENCE_PAYLOAD.set(evidence, payload);
-  return true;
+  try {
+    if (evidence === null || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    if (!Object.isFrozen(evidence) || !Object.isFrozen(payload)) return false;
+    const payloadKeys = Object.keys(payload);
+    const evidenceKeys = Object.keys(evidence);
+    if (payloadKeys.length !== evidenceKeys.length) return false;
+    for (const key of payloadKeys) {
+      if (!evidenceKeys.includes(key) || evidence[key] !== payload[key]) return false;
+    }
+    if (HOST_EVIDENCE_REGISTRY.has(evidence)) return false;
+    HOST_EVIDENCE_REGISTRY.add(evidence);
+    HOST_EVIDENCE_PAYLOAD.set(evidence, payload);
+    return true;
+  } catch {
+    return false;
+  }
 }

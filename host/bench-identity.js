@@ -25,6 +25,10 @@ import {
   benchFailure,
   benchProjectKeyFailure,
   canonicalIdentityForKind,
+  safeArrayLength,
+  snapshotArrayData,
+  snapshotRecordData,
+  snapshotTopFields,
   forbiddenSecretFailure,
   identitySourceFailure,
   isHostEvidence,
@@ -63,6 +67,14 @@ const isCleanPlainObject = (value) => {
   }
 };
 const hasOwn = (value, key) => Object.hasOwn(value, key);
+
+function safeText(value) {
+  try {
+    return typeof value === 'string' ? value : String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
 
 function unstableIdentity(message, details = {}, reason = 'unstable-device-id') {
   return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, message, details, reason);
@@ -104,7 +116,7 @@ function buildStableIdResult({ role, evidence, publicEvidence, vidPid }) {
  * 证据必须由 Host 枚举层 `createHostEvidence` 签发（私有 WeakSet/WeakMap 登记 + 冻结快照）；
  * 普通 JSON 自报来源、spread 副本与反射 Symbol 伪造都会被拒绝。
  */
-export function createStableDeviceIdFromHostEvidence(roleOrEvidence, evidenceOrRole, maybeOptions = {}) {
+function createStableDeviceIdFromHostEvidenceCore(roleOrEvidence, evidenceOrRole, maybeOptions = {}) {
   let role;
   let hostEvidence;
   let options;
@@ -125,6 +137,10 @@ export function createStableDeviceIdFromHostEvidence(roleOrEvidence, evidenceOrR
   if (!isCleanPlainObject(options)) {
     return unstableIdentity('stable identity options must be a plain object', {}, 'invalid-identity-input');
   }
+  const optionSnap = snapshotRecordData(options, { accessors: 'reject' });
+  if (!optionSnap.ok) {
+    return unstableIdentity('stable identity options cannot be read as plain data', {}, 'invalid-identity-input');
+  }
   if ((role === undefined || role === null) && isHostEvidence(hostEvidence)) {
     const payload = readHostEvidence(hostEvidence);
     role = payload?.role ?? undefined;
@@ -137,8 +153,18 @@ export function createStableDeviceIdFromHostEvidence(roleOrEvidence, evidenceOrR
       'unsupported-binding-role',
     );
   }
-  return createStableDeviceId({ ...options, role, hostEvidence });
+  const merged = Object.assign({}, optionSnap.value, { role, hostEvidence });
+  return createStableDeviceIdCore(merged);
 }
+
+export function createStableDeviceIdFromHostEvidence(...args) {
+  try {
+    return createStableDeviceIdFromHostEvidenceCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'stable identity input cannot be read', {}, 'invalid-identity-input');
+  }
+}
+
 
 /**
  * 生成类型化 v1 稳定设备 ID：`bench-v1:<role>:<kind>:<canonical>`。
@@ -148,10 +174,15 @@ export function createStableDeviceIdFromHostEvidence(roleOrEvidence, evidenceOrR
  * 仅保留用于稳定失败码的校验：来源非法/禁止/候选/与 kind 错配仍返回原有原因；来源看似
  * 可信但缺少 Host 证据时一律返回 bench/unstable-device-id（identity-source-not-host-evidence）。
  */
-export function createStableDeviceId(input = {}) {
+function createStableDeviceIdCore(input = {}) {
   if (!isCleanPlainObject(input)) {
     return unstableIdentity('stable identity input must be a plain object', {}, 'invalid-identity-input');
   }
+  const inputSnap = snapshotTopFields(input, 'reject');
+  if (!inputSnap.ok) {
+    return unstableIdentity('stable identity input cannot be read', { field: inputSnap.field ?? null }, 'invalid-identity-input');
+  }
+  input = inputSnap.value;
   const secretFailure = forbiddenSecretFailure(input, 'identity');
   if (secretFailure !== null) return secretFailure;
   const role = input.role;
@@ -166,7 +197,7 @@ export function createStableDeviceId(input = {}) {
   if (!STABLE_ID_ROLES.includes(role)) {
     return benchFailure(
       BENCH_ERROR_CODES.UNSUPPORTED_BINDING_ROLE,
-      `role ${String(role)} cannot own a bench stable device identity`,
+      `role ${safeText(role)} cannot own a bench stable device identity`,
       { role, allowed: STABLE_ID_ROLES },
       'unsupported-binding-role',
     );
@@ -275,7 +306,7 @@ export function createStableDeviceId(input = {}) {
   // 旧调用路径：保留原有失败原因（非法值/来源错误），可信自报来源一律视为未验证。
   const kind = input.kind;
   if (!STABLE_ID_KINDS.includes(kind)) {
-    return unstableIdentity(`stable identity kind ${String(kind)} is not supported`, { kind: kind ?? null }, 'stable-id-kind-unknown');
+    return unstableIdentity(`stable identity kind ${safeText(kind)} is not supported`, { kind: kind ?? null }, 'stable-id-kind-unknown');
   }
   if (!ROLE_ALLOWED_STABLE_ID_KINDS[role].includes(kind)) {
     return benchFailure(
@@ -301,6 +332,15 @@ export function createStableDeviceId(input = {}) {
   );
 }
 
+export function createStableDeviceId(...args) {
+  try {
+    return createStableDeviceIdCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'stable identity input cannot be read', {}, 'invalid-identity-input');
+  }
+}
+
+
 /* ─────────────────────────── 身份证据一致性（克隆 serial） ─────────────────────────── */
 
 function evidenceSideContext(item, label) {
@@ -313,6 +353,14 @@ function evidenceSideContext(item, label) {
       failure: unstableIdentity(`${label} identity evidence must be an object or stableDeviceId string`, { label }, 'invalid-evidence'),
     };
   }
+  const itemSnap = snapshotTopFields(item, 'reject');
+  if (!itemSnap.ok) {
+    return {
+      ok: false,
+      failure: unstableIdentity(`${label} identity evidence cannot be read`, { label, field: itemSnap.field ?? null }, 'invalid-evidence'),
+    };
+  }
+  if (!isHostEvidence(item)) item = itemSnap.value;
   const ownEvidence = readHostEvidence(item);
   let nestedEvidence = null;
   if (hasOwn(item, 'hostEvidence') && item.hostEvidence !== undefined && item.hostEvidence !== null) {
@@ -447,7 +495,7 @@ function evidenceSideContext(item, label) {
  * - 任一方缺实例上下文 → bench/identity-mismatch（instance-context-unverified）；
  * - 同 serial 同 VID/PID 但实例上下文不同 → bench/identity-mismatch（instance-mismatch）。
  */
-export function identityEvidenceVerdict(expected, observed) {
+function identityEvidenceVerdictCore(expected, observed) {
   const left = evidenceSideContext(expected, 'expected');
   if (!left.ok) return left.failure;
   const right = evidenceSideContext(observed, 'observed');
@@ -530,9 +578,18 @@ export function identityEvidenceVerdict(expected, observed) {
   });
 }
 
+export function identityEvidenceVerdict(...args) {
+  try {
+    return identityEvidenceVerdictCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.IDENTITY_MISMATCH, 'identity evidence cannot be read', {}, 'identity-evidence-unreadable');
+  }
+}
+
+
 /* ─────────────────────────── targetId / profileRef 解析 ─────────────────────────── */
 
-export function resolveTargetProfile(profileRef) {
+function resolveTargetProfileCore(profileRef) {
   const failure = targetProfileFailure(profileRef);
   if (failure !== null) return failure;
   return Object.freeze({
@@ -541,6 +598,15 @@ export function resolveTargetProfile(profileRef) {
     format: TARGET_PROFILE_FORMATS[profileRef],
   });
 }
+
+export function resolveTargetProfile(...args) {
+  try {
+    return resolveTargetProfileCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.TARGET_PROFILE_UNSUPPORTED, 'target profile is not supported', {}, 'target-profile-unsupported');
+  }
+}
+
 
 /* ─────────────────────────── 物理等价组与所有权键 ─────────────────────────── */
 
@@ -757,7 +823,7 @@ function extractClueIdentity(clue, index) {
     if (!STABLE_ID_KINDS.includes(kind)) {
       return {
         ok: false,
-        failure: unstableIdentity(`clue kind ${String(kind)} is not supported`, { index, kind }, 'stable-id-kind-unknown'),
+        failure: unstableIdentity(`clue kind ${safeText(kind)} is not supported`, { index, kind }, 'stable-id-kind-unknown'),
       };
     }
     let source = clue.identitySource;
@@ -1046,20 +1112,32 @@ function brandEquivalenceResult(result, meta = null) {
  * executionHostRef 与规范化主机密钥指纹摘要。真实签发的冻结结果对象会登记到模块私有
  * WeakSet/WeakMap（同时带不可枚举说明 Symbol）；只有登记表成员被接收侧信任。
  */
-export function equivalenceKeys(clues, options = {}) {
-  let isArray = false;
-  try {
-    isArray = Array.isArray(clues);
-  } catch {
-    isArray = false;
+function equivalenceKeysCore(clues, options = {}) {
+  const cluesSnap = snapshotArrayData(clues, { accessors: 'reject' });
+  if (!cluesSnap.ok) {
+    return unstableIdentity('equivalenceKeys clues cannot be read as plain array data', { field: cluesSnap.field ?? null }, 'invalid-clues');
   }
-  if (!isArray || clues.length === 0) {
+  if (cluesSnap.value.length === 0) {
     return unstableIdentity('equivalenceKeys requires at least one interface clue', {}, 'clues-required');
+  }
+  clues = cluesSnap.value.map((clue) => {
+    if (!isCleanPlainObject(clue)) return clue;
+    if (isHostEvidence(clue)) return clue;
+    const clueSnap = snapshotTopFields(clue, 'reject');
+    return clueSnap.ok ? clueSnap.value : null;
+  });
+  if (clues.some((clue) => clue === null)) {
+    return unstableIdentity('equivalenceKeys clue fields cannot be read as plain data', {}, 'invalid-clue');
   }
   if (options === undefined || options === null) options = {};
   if (!isCleanPlainObject(options)) {
     return unstableIdentity('equivalenceKeys options must be a plain object', {}, 'invalid-options');
   }
+  const optionsSnap = snapshotTopFields(options, 'reject');
+  if (!optionsSnap.ok) {
+    return unstableIdentity('equivalenceKeys options cannot be read as plain data', { field: optionsSnap.field ?? null }, 'invalid-options');
+  }
+  options = optionsSnap.value;
   const scopeResult = resolveEquivalenceScope(clues, options);
   if (!scopeResult.ok) return scopeResult;
   const aliasSet = new Set();
@@ -1087,10 +1165,28 @@ export function equivalenceKeys(clues, options = {}) {
   }, { serials: serialEntries });
 }
 
+export function equivalenceKeys(...args) {
+  try {
+    return equivalenceKeysCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'equivalence clues cannot be read', {}, 'equivalence-input-unreadable');
+  }
+}
+
+
 /** 主所有权键（与 equivalenceKeys 同源、顺序无关）；失败返回结构化冲突。 */
-export function canonicalOwnershipKey(clues, options = {}) {
+function canonicalOwnershipKeyCore(clues, options = {}) {
   return equivalenceKeys(clues, options);
 }
+
+export function canonicalOwnershipKey(...args) {
+  try {
+    return canonicalOwnershipKeyCore(...args);
+  } catch {
+    return benchFailure(BENCH_ERROR_CODES.UNSTABLE_DEVICE_ID, 'ownership clue input cannot be read', {}, 'equivalence-input-unreadable');
+  }
+}
+
 
 function validateGenuineEquivalenceResult(value) {
   if (!isCleanPlainObject(value) || !EQUIVALENCE_RESULTS.has(value) || !Object.isFrozen(value)) {
