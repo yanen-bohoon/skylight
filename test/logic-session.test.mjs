@@ -1484,3 +1484,328 @@ test('stream sequence gaps count definite missing frames only while classifying 
     }
   }
 });
+
+/* ─────────────────────── item349: 16-bit session phase-unknown ─────────────────────── */
+
+const PHASE_SESSION_TRUE_SAMPLES = [
+  0x0000, 0x0000, 0x0000, 0x0101, 0x0001, 0x0101,
+  0x0000, 0x0100, 0x0001, 0x0101, 0x0001, 0x0000,
+];
+
+function phaseSessionFixture() {
+  const trueBytes = Uint8Array.from(
+    PHASE_SESSION_TRUE_SAMPLES.flatMap((sample) => [sample & 0xff, (sample >>> 8) & 0xff]),
+  );
+  const prefix = trueBytes.subarray(0, 3);
+  const post = trueBytes.subarray(4); // 20 bytes; true byte 3 (1 byte) is lost
+  const rest = new Uint8Array(21);
+  rest.set(post, 0);
+  rest[20] = 0x00; // trailing byte keeps store length 24 (even)
+  const received = new Uint8Array(24);
+  received.set(prefix, 0);
+  received.set(rest, 3);
+  return { trueBytes, prefix, post, rest, received };
+}
+
+function phaseCompactMeasure(measured) {
+  return {
+    complete: measured.value.complete,
+    precision: measured.value.precision,
+    reasons: measured.value.completenessReasons,
+    phaseUnknown: measured.value.phaseUnknown,
+    gaps: measured.value.gapRanges,
+    segments: measured.value.segments,
+    channels: measured.value.channels.map((channel) => ({
+      channel: channel.channel,
+      complete: channel.complete,
+      reasons: channel.incompleteReasons,
+      edges: channel.edgeCount,
+      highCount: channel.pulseWidth.high.count,
+      highMin: channel.pulseWidth.high.minSamples,
+      highMax: channel.pulseWidth.high.maxSamples,
+      lowCount: channel.pulseWidth.low.count,
+      period: channel.period.count,
+      duty: channel.dutyCycle.count,
+      precision: channel.precision,
+    })),
+  };
+}
+
+test('item349 16-bit burst: odd valid payload + seq gap records phaseUnknown break and fail-closed views', async () => {
+  const { prefix, rest, received } = phaseSessionFixture();
+  let injected = false;
+  const { session } = await makeSession({
+    sampleData: received,
+    onRequest({ opcode, seq, fake: fakeApi }) {
+      if (opcode !== SKY_OPCODES.LA_READ_BURST || injected) return false;
+      injected = true;
+      const body = new Uint8Array(8);
+      body[0] = received.length; // total read bytes
+      body[1] = received.length >> 8;
+      fakeApi.transport.pushRaw(encodeSky1Response(opcode, seq, SKY_STATUS.OK, body));
+      // Valid 3-byte (odd) SKYL payload, then a seq gap carrying 1 lost byte,
+      // then the remaining 21 received bytes.
+      fakeApi.transport.pushRaw(encodeSkylFrame(10, prefix));
+      fakeApi.transport.pushRaw(encodeSkylFrame(12, rest));
+      return true;
+    },
+  });
+  try {
+    const started = await session.startBurst({ config: { width: 16, clkSrc: 1, sampleCount: 12 } });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    assert.equal(started.value.width, 16);
+    assert.equal(started.value.complete, false);
+    assert.equal(started.value.phaseUnknown, true);
+    assert.ok(started.value.integrity.reasons.includes('seq-gap'));
+    assert.ok(started.value.integrity.reasons.includes('phase-unknown'));
+    assert.equal(started.value.breaks.length, 1);
+    assert.equal(started.value.breaks[0].offsetBytes, 3);
+    assert.equal(started.value.breaks[0].phase, 'unknown');
+    assert.equal(started.value.breaks[0].phaseUnknown, true);
+    assert.ok(started.value.breaks[0].reasons.includes('seq-gap'));
+    assert.ok(started.value.breaks[0].reasons.includes('phase-unknown'));
+
+    const measured = session.measure({ channels: [0, 8] });
+    assert.equal(measured.ok, true, JSON.stringify(measured));
+    const full = phaseCompactMeasure(measured);
+    assert.equal(full.complete, false);
+    assert.equal(full.phaseUnknown, true);
+    assert.ok(full.reasons.includes('phase-unknown'));
+    assert.notEqual(full.precision, 'sample');
+    assert.equal(full.gaps.length, 1);
+    assert.equal(full.gaps[0].phase, 'unknown');
+    assert.equal(full.gaps[0].phaseUnknown, true);
+    assert.deepEqual(full.segments.map((segment) => [segment.startSample, segment.endSample]), [[0, 1]]);
+    for (const channel of full.channels) {
+      assert.equal(channel.complete, false);
+      assert.ok(channel.reasons.includes('phase-unknown'));
+      assert.equal(channel.edges, 0);
+      assert.equal(channel.highCount, 0);
+      assert.equal(channel.highMin, null);
+      assert.equal(channel.highMax, null);
+      assert.equal(channel.lowCount, 0);
+      assert.equal(channel.period, 0);
+      assert.equal(channel.duty, 0);
+    }
+
+    const windowed = session.measure({ channels: [0, 8], offsetSamples: 2, sampleCount: 8 });
+    assert.equal(windowed.ok, true, JSON.stringify(windowed));
+    const windowSummary = phaseCompactMeasure(windowed);
+    assert.equal(windowSummary.complete, false);
+    assert.ok(windowSummary.reasons.includes('phase-unknown'));
+    assert.equal(windowSummary.phaseUnknown, true);
+    assert.deepEqual(windowSummary.segments, []);
+    assert.deepEqual(windowSummary.channels.map((channel) => channel.highCount), [0, 0]);
+    for (const channel of windowSummary.channels) {
+      assert.equal(channel.precision, 'unavailable');
+    }
+
+    const edges = session.readEdges({ channels: [0, 8], limit: 100 });
+    assert.equal(edges.ok, true, JSON.stringify(edges));
+    assert.equal(edges.value.complete, false);
+    assert.ok(edges.value.completenessReasons.includes('phase-unknown'));
+    assert.equal(edges.value.phaseUnknown, true);
+    assert.notEqual(edges.value.precision, 'sample');
+    assert.deepEqual(edges.value.edges, []);
+    assert.ok(edges.value.phaseUnknownRanges.length >= 1);
+
+    const fullPage = session.readSamples({ limit: 100 });
+    assert.equal(fullPage.ok, true, JSON.stringify(fullPage));
+    assert.equal(fullPage.value.phase, 'unknown');
+    assert.equal(fullPage.value.phaseUnknown, true);
+    assert.equal(fullPage.value.samplesSuppressed, true);
+    assert.deepEqual(fullPage.value.samples, []);
+    assert.equal(fullPage.value.sampleCount, 0);
+    assert.equal(fullPage.value.complete, false);
+    assert.ok(fullPage.value.incompleteReasons.includes('phase-unknown'));
+    assert.ok(fullPage.value.completenessReasons.includes('phase-unknown'));
+
+    // Cursor paging recomputes phase from the stored breaks on every page.
+    const page1 = session.readSamples({ limit: 2 });
+    assert.equal(page1.ok, true, JSON.stringify(page1));
+    assert.equal(page1.value.phase, 'known');
+    assert.equal(page1.value.phaseUnknown, false);
+    assert.deepEqual(page1.value.samples, [0]);
+    assert.equal(page1.value.complete, false);
+    assert.notEqual(page1.value.nextCursor, null);
+    const page2 = session.readSamples({ cursor: page1.value.nextCursor, limit: 6 });
+    assert.equal(page2.ok, true, JSON.stringify(page2));
+    assert.equal(page2.value.phase, 'unknown');
+    assert.equal(page2.value.phaseUnknown, true);
+    assert.equal(page2.value.samplesSuppressed, true);
+    assert.deepEqual(page2.value.samples, []);
+    assert.ok(page2.value.incompleteReasons.includes('phase-unknown'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('item349 16-bit stream: odd payload then seq-gap, bad CRC and resync all carry phaseUnknown and cursor paging inherits it', async () => {
+  const { prefix, rest } = phaseSessionFixture();
+  const cases = [
+    {
+      label: 'seq-gap',
+      expectedReason: 'seq-gap',
+      send(fake) {
+        fake.emitStream(prefix, { chunkSize: 3 });
+        fake.setDataSeq(fake.nextDataSeq() + 1);
+        fake.emitStream(rest, { chunkSize: 500 });
+      },
+    },
+    {
+      label: 'bad-header-crc',
+      expectedReason: 'bad-header-crc',
+      send(fake) {
+        fake.emitStream(prefix, { chunkSize: 3 });
+        const bad = encodeSkylFrame(fake.nextDataSeq(), new Uint8Array([0, 0, 0, 0]));
+        bad[8] ^= 0xff; // corrupt header CRC
+        fake.transport.pushRaw(bad);
+        fake.emitStream(rest, { chunkSize: 500 });
+      },
+    },
+    {
+      label: 'resync',
+      expectedReason: 'bad-magic',
+      send(fake) {
+        fake.emitStream(prefix, { chunkSize: 3 });
+        fake.transport.pushRaw(Uint8Array.from([0x53, 0x4b, 0x59]));
+        fake.emitStream(rest, { chunkSize: 500 });
+      },
+    },
+  ];
+  for (const entry of cases) {
+    const { fake, session } = await makeSession();
+    try {
+      const started = await session.startStream({ config: { width: 16, clkSrc: 1, sampleCount: 64 } });
+      assert.equal(started.ok, true, `${entry.label}: ${JSON.stringify(started)}`);
+      entry.send(fake);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true, `${entry.label}: ${JSON.stringify(stopped)}`);
+      assert.equal(stopped.value.complete, false, entry.label);
+      assert.equal(stopped.value.capture.phaseUnknown, true, entry.label);
+      assert.ok(stopped.value.integrity.reasons.includes('phase-unknown'), entry.label);
+      assert.ok(stopped.value.integrity.reasons.includes(entry.expectedReason), entry.label);
+      assert.equal(stopped.value.capture.breaks.length, 1, entry.label);
+      const captureBreak = stopped.value.capture.breaks[0];
+      assert.equal(captureBreak.offsetBytes, 3, entry.label);
+      assert.equal(captureBreak.phase, 'unknown', entry.label);
+      assert.equal(captureBreak.phaseUnknown, true, entry.label);
+      assert.ok(captureBreak.reasons.includes(entry.expectedReason), entry.label);
+      assert.ok(captureBreak.reasons.includes('phase-unknown'), entry.label);
+
+      const measured = session.measure({ channels: [0, 8] });
+      assert.equal(measured.ok, true, `${entry.label}: ${JSON.stringify(measured)}`);
+      const summary = phaseCompactMeasure(measured);
+      assert.equal(summary.complete, false, entry.label);
+      assert.equal(summary.phaseUnknown, true, entry.label);
+      assert.ok(summary.reasons.includes('phase-unknown'), entry.label);
+      assert.notEqual(summary.precision, 'sample', entry.label);
+      assert.equal(summary.gaps[0].phaseUnknown, true, entry.label);
+      assert.deepEqual(summary.segments.map((segment) => [segment.startSample, segment.endSample]), [[0, 1]], entry.label);
+      for (const channel of summary.channels) {
+        assert.equal(channel.complete, false, entry.label);
+        assert.equal(channel.edges, 0, entry.label);
+        assert.equal(channel.highCount, 0, entry.label);
+        assert.equal(channel.highMin, null, entry.label);
+        assert.equal(channel.period, 0, entry.label);
+      }
+
+      const windowed = session.measure({ channels: [0, 8], offsetSamples: 2, sampleCount: 8 });
+      assert.equal(windowed.value.complete, false, entry.label);
+      assert.ok(windowed.value.completenessReasons.includes('phase-unknown'), entry.label);
+      assert.deepEqual(windowed.value.segments, [], entry.label);
+      assert.deepEqual(windowed.value.channels.map((channel) => channel.pulseWidth.high.count), [0, 0], entry.label);
+
+      const edges = session.readEdges({ channels: [0, 8], limit: 100 });
+      assert.equal(edges.ok, true, `${entry.label}: ${JSON.stringify(edges)}`);
+      assert.equal(edges.value.complete, false, entry.label);
+      assert.ok(edges.value.completenessReasons.includes('phase-unknown'), entry.label);
+      assert.notEqual(edges.value.precision, 'sample', entry.label);
+      assert.deepEqual(edges.value.edges, [], entry.label);
+
+      const fullPage = session.readSamples({ limit: 100 });
+      assert.equal(fullPage.ok, true, `${entry.label}: ${JSON.stringify(fullPage)}`);
+      assert.equal(fullPage.value.phase, 'unknown', entry.label);
+      assert.equal(fullPage.value.phaseUnknown, true, entry.label);
+      assert.deepEqual(fullPage.value.samples, [], entry.label);
+      assert.equal(fullPage.value.complete, false, entry.label);
+      assert.ok(fullPage.value.incompleteReasons.includes('phase-unknown'), entry.label);
+
+      const page1 = session.readSamples({ limit: 2 });
+      assert.equal(page1.value.phase, 'known', entry.label);
+      assert.deepEqual(page1.value.samples, [0], entry.label);
+      assert.equal(page1.value.phaseUnknown, false, entry.label);
+      const page2 = session.readSamples({ cursor: page1.value.nextCursor, limit: 6 });
+      assert.equal(page2.value.phase, 'unknown', entry.label);
+      assert.equal(page2.value.phaseUnknown, true, entry.label);
+      assert.deepEqual(page2.value.samples, [], entry.label);
+      assert.ok(page2.value.incompleteReasons.includes('phase-unknown'), entry.label);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test('item349 16-bit stream readEdges cursor pages inherit phaseUnknown after an earlier break', async () => {
+  // Trusted prefix: 0x0000, 0x0001, 0x0000 (ch0 rising@1, falling@2), sent as
+  // two odd 3-byte SKYL payloads; then a seq gap after offset 6 and a tainted
+  // suffix so the break lies before later cursor pages.
+  const prefixBytes = Uint8Array.from([
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+  ]);
+  const suffixBytes = Uint8Array.from([0xaa, 0xbb, 0xcc, 0xdd]);
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: { width: 16, clkSrc: 1, sampleCount: 64 } });
+    fake.emitStream(prefixBytes.subarray(0, 3), { chunkSize: 3 });
+    fake.emitStream(prefixBytes.subarray(3, 6), { chunkSize: 3 });
+    fake.setDataSeq(fake.nextDataSeq() + 1);
+    fake.emitStream(suffixBytes, { chunkSize: 500 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.value.capture.breaks.length, 1);
+    assert.equal(stopped.value.capture.breaks[0].offsetBytes, 6);
+    assert.equal(stopped.value.capture.breaks[0].phaseUnknown, true);
+
+    const page1 = session.readEdges({ channels: [0], limit: 1 });
+    assert.equal(page1.ok, true, JSON.stringify(page1));
+    assert.equal(page1.value.complete, false);
+    assert.ok(page1.value.completenessReasons.includes('phase-unknown'));
+    assert.deepEqual(page1.value.edges.map((edge) => [edge.sampleIndex, edge.direction]), [[1, 'rising']]);
+    assert.equal(page1.value.hasMore, true);
+    assert.notEqual(page1.value.nextCursor, null);
+
+    const page2 = session.readEdges({ channels: [0], cursor: page1.value.nextCursor, limit: 10 });
+    assert.equal(page2.ok, true, JSON.stringify(page2));
+    assert.equal(page2.value.complete, false);
+    assert.ok(page2.value.completenessReasons.includes('phase-unknown'));
+    assert.equal(page2.value.phaseUnknown, true);
+    assert.deepEqual(page2.value.edges.map((edge) => [edge.sampleIndex, edge.direction]), [[2, 'falling']]);
+    assert.equal(page2.value.hasMore, false);
+
+    // A cursor positioned inside the phase-unknown suffix must not recover a
+    // trusted complete window just because the break precedes the window.
+    const laterCursor = encodeEdgeCursor(4, 0, {
+      captureId: stopped.value.capture.captureId,
+      generation: stopped.value.capture.generation,
+      channels: [0],
+    });
+    const later = session.readEdges({ channels: [0], cursor: laterCursor, limit: 10 });
+    assert.equal(later.ok, true, JSON.stringify(later));
+    assert.equal(later.value.complete, false);
+    assert.ok(later.value.completenessReasons.includes('phase-unknown'));
+    assert.equal(later.value.phaseUnknown, true);
+    assert.deepEqual(later.value.edges, []);
+    assert.equal(later.value.precision, 'unavailable');
+
+    const measureLater = session.measure({ channels: [0], offsetSamples: 3 });
+    assert.equal(measureLater.ok, true, JSON.stringify(measureLater));
+    assert.equal(measureLater.value.complete, false);
+    assert.ok(measureLater.value.completenessReasons.includes('phase-unknown'));
+    assert.deepEqual(measureLater.value.segments, []);
+  } finally {
+    await session.close();
+  }
+});

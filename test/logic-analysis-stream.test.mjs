@@ -513,35 +513,125 @@ test('multi-segment measurement window splits at every break and reports all gap
 
 test('16-bit breaks convert byte offsets to sample boundaries and exclude an unaligned straddling sample', () => {
   const bytes = Uint8Array.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]);
-  const continuous = measureChannels({ bytes, width: LA_WIDTH_16, channels: [0] });
-  assert.equal(continuous.value.channels[0].pulseWidth.high.firstSamples, 2);
-
-  const aligned = measureChannels({
-    bytes,
-    width: LA_WIDTH_16,
-    channels: [0],
-    breaks: [{ offsetBytes: 4, reason: 'seq-gap' }],
-  });
-  assert.deepEqual(aligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[2, 2]]);
-  assert.deepEqual(aligned.value.segments, [
-    { startSample: 0, endSample: 2, sampleCount: 2 },
-    { startSample: 2, endSample: 4, sampleCount: 2 },
-  ]);
-  assert.equal(aligned.value.channels[0].pulseWidth.high.count, 0);
-
-  const unaligned = measureChannels({
+  // Revised: an unproven unaligned break no longer splices buffer bytes 2/3
+  // into a straddling sample; only the trusted prefix is measured and the
+  // phase-unknown suffix is excluded.
+  const unproven = measureChannels({
     bytes,
     width: LA_WIDTH_16,
     channels: [0],
     breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
   });
-  assert.equal(unaligned.value.gapRanges[0].aligned, false);
-  assert.deepEqual(unaligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[1, 2]]);
-  assert.deepEqual(unaligned.value.segments, [
-    { startSample: 0, endSample: 1, sampleCount: 1 },
-    { startSample: 2, endSample: 4, sampleCount: 2 },
+  assert.equal(unproven.value.complete, false);
+  assert.ok(unproven.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(unproven.value.gapRanges[0].aligned, false);
+  assert.equal(unproven.value.gapRanges[0].phase, 'unknown');
+  assert.deepEqual(unproven.value.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
   ]);
-  assert.equal(unaligned.value.channels[0].pulseWidth.high.count, 0);
+  assert.equal(unproven.value.channels[0].pulseWidth.high.count, 0);
+
+  // Explicit lost-byte proof converts the same byte offset into a trustworthy
+  // sample boundary: byte 3 becomes the low byte of sample 1 and pairs with
+  // byte 4, while the orphan byte 2 is discarded.
+  const reanchored = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 3, lostByteCount: 1, reason: 'bad-frame' }],
+  });
+  assert.equal(reanchored.value.phaseUnknown, false);
+  assert.equal(reanchored.value.gapRanges[0].phase, 'known');
+  assert.equal(reanchored.value.gapRanges[0].postPhase, 0);
+  assert.deepEqual(reanchored.value.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+    { startSample: 1, endSample: 3, sampleCount: 2, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(reanchored.value.channels[0].pulseWidth.high.count, 0);
+});
+
+test('16-bit breaks default to phase-unknown fail-closed; explicit even/lost-byte proof reanchors pairing', () => {
+  const bytes = Uint8Array.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]);
+  const continuous = measureChannels({ bytes, width: LA_WIDTH_16, channels: [0] });
+  assert.equal(continuous.value.channels[0].pulseWidth.high.firstSamples, 2);
+
+  // Old assumption (aligned offset => splice continues pairing) is a defect:
+  // an even offsetBytes says nothing about the parity of the lost byte count.
+  const alignedDefault = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 4, reason: 'seq-gap' }],
+  });
+  assert.equal(alignedDefault.value.complete, false);
+  assert.ok(alignedDefault.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(alignedDefault.value.phaseUnknown, true);
+  const alignedGap = alignedDefault.value.gapRanges[0];
+  assert.equal(alignedGap.phase, 'unknown');
+  assert.equal(alignedGap.phaseUnknown, true);
+  assert.deepEqual([alignedGap.startSample, alignedGap.endSample], [2, 4]);
+  assert.deepEqual(alignedDefault.value.segments, [
+    { startSample: 0, endSample: 2, sampleCount: 2, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(alignedDefault.value.channels[0].pulseWidth.high.count, 0);
+  assert.equal(alignedDefault.value.channels[0].complete, false);
+  assert.ok(alignedDefault.value.channels[0].incompleteReasons.includes('phase-unknown'));
+
+  // Explicit proof that exactly two bytes were lost (even loss) keeps the
+  // sample boundary and restores the original pairing from the break byte.
+  const alignedReanchored = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 4, lostByteCount: 2, reason: 'seq-gap' }],
+  });
+  assert.equal(alignedReanchored.value.phaseUnknown, false);
+  assert.ok(!alignedReanchored.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(alignedReanchored.value.gapRanges[0].phase, 'known');
+  assert.equal(alignedReanchored.value.gapRanges[0].phaseSource, 'lost-byte-count');
+  assert.equal(alignedReanchored.value.gapRanges[0].postPhase, 0);
+  assert.deepEqual(alignedReanchored.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[2, 2]]);
+  assert.deepEqual(alignedReanchored.value.segments, [
+    { startSample: 0, endSample: 2, sampleCount: 2, phase: 'known', phaseUnknown: false },
+    { startSample: 2, endSample: 4, sampleCount: 2, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(alignedReanchored.value.channels[0].pulseWidth.high.count, 0);
+  assert.equal(alignedReanchored.value.channels[0].complete, false);
+  assert.equal(alignedReanchored.value.precision, 'sample');
+
+  // Unaligned break with no proof: only the phase-aligned prefix sample is
+  // trusted; the suffix is excluded instead of pairing across the break.
+  const unalignedDefault = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
+  });
+  assert.equal(unalignedDefault.value.gapRanges[0].aligned, false);
+  assert.equal(unalignedDefault.value.gapRanges[0].phase, 'unknown');
+  assert.equal(unalignedDefault.value.gapRanges[0].phaseUnknown, true);
+  assert.deepEqual(unalignedDefault.value.gapRanges.map((gap) => [gap.startSample, gap.endSample]), [[1, 4]]);
+  assert.deepEqual(unalignedDefault.value.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(unalignedDefault.value.channels[0].pulseWidth.high.count, 0);
+
+  // Explicit odd lost-byte proof is also usable when supplied structurally:
+  // offsetBytes 3 + 1 lost byte => next byte is a low byte (postPhase 0) and
+  // pairing restarts at the first post-break byte (sample index 1).
+  const unalignedReanchored = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    breaks: [{ offsetBytes: 3, lostByteCount: 1, reason: 'bad-frame' }],
+  });
+  assert.equal(unalignedReanchored.value.gapRanges[0].phase, 'known');
+  assert.equal(unalignedReanchored.value.gapRanges[0].postPhase, 0);
+  assert.deepEqual(unalignedReanchored.value.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+    { startSample: 1, endSample: 3, sampleCount: 2, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(unalignedReanchored.value.channels[0].pulseWidth.high.count, 0);
 });
 
 test('break table capacity boundary keeps 16384 entries and overflow is fail-closed', () => {
@@ -758,18 +848,41 @@ test('edge extraction respects breaks and never emits a deltaSamples=1 edge acro
   );
   assert.equal(collected.some((entry) => entry.startsWith('0@4:') || entry.startsWith('0@9:')), false);
 
-  // 16-bit unaligned break excludes the straddling sample and its cross-gap edge.
+  // 16-bit unaligned break without proof suppresses the phase-unknown suffix:
+  // the old global-pairing edge at sample 3 is no longer emitted as trusted.
   const unaligned = extractEdges({
     bytes: Uint8Array.from([0, 0, 0, 0, 1, 0, 0, 0]),
     width: LA_WIDTH_16,
     channels: [0],
     breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
   });
-  assert.deepEqual(unaligned.value.edges.map((entry) => entry.sampleIndex), [3]);
+  assert.deepEqual(unaligned.value.edges, []);
   assert.equal(unaligned.value.complete, false);
-  assert.deepEqual(unaligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.aligned]), [
-    [1, 2, false],
+  assert.ok(unaligned.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(unaligned.value.phaseUnknown, true);
+  assert.deepEqual(unaligned.value.gapRanges.map((gap) => [gap.startSample, gap.endSample, gap.aligned, gap.phase]), [
+    [1, 4, false, 'unknown'],
   ]);
+  assert.equal(unaligned.value.precision, 'partial');
+
+  // Explicit verified frame-start anchor re-pairs from the first post-break
+  // byte; channel 8 sees the re-paired 0x0100 -> 0x0000 falling edge at 2.
+  const anchored = extractEdges({
+    bytes: Uint8Array.from([0, 0, 0, 0, 1, 0, 0, 0]),
+    width: LA_WIDTH_16,
+    channels: [8],
+    breaks: [{
+      offsetBytes: 3,
+      reason: 'bad-frame',
+      anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 },
+    }],
+  });
+  assert.deepEqual(anchored.value.edges.map((entry) => [entry.sampleIndex, entry.direction]), [[2, 'falling']]);
+  assert.equal(anchored.value.complete, false);
+  assert.ok(!anchored.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(anchored.value.phaseUnknown, false);
+  assert.equal(anchored.value.gapRanges[0].phase, 'known');
+  assert.equal(anchored.value.gapRanges[0].phaseSource, 'frame-start-verified');
 });
 
 test('16-bit odd trailing byte yields complete:false with non-empty truncated reason', () => {
@@ -807,4 +920,518 @@ test('16-bit odd trailing byte yields complete:false with non-empty truncated re
   });
   assert.equal(incomplete.value.complete, false);
   assert.ok(incomplete.value.incompleteReasons.includes('capture-incomplete'));
+});
+
+/* ─────────────────────── item349: 16-bit byte phase model ─────────────────────── */
+
+const PHASE_TRUE_SAMPLES = [
+  0x0000, 0x0000, 0x0000, 0x0101, 0x0001, 0x0101,
+  0x0000, 0x0100, 0x0001, 0x0101, 0x0001, 0x0000,
+];
+
+function phaseFixture() {
+  const trueBytes = Uint8Array.from(PHASE_TRUE_SAMPLES.flatMap((sample) => [sample & 0xff, (sample >>> 8) & 0xff]));
+  // Receive S0 (2 bytes) + S1 low byte (1 byte), lose S1 high byte (1 byte,
+  // odd loss), then receive S2..S11 starting on a true sample boundary.
+  const received23 = new Uint8Array(23);
+  received23.set(trueBytes.subarray(0, 3), 0);
+  received23.set(trueBytes.subarray(4), 3);
+  const received24 = new Uint8Array(24);
+  received24.set(received23, 0);
+  received24[23] = 0x00;
+  // Even-loss control: lose true bytes 3 and 4 (2 bytes), receive true 5..23.
+  const evenLost = new Uint8Array(22);
+  evenLost.set(trueBytes.subarray(0, 3), 0);
+  evenLost.set(trueBytes.subarray(5), 3);
+  return { trueBytes, received23, received24, evenLost };
+}
+
+function compactPulseStats(message) {
+  return {
+    complete: message.value.complete,
+    precision: message.value.precision,
+    reasons: message.value.completenessReasons,
+    phase: message.value.phase,
+    phaseUnknown: message.value.phaseUnknown,
+    gaps: message.value.gapRanges,
+    segments: message.value.segments,
+    channels: message.value.channels.map((channel) => ({
+      channel: channel.channel,
+      complete: channel.complete,
+      reasons: channel.incompleteReasons,
+      edges: channel.edgeCount,
+      rising: channel.risingCount,
+      falling: channel.fallingCount,
+      highCount: channel.pulseWidth.high.count,
+      highMin: channel.pulseWidth.high.minSamples,
+      highMax: channel.pulseWidth.high.maxSamples,
+      lowCount: channel.pulseWidth.low.count,
+      periodCount: channel.period.count,
+      dutyCount: channel.dutyCycle.count,
+    })),
+  };
+}
+
+test('item349 23-byte counterexample: unproven 16-bit break quarantines the suffix, never emits phantom 4x1 / 1x3 pulses', () => {
+  const { received23 } = phaseFixture();
+  const measured = measureChannels({
+    bytes: received23,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'seq-gap' }],
+  });
+  assert.equal(measured.ok, true, JSON.stringify(measured));
+  const summary = compactPulseStats(measured);
+  assert.equal(summary.complete, false);
+  assert.ok(summary.reasons.includes('seq-gap'));
+  assert.ok(summary.reasons.includes('phase-unknown'));
+  assert.ok(summary.reasons.includes('truncated'));
+  assert.equal(summary.phase, 'unknown');
+  assert.equal(summary.phaseUnknown, true);
+  assert.notEqual(summary.precision, 'sample');
+  assert.equal(summary.gaps.length, 1);
+  assert.equal(summary.gaps[0].startSample, 1);
+  assert.equal(summary.gaps[0].endSample, 11);
+  assert.equal(summary.gaps[0].phase, 'unknown');
+  assert.equal(summary.gaps[0].phaseUnknown, true);
+  assert.ok(summary.gaps[0].reasons.includes('phase-unknown'));
+  assert.deepEqual(summary.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+  ]);
+  const ch0 = summary.channels.find((channel) => channel.channel === 0);
+  const ch8 = summary.channels.find((channel) => channel.channel === 8);
+  assert.equal(ch0.complete, false);
+  assert.ok(ch0.reasons.includes('phase-unknown'));
+  // True oracle is ch0 2 x width 3 and ch8 4 x width 1; the old mis-paired
+  // output was ch0 4 x width 1 and ch8 1 x width 3. Neither may be reported.
+  assert.equal(ch0.edges, 0);
+  assert.equal(ch0.highCount, 0);
+  assert.equal(ch0.highMin, null);
+  assert.equal(ch0.highMax, null);
+  assert.equal(ch0.lowCount, 0);
+  assert.equal(ch0.periodCount, 0);
+  assert.equal(ch0.dutyCount, 0);
+  const rawCh0 = measured.value.channels.find((channel) => channel.channel === 0);
+  assert.notEqual(rawCh0.pulseWidth.high.precision, 'sample');
+  assert.notEqual(rawCh0.period.precision, 'sample');
+  assert.notEqual(rawCh0.dutyCycle.precision, 'sample');
+  assert.equal(ch8.complete, false);
+  assert.ok(ch8.reasons.includes('phase-unknown'));
+  assert.equal(ch8.edges, 0);
+  assert.equal(ch8.highCount, 0);
+  assert.equal(ch8.highMin, null);
+  assert.equal(ch8.highMax, null);
+  assert.equal(ch8.lowCount, 0);
+  assert.equal(ch8.periodCount, 0);
+  assert.equal(ch8.dutyCount, 0);
+
+  const edges = extractEdges({
+    bytes: received23,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'seq-gap' }],
+    limit: 100,
+  });
+  assert.equal(edges.ok, true, JSON.stringify(edges));
+  assert.equal(edges.value.complete, false);
+  assert.ok(edges.value.completenessReasons.includes('phase-unknown'));
+  assert.ok(edges.value.incompleteReasons.includes('phase-unknown'));
+  assert.equal(edges.value.phaseUnknown, true);
+  assert.equal(edges.value.phase, 'unknown');
+  assert.notEqual(edges.value.precision, 'sample');
+  assert.deepEqual(edges.value.edges, []);
+  assert.equal(edges.value.edgeCount, 0);
+  assert.equal(edges.value.phaseUnknownRanges.length, 1);
+  assert.equal(edges.value.phaseUnknownRanges[0].phase, 'unknown');
+  assert.equal(edges.value.gapRanges[0].phaseUnknown, true);
+
+  // bad-frame gets the same phase-unknown verdict and the same suppressed stats.
+  const badFrame = measureChannels({
+    bytes: received23,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'bad-frame' }],
+  });
+  const badSummary = compactPulseStats(badFrame);
+  assert.equal(badSummary.phaseUnknown, true);
+  assert.ok(badSummary.reasons.includes('bad-frame'));
+  assert.ok(badSummary.reasons.includes('phase-unknown'));
+  assert.deepEqual(badSummary.channels.map((channel) => channel.highCount), [0, 0]);
+  assert.deepEqual(badSummary.channels.map((channel) => channel.edges), [0, 0]);
+});
+
+test('item349 break-reason classification matrix: every unproven 16-bit break reason fails closed identically', () => {
+  const { received23 } = phaseFixture();
+  const reasons = [
+    'seq-gap', 'bad-frame', 'bad-magic', 'bad-length',
+    'bad-header-crc', 'short-frame', 'resync', 'custom-loss',
+  ];
+  const baseline = new Set();
+  for (const reason of reasons) {
+    const measured = measureChannels({
+      bytes: received23,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason }],
+    });
+    const summary = compactPulseStats(measured);
+    assert.equal(summary.complete, false, reason);
+    assert.ok(summary.reasons.includes(reason), reason);
+    assert.ok(summary.reasons.includes('phase-unknown'), reason);
+    assert.equal(summary.phaseUnknown, true, reason);
+    assert.equal(summary.gaps[0].phase, 'unknown', reason);
+    assert.equal(summary.gaps[0].phaseUnknown, true, reason);
+    assert.deepEqual(summary.segments.map((segment) => segment.endSample), [1], reason);
+    assert.deepEqual(summary.channels.map((channel) => channel.highCount), [0, 0], reason);
+    assert.deepEqual(summary.channels.map((channel) => channel.edges), [0, 0], reason);
+    const edges = extractEdges({
+      bytes: received23,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason }],
+      limit: 100,
+    });
+    assert.equal(edges.value.complete, false, reason);
+    assert.ok(edges.value.completenessReasons.includes('phase-unknown'), reason);
+    assert.deepEqual(edges.value.edges, [], reason);
+    const signature = JSON.stringify({
+      complete: summary.complete,
+      phaseUnknown: summary.phaseUnknown,
+      high: summary.channels.map((channel) => channel.highCount),
+      edges: summary.channels.map((channel) => channel.edges),
+      segments: summary.segments.map((segment) => [segment.startSample, segment.endSample]),
+    });
+    if (baseline.size === 0) baseline.add(signature);
+    else assert.equal(baseline.has(signature), true, `${reason}: ${signature}`);
+  }
+});
+
+test('item349 explicit lostByteCount / frame-start anchor reanchor 16-bit pairing; unproven even loss stays unknown', () => {
+  const { received23, evenLost } = phaseFixture();
+  for (const proof of [
+    { lostByteCount: 1 },
+    { lostBytes: 1 },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    { anchor: { kind: 'frame-start-verified' } },
+  ]) {
+    const measured = measureChannels({
+      bytes: received23,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason: 'seq-gap', ...proof }],
+    });
+    const summary = compactPulseStats(measured);
+    assert.equal(summary.phaseUnknown, false, JSON.stringify(proof));
+    assert.ok(!summary.reasons.includes('phase-unknown'), JSON.stringify(proof));
+    assert.equal(summary.phase, 'known');
+    assert.equal(summary.precision, 'sample');
+    assert.equal(summary.gaps[0].phase, 'known');
+    assert.equal(summary.gaps[0].phaseUnknown, false);
+    assert.equal(summary.gaps[0].postPhase, 0);
+    assert.deepEqual(summary.segments, [
+      { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+      { startSample: 1, endSample: 11, sampleCount: 10, phase: 'known', phaseUnknown: false },
+    ]);
+    const ch0 = summary.channels.find((channel) => channel.channel === 0);
+    const ch8 = summary.channels.find((channel) => channel.channel === 8);
+    assert.equal(ch0.edges, 4);
+    assert.equal(ch0.rising, 2);
+    assert.equal(ch0.falling, 2);
+    assert.equal(ch0.highCount, 2);
+    assert.equal(ch0.highMin, 3);
+    assert.equal(ch0.highMax, 3);
+    assert.equal(ch0.lowCount, 1);
+    assert.equal(ch0.periodCount, 1);
+    assert.equal(ch0.dutyCount, 1);
+    assert.equal(ch8.edges, 8);
+    assert.equal(ch8.rising, 4);
+    assert.equal(ch8.falling, 4);
+    assert.equal(ch8.highCount, 4);
+    assert.equal(ch8.highMin, 1);
+    assert.equal(ch8.highMax, 1);
+    assert.equal(ch8.lowCount, 3);
+    assert.equal(ch8.periodCount, 3);
+    assert.equal(ch8.dutyCount, 3);
+    assert.equal(ch0.complete, false);
+    assert.equal(ch8.complete, false);
+  }
+
+  // Explicit even lost-byte count: offsetBytes 3 + lost 2 => postPhase 1, the
+  // first received post byte is an orphan high byte and is skipped; pairing
+  // resumes at the next low byte and matches the S3..S11 oracle.
+  const evenMeasured = measureChannels({
+    bytes: evenLost,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'seq-gap', lostByteCount: 2 }],
+  });
+  const evenSummary = compactPulseStats(evenMeasured);
+  assert.equal(evenSummary.phaseUnknown, false);
+  assert.equal(evenSummary.gaps[0].phase, 'known');
+  assert.equal(evenSummary.gaps[0].phaseSource, 'lost-byte-count');
+  assert.equal(evenSummary.gaps[0].postPhase, 1);
+  assert.equal(evenSummary.gaps[0].lostByteCount, 2);
+  assert.deepEqual(evenSummary.gaps.map((gap) => [gap.startSample, gap.endSample]), [[1, 2]]);
+  assert.deepEqual(evenSummary.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+    { startSample: 2, endSample: 11, sampleCount: 9, phase: 'known', phaseUnknown: false },
+  ]);
+  const evenOracle = measureChannels({
+    bytes: Uint8Array.from(PHASE_TRUE_SAMPLES.slice(3).flatMap((sample) => [sample & 0xff, (sample >>> 8) & 0xff])),
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+  });
+  const compareStats = (actual, expected) => {
+    for (const key of ['edgeCount', 'risingCount', 'fallingCount']) {
+      assert.equal(actual[key], expected[key], key);
+    }
+    for (const stat of ['pulseWidth', 'period', 'dutyCycle']) {
+      // Duty cycle has no nested high/low.
+      const paths = stat === 'pulseWidth'
+        ? [[stat, 'high'], [stat, 'low']]
+        : [[stat]];
+      for (const path of paths) {
+        const a = path.reduce((value, key) => value[key], actual);
+        const b = path.reduce((value, key) => value[key], expected);
+        assert.equal(a.count, b.count, `${path.join('.')}.count`);
+        assert.equal(a.firstSamples ?? a.first ?? null, b.firstSamples ?? b.first ?? null, `${path.join('.')}.first`);
+        assert.equal(a.minSamples ?? a.min ?? null, b.minSamples ?? b.min ?? null, `${path.join('.')}.min`);
+        assert.equal(a.maxSamples ?? a.max ?? null, b.maxSamples ?? b.max ?? null, `${path.join('.')}.max`);
+      }
+    }
+  };
+  compareStats(evenMeasured.value.channels[0], evenOracle.value.channels[0]);
+  compareStats(evenMeasured.value.channels[1], evenOracle.value.channels[1]);
+
+  // Same observed input with an objectively even 2-byte loss but no explicit
+  // proof must stay conservatively phase-unknown (no guessing).
+  const evenUnproven = measureChannels({
+    bytes: evenLost,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'seq-gap' }],
+  });
+  const evenUnprovenSummary = compactPulseStats(evenUnproven);
+  assert.equal(evenUnprovenSummary.phaseUnknown, true);
+  assert.ok(evenUnprovenSummary.reasons.includes('phase-unknown'));
+  assert.deepEqual(evenUnprovenSummary.segments.map((segment) => segment.endSample), [1]);
+  assert.deepEqual(evenUnprovenSummary.channels.map((channel) => channel.highCount), [0, 0]);
+  assert.deepEqual(evenUnprovenSummary.channels.map((channel) => channel.edges), [0, 0]);
+
+  // Non-structural or malformed "proofs" never count.
+  const invalidProofs = [
+    { aligned: true },
+    { lostByteCount: '1' },
+    { lostBytes: 1.5 },
+    { lostByteCount: -1 },
+    { lostByteParity: 'even' },
+    { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 1 } },
+    { anchor: 'true' },
+    { anchor: { kind: 'unknown-frame' } },
+  ];
+  for (const invalid of invalidProofs) {
+    const measured = measureChannels({
+      bytes: received23,
+      width: LA_WIDTH_16,
+      channels: [0, 8],
+      complete: true,
+      breaks: [{ offsetBytes: 3, reason: 'seq-gap', ...invalid }],
+    });
+    assert.equal(measured.value.phaseUnknown, true, JSON.stringify(invalid));
+    assert.ok(measured.value.completenessReasons.includes('phase-unknown'), JSON.stringify(invalid));
+    assert.deepEqual(measured.value.channels.map((channel) => channel.pulseWidth.high.count), [0, 0], JSON.stringify(invalid));
+  }
+});
+
+test('item349 after-break even-length buffer windows and cursors inherit phase-unknown contamination', () => {
+  const { received24 } = phaseFixture();
+  const base = {
+    bytes: received24,
+    width: LA_WIDTH_16,
+    channels: [0, 8],
+    complete: true,
+    breaks: [{ offsetBytes: 3, reason: 'seq-gap' }],
+  };
+  const full = measureChannels(base);
+  assert.equal(full.value.complete, false);
+  assert.ok(full.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(full.value.gapRanges[0].endSample, 12);
+  assert.equal(full.value.phaseUnknown, true);
+
+  const window = measureChannels({ ...base, offsetSamples: 2, sampleCount: 8 });
+  assert.equal(window.value.complete, false);
+  assert.equal(window.value.complete === true && window.value.completenessReasons.length === 0, false);
+  assert.ok(window.value.completenessReasons.includes('phase-unknown'));
+  assert.ok(window.value.completeness.breakCount >= 1);
+  assert.equal(window.value.phaseUnknown, true);
+  assert.equal(window.value.phase, 'unknown');
+  assert.notEqual(window.value.precision, 'sample');
+  assert.deepEqual(window.value.segments, []);
+  assert.equal(window.value.gapRanges.length, 1);
+  assert.equal(window.value.gapRanges[0].phaseUnknown, true);
+  for (const channel of window.value.channels) {
+    assert.equal(channel.complete, false);
+    assert.equal(channel.edgeCount, 0);
+    assert.equal(channel.pulseWidth.high.count, 0);
+    assert.equal(channel.pulseWidth.high.minSamples, null);
+    assert.equal(channel.pulseWidth.high.precision, 'unavailable');
+  }
+  const windowEdges = extractEdges({ ...base, offsetSamples: 2, sampleCount: 8, limit: 100 });
+  assert.equal(windowEdges.value.complete, false);
+  assert.ok(windowEdges.value.completenessReasons.includes('phase-unknown'));
+  assert.notEqual(windowEdges.value.completenessReasons.length, 0);
+  assert.equal(windowEdges.value.phaseUnknown, true);
+  assert.notEqual(windowEdges.value.precision, 'sample');
+  assert.deepEqual(windowEdges.value.edges, []);
+  assert.ok(windowEdges.value.phaseUnknownRanges.length >= 1);
+
+  // Cursor pagination: trusted prefix edges are emitted, later pages still
+  // carry phase-unknown, and a cursor starting inside the tainted suffix
+  // produces no edges with complete:false.
+  const prefixBytes = Uint8Array.from([
+    0x00, 0x00, // 0x0000
+    0x01, 0x00, // 0x0001 -> ch0 rising at sample 1
+    0x00, 0x00, // 0x0000 -> ch0 falling at sample 2
+    0xaa, 0xbb, 0xcc, 0xdd, // phase-unknown suffix
+  ]);
+  const cursorBase = {
+    bytes: prefixBytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: [{ offsetBytes: 6, reason: 'seq-gap' }],
+  };
+  const page1 = extractEdges({ ...cursorBase, limit: 1 });
+  assert.equal(page1.ok, true, JSON.stringify(page1));
+  assert.equal(page1.value.complete, false);
+  assert.ok(page1.value.completenessReasons.includes('phase-unknown'));
+  assert.deepEqual(page1.value.edges.map((edge) => [edge.sampleIndex, edge.direction]), [[1, 'rising']]);
+  assert.equal(page1.value.hasMore, true);
+  assert.notEqual(page1.value.nextCursor, null);
+  const page2 = extractEdges({ ...cursorBase, cursor: page1.value.nextCursor, limit: 10 });
+  assert.equal(page2.ok, true, JSON.stringify(page2));
+  assert.equal(page2.value.complete, false);
+  assert.ok(page2.value.completenessReasons.includes('phase-unknown'));
+  assert.deepEqual(page2.value.edges.map((edge) => [edge.sampleIndex, edge.direction]), [[2, 'falling']]);
+  assert.equal(page2.value.hasMore, false);
+  const taintedCursor = encodeEdgeCursor(3, 0, { channels: [0] });
+  const taintedPage = extractEdges({ ...cursorBase, cursor: taintedCursor, limit: 10 });
+  assert.equal(taintedPage.ok, true, JSON.stringify(taintedPage));
+  assert.equal(taintedPage.value.complete, false);
+  assert.ok(taintedPage.value.completenessReasons.includes('phase-unknown'));
+  assert.equal(taintedPage.value.phaseUnknown, true);
+  assert.deepEqual(taintedPage.value.edges, []);
+  assert.equal(taintedPage.value.precision, 'unavailable');
+});
+
+test('item349 break-table overflow sentinel integrates with ordinary phase-unknown taint, earliest pollution and cross-store copy', () => {
+  // Store-level proof metadata is carried only for exact structural proofs.
+  const store = createBurstStore({ maxBytes: 64 });
+  store.addBreak(2, 'seq-gap', { lostByteCount: 2 });
+  store.addBreak(4, 'bad-frame', { anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } });
+  store.addBreak(6, 'resync', { aligned: true, lostByteCount: '2', anchor: 'true' });
+  const listed = store.breaks();
+  assert.equal(listed[0].lostByteCount, 2);
+  assert.deepEqual(listed[1].anchor, { kind: 'frame-start-verified', payloadOffsetBytes: 0 });
+  assert.equal(listed[2].lostByteCount, undefined);
+  assert.equal(listed[2].anchor, undefined);
+
+  // Cross-store copy preserves proofs and the overflow sentinel's earliest
+  // dropped offset / droppedBreaks merge semantics.
+  const source = createBreakTracker({ maxBreaks: 2 });
+  source.add(0, 'seq-gap');
+  source.add(2, 'bad-frame', { lostByteCount: 2 });
+  assert.equal(source.add(4, 'resync'), null);
+  const sourceList = source.list();
+  assert.equal(sourceList.length, 3);
+  assert.equal(sourceList[1].lostByteCount, 2);
+  assert.deepEqual(sourceList[2], {
+    offsetBytes: 4,
+    reason: BREAK_TABLE_OVERFLOW_REASON,
+    reasons: [BREAK_TABLE_OVERFLOW_REASON, 'resync'],
+    overflow: true,
+    taintToEnd: true,
+    droppedBreaks: 1,
+  });
+  const target = createBreakTracker({ maxBreaks: 2 });
+  for (const entry of sourceList) target.add(entry.offsetBytes, entry.reasons, entry);
+  assert.deepEqual(target.list(), sourceList);
+  assert.equal(target.stats().breaksDropped, 1);
+  assert.equal(target.stats().firstDroppedOffsetBytes, 4);
+
+  // Earliest pollution: an ordinary unproven break at byte 2 taints the
+  // suffix even though a later overflow sentinel would start at byte 6.
+  const bytes = new Uint8Array(16);
+  const combined = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: [
+      { offsetBytes: 2, reason: 'seq-gap' },
+      {
+        offsetBytes: 6,
+        reason: BREAK_TABLE_OVERFLOW_REASON,
+        reasons: [BREAK_TABLE_OVERFLOW_REASON, 'seq-gap'],
+        overflow: true,
+        taintToEnd: true,
+        droppedBreaks: 3,
+      },
+    ],
+  });
+  const combinedSummary = compactPulseStats(combined);
+  assert.equal(combinedSummary.complete, false);
+  assert.ok(combinedSummary.reasons.includes('phase-unknown'));
+  assert.ok(combinedSummary.reasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+  assert.deepEqual(combinedSummary.segments, [
+    { startSample: 0, endSample: 1, sampleCount: 1, phase: 'known', phaseUnknown: false },
+  ]);
+  assert.equal(combinedSummary.gaps.length, 2);
+  assert.equal(combinedSummary.gaps[0].phaseUnknown, true);
+  assert.equal(combinedSummary.gaps[0].startSample, 1);
+  const overflowGap = combinedSummary.gaps.find((gap) => gap.overflow === true);
+  assert.ok(overflowGap);
+  assert.equal(overflowGap.taintToEnd, true);
+  assert.equal(overflowGap.phaseUnknown, true);
+  assert.equal(overflowGap.droppedBreaks, 3);
+  assert.equal(overflowGap.endSample, 8);
+
+  // 16-bit overflow sentinel copied through the break tracker stays fail-closed.
+  const copiedBytes = new Uint8Array(16);
+  const copiedBreaks = target.list();
+  const copied = measureChannels({
+    bytes: copiedBytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: copiedBreaks,
+  });
+  assert.equal(copied.value.complete, false);
+  assert.ok(copied.value.completenessReasons.includes('phase-unknown'));
+  assert.ok(copied.value.completenessReasons.includes(BREAK_TABLE_OVERFLOW_REASON));
+  assert.ok(copied.value.phaseUnknownRanges.length > 0);
+
+  // Once the overflow sentinel taints to end, a later anchor cannot untaint it.
+  const terminal = measureChannels({
+    bytes,
+    width: LA_WIDTH_16,
+    channels: [0],
+    complete: true,
+    breaks: [
+      { offsetBytes: 2, reason: BREAK_TABLE_OVERFLOW_REASON, overflow: true, taintToEnd: true, droppedBreaks: 1 },
+      { offsetBytes: 6, reason: 'seq-gap', anchor: { kind: 'frame-start-verified', payloadOffsetBytes: 0 } },
+    ],
+  });
+  assert.equal(terminal.value.phaseUnknown, true);
+  assert.ok(terminal.value.completenessReasons.includes('phase-unknown'));
+  assert.deepEqual(terminal.value.segments.map((segment) => [segment.startSample, segment.endSample]), [[0, 1]]);
 });

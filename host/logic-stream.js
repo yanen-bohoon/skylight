@@ -30,6 +30,40 @@ function normalizeBreakReasons(input) {
 }
 
 /**
+ * Carry only structurally valid 16-bit phase proofs through the bounded break
+ * table (exact {kind:'frame-start-verified', payloadOffsetBytes:0} anchor or
+ * non-negative integer lostByteCount/lostBytes). Arbitrary meta flags such as
+ * aligned:true are intentionally not treated as proof.
+ */
+function extractBreakProofMeta(meta) {
+  if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) return null;
+  const proof = {};
+  const candidate = meta.anchor;
+  if (candidate !== null
+    && typeof candidate === 'object'
+    && !Array.isArray(candidate)
+    && candidate.kind === 'frame-start-verified'
+    && (candidate.payloadOffsetBytes === undefined || candidate.payloadOffsetBytes === 0)) {
+    proof.anchor = { kind: 'frame-start-verified', payloadOffsetBytes: 0 };
+  }
+  if (Number.isInteger(meta.lostByteCount) && meta.lostByteCount >= 0) {
+    proof.lostByteCount = meta.lostByteCount;
+  } else if (Number.isInteger(meta.lostBytes) && meta.lostBytes >= 0) {
+    proof.lostByteCount = meta.lostBytes;
+  }
+  return Object.keys(proof).length === 0 ? null : proof;
+}
+
+function mergeBreakProof(target, proof) {
+  if (proof === null) return;
+  if (proof.anchor !== undefined && target.anchor === undefined) target.anchor = { ...proof.anchor };
+  if (proof.lostByteCount !== undefined) {
+    if (target.lostByteCount === undefined) target.lostByteCount = proof.lostByteCount;
+    else if (target.lostByteCount !== proof.lostByteCount) target.lostByteCount = null;
+  }
+}
+
+/**
  * Continuity breaks are boundaries in the concatenated payload store where the
  * captured device sample stream is not continuous (seq gap, bad frame, resync).
  * Missing duration is unknown, so each entry records the byte offset of the
@@ -79,6 +113,7 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
       if (normalized.length === 0) return null;
       const overflowInput = isOverflowInput(normalized, meta);
       const sourceDropped = sourceDroppedBreaks(meta);
+      const proof = overflowInput ? null : extractBreakProofMeta(meta);
       const last = entries[entries.length - 1];
       if (last !== undefined && last.offsetBytes === offset) {
         if (overflowInput) {
@@ -87,6 +122,8 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
           last.reason = merged[0];
           last.overflow = true;
           last.taintToEnd = true;
+          delete last.anchor;
+          delete last.lostByteCount;
           if (sourceDropped > 0) {
             const prior = Number.isInteger(last.droppedBreaks) ? last.droppedBreaks : 0;
             last.droppedBreaks = prior + sourceDropped;
@@ -96,6 +133,7 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
             if (!last.reasons.includes(reason)) last.reasons.push(reason);
           }
           if (meta?.taintToEnd === true) last.taintToEnd = true;
+          mergeBreakProof(last, proof);
         }
         return last;
       }
@@ -119,6 +157,10 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
         if (sourceDropped > 0) entry.droppedBreaks = sourceDropped;
       } else {
         entry = { offsetBytes: offset, reason: normalized[0], reasons: normalized };
+        if (proof !== null) {
+          if (proof.anchor !== undefined) entry.anchor = { ...proof.anchor };
+          if (proof.lostByteCount !== undefined) entry.lostByteCount = proof.lostByteCount;
+        }
       }
       entries.push(entry);
       return entry;
@@ -134,7 +176,10 @@ export function createBreakTracker({ maxBreaks = MAX_STORE_BREAKS } = {}) {
             taintToEnd: entry.taintToEnd === true,
             ...(Number.isInteger(entry.droppedBreaks) ? { droppedBreaks: entry.droppedBreaks } : {}),
           }
-          : {}),
+          : {
+            ...(entry.anchor === undefined ? {} : { anchor: { ...entry.anchor } }),
+            ...(Number.isInteger(entry.lostByteCount) ? { lostByteCount: entry.lostByteCount } : {}),
+          }),
       }));
       if (dropped > 0) {
         const reasons = [BREAK_TABLE_OVERFLOW_REASON];
