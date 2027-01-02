@@ -14,7 +14,7 @@ const unverified = () => reject('bench/target-unverified');
 
 // Close over aliases transitively: an interface can bridge a container and a
 // serial number. Never take physical aliases or evidence from the MCP caller.
-function observe(records, projectKey, previous, candidate) {
+function observe(records, projectKey, previous, candidate, identifiedTarget) {
   const ids = new Set([...(previous?.bindings ?? []), ...(candidate?.bindings ?? [])].map(b => b.stableDeviceId));
   const remaining = new Map();
   const group = [];
@@ -64,6 +64,11 @@ function observe(records, projectKey, previous, candidate) {
     if (matches.length > 1) return reject('bench/device-ambiguous');
     const found = matches[0];
     if (!found?.online || !observationEvidence(found)) return unverified();
+    const identified = identifiedTarget?.(found, records);
+    if (identified) {
+      if (identified !== candidate.targetId) return unverified();
+      verified = true;
+    }
     if (found.debug.targetVerified) {
       if (normalizeTargetId(found.debug.targetRef).targetId !== candidate.targetId) return unverified();
       verified = true;
@@ -89,7 +94,7 @@ function observe(records, projectKey, previous, candidate) {
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, captureIdentity }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -143,7 +148,20 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     } };
   }
 
-  async function change({ projectKey, args, scope, liveAuthorize, signal }, action, reservation) {
+  // Resolve only from Host state at ingress, never from RPC arguments. When
+  // configured, a missing frame cannot fall back to the ordinary write path.
+  function capture(request, action) {
+    const { gate, connection, context } = shellGrant(request);
+    const session = gate.authenticatedShell(connection);
+    if (!session || !Object.isFrozen(context) || context.action !== action
+      || context.generation !== session.generation || context.signal !== session.signal
+      || context.projectKey !== session.projectKey || session.signal.aborted
+      || context.projectKey !== request.projectKey || context.signal !== request.signal
+      || context.operation !== undefined || gate.hasWriteAccess(session, context) !== true) return null;
+    return start => gate.commit(connection, context, start);
+  }
+
+  async function change({ projectKey, args, scope, liveAuthorize, signal }, action, reservation, commit) {
     const binding = action === 'bench.bind';
     const target = binding ? normalizeTargetId(args.targetId) : null;
     if (binding && !target.ok) return unverified();
@@ -181,10 +199,11 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
       return null;
     }
     if (signal?.aborted) return reject('session/aborted');
+    const identifiedTarget = binding ? captureIdentity?.(projectKey) : null;
     async function scan(fresh = false) {
       const result = await inventory.refresh({ signal, fresh });
       if (!result.ok || inventory.snapshot() !== result.snapshot) return reject('bench/discovery-unavailable');
-      return observe(result.snapshot.records, projectKey, previous, candidate);
+      return observe(result.snapshot.records, projectKey, previous, candidate, identifiedTarget);
     }
     const first = await scan();
     if (!first.ok) return first;
@@ -219,27 +238,41 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
         return !veto;
       };
     }
+    const guard = commit && (start => {
+      try {
+        const result = commit(start);
+        if (result !== false) return result;
+      } catch { /* a lost grant is a veto */ }
+      veto = reject('host/unauthorized', 'shell-write-denied');
+      return false;
+    });
     const cas = { projectKey, expectedRevision: args.expectedRevision };
     const result = binding
-      ? await registry.put({ ...cas, bench: candidate, hostEvidence: first.hostEvidence }, beforeCommit)
-      : await registry.removeBench({ ...cas, benchId }, beforeCommit);
+      ? await registry.put({ ...cas, bench: candidate, hostEvidence: first.hostEvidence }, beforeCommit, guard)
+      : await registry.removeBench({ ...cas, benchId }, beforeCommit, guard);
     if (!result.ok) return veto ?? reject(result.code);
     return { ok: true, value: { benchId, bindingRevision: (result.bench ?? result.removed).bindingRevision,
       revision: result.revision, ...(binding ? { created: result.created } : { removed: true }) } };
   }
 
   async function run(request, action) {
+    if (action !== 'bench.bind' && action !== 'bench.unbind') return reject('host/unauthorized');
     if (changing || controls.size > 0) return busy();
     changing = all;
     const reservation = { ownerId: action };
     let gate;
     try {
+      let commit;
+      if (shellGrant !== undefined) {
+        try { commit = capture(request, action); } catch { /* deny below */ }
+        if (!commit) return reject('host/unauthorized', 'shell-write-denied');
+      }
       if (updateActivity) {
         gate = beginHostHardwareOperation(updateActivity, action);
         if (!gate.allowed) return reject('device/busy', gate.reason);
       }
       if (await audit.ensureWritable() !== true) return reject('host/internal', 'audit-unavailable');
-      return await change(request, action, reservation);
+      return await change(request, action, reservation, commit);
     } catch {
       return reject('host/internal', 'bench-control-unavailable');
     } finally {

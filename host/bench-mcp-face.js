@@ -89,15 +89,19 @@ const BENCH_DEFINITIONS = [
   {
     name: 'bench_list',
     phase: BENCH_TOOL_PHASE.IMPLEMENTED,
-    description: 'Read-only project bench inventory: bound benches and observed candidates with per-channel '
-      + 'liveState, verified/unverified capabilities, executable actions, preconditions and reasons. Redacted; '
-      + 'never opens devices, creates sessions, writes bindings or identifies targets. '
+    description: 'Read-only project inventory of bound benches, candidates and current channel capabilities. '
       + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['project'],
-      properties: { project: projectSchema },
+      properties: {
+        project: projectSchema,
+        includeBindings: {
+          type: 'boolean',
+          description: 'Include persisted benches[].bindings (role, stableDeviceId, identitySource) for probe, serial, power and logic, even offline.',
+        },
+      },
     },
   },
   {
@@ -120,9 +124,8 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_identify',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned read-only candidate identification evidence for one observed '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Project-scoped read-only identification evidence for one observed '
       + 'candidate; never opens a debug session, resets/halts the target, writes claims or bindings. Returns '
       + 'bench/target-unverified when no verified zero-side-effect backend exists. '
       + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,

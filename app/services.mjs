@@ -17,6 +17,8 @@ import { resolveRawLogSettings } from '../host/raw-log.js';
 import { BENCH_REGISTRY_FILENAME, createBenchRegistry } from '../host/bench-registry.js';
 import { authorizeHostAction } from '../host/actions.js';
 import { createBenchControl } from '../host/bench-control.js';
+import { createBenchDeviceDirectory } from '../host/bench-device-directory.js';
+import { createBenchIdentifyEvidence, createBenchIdentifyService } from '../host/bench-identify.js';
 import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
 import { deploymentPolicyFromEnv } from '../host/mcp-catalog.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
@@ -289,12 +291,12 @@ export function createHostServices({
   powerStableInstanceIds = null,
   powerMcpEnabled = undefined,
   // Override the list flag. Resolve independently enables the shared read-only inventory.
-  // Defaults to a read-only empty directory enumerator
-  // without probing physical hardware when no explicit enumerator is injected.
   benchListEnabled = undefined,
   benchRegistryPath = null,
   benchRegistry = null,
   benchReadDeviceDirectory = null,
+  benchIdentifyBackend = null,
+  benchListSkyInterfaces = null,
   benchScheduler = null,
   updateActivity = null,
 } = {}) {
@@ -621,8 +623,6 @@ export function createHostServices({
 
   // ⑩ list 或 resolve 任一开启即装配共享只读盘点服务，目录仍按各自开关曝光。
   //    启用时装配真实 BenchRegistry（<storageRoot>/benches.json）+ 只读 discovery + HostAuditLog。
-  //    未注入硬件枚举器时使用只读空目录枚举器（不触碰物理串口/USB/WinUSB），
-  //    空注册表下 bench_list 返回空盘点，bench_resolve 返回 bench/not-found。
   const benchPolicy = deploymentPolicyFromEnv(env);
   const resolvedBenchListEnabled = benchListEnabled !== undefined && benchListEnabled !== null
     ? benchListEnabled === true
@@ -638,18 +638,19 @@ export function createHostServices({
       platform,
       now,
     });
-    const readOnlyEmptyBenchDirectory = async ({ signal } = {}) => {
-      if (signal?.aborted === true) {
-        const error = new Error('bench discovery aborted');
-        error.name = 'AbortError';
-        throw error;
-      }
-      return { interfaces: [], candidates: [] };
-    };
+    // Respect the existing offline host fixture without masking injected observations.
+    const offline = env?.DSH_REAL_SERIAL_PORT === '__SKYLIGHT_CI_NO_DEVICE__';
     const benchDiscovery = createBenchDiscovery({
       readDeviceDirectory: typeof benchReadDeviceDirectory === 'function'
         ? benchReadDeviceDirectory
-        : readOnlyEmptyBenchDirectory,
+        : createBenchDeviceDirectory({
+          platform,
+          listSerial: powerEnumerateDevices ?? (offline ? () => [] : listPowerSerialDevices),
+          powerProfile: resolvedPowerAdapter.profile,
+          listSky: benchListSkyInterfaces ?? (offline ? () => [] : undefined),
+          queryPnp: debugPnpQuery ?? undefined,
+        }),
+      ...(typeof benchReadDeviceDirectory === 'function' ? {} : { staleAfterMs: 1000 }),
       registry: resolvedBenchRegistry,
       now,
       ...(benchScheduler !== null && benchScheduler !== undefined ? { scheduler: benchScheduler } : {}),
@@ -660,12 +661,20 @@ export function createHostServices({
       audit: hostAudit,
       now,
     });
+    const evidence = createBenchIdentifyEvidence(benchDiscovery);
     bench = benchPolicy.benchBind || benchPolicy.benchResolve ? createBenchControl({
+      captureIdentity: evidence.capture,
       physicalPortLock, allowWrites: benchPolicy.benchBind,
       inventory, registry: resolvedBenchRegistry, controlAuthorizer, authorizeHostAction, audit: hostAudit, updateActivity,
       occupied: (conflicts) => serial.listSessions({ scope: GLOBAL_SCOPE }).some(row => conflicts(row.sessionType, row.path))
         || debugTools.stats().reservations > 0 || power.hasActiveSessions || (logic?.sessions().length ?? 0) > 0,
     }) : inventory;
+    if (benchPolicy.benchResolve) {
+      bench = createBenchIdentifyService({
+        control: bench, publishEvidence: evidence.publishEvidence, backend: benchIdentifyBackend, now,
+        debugEnabled: () => debugOpenOcdEnabled(env), authorizeHostAction, controlAuthorizer, audit: hostAudit,
+      });
+    }
   }
 
   return {

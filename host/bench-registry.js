@@ -1485,7 +1485,7 @@ export class BenchRegistry {
     return directories;
   }
 
-  async #writeDocument(canonicalPath, document, previous, beforeCommit) {
+  async #writeDocument(canonicalPath, document, previous, beforeCommit, guard) {
     const isWindows = this.#platform === 'win32';
     const directory = this.#pathModule.dirname(canonicalPath);
     const expectedCanonical = canonicalizeDocument(document);
@@ -1575,10 +1575,14 @@ export class BenchRegistry {
       stage = 'fsync-file';
       await this.#fs.fsyncFile(tempPath);
       // Recheck Host admission after all pending I/O, while the path queue is held.
-      if (beforeCommit !== undefined) {
-        const admit = await beforeCommit(document.revision - 1);
+      if (beforeCommit !== undefined || guard !== undefined) {
+        const admit = await beforeCommit?.(document.revision - 1);
+        // Only the synchronous start callback can return this transaction's
+        // proof. A stale callback, a Promise or a bare true cannot authorize it.
+        const proof = Symbol();
         // No async gap between the final live check and submitting rename.
-        if (typeof admit !== 'function' || admit() !== true) {
+        if (typeof admit !== 'function' || admit() !== true
+          || (guard !== undefined && guard(() => proof) !== proof)) {
           await this.#safeUnlink(tempPath);
           return { ok: false, failure: benchFailure(BENCH_ERROR_CODES.REVISION_CONFLICT, 'commit rejected') };
         }
@@ -1948,7 +1952,7 @@ export class BenchRegistry {
    * `hostEvidence` 必填并使用 P1 live 校验（要求 Host 签发的证据匹配）；缺失、undefined、
    * null 或空数组都 fail-closed。离线持久记录校验只用于磁盘重载与 restoreProject。
    */
-  async put(args, beforeCommit = undefined) {
+  async put(args, beforeCommit = undefined, guard = undefined) {
     return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
@@ -2015,7 +2019,7 @@ export class BenchRegistry {
         defineDataProperty(bucket, record.benchId, record);
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText }, beforeCommit);
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText }, beforeCommit, guard);
         if (!committed.ok) return committed.failure;
         const persistedDocument = committed.document;
         const persistedRecord = persistedDocument.projects[projectKey]?.[record.benchId];
@@ -2142,7 +2146,7 @@ export class BenchRegistry {
   }
 
   /** 删除一条 bench 记录（记录级 CAS）；移除最后一条后剪掉空项目桶。 */
-  async removeBench(args, beforeCommit = undefined) {
+  async removeBench(args, beforeCommit = undefined, guard = undefined) {
     return this.#enqueue(async (canonicalPath) => {
       try {
         const readArgs = this.#readArgs(
@@ -2180,7 +2184,7 @@ export class BenchRegistry {
         if (Object.keys(bucket).length === 0) delete document.projects[projectKey];
         document.revision = nextDocumentRevision.revision;
 
-        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText }, beforeCommit);
+        const committed = await this.#writeDocument(canonicalPath, document, { exists: state.exists, rawText: state.rawText }, beforeCommit, guard);
         if (!committed.ok) return committed.failure;
         return Object.freeze({
           ok: true,

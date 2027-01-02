@@ -230,6 +230,66 @@ function assertAllCardsValid(channels, label) {
   }
 }
 
+test('bench_list opt-in returns only persisted physical slots offline, without changing legacy inventory', async () => {
+  const physical = [
+    probeEvidence(MAC_A), serialEvidence('ABC123'), powerEvidence('EMK123'),
+    { ...probeEvidence(MAC_B), role: 'logic' },
+  ].map((evidence) => ({
+    role: evidence.role, stableDeviceId: stableIdFor(evidence), identitySource: evidence.identitySource,
+  }));
+  const ssh = sshEvidence();
+  const bench = makeBench({ bindingRevision: 7, bindings: [
+    { ...physical[0], probeRef: 'private-probe-ref' }, ...physical.slice(1),
+    { role: 'ssh', stableDeviceId: stableIdFor(ssh), identitySource: ssh.identitySource,
+      hostRef: ssh.hostRef, hostKeyFingerprint: FINGERPRINT, credentialRef: CREDENTIAL },
+  ] });
+  const other = makeBench({ projectKey: PROJECT_B, mac: MAC_B, serial: 'BSERIAL' });
+  const s = setup({ directory: { interfaces: [] }, projects: {
+    [PROJECT_A]: { [bench.benchId]: bench }, [PROJECT_B]: { [other.benchId]: other },
+  } });
+  const scope = { level: 'project', projectKey: PROJECT_A };
+  const list = (args, projectKey = PROJECT_A) => s.service.list({ projectKey, scope, args });
+  const legacy = await list({});
+  assert.equal(legacy.ok, true, JSON.stringify(legacy));
+  assert.equal(Object.hasOwn(legacy.value.benches[0], 'bindings'), false);
+  assert.deepEqual(await list({ includeBindings: false }), legacy);
+  const result = await list({ includeBindings: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const [entry] = result.value.benches;
+  assert.equal(entry.online, false);
+  assert.equal(entry.bindingRevision, 7);
+  assert.deepEqual(entry.bindings, physical);
+  assert.equal(result.value.benches.length, 1);
+  assertAllCardsValid(entry.channels, 'offline');
+  for (const secret of ['private-probe-ref', CREDENTIAL, FINGERPRINT, ssh.hostRef, PROJECT_B, 'BSERIAL']) {
+    assert.equal(JSON.stringify(result).includes(secret), false, secret);
+  }
+  assert.equal((await list({ includeBindings: true }, PROJECT_B)).error.code, 'session/scope-required');
+  assert.equal(JSON.stringify(s.audit.records).includes(physical[0].stableDeviceId), false);
+});
+
+test('bench_list physical readback keeps other-project and SSH candidate identities private', async () => {
+  const s = setup();
+  const result = await s.service.list({ projectKey: PROJECT_A, args: { includeBindings: true } });
+  assert.equal(result.ok, true);
+  assert.doesNotMatch(JSON.stringify(result), /BSERIAL|bench-host-1|credref:|private-probe-ref/u);
+  assert.equal(result.value.candidates.some((candidate) => candidate.status === 'occupied'), true);
+  assert.equal(result.value.benches[0].bindings.length, 2);
+});
+
+test('bench_list rejects foreign or malformed persisted identities before projecting them', async () => {
+  const s = setup();
+  for (const record of [s.benchB, { ...s.benchA, bindings: [
+    { ...s.benchA.bindings[0], stableDeviceId: 'private-path' },
+  ] }]) {
+    const registry = { list: async () => ({ ok: true, benches: [s.benchA, record] }) };
+    const service = createBenchListService({ discovery: s.discovery, registry, now: s.clock.now });
+    const result = await service.list({ projectKey: PROJECT_A, args: { includeBindings: true } });
+    assert.equal(result.error.code, 'bench/discovery-unavailable');
+    assert.doesNotMatch(JSON.stringify(result), /private-path|BSERIAL|ABC123/u);
+  }
+});
+
 test('bench discovery: project-scoped inventory, cards, isolation, occupancy, redaction and read-only side effects', async () => {
   const s = setup();
   const listed = await s.service.list({
