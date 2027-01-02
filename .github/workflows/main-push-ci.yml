@@ -35,8 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # deliverables 下的历史证据/报告树带既有行尾空白，不属本次产品源码改动；其余改动必须零空白错误。
-          git diff --check "${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha) }}" "${{ github.sha }}" -- . ':(exclude)deliverables'
+          # deliverables 下的历史证据/报告树带既有行尾空白，不属本次产品源码改动；其余改动必须零空白错误�?          git diff --check "${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha) }}" "${{ github.sha }}" -- . ':(exclude)deliverables'
       - name: Pin yml attributes for runner checkout only
         shell: bash
         run: printf '\n*.yml text eol=lf\n' >> .git/info/attributes
@@ -366,3 +365,14 @@ jobs:
       - name: Run Rune cargo tests
         shell: bash
         run: cargo test --manifest-path deliverables/rune-prototype/app/Cargo.toml
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Exercise Host and Rune UI session with simulated devices
+        env:
+          DSH_REAL_SERIAL_PORT: __SKYLIGHT_CI_NO_DEVICE__
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node test/product-shell-windows.mjs
