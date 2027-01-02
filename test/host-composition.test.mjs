@@ -392,26 +392,29 @@ test('composition: /health answers on the loopback temp port without any device'
   assert.match(raw, /"ok":true/u);
 });
 
-test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_BENCH_LIST=1 and keeps bench disabled by default', async (t) => {
-  const mcpPost = async (baseUrl, token, message) => {
-    const response = await fetch(`${baseUrl}/mcp?token=${encodeURIComponent(token)}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
-      body: JSON.stringify(message),
-    });
-    return { status: response.status, body: await response.json() };
-  };
+const mcpPost = async (baseUrl, token, message) => {
+  const response = await fetch(`${baseUrl}/mcp?token=${encodeURIComponent(token)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+    body: JSON.stringify(message),
+  });
+  return { status: response.status, body: await response.json() };
+};
 
-  // ① Default production createMainHost (SKYLIGHT_BENCH_LIST unset): bench_list absent & fails closed with mcp/module-disabled.
-  const defaultRoot = await mkdtemp(path.join(tmpdir(), 'p3-bench-default-'));
-  t.after(() => rm(defaultRoot, { recursive: true, force: true }));
-  const defaultHost = await createMainHost({
-    directory: path.join(defaultRoot, 'run'),
-    dataDir: path.join(defaultRoot, 'data'),
-    logsDir: path.join(defaultRoot, 'logs'),
+async function startBenchHost(t, flags) {
+  const root = await mkdtemp(path.join(tmpdir(), 'p3-bench-host-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const host = await createMainHost({
+    directory: path.join(root, 'run'),
+    dataDir: path.join(root, 'data'),
+    logsDir: path.join(root, 'logs'),
     token: ROOT_TOKEN,
     shellMode: 'never',
-    env: { IO_WORKBENCH_SHELL_SPAWN: 'never', DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__' },
+    env: {
+      ...flags,
+      IO_WORKBENCH_SHELL_SPAWN: 'never',
+      DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__',
+    },
     acquire: async () => ({ ok: true, mode: 'spawn' }),
     listen: async ({ url }) => ({ url, close: async () => {} }),
     migrate: null,
@@ -419,7 +422,36 @@ test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_
     launcherMigration: null,
     warn: () => {},
   });
-  t.after(async () => { await defaultHost.dispose(); });
+  t.after(async () => { await host.dispose(); });
+  return { host, root };
+}
+
+test('composition: resolve-only exposes bench_resolve and queries the empty production registry', async (t) => {
+  const { host } = await startBenchHost(t, { SKYLIGHT_BENCH_RESOLVE: '1' });
+  assert.equal(host.services.benchListEnabled, false);
+  const alphaToken = host.clients.register({
+    kind: 'mcp', projectKey: 'project-alpha', agent: 'comp-alpha', pid: process.pid,
+  }).token;
+  // Page 0 + page 1 advertises bench_resolve.
+  const page0 = await mcpPost(host.url, alphaToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(typeof page0.body.result.nextCursor, 'string');
+  const page1 = await mcpPost(host.url, alphaToken, {
+    jsonrpc: '2.0', id: 2, method: 'tools/list', params: { cursor: page0.body.result.nextCursor },
+  });
+  assert.deepEqual(page1.body.result.tools.map((tool) => tool.name), ['bench_resolve', 'bench_identify']);
+
+  const direct = await mcpPost(host.url, alphaToken, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'bench_resolve', arguments: { project: 'project-alpha' } },
+  });
+  assert.equal(direct.status, 200);
+  assert.equal(direct.body.result.isError, true);
+  assert.equal(JSON.parse(direct.body.result.content[0].text).error.code, 'bench/not-found');
+});
+
+test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_BENCH_LIST=1 and keeps bench disabled by default', async (t) => {
+  // ① Default production createMainHost (SKYLIGHT_BENCH_LIST unset): bench_list absent & fails closed with mcp/module-disabled.
+  const { host: defaultHost } = await startBenchHost(t, {});
   assert.equal(defaultHost.services.bench, null);
   const defaultToken = defaultHost.clients.register({
     kind: 'mcp', projectKey: 'project-alpha', agent: 'comp-agent', pid: process.pid,
@@ -435,27 +467,7 @@ test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_
   assert.equal(JSON.parse(defaultDirect.body.result.content[0].text).error.code, 'mcp/module-disabled');
 
   // ② Production createMainHost with SKYLIGHT_BENCH_LIST=1: injects real bench discovery/registry/audit service.
-  const enabledRoot = await mkdtemp(path.join(tmpdir(), 'p3-bench-enabled-'));
-  t.after(() => rm(enabledRoot, { recursive: true, force: true }));
-  const enabledHost = await createMainHost({
-    directory: path.join(enabledRoot, 'run'),
-    dataDir: path.join(enabledRoot, 'data'),
-    logsDir: path.join(enabledRoot, 'logs'),
-    token: ROOT_TOKEN,
-    shellMode: 'never',
-    env: {
-      SKYLIGHT_BENCH_LIST: '1',
-      IO_WORKBENCH_SHELL_SPAWN: 'never',
-      DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__',
-    },
-    acquire: async () => ({ ok: true, mode: 'spawn' }),
-    listen: async ({ url }) => ({ url, close: async () => {} }),
-    migrate: null,
-    storageMigration: null,
-    launcherMigration: null,
-    warn: () => {},
-  });
-  t.after(async () => { await enabledHost.dispose(); });
+  const { host: enabledHost, root: enabledRoot } = await startBenchHost(t, { SKYLIGHT_BENCH_LIST: '1' });
   assert.ok(enabledHost.services.bench !== null, 'production services must wire bench when SKYLIGHT_BENCH_LIST=1');
   assert.equal(enabledHost.services.benchListEnabled, true);
 
