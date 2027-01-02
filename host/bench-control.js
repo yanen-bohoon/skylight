@@ -1,4 +1,6 @@
-import { deriveBenchId, normalizeTargetId, validateBenchRecord } from './bench-contract.js';
+import { ACTION_NAMES } from './protocol.js';
+import { physicalPortResourceKeys } from './physical-port-lock.js';
+import { deriveBenchId, normalizeTargetId, parseStableDeviceId, validateBenchRecord } from './bench-contract.js';
 import { equivalenceKeys, ownershipConflictVerdict } from './bench-identity.js';
 import { observationEvidence } from './bench-discovery.js';
 import { benchAuditAction } from './bench-audit-actions.js';
@@ -16,6 +18,12 @@ function observe(records, projectKey, previous, candidate) {
   const ids = new Set([...(previous?.bindings ?? []), ...(candidate?.bindings ?? [])].map(b => b.stableDeviceId));
   const remaining = new Map();
   const group = [];
+  const portKeys = new Set();
+  for (const binding of previous?.bindings ?? []) {
+    if (binding.probeRef) portKeys.add('probeRef:' + binding.probeRef);
+    const parsed = parseStableDeviceId(binding.stableDeviceId);
+    for (const key of physicalPortResourceKeys({ stableId: parsed.canonical })) portKeys.add(key);
+  }
   for (const record of records) {
     const hostEvidence = observationEvidence(record);
     if (!hostEvidence) continue;
@@ -36,6 +44,13 @@ function observe(records, projectKey, previous, candidate) {
       if (record.occupied || record.debug.active) return busy();
       if (record.ambiguous) return reject('bench/device-ambiguous');
       ids.add(record.stableDeviceId);
+      const { clues } = record;
+      const identity = observationEvidence(record);
+      if (clues.probeRef) portKeys.add('probeRef:' + clues.probeRef);
+      for (const key of physicalPortResourceKeys({
+        path: clues.comPort ?? clues.path, stableId: identity.canonical,
+        catalogIdentity: { path: clues.interfacePath, pnpId: clues.pnpId, stableId: clues.stableId },
+      })) portKeys.add(key);
       group.push(keys);
       remaining.delete(record);
       changed = true;
@@ -68,12 +83,13 @@ function observe(records, projectKey, previous, candidate) {
     const hits = records.filter(r => r.online && r.role === 'serial' && r.clues.comPort === path);
     return hits.length !== 1 || !hits[0].identityVerified || hits[0].ambiguous || ids.has(hits[0].stableDeviceId);
   }
-  return { ok: true, hostEvidence, conflicts, ids: [...ids], signature: JSON.stringify([
+  return { ok: true, hostEvidence, conflicts, portKeys, ids: [...ids], signature: JSON.stringify([
+    [...portKeys].sort(),
     [...ids].sort(), group.map(g => g.keys).sort(), hostEvidence,
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -81,7 +97,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
   let changing = null;
 
   function reserveControl(action, params) {
-    const path = action === 'serial.open' && !params?.stableId ? params?.path : null;
+    const path = action === ACTION_NAMES.SERIAL[0] && !params?.stableId ? params?.path : null;
     if (changing?.('serial', path)) return null;
     const lease = { path };
     controls.add(lease);
@@ -89,25 +105,45 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
   }
 
   function inUse(conflicts) {
-    return [...controls].some(({ path }) => conflicts('serial', path)) || occupied(conflicts);
+    return physicalPortLock.hasQuarantinedOwners || [...controls].some(({ path }) => conflicts('serial', path)) || occupied(conflicts);
   }
 
   // Keep the optional identify lease until confirmed process tree exit.
   function reserve(probe) {
     if (!probe?.physicalId || !probe.probeRef || changing || inUse(all)) return null;
-    const gate = updateActivity && beginHostHardwareOperation(updateActivity, 'bench.identify');
-    if (gate && !gate.allowed) return null;
-    changing = all;
+    // #137 carries usb:VID:PID:SERIAL. Debug, power and serial acquire the
+    // shared identity key for that serial before opening a transport.
+    const serial = /^usb:[0-9a-f]{4}:[0-9a-f]{4}:(.+)$/iu.exec(probe.physicalId)?.[1];
+    if (!serial) return null;
+    const ownerId = 'bench.identify:' + probe.physicalId;
+    const keys = physicalPortResourceKeys({ stableId: serial, strongStableId: probe.physicalId });
+    keys.push('probeRef:' + probe.probeRef);
+    const records = inventory.snapshot()?.records ?? [];
+    const bindings = records.filter(r => observationEvidence(r)?.canonical === serial || r.clues.probeRef === probe.probeRef);
+    if (bindings.length) {
+      const observed = observe(records, 'identify', { bindings }, null);
+      if (!observed.ok) return null;
+      keys.push(...observed.portKeys);
+    }
+    const token = physicalPortLock.acquire(keys, { ownerId });
+    if (!token) return null;
+    let gate;
+    try {
+      gate = updateActivity && beginHostHardwareOperation(updateActivity, 'bench.identify');
+      if (gate && !gate.allowed) return null;
+    } finally {
+      if (updateActivity && !gate?.allowed) physicalPortLock.release(ownerId, token);
+    }
     let released = false;
     return { release() {
       if (released) return;
       released = true;
-      changing = null;
+      physicalPortLock.release(ownerId, token);
       if (gate) endHostHardwareOperation(updateActivity, gate.token);
     } };
   }
 
-  async function change({ projectKey, args, scope, liveAuthorize, signal }, action) {
+  async function change({ projectKey, args, scope, liveAuthorize, signal }, action, reservation) {
     const binding = action === 'bench.bind';
     const target = binding ? normalizeTargetId(args.targetId) : null;
     if (binding && !target.ok) return unverified();
@@ -118,7 +154,14 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     if (binding && !derived.ok) return reject(derived.code);
     const benchId = args.benchId ?? derived.benchId;
     if (binding && benchId !== derived.benchId) return reject('bench/identity-mismatch');
+    const context = { scope, liveAuthorize, controlAuthorizer };
+    const authorize = deviceId => authorizeHostAction(context, { deviceId, action, impacts: ['write'] });
+    // Unbind has no target selector until the authorized lookup succeeds.
+    const admission = authorize(target?.targetId ?? benchId);
+    if (!admission.ok) return reject('host/unauthorized', admission.reason);
     const read = await registry.get(projectKey, benchId);
+    const current = authorize(read.bench?.targetId ?? target?.targetId ?? benchId);
+    if (!current.ok) return reject('host/unauthorized', current.reason);
     if (!read.ok) return reject(read.code);
     const previous = read.bench;
     if (args.benchId && !previous) return reject('bench/not-found');
@@ -131,18 +174,15 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     } : null;
     function check(conflicts) {
       if (signal?.aborted) return reject('session/aborted');
-      const auth = authorizeHostAction({ scope, liveAuthorize, controlAuthorizer }, {
-        deviceId: (candidate ?? previous).targetId, action, impacts: ['write'],
-      });
+      const auth = authorize((candidate ?? previous).targetId);
       if (auth?.ok !== true) return reject('host/unauthorized', auth?.reason);
       if (conflicts && inUse(conflicts)) return busy();
       if (updateActivity && readUpdateActivityLease(updateActivity).active) return reject('device/busy', 'update-in-progress');
       return null;
     }
-    const denied = check();
-    if (denied) return denied;
-    async function scan() {
-      const result = await inventory.refresh({ signal });
+    if (signal?.aborted) return reject('session/aborted');
+    async function scan(fresh = false) {
+      const result = await inventory.refresh({ signal, fresh });
       if (!result.ok || inventory.snapshot() !== result.snapshot) return reject('bench/discovery-unavailable');
       return observe(result.snapshot.records, projectKey, previous, candidate);
     }
@@ -150,22 +190,28 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     if (!first.ok) return first;
     if (inUse(first.conflicts)) return busy();
     changing = first.conflicts;
-    const ownership = await registry.ownershipQuery(projectKey, {
-      stableDeviceIds: first.ids, targetIds: candidate ? [candidate.targetId] : [],
-    });
-    if (!ownership.ok) return reject(ownership.code);
-    if (ownership.revision !== read.revision) return reject('bench/revision-conflict');
-    if (candidate && ownership.targetIds[candidate.targetId] === 'other-project') return reject('bench/device-already-bound');
-    const own = new Set(previous?.bindings.map(b => b.stableDeviceId));
-    for (const id of first.ids) {
-      const owner = ownership.stableDeviceIds[id];
-      if (owner === 'other-project') return reject('bench/device-already-bound');
-      if (owner !== 'free' && !own.has(id)) return reject('bench/binding-conflict');
+    if (first.portKeys.size) {
+      reservation.token = physicalPortLock.acquire(first.portKeys, { ownerId: reservation.ownerId, projectKey });
+      if (!reservation.token) return busy();
+    }
+    if (binding) {
+      const ownership = await registry.ownershipQuery(projectKey, {
+        stableDeviceIds: first.ids, targetIds: [candidate.targetId],
+      });
+      if (!ownership.ok) return reject(ownership.code);
+      if (ownership.revision !== read.revision) return reject('bench/revision-conflict');
+      if (ownership.targetIds[candidate.targetId] === 'other-project') return reject('bench/device-already-bound');
+      const own = new Set(previous?.bindings.map(b => b.stableDeviceId));
+      for (const id of first.ids) {
+        const owner = ownership.stableDeviceIds[id];
+        if (owner === 'other-project') return reject('bench/device-already-bound');
+        if (owner !== 'free' && !own.has(id)) return reject('bench/binding-conflict');
+      }
     }
     let veto;
     async function beforeCommit(revision) {
       if (revision !== read.revision) return false;
-      const last = await scan();
+      const last = await scan(true);
       return () => {
         if (!last.ok) veto = last;
         else if (last.signature !== first.signature) veto = reject('bench/identity-mismatch');
@@ -185,6 +231,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
   async function run(request, action) {
     if (changing || controls.size > 0) return busy();
     changing = all;
+    const reservation = { ownerId: action };
     let gate;
     try {
       if (updateActivity) {
@@ -192,10 +239,11 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
         if (!gate.allowed) return reject('device/busy', gate.reason);
       }
       if (await audit.ensureWritable() !== true) return reject('host/internal', 'audit-unavailable');
-      return await change(request, action);
+      return await change(request, action, reservation);
     } catch {
       return reject('host/internal', 'bench-control-unavailable');
     } finally {
+      if (reservation.token) physicalPortLock.release(reservation.ownerId, reservation.token);
       changing = null;
       if (gate?.allowed) endHostHardwareOperation(updateActivity, gate.token);
     }
@@ -214,7 +262,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
   }
 
   return Object.freeze(Object.create(inventory, {
-    write: { value: write },
+    ...(allowWrites ? { write: { value: write } } : {}),
     reserve: { value: reserve },
     reserveControl: { value: reserveControl },
   }));

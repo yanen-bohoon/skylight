@@ -660,7 +660,8 @@ export function createHostServices({
       audit: hostAudit,
       now,
     });
-    bench = benchPolicy.benchBind ? createBenchControl({
+    bench = benchPolicy.benchBind || benchPolicy.benchResolve ? createBenchControl({
+      physicalPortLock, allowWrites: benchPolicy.benchBind,
       inventory, registry: resolvedBenchRegistry, controlAuthorizer, authorizeHostAction, audit: hostAudit, updateActivity,
       occupied: (conflicts) => serial.listSessions({ scope: GLOBAL_SCOPE }).some(row => conflicts(row.sessionType, row.path))
         || debugTools.stats().reservations > 0 || power.hasActiveSessions || (logic?.sessions().length ?? 0) > 0,

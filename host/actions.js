@@ -95,13 +95,13 @@ import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
 import { DRIVER_REGISTRY } from './driver-catalog.js';
 // v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
-import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+import { DEBUG_ACTION_LIST, DEBUG_TOOL_ACTIONS } from './debug-tools-contract.js';
 // item 326: optional logic analyzer tools share the same dispatch pipeline.
 import { LOGIC_ROWS } from './logic-tool-actions.js';
 import { LOGIC_ACTION_LIST, LOGIC_TOOL_ACTIONS } from './logic-contract.js';
 // item 321: optional independent power tools share the same dispatch pipeline.
 import { POWER_ROWS } from './power-tool-actions.js';
-import { POWER_ACTION_LIST, POWER_CONTROL_ACTION } from './power-contract.js';
+import { POWER_ACTION_LIST, POWER_CONTROL_ACTION, POWER_READ_ACTION, POWER_EVENTS_ACTION } from './power-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
 import { observeSessionsWithDebug } from './session-observation.js';
@@ -1025,6 +1025,25 @@ export function isUpdateBlockedAction(action, params) {
   if (action === LOGIC_TOOL_ACTIONS.logic_capture && params?.action === 'stop') return false;
   if (action === POWER_CONTROL_ACTION && params?.action === 'stop_output') return false;
   return true;
+}
+
+const LEGACY_POLLS = new Set([
+  ACTION_NAMES.SERIAL[2], ACTION_NAMES.SERIAL[3], ACTION_NAMES.SERIAL[5], ACTION_NAMES.SERIAL[6],
+  ACTION_NAMES.SSH[3], ACTION_NAMES.SSH[4], ACTION_NAMES.SSH[5],
+  POWER_READ_ACTION, POWER_EVENTS_ACTION, DEBUG_TOOL_ACTIONS.debug_inspect,
+]);
+
+async function auditLegacyControl(ctx, result) {
+  try {
+    const project = auditProjectOf(ctx, operationDevSessionIdOf(ctx.params));
+    if (project === null) return;
+    await ctx.services.audit?.recordBestEffort?.({
+      client: auditClient(ctx), project, action: 'bench.legacy',
+      sessionType: 'bench', sessionId: ctx.action, outcome: result.ok ? 'succeeded' : 'failed',
+      ...(result.ok ? {} : { code: result.error?.code ?? INTERNAL }),
+      details: { event: ctx.action },
+    });
+  } catch { /* A failed diagnostic write cannot change the operation outcome. */ }
 }
 
 /**
@@ -3692,22 +3711,16 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     let releaseControl;
+    let ctx;
     try {
       if (isUpdateBlockedAction(row.action, request.params) && services.bench?.reserveControl) {
         releaseControl = services.bench.reserveControl(row.action, request.params);
       }
-      const ctx = context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
+      ctx = context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
         discoveryEpoch ?? null);
       result = releaseControl === null
         ? failure('device/busy', 'Bench binding change in progress')
         : await row.run(ctx);
-      if (releaseControl !== undefined && scope.level === 'project') {
-        await services.audit?.recordBestEffort?.({
-          client: auditClient(ctx), project: scope.projectKey, action: 'bench.legacy',
-          sessionType: 'bench', sessionId: row.action, outcome: result?.ok ? 'succeeded' : 'failed',
-          details: { event: row.action },
-        });
-      }
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }
@@ -3718,6 +3731,9 @@ export function createActionDispatcher({
       releaseUpdateGate();
     }
     const finalResult = finalResultOf(operation, result);
+    if (releaseControl !== undefined && ctx && !LEGACY_POLLS.has(row.action)) {
+      await auditLegacyControl(ctx, finalResult);
+    }
     // G4：烧录/调试 Operation 的对外结果带唯一 Host operationId（已自带则不覆盖）。
     const withOperationIdentity = (row.action === ACTION_NAMES.SERIAL[4] || DEBUG_BOUND.has(row.action))
       && finalResult !== null && typeof finalResult === 'object'

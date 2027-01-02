@@ -3,7 +3,7 @@ import { acquireUpdateActivityLease, updateActivityPaths } from '../host/update-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -432,6 +432,9 @@ async function startBenchHost(t, flags, debugServiceOptions = null) {
 test('composition: resolve-only exposes bench_resolve and queries the empty production registry', async (t) => {
   const { host } = await startBenchHost(t, { SKYLIGHT_BENCH_RESOLVE: '1' });
   assert.equal(host.services.benchListEnabled, false);
+  assert.equal(typeof host.services.bench.reserveControl, 'function');
+  assert.equal(typeof host.services.bench.reserve, 'function');
+  assert.equal(host.services.bench.write, undefined);
   const alphaToken = host.clients.register({
     kind: 'mcp', projectKey: 'project-alpha', agent: 'comp-alpha', pid: process.pid,
   }).token;
@@ -630,6 +633,7 @@ test('bench commit checks live revocation and excludes competing controls while 
   assert.equal(opens, 1);
   const rows = JSON.parse(await readFile(path.join(data, 'host-audit.json'), 'utf8')).entries;
   assert.deepEqual(rows.filter(r => r.action === 'bench.legacy').map(r => r.outcome), ['succeeded', 'failed']);
+  assert.equal(rows.at(-1).code, 'device/busy');
   assert.equal(acquireUpdateActivityLease(updateActivityPaths(data), { state: 'applying' }).ok, false);
   host.services.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
   staged.resume.resolve();
@@ -646,8 +650,18 @@ test('physical alias occupation and target changes veto commits, identify retain
     return [record];
   });
   assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
-  const probe = { physicalId: 'opaque', probeRef: 'probe-ref' };
+  const lock = host.services.sessions.physicalPortLock;
+  const token = lock.acquire(['path:COM7'], { ownerId: 'failed-open' });
+  assert.ok(lock.quarantine('failed-open', token));
+  scans = 0;
+  assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
+  lock.releaseQuarantined('failed-open', token);
+  const probe = { physicalId: 'usb:1234:5678:ABC123', probeRef: 'winusb:1234:5678:ABC123' };
+  scans = 0;
+  await host.services.bench.refresh();
   const lease = host.services.bench.reserve(probe);
+  assert.ok(lease);
+  scans = 0;
   assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
   lease.release();
   lease.release();
@@ -655,4 +669,60 @@ test('physical alias occupation and target changes veto commits, identify retain
   assert.equal((await call(bindArgs())).error.code, 'bench/target-unverified');
   assert.equal(scans, 2);
   await assert.rejects(readFile(path.join(data, 'benches.json')), { code: 'ENOENT' });
+});
+
+test('unbind can clean up a conflicting alias without changing the foreign binding', async t => {
+  const { call, data } = await benchWriter(t, async () => [observation(), observation('OTHER123')]);
+  const a = makeBench();
+  const b = makeBench({ projectKey: PROJECT_B, mac: MAC_B, serial: 'OTHER123' });
+  const file = path.join(data, 'benches.json');
+  await writeFile(file, JSON.stringify({ version: 1, revision: 2, projects: {
+    [PROJECT_A]: { [a.benchId]: a }, [PROJECT_B]: { [b.benchId]: b },
+  } }));
+  const result = await call({ project: PROJECT_A, benchId: a.benchId, expectedRevision: 0 }, 'bench_unbind');
+  assert.equal(result.removed, true, JSON.stringify(result));
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).projects, { [PROJECT_B]: { [b.benchId]: b } });
+});
+
+test('revocation precedes registry existence and CAS checks', async t => {
+  const { call, host } = await benchWriter(t, async () => [observation()]);
+  host.services.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
+  const missing = { project: PROJECT_A, benchId: makeBench().benchId, expectedRevision: 7 };
+  assert.equal((await call(missing, 'bench_unbind')).error.code, 'host-unauthorized');
+  assert.equal((await call({ ...bindArgs(), expectedRevision: 7 })).error.code, 'host-unauthorized');
+});
+
+test('resolve-only identify shares the transport lock, retains only the probe and respects quarantine', async t => {
+  const { host } = await startBenchHost(t, { SKYLIGHT_BENCH_RESOLVE: '1' });
+  const lock = host.services.sessions.physicalPortLock;
+  const probe = { physicalId: 'usb:1234:5678:ABC123', probeRef: 'winusb:1234:5678:ABC123' };
+  const bench = host.services.bench;
+  const lease = bench.reserve(probe);
+  assert.ok(lease);
+  assert.equal(lock.acquire(['id:ABC123'], { ownerId: 'debug' }), null);
+  assert.equal(lock.acquire(['probeRef:' + probe.probeRef], { ownerId: 'flash' }), null);
+  const other = bench.reserveControl('serial.open', { path: 'COM8' });
+  assert.ok(other);
+  other();
+  assert.ok(lock.acquire(['path:COM8'], { ownerId: 'other' }));
+  lease.release();
+  lease.release();
+  assert.ok(lock.acquire(['id:ABC123'], { ownerId: 'debug' }));
+  assert.equal(bench.reserve(probe), null);
+  lock.release('debug');
+  lock.quarantine('other');
+  assert.equal(bench.reserve(probe), null);
+});
+
+test('legacy audit omits read polling and records thrown control failures', async t => {
+  const { host, token, data } = await benchWriter(t, async () => []);
+  host.services.power.read = async () => ({ ok: true, value: {} });
+  host.services.power.control = async () => { throw new Error('synthetic error'); };
+  const run = (action, verb) => host.dispatcher.dispatchPower({
+    action, client: { kind: 'mcp' }, params: { projectKey: PROJECT_A, action: verb },
+  }, { token });
+  assert.ok((await run('power.read', 'raw')).ok);
+  assert.equal((await run('power.control', 'start')).ok, false);
+  const rows = JSON.parse(await readFile(path.join(data, 'host-audit.json'), 'utf8')).entries;
+  assert.deepEqual(rows.filter(row => row.action === 'bench.legacy').map(row => row.code), ['host/internal']);
 });

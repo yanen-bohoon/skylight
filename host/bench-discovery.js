@@ -1182,6 +1182,11 @@ export function createBenchDiscovery({
       invalidateSnapshot();
       return Promise.resolve(observationFailure('cancelled', 'read-only device observation was cancelled'));
     }
+    // A commit needs an enumeration started after its staging fsync. Wait
+    // for an older enumeration to finish, then request a new generation.
+    if (inFlight !== null && options?.fresh === true) {
+      return inFlight.then(() => refresh({ signal }));
+    }
     if (inFlight !== null) return inFlight;
     const epoch = lifecycleEpoch;
     let wrapped;
