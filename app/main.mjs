@@ -805,6 +805,7 @@ export async function createMainHost({
       events: host.events,
       registry: host.registry,
       clientRegistry: clients,
+      updateActivity,
     })
     : (services ?? null);
   if (wired !== null) {

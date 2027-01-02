@@ -1123,3 +1123,17 @@ test('bench_resolve rechecks refreshed observations against the caller clock', a
   assert.equal(result.error.code, 'bench/discovery-unavailable');
   assert.equal(result.error.details.reason, 'stale-observation');
 });
+
+test('fresh commit scan waits out a pre-existing refresh and re-enumerates', async () => {
+  const pending = Promise.withResolvers();
+  let scans = 0;
+  const discovery = createBenchDiscovery({
+    readDeviceDirectory: async () => ++scans === 1 ? pending.promise : [],
+  });
+  const background = discovery.refresh();
+  const commit = discovery.refresh({ fresh: true });
+  pending.resolve([{ role: 'serial', online: true }]);
+  assert.equal((await background).snapshot.records.length, 1);
+  assert.equal((await commit).snapshot.records.length, 0);
+  assert.equal(scans, 2);
+});
