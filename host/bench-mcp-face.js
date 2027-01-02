@@ -3,8 +3,8 @@
  *
  * Pure data + pure validation only: no I/O, no registry, no discovery service, no
  * native module. Host and stdio proxy share these definitions through
- * `host/mcp-catalog.js`. Handlers for identify/bind/unbind land in later
- * packages; their schemas are frozen here so budget and contract drift is caught
+ * `host/mcp-catalog.js`. The identify handler lands in a later
+ * package; the schemas are frozen here so budget and contract drift is caught
  * before exposure.
  */
 
@@ -140,9 +140,8 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_bind',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned bind of observed candidates to the current project bench with CAS '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Bind observed candidates to the current project bench with CAS '
       + 'expectedRevision (new bench requires 0; update requires benchId + current revision). Host issues '
       + 'hostEvidence from the current read-only observation and authorizes via project token; client-supplied '
       + 'evidence/keys/passwords are rejected. Roles are bindable channels only. '
@@ -164,9 +163,8 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_unbind',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned removal of one bench record from the current project with CAS '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Remove one bench record from the current project with CAS '
       + 'expectedRevision; requires benchId and the current binding revision. Only the current project is '
       + 'touched; other projects are never modified and their keys are never disclosed. '
       + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
