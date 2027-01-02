@@ -38,6 +38,7 @@ mod host_adapter;
 mod host_lifecycle;
 mod host_runtime;
 mod host_source;
+mod private_shell;
 mod icons;
 mod log_model;
 mod terminal_replay;
@@ -716,6 +717,7 @@ impl State {
     /// 解析当前唯一确定的已校验项目键（绝不静默猜测多项目，也不回落 `uncategorized`）。
     /// 若已选中的会话显式携带 `uncategorized` 或非法 `projectKey`，一律 fail-closed 返回 `None`。
     pub(crate) fn active_project_key(&self) -> Option<String> {
+        if private_shell::connected() { return private_shell::selected(); }
         let valid = |k: &str| {
             !k.is_empty()
                 && k != "uncategorized"
@@ -2998,6 +3000,10 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    if ev.key == rune::Key::Escape && ev.mods.ctrl && ev.mods.alt && private_shell::connected() {
+        crate::display::submit_logic_stop(s, String::new(), String::new());
+        return true;
+    }
     if ev.key == rune::Key::Escape {
         if s.dropdown_open.is_some() {
             s.dropdown_open = None;
@@ -3021,6 +3027,9 @@ fn settle_ready_host(s: &State) -> bool {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--private-shell"))
+        && private_shell::connect().is_none() { return; }
     // R1 F5：Windows 任务栏 / Alt+Tab 窗口图标与旧版 icon.png 一致。
     let _ = rune::set_app_icon(APP_ICON_PNG.to_vec());
     let _ = PROCESS_START.set(std::time::Instant::now());

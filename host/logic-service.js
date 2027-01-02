@@ -970,7 +970,9 @@ export class LogicAnalyzerService {
       if (this.#owners.get(session) !== signal) continue;
       this.#sessions.delete(session.sessionId);
       try {
-        if ((await session.close())?.ok !== true) confirmed = false;
+        const result = await session.close();
+        if (result?.ok !== true || result.value?.stopSucceeded === false
+          || result.value?.dirty || result.value?.transportUnconfirmed) confirmed = false;
       } catch { confirmed = false; }
       this.#lock.release('logic:' + session.sessionId, session.lockToken);
       session.markLeaseReleased();

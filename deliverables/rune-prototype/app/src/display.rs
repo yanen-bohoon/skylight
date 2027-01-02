@@ -2209,6 +2209,13 @@ fn host_project_row(
         .role("treeitem")
         .label(project.to_string())
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            if crate::private_shell::connected() {
+                s.bench.set_active_project("");
+                s.set_logic_project("");
+                if let Some(hub) = &s.host_hub {
+                    crate::private_shell::request_selection(project_for_toggle.clone(), hub.clone());
+                }
+            }
             if s.host_project_collapsed.contains(&project_for_toggle) {
                 s.host_project_collapsed.remove(&project_for_toggle);
             } else {
@@ -9914,7 +9921,7 @@ fn submit_logic_live(s: &mut State, op: crate::logic_live::LogicLiveOp, is_open:
         s.logic_live.next_cmd_request_id()
     };
     if cmd_tx
-        .try_send(crate::host_source::HostCommand::LogicLive { request_id, op })
+        .try_send(crate::host_source::HostCommand::LogicLive { request_id, op, generation: crate::private_shell::generation() })
         .is_err()
     {
         s.logic_live.last_status_note = Some("Host 命令队列已满，Logic 请求未提交".to_string());
@@ -9923,7 +9930,7 @@ fn submit_logic_live(s: &mut State, op: crate::logic_live::LogicLiveOp, is_open:
 
 /// 独立 STOP 提交通道：直接向 `s.logic_stop_tx` 发送，完全绕过 `s.host_cmd` 与 `run_commands`。
 pub(crate) fn submit_logic_stop(s: &mut State, project_key: String, session_id: String) {
-    if let Err(mut err) = crate::logic_live::validate_project_key(&project_key) {
+    if !crate::private_shell::connected() && let Err(mut err) = crate::logic_live::validate_project_key(&project_key) {
         err.outcome = Some("unknown".to_string());
         let req = s.logic_live.next_stop_request(&project_key, &session_id);
         s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {

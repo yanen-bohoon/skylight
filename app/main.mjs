@@ -12,6 +12,7 @@ import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
 import { createHostLiveness, defaultIsProcessAlive, IDLE_KEEP_ALIVE_MS, protectedWorkOf } from '../host/host-liveness.js';
+import { packaged } from './shell-install.mjs';
 import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
@@ -674,7 +675,8 @@ export async function createMainHost({
         const state = readHostShellStatus();
         return state.attached === true || state.windowOpen === true;
       },
-      spawnShell: (options) => spawnShell({
+      spawnShell: (options) => packaged && spawnShell === spawnShellProcess
+        ? host.services.privateShell.open() : spawnShell({
         reason: options?.reason ?? 'host-ready',
         env: shellSpawnEnv,
       }),
@@ -805,6 +807,8 @@ export async function createMainHost({
       events: host.events,
       registry: host.registry,
       clientRegistry: clients,
+      productShell: packaged && spawnShell === spawnShellProcess
+        ? { directory: resolvedDirectory, instance, pipe: paths.pipe } : null,
       updateActivity,
     })
     : (services ?? null);

@@ -171,6 +171,13 @@ pub(crate) fn diagnostics_lines() -> Vec<String> {
 // ────────────────────────────── 路径与管道 ──────────────────────────────
 
 fn resolve_paths() -> Result<HostPaths, String> {
+    if let Some((directory, instance, pipe)) = crate::private_shell::discovery() {
+        let directory = PathBuf::from(directory);
+        if !directory.is_absolute() || !is_valid_skylight_pipe(&pipe, &instance) {
+            return Err("invalid Host discovery path".into());
+        }
+        return Ok(HostPaths { pipe, lock_file: directory.join("host.lock.json"), directory, instance });
+    }
     let home = user_home()?;
     let instance = instance_from_env()?;
     let directory = host_directory(&home);

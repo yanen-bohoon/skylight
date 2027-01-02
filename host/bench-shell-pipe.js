@@ -26,6 +26,12 @@ for (const [action, operations] of [
   for (const operation of operations) selectors.set(action + ' ' + operation, Object.freeze({ action, operation }));
 }
 
+export function shellSelector(action, operation) {
+  if (typeof action !== 'string' || (operation !== undefined && typeof operation !== 'string')) return null;
+  const selector = selectors.get(operation === undefined ? action : action + ' ' + operation);
+  return selector?.action === action && selector.operation === operation ? selector : null;
+}
+
 let owner;
 let generation = 0;
 let isolationFailed = false;
@@ -236,7 +242,11 @@ export function createBenchShellPipe({
 
 // Windows x64 only. Keep the anonymous pipe and process handle together.
 // No PID lookup, shell, inherited environment, named listener or spawn fallback.
-function launchShellPipe(image, directory, sha256) {
+export function launchProductShell(directory) {
+  return launchShellPipe(path.join(directory, '明窗.exe'), directory, null, true);
+}
+
+function launchShellPipe(image, directory, sha256, duplex = false) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('unsupported shell isolation');
   const koffi = createRequire(import.meta.url)('koffi');
   const kernel = koffi.load('kernel32.dll');
@@ -261,6 +271,9 @@ function launchShellPipe(image, directory, sha256) {
   const wait = fn('uint32 WaitForSingleObject(uint64, uint32)');
   const peek = fn('int PeekNamedPipe(uint64, void*, uint32, void*, void*, void*)');
   const read = fn('int ReadFile(uint64, void*, uint32, void*, void*)');
+  const write = fn('int WriteFile(uint64, void*, uint32, void*, void*)');
+  const input = Buffer.alloc(8), replies = Buffer.alloc(8);
+  const urgent = Buffer.alloc(8), alerts = Buffer.alloc(8);
   const reader = Buffer.alloc(8);
   const pinned = Buffer.alloc(8);
   const writer = Buffer.alloc(8);
@@ -296,6 +309,8 @@ function launchShellPipe(image, directory, sha256) {
     release(job); // KILL_ON_JOB_CLOSE, including unexpected Host exit
     release(info, 8);
     release(reader);
+    release(replies);
+    release(alerts);
     const child = info.readBigUInt64LE();
     const exited = !child || wait(child, 1000) === 0;
     release(info);
@@ -308,9 +323,13 @@ function launchShellPipe(image, directory, sha256) {
     const file = BigInt(openFile(image, 0x80000000, 1, null, 3, 0, null));
     check(file !== 0xffffffffffffffffn && file !== 0n);
     pinned.writeBigUInt64LE(file);
-    check(createHash('sha256').update(readFileSync(image)).digest('hex') === sha256);
+    if (!duplex) check(createHash('sha256').update(readFileSync(image)).digest('hex') === sha256);
     const host = identity(self());
     check(pipe(reader, writer, null, 4096));
+    if (duplex) {
+      check(pipe(input, replies, null, 65536));
+      check(pipe(alerts, urgent, null, 4096));
+    }
     job.writeBigUInt64LE(BigInt(createJob(null, null)));
     check(job.readBigUInt64LE());
     const limits = Buffer.alloc(144);
@@ -325,18 +344,26 @@ function launchShellPipe(image, directory, sha256) {
       const startup = Buffer.alloc(116); // STARTUPINFOEXW + policy DWORD
       startup.writeUInt32LE(1, 112);
       // HANDLE_LIST, CHILD_PROCESS_POLICY and JOB_LIST apply atomically at creation.
-      check(update(attributes, 0, 0x20002, writer, 8, null, null));
+      const handles = duplex ? Buffer.concat([writer, input, urgent]) : writer;
+      check(update(attributes, 0, 0x20002, handles, handles.length, null, null));
       check(update(attributes, 0, 0x2000e, startup.subarray(112), 4, null, null));
       check(update(attributes, 0, 0x2000d, job, 8, null, null));
       startup.writeUInt32LE(112);
       startup.writeUInt32LE(0x100, 60); // STARTF_USESTDHANDLES, stdout only
       startup.writeBigUInt64LE(writer.readBigUInt64LE(), 88);
+      if (duplex) {
+        startup.writeBigUInt64LE(input.readBigUInt64LE(), 80);
+        startup.writeBigUInt64LE(urgent.readBigUInt64LE(), 96);
+        check(inherit(input.readBigUInt64LE(), 1, 1));
+        check(inherit(urgent.readBigUInt64LE(), 1, 1));
+      }
       startup.writeBigUInt64LE(koffi.address(attributes), 104);
       check(inherit(writer.readBigUInt64LE(), 1, 1));
       // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
-      check(start(image, null, null, null, 1, 0x00080404, Buffer.alloc(4), directory, startup, info));
+      const command = duplex ? Buffer.from('"'+ image + '" --private-shell\0', 'utf16le') : null;
+      check(start(image, command, null, null, 1, 0x00080404, Buffer.alloc(4), directory, startup, info));
     } finally {
-      release(writer);
+      release(writer); release(input); release(urgent);
       free(attributes);
     }
     const child = identity(info.readBigUInt64LE());
@@ -354,11 +381,29 @@ function launchShellPipe(image, directory, sha256) {
         release(info, 8);
         check(!isolationFailed);
       },
-      dispose,
+      dispose() { dispose(); return !isolationFailed; },
       status() {
         if (wait(info.readBigUInt64LE(), 0) !== 258) return 'exit';
         if (!peek(reader.readBigUInt64LE(), null, 0, null, available, null)) return 'disconnect';
         return null;
+      },
+      readChunk(stop) {
+        const handle = (stop ? alerts : reader).readBigUInt64LE();
+        check(peek(handle, null, 0, null, available, null));
+        const count = Math.min(65536, available.readUInt32LE());
+        if (!count) return null;
+        const data = Buffer.alloc(count);
+        check(read(handle, data, count, available, null));
+        return data.subarray(0, available.readUInt32LE());
+      },
+      send(data) {
+        const sent = Buffer.alloc(4);
+        return new Promise((resolve, reject) => {
+          write.async(replies.readBigUInt64LE(), data, data.length, sent, null, (error, ok) => {
+            if (error || !ok || sent.readUInt32LE() !== data.length) reject(new Error('reply failed'));
+            else resolve();
+          });
+        });
       },
       readAvailable() {
         const count = available.readUInt32LE();
@@ -372,7 +417,7 @@ function launchShellPipe(image, directory, sha256) {
       },
     };
   } catch (error) {
-    release(writer);
+    release(writer); release(input); release(urgent);
     dispose();
     throw error;
   }

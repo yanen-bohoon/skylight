@@ -12,7 +12,9 @@ const methods = new Map([
 
 // Only the embedding Host supplies installation trust, selection and local
 // device policy. A pipe frame selects a verb, never a principal or a project.
-export function createPrivateShell({ source, projects, audit, controlAuthorizer, bench, logic, policy, shellCommits, updateActivity }) {
+export function createPrivateShell(options) {
+  const { source, projects, audit, controlAuthorizer, policy } = options;
+  const { commit, cleanup: release } = shellHandlers(options);
   const { installRoot, sha256, trustedInstall, withExclusiveLaunch, currentProject,
     selectedArguments, authorizeDevice, publish, cleanup } = source;
   if ([selectedArguments, authorizeDevice, publish, cleanup, currentProject, trustedInstall,
@@ -21,11 +23,7 @@ export function createPrivateShell({ source, projects, audit, controlAuthorizer,
   const scopeOf = projectKey => Object.freeze({ level: 'project', projectKey });
   const host = createShellProjectHost({
     projects, audit, installRoot, sha256, trustedInstall, withExclusiveLaunch,
-    async cleanup(session) {
-      const released = logic?.releaseShell(session.signal);
-      const result = await Promise.allSettled([released, (async () => cleanup(session))()]);
-      return result.every(item => item.status === 'fulfilled' && item.value !== false);
-    },
+    cleanup: release,
     allowWrites: policy.benchBind === true,
     currentProject() {
       const project = currentProject();
@@ -42,6 +40,33 @@ export function createPrivateShell({ source, projects, audit, controlAuthorizer,
     publish(ctx, result) {
       publish(Object.freeze({ projectKey: ctx.projectKey, generation: ctx.generation,
         action: ctx.action, operation: ctx.operation, result }));
+    },
+    commit,
+  });
+  const unsubscribe = controlAuthorizer.onRevoke(scope => {
+    if (controlAuthorizer.isRevoked(scope, record)) {
+      try { if (currentProject()?.projectKey !== scope.projectKey) return; } catch { /* fail closed */ }
+      host.invalidate();
+    }
+  });
+  return Object.freeze({
+    open: host.open, invalidate: host.invalidate,
+    emergencyStop() {
+      unsubscribe();
+      host.emergencyStop();
+    },
+  });
+}
+
+export function shellHandlers({ source, controlAuthorizer, bench, logic, policy, shellCommits, updateActivity }) {
+  const { authorizeDevice, cleanup } = source;
+  const record = Object.freeze({ kind: 'shell' });
+  const scopeOf = projectKey => Object.freeze({ level: 'project', projectKey });
+  return {
+    async cleanup(session) {
+      const released = logic?.releaseShell(session.signal);
+      const result = await Promise.allSettled([released, (async () => cleanup(session))()]);
+      return result.every(item => item.status === 'fulfilled' && item.value !== false);
     },
     async commit(ctx, args) {
       const { projectKey, signal, action, operation } = ctx;
@@ -91,18 +116,5 @@ export function createPrivateShell({ source, projects, audit, controlAuthorizer,
         args: { project: projectKey, includeBindings: true } });
       return { ...result, inventory };
     },
-  });
-  const unsubscribe = controlAuthorizer.onRevoke(scope => {
-    if (controlAuthorizer.isRevoked(scope, record)) {
-      try { if (currentProject()?.projectKey !== scope.projectKey) return; } catch { /* fail closed */ }
-      host.invalidate();
-    }
-  });
-  return Object.freeze({
-    open: host.open, invalidate: host.invalidate,
-    emergencyStop() {
-      unsubscribe();
-      host.emergencyStop();
-    },
-  });
+  };
 }

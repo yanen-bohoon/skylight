@@ -1979,7 +1979,7 @@ export class LogicSession {
     this.#failBurstCollector({ kind: 'disconnected' });
     const closeBudgetMs = remainingCloseMs();
     const transportClose = Promise.resolve().then(() => this.#transport.close?.({ timeoutMs: closeBudgetMs }));
-    await raceWithTimeout(transportClose, closeBudgetMs);
+    const closed = await raceWithTimeout(transportClose, closeBudgetMs);
     this.#linkState = 'closed';
     if (this.#captureState !== 'unknown') this.#captureState = 'closed';
     this.#appendEvent('session.closed', {
@@ -1994,6 +1994,7 @@ export class LogicSession {
       captureState: this.#captureState,
       stopAttempted,
       stopSucceeded,
+      ...(closed.timedOut || closed.error ? { transportUnconfirmed: true } : {}),
       dirty: this.#dirty,
       revision: this.#revision,
       leaseId: this.#leaseId,

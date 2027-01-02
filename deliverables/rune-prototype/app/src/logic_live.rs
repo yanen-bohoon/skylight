@@ -1013,6 +1013,16 @@ fn call_logic_rpc(
     params_json: &str,
     timeout: Duration,
 ) -> Result<Json, LogicLiveError> {
+    if let Some(epoch) = target.private_generation() {
+        let result = crate::private_shell::call(epoch, action, params_json, false, timeout)
+            .map_err(|e| LogicLiveError::new(CODE_TRANSPORT, "private-pipe", e))?;
+        if result.get("ok").and_then(Json::as_bool) == Some(true) {
+            return Ok(result.get("value").cloned().unwrap_or(Json::Null));
+        }
+        let code = result.get("error").and_then(|e| optional_string(e, "code"))
+            .unwrap_or_else(|| CODE_INVALID_RESPONSE.to_string());
+        return Err(LogicLiveError::new(code, "private-denied", "Host rejected Logic request"));
+    }
     let body = format!(
         "{{\"action\":\"{}\",\"params\":{params_json},\"client\":{{\"kind\":\"shell\"}}}}",
         json_escape(action)
@@ -1854,6 +1864,19 @@ pub fn execute_logic_stop(
     req: &LogicStopRequest,
     timeout: Duration,
 ) -> LogicLiveResult {
+    if let Some(epoch) = target.private_generation() {
+        let response = crate::private_shell::call(epoch, "stop", "{}", true, timeout);
+        let value = response.as_ref().ok().filter(|reply| reply.get("ok").and_then(Json::as_bool) == Some(true))
+            .and_then(|reply| reply.get("value"));
+        return LogicLiveResult::Stopped(match value {
+            Some(value) => Ok(parse_stop_value(&req.session_id, value)),
+            None => {
+                let mut err = LogicLiveError::new(CODE_TRANSPORT, "stop-unconfirmed", "STOP 未确认");
+                err.outcome = Some("unknown".into());
+                Err(err)
+            }
+        });
+    }
     let project = match validate_project_key(&req.project_key) {
         Ok(p) => p,
         Err(e) => return LogicLiveResult::Stopped(Err(e)),
@@ -2022,6 +2045,7 @@ mod tests {
         });
         (
             HostTarget {
+                private_epoch: None,
                 host: "127.0.0.1".into(),
                 port,
                 token: "root-token".into(),
@@ -2034,6 +2058,7 @@ mod tests {
     #[test]
     fn logic_rejects_invalid_project_key_before_network() {
         let dead = HostTarget {
+            private_epoch: None,
             host: "127.0.0.1".into(),
             port: 1,
             token: "tok".into(),
@@ -2354,6 +2379,7 @@ mod tests {
             let _ = ev_tx.send(ev);
         });
         let target = HostTarget {
+            private_epoch: None,
             host: "127.0.0.1".into(),
             port,
             token: "tok".into(),
@@ -2614,6 +2640,7 @@ mod tests {
     #[test]
     fn read_samples_rejects_limit_above_host_max_16384_before_network() {
         let dead = HostTarget {
+            private_epoch: None,
             host: "127.0.0.1".into(),
             port: 1,
             token: "tok".into(),

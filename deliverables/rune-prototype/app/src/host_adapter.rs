@@ -36,6 +36,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     s.host_hub = Some(hub);
     s.waker = Some(waker);
     s.host_cmd = Some(cmd_tx);
+    if let Some(rows) = crate::private_shell::projects() { s.host_projects = rows; }
     if s.host_legacy {
         // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
         // 保留给定向测试与历史证据；正常入口不走这里。B2 起也接受会话控制命令。
@@ -2240,6 +2241,14 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 offset_bytes,
                 outcome,
             );
+        }
+        HostEvent::PrivateProject { key, generation } => {
+            if generation != 0 && generation == crate::private_shell::generation()
+                && crate::private_shell::selected().as_deref() == Some(&key) {
+                s.bench.set_active_project(&key);
+                s.set_logic_project(&key);
+                s.mark_dirty(region::SIDEBAR | region::STATUS | region::TOPBAR | region::OVERLAY);
+            }
         }
         HostEvent::ProjectsList { request_id, outcome } => {
             if request_id != s.projects_seq {
