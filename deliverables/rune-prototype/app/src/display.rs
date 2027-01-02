@@ -9903,7 +9903,7 @@ fn submit_logic_live(s: &mut State, op: crate::logic_live::LogicLiveOp, is_open:
         s.logic_live.last_error = Some(err);
         return;
     }
-    s.logic_live.set_project_key(&project_key);
+    s.set_logic_project(&project_key);
     let Some(cmd_tx) = s.host_cmd.as_ref() else {
         s.logic_live.last_status_note = Some("Host 尚未就绪，Logic 请求未发送".to_string());
         return;
@@ -9966,6 +9966,28 @@ pub(crate) fn submit_logic_stop(s: &mut State, project_key: String, session_id: 
             session_id: Some(req.session_id),
             result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
         });
+    }
+}
+
+/// 构造生产 `logic-live-read-btn` 使用的读取请求（严格遵守 Host `maxPageBytes = 16384`）。
+pub(crate) fn build_live_read_samples_op(
+    s: &State,
+    project_key: String,
+    session_id: String,
+) -> crate::logic_live::LogicLiveOp {
+    let (cursor, offset_bytes) = if !s.logic_live.eof {
+        (s.logic_live.next_cursor.clone(), s.logic_live.next_offset)
+    } else {
+        (None, None)
+    };
+    crate::logic_live::LogicLiveOp::ReadSamples {
+        project_key,
+        session_id,
+        capture_id: s.logic_live.active_capture_id.clone(),
+        generation: Some(s.logic_live.generation),
+        cursor,
+        offset_bytes,
+        limit: Some(crate::logic_live::LOGIC_MAX_PAGE_BYTES),
     }
 }
 
@@ -10108,24 +10130,8 @@ fn render_live_logic_body(s: &State, t: &tokens::Tokens, mut page: El, has_tabs:
                 );
             }))
             .child(logic_ctrl_btn("logic-live-read-btn", read_label, t, move |s, _| {
-                let (cursor, offset_bytes) = if !s.logic_live.eof {
-                    (s.logic_live.next_cursor.clone(), s.logic_live.next_offset)
-                } else {
-                    (None, None)
-                };
-                submit_logic_live(
-                    s,
-                    crate::logic_live::LogicLiveOp::ReadSamples {
-                        project_key: pk_read.clone(),
-                        session_id: sid_read.clone(),
-                        capture_id: s.logic_live.active_capture_id.clone(),
-                        generation: Some(s.logic_live.generation),
-                        cursor,
-                        offset_bytes,
-                        limit: Some(65536),
-                    },
-                    false,
-                );
+                let op = build_live_read_samples_op(s, pk_read.clone(), sid_read.clone());
+                submit_logic_live(s, op, false);
             }))
             .child(logic_ctrl_btn("logic-live-close-btn", "关闭", t, move |s, _| {
                 submit_logic_live(

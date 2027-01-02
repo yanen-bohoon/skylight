@@ -714,6 +714,7 @@ impl State {
     }
 
     /// 解析当前唯一确定的已校验项目键（绝不静默猜测多项目，也不回落 `uncategorized`）。
+    /// 若已选中的会话显式携带 `uncategorized` 或非法 `projectKey`，一律 fail-closed 返回 `None`。
     pub(crate) fn active_project_key(&self) -> Option<String> {
         let valid = |k: &str| {
             !k.is_empty()
@@ -724,6 +725,9 @@ impl State {
             if let Some(sess) = self.host_sessions.iter().find(|h| h.id == id) {
                 if valid(&sess.project_key) {
                     return Some(sess.project_key.clone());
+                }
+                if !sess.project_key.is_empty() {
+                    return None;
                 }
             }
         }
@@ -739,6 +743,15 @@ impl State {
             return Some(self.host_projects[0].key.clone());
         }
         None
+    }
+
+    /// 切换逻辑分析仪项目上下文：项目键变化时同步清空旧波形 `logic_analyzer`，防止跨项目泄漏。
+    pub(crate) fn set_logic_project(&mut self, project_key: &str) {
+        let changed = self.logic_live.project_key.as_deref() != Some(project_key);
+        self.logic_live.set_project_key(project_key);
+        if changed {
+            self.logic_analyzer = None;
+        }
     }
 
     /// 标记受影响区域为脏：记录本次待刷新区域标签（是否重绘由数据版/待刷新位决定）。

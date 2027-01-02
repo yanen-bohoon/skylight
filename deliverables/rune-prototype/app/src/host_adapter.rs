@@ -2133,6 +2133,8 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.mark_dirty(region::SIDEBAR | region::OBSERVE | region::STATUS);
         }
         HostEvent::LogicLive(ev) => {
+            let is_opened_ok =
+                matches!(ev.result, crate::logic_live::LogicLiveResult::Opened(Ok(_)));
             let is_samples_ok =
                 matches!(ev.result, crate::logic_live::LogicLiveResult::Samples(Ok(_)));
             let is_closed_ok =
@@ -2146,7 +2148,8 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                             crate::logic_analyzer::LogicAnalyzerState::from_live_capture(cap),
                         );
                     }
-                } else if is_closed_ok {
+                } else if is_closed_ok || is_opened_ok {
+                    // 打开新会话或关闭会话时必须清掉旧波形，避免跨会话/跨项目残留。
                     s.logic_analyzer = None;
                 }
             }
@@ -4244,6 +4247,150 @@ mod tests {
             assert!(s.logic_live.dirty);
             let _ = saw_endpoint_race.load(Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn prod_read_limit_is_16384_switch_and_opened_clear_analyzer_and_uncategorized_fails_closed() {
+        use crate::logic_live::{
+            CaptureLifecycle, LOGIC_MAX_PAGE_BYTES, LogicLiveEvent, LogicLiveOp, LogicLiveResult,
+            LogicSessionSummary, parse_samples_page,
+        };
+        let mut s = State::default();
+        s.set_logic_project("proj-a");
+        s.bench.set_active_project("proj-a");
+        s.host_projects.push(host_source::ProjectInfo {
+            key: "proj-a".into(),
+            name: "Project A".into(),
+            folders: Vec::new(),
+            legacy: false,
+        });
+        let open1 = s.logic_live.next_open_request("proj-a");
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: open1,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: None,
+                result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                    session_id: "logic-1".into(),
+                    device_ref: "sky:1".into(),
+                    project_key: String::new(),
+                    capture_state: CaptureLifecycle::BurstDone,
+                    dirty: false,
+                    lease_id: Some("l1".into()),
+                    revision: 1,
+                    generation: 1,
+                })),
+            }),
+        );
+
+        // Production read op builder MUST obey Host maxPageBytes = 16384.
+        let op = crate::display::build_live_read_samples_op(&s, "proj-a".into(), "logic-1".into());
+        match op {
+            LogicLiveOp::ReadSamples { limit, .. } => {
+                assert_eq!(limit, Some(LOGIC_MAX_PAGE_BYTES));
+                assert_eq!(limit, Some(16_384));
+            }
+            _ => panic!("expected ReadSamples op"),
+        }
+
+        // Load samples into s.logic_analyzer.
+        let page = parse_samples_page(
+            &host_source::parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-1","generation":1,"revision":1,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[1,0,1,0],"eof":true,"complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let req_s = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: req_s,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: Some("logic-1".into()),
+                result: LogicLiveResult::Samples(Ok(page)),
+            }),
+        );
+        assert!(s.logic_analyzer.is_some());
+
+        // Rejected Opened(Ok) (explicit conflicting projectKey) must NOT clear current waveform.
+        let open_bad = s.logic_live.next_open_request("proj-a");
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: open_bad,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: None,
+                result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                    session_id: "logic-bad".into(),
+                    device_ref: "sky:9".into(),
+                    project_key: "proj-other".into(),
+                    capture_state: CaptureLifecycle::Idle,
+                    dirty: false,
+                    lease_id: None,
+                    revision: 2,
+                    generation: 1,
+                })),
+            }),
+        );
+        assert!(s.logic_analyzer.is_some());
+
+        // Accepted new Opened(Ok) MUST clear previous session's waveform.
+        let open2 = s.logic_live.next_open_request("proj-a");
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: open2,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: None,
+                result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                    session_id: "logic-2".into(),
+                    device_ref: "sky:2".into(),
+                    project_key: String::new(),
+                    capture_state: CaptureLifecycle::Idle,
+                    dirty: false,
+                    lease_id: Some("l2".into()),
+                    revision: 1,
+                    generation: 0,
+                })),
+            }),
+        );
+        assert!(s.logic_analyzer.is_none());
+
+        // Reload samples under proj-a, then switch project -> MUST clear s.logic_analyzer.
+        let page2 = parse_samples_page(
+            &host_source::parse_json_strict(
+                r#"{"sessionId":"logic-2","captureId":"cap-2","generation":1,"revision":1,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[0,1],"eof":true,"complete":true}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let req_s2 = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: req_s2,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: Some("logic-2".into()),
+                result: LogicLiveResult::Samples(Ok(page2)),
+            }),
+        );
+        assert!(s.logic_analyzer.is_some());
+        s.set_logic_project("proj-b");
+        assert!(s.logic_analyzer.is_none());
+
+        // Selected session with `uncategorized` project_key MUST fail-closed return None.
+        let mut sess = session("s-uncat");
+        sess.project_key = "uncategorized".into();
+        s.host_sessions.push(sess);
+        s.host_selected = Some("s-uncat".into());
+        assert_eq!(s.active_project_key(), None);
     }
 
 }

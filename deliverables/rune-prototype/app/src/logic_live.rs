@@ -40,6 +40,9 @@ use crate::logic_analyzer::{
 pub const LOGIC_RPC_ENDPOINT: &str = "/rpc";
 pub const LOGIC_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LOGIC_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+/// 对齐 Host `host/logic-contract.js` 的 `LOGIC_LIMITS.maxPageBytes = 16384`。
+pub const LOGIC_MAX_PAGE_BYTES: u32 = 16_384;
+const PAGE_NOT_EOF_REASON: &str = "分页未结束（eof=false）";
 
 pub const LA_STAT_FLAG_TIMEOUT: u64 = 1 << 1;
 pub const LA_STAT_FLAG_OVR: u64 = 1 << 2;
@@ -219,7 +222,12 @@ pub struct LogicSamplesPage {
     pub eof: bool,
     pub next_offset: Option<u64>,
     pub next_cursor: Option<String>,
+    /// 当前分页（含历史页）是否已满足完整条件（非尾页 `eof=false` 时必为 `false`）。
     pub complete: bool,
+    /// Host 捕获级完整性（不含当前页 `eof` 门控，供跨页合并使用）。
+    pub capture_complete: bool,
+    /// Host `capture.status.samples_captured` 是否显式返回。
+    pub reported_count_explicit: bool,
     pub capture: LogicCapture,
 }
 
@@ -331,6 +339,8 @@ pub struct LogicLiveState {
     pub next_offset: Option<u64>,
     pub next_cursor: Option<String>,
     pub eof: bool,
+    pub capture_complete_so_far: bool,
+    pub capture_reported_explicit: bool,
     /// 请求与乱序/迟到屏障。
     pub cmd_request_seq: u64,
     pub latest_applied_cmd_id: u64,
@@ -382,6 +392,8 @@ impl LogicLiveState {
             next_offset: None,
             next_cursor: None,
             eof: false,
+            capture_complete_so_far: false,
+            capture_reported_explicit: false,
             cmd_request_seq: 0,
             latest_applied_cmd_id: 0,
             min_cmd_id_after_stop: 0,
@@ -429,6 +441,8 @@ impl LogicLiveState {
         self.next_offset = None;
         self.next_cursor = None;
         self.eof = false;
+        self.capture_complete_so_far = false;
+        self.capture_reported_explicit = false;
         self.pending_stop = false;
         self.min_cmd_id_after_stop = self.cmd_request_seq;
         self.latest_applied_cmd_id = self.cmd_request_seq;
@@ -482,8 +496,9 @@ impl LogicLiveState {
     }
 
     fn blocked_by_stop_barrier(&self, request_id: u64) -> bool {
-        (self.pending_stop || self.capture_state == CaptureLifecycle::Unknown || self.dirty)
-            && request_id <= self.min_cmd_id_after_stop
+        // 永久屏障：凡在最近一次 STOP 或切项目之前/同时发出的命令（<= min_cmd_id_after_stop），
+        // 即使 STOP 已确认成功清掉了 pending_stop / Unknown / dirty，晚到时也一律拒绝。
+        request_id <= self.min_cmd_id_after_stop
     }
 
     fn apply_control_ack(&mut self, ack: &LogicControlAck) {
@@ -510,7 +525,7 @@ impl LogicLiveState {
             if !self.matches_active_session(ev.session_id.as_deref()) {
                 return false;
             }
-            if ev.request_id < self.applied_stop_seq || ev.request_id < self.stop_seq {
+            if ev.request_id <= self.applied_stop_seq || ev.request_id < self.stop_seq {
                 return false;
             }
             self.applied_stop_seq = ev.request_id;
@@ -528,6 +543,9 @@ impl LogicLiveState {
                     }
                     self.capture_state = stopped.capture_state;
                     self.dirty = stopped.dirty;
+                    // STOP 确认后仍锁死此前全部在途命令，防止晚到 Started/Status 覆盖 StreamStopped。
+                    self.latest_applied_cmd_id =
+                        self.latest_applied_cmd_id.max(self.min_cmd_id_after_stop);
                     self.last_error = None;
                     self.last_status_note = Some(format!(
                         "STOP 已确认：{}",
@@ -545,12 +563,16 @@ impl LogicLiveState {
                     self.capture_state = CaptureLifecycle::Unknown;
                     self.dirty = true;
                     self.min_cmd_id_after_stop = self.cmd_request_seq.max(self.min_cmd_id_after_stop);
+                    self.latest_applied_cmd_id =
+                        self.latest_applied_cmd_id.max(self.min_cmd_id_after_stop);
                     self.last_status_note = Some("STOP 未确认，当前状态未知，请执行 status 对账".to_string());
                 }
                 LogicLiveResult::Stopped(Err(err)) => {
                     self.capture_state = CaptureLifecycle::Unknown;
                     self.dirty = true;
                     self.min_cmd_id_after_stop = self.cmd_request_seq.max(self.min_cmd_id_after_stop);
+                    self.latest_applied_cmd_id =
+                        self.latest_applied_cmd_id.max(self.min_cmd_id_after_stop);
                     self.last_status_note = Some(format!(
                         "STOP 失败，当前状态未知（{}）：{} — 请执行 status 对账",
                         err.code, err.message
@@ -565,8 +587,8 @@ impl LogicLiveState {
         if !self.matches_project(ev.project_key.as_deref()) {
             return false;
         }
-        // 已在 `set_project_key` 或先前操作中失效的旧命令一律拒绝。
-        if ev.request_id < self.latest_applied_cmd_id {
+        // 严格 <=：拦截旧命令、同 ID 重复回放，以及切出又切回同项目时边界上刚发出的旧 ID。
+        if ev.request_id <= self.latest_applied_cmd_id {
             return false;
         }
 
@@ -653,6 +675,8 @@ impl LogicLiveState {
                 self.next_offset = None;
                 self.next_cursor = None;
                 self.eof = false;
+                self.capture_complete_so_far = false;
+                self.capture_reported_explicit = false;
                 true
             }
             LogicLiveResult::Opened(Err(err)) => {
@@ -688,6 +712,8 @@ impl LogicLiveState {
                 self.next_offset = None;
                 self.next_cursor = None;
                 self.eof = false;
+                self.capture_complete_so_far = false;
+                self.capture_reported_explicit = false;
                 self.last_error = None;
                 true
             }
@@ -695,6 +721,7 @@ impl LogicLiveState {
                 if !self.matches_active_session(ev.session_id.as_deref()) {
                     return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.last_error = Some(err);
                 true
             }
@@ -731,6 +758,7 @@ impl LogicLiveState {
                 if !self.matches_active_session(ev.session_id.as_deref()) {
                     return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
                 if err.is_unavailable_gap() {
                     self.unavailable = Some(err.clone());
                 }
@@ -754,6 +782,7 @@ impl LogicLiveState {
                 if !self.matches_active_session(ev.session_id.as_deref()) {
                     return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.last_error = Some(err);
                 true
             }
@@ -785,6 +814,7 @@ impl LogicLiveState {
                 if !self.matches_active_session(ev.session_id.as_deref()) {
                     return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.last_error = Some(err);
                 true
             }
@@ -811,13 +841,38 @@ impl LogicLiveState {
                         .is_some_and(|prev| prev.capture_id == page.generation.max(1));
 
                 if same_capture && page.offset_bytes > 0 {
+                    let prev_cap_ok = self.capture_complete_so_far;
+                    let prev_reported_explicit = self.capture_reported_explicit;
                     if let Some(prev) = self.latest_capture.as_mut() {
-                        merge_samples_page(prev, &page);
+                        let pagination_gap = merge_samples_page(prev, &page);
+                        let cap_ok = prev_cap_ok && page.capture_complete && !pagination_gap;
+                        let reported_explicit =
+                            prev_reported_explicit || page.reported_count_explicit;
+                        self.capture_complete_so_far = cap_ok;
+                        self.capture_reported_explicit = reported_explicit;
+                        if page.eof {
+                            prev.integrity_reasons
+                                .retain(|r| r != PAGE_NOT_EOF_REASON);
+                            if !reported_explicit && cap_ok {
+                                prev.reported_sample_count = prev.samples.len() as u64;
+                            }
+                        } else if !prev
+                            .integrity_reasons
+                            .iter()
+                            .any(|r| r == PAGE_NOT_EOF_REASON)
+                        {
+                            prev.integrity_reasons.push(PAGE_NOT_EOF_REASON.to_string());
+                        }
+                        prev.complete = cap_ok && page.eof;
                     } else {
+                        self.capture_complete_so_far = page.capture_complete;
+                        self.capture_reported_explicit = page.reported_count_explicit;
                         self.latest_capture = Some(page.capture);
                     }
                 } else {
                     self.active_capture_id = Some(page.capture_id);
+                    self.capture_complete_so_far = page.capture_complete;
+                    self.capture_reported_explicit = page.reported_count_explicit;
                     self.latest_capture = Some(page.capture);
                 }
                 true
@@ -826,6 +881,7 @@ impl LogicLiveState {
                 if !self.matches_active_session(ev.session_id.as_deref()) {
                     return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.last_error = Some(err);
                 true
             }
@@ -845,9 +901,11 @@ impl LogicLiveState {
 }
 
 /// 将同一 `(captureId, generation)` 的后续分页追加进已有捕获；
-/// 若 `sample_start` 相对现有长度存在跳跃，显式插入断点与未知缺口标记（绝不静默拼接）。
-fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) {
+/// 若 `sample_start` 相对现有长度存在跳跃或重叠，显式插入断点与未知缺口标记（绝不静默拼接）。
+/// Host `capture.breaks` 已携带捕获全局 `offsetSamples`，绝不做位移偏移（避免全局 0 断点漂移）。
+fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) -> bool {
     let prev_len = dest.samples.len();
+    let mut has_pagination_gap = false;
     if page.sample_start > prev_len {
         let reason = format!(
             "分页样本跳跃（prev_end={prev_len}, sampleStart={}）",
@@ -858,9 +916,8 @@ fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) {
         if !dest.integrity_reasons.contains(&reason) {
             dest.integrity_reasons.push(reason);
         }
-        dest.complete = false;
+        has_pagination_gap = true;
     }
-    let shift = if page.sample_start == prev_len { prev_len } else { 0 };
     if page.sample_start < prev_len {
         let reason = format!(
             "分页样本重叠/回退（prev_end={prev_len}, sampleStart={}）",
@@ -871,20 +928,17 @@ fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) {
         if !dest.integrity_reasons.contains(&reason) {
             dest.integrity_reasons.push(reason);
         }
-        dest.complete = false;
+        has_pagination_gap = true;
     } else {
         dest.samples.extend_from_slice(&page.capture.samples);
     }
-    for mut gap in page.capture.gaps.clone() {
-        if shift > 0 && gap.start_sample == 0 && gap.end_sample == 0 && gap.at_sample == 0 {
-            gap.start_sample = shift;
-            gap.end_sample = shift;
-            gap.at_sample = shift;
+    for gap in page.capture.gaps.clone() {
+        if !dest.gaps.contains(&gap) {
+            dest.gaps.push(gap);
         }
-        dest.gaps.push(gap);
     }
     for reason in &page.capture.integrity_reasons {
-        if !dest.integrity_reasons.contains(reason) {
+        if reason != PAGE_NOT_EOF_REASON && !dest.integrity_reasons.contains(reason) {
             dest.integrity_reasons.push(reason.clone());
         }
     }
@@ -902,8 +956,8 @@ fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) {
     dest.reported_sample_count = dest
         .reported_sample_count
         .max(page.capture.reported_sample_count);
-    dest.complete = dest.complete && page.capture.complete;
     dest.normalize_gaps();
+    has_pagination_gap
 }
 
 /// 严格校验项目键（拒绝空值、前后空白、控制字符、`uncategorized`）。
@@ -1381,16 +1435,20 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
         .or_else(|| status_obj.and_then(|s| optional_u64(s, "flags")))
         .unwrap_or(0);
     let flag_timeout = (flags & LA_STAT_FLAG_TIMEOUT) != 0;
+    let flag_ovr = (flags & LA_STAT_FLAG_OVR) != 0;
+    let flag_dma_err = (flags & LA_STAT_FLAG_DMA_ERR) != 0;
 
     let counters = HardwareCounters {
         ovr: status_obj
             .and_then(|s| optional_u64(s, "pssi_ovr_count"))
             .or_else(|| integrity_obj.and_then(|i| optional_u64(i, "pssi_ovr_count")))
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .max(u64::from(flag_ovr)),
         dma_err: status_obj
             .and_then(|s| optional_u64(s, "dma_error_count"))
             .or_else(|| integrity_obj.and_then(|i| optional_u64(i, "dma_error_count")))
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .max(u64::from(flag_dma_err)),
         seq_gaps: integrity_obj
             .and_then(|i| optional_u64(i, "seqGaps"))
             .unwrap_or(0),
@@ -1436,6 +1494,12 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
     if flag_timeout {
         push_unique(&mut integrity_reasons, "flags-timeout");
     }
+    if flag_ovr {
+        push_unique(&mut integrity_reasons, "flags-ovr");
+    }
+    if flag_dma_err {
+        push_unique(&mut integrity_reasons, "flags-dma-err");
+    }
     if phase_unknown && !integrity_reasons.iter().any(|r| r.contains("phase")) {
         push_unique(&mut integrity_reasons, "16-bit 字节相位未知，样本不完整");
     }
@@ -1455,32 +1519,48 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
         Some(format!("leftoverBytes={leftover_bytes}"))
     } else if phase_unknown {
         Some("16-bit phase unknown".to_string())
+    } else if flag_ovr {
+        Some("flags-ovr".to_string())
+    } else if flag_dma_err {
+        Some("flags-dma-err".to_string())
     } else {
         break_unknown_reason
     };
 
+    let eof = optional_bool(value, "eof").unwrap_or(false);
+    if !eof {
+        push_unique(&mut integrity_reasons, PAGE_NOT_EOF_REASON);
+    }
     let integrity_ok = integrity_obj
         .and_then(|i| optional_bool(i, "ok"))
         .unwrap_or(true);
     let integrity_complete = integrity_obj
         .and_then(|i| optional_bool(i, "complete"))
         .unwrap_or(true);
-    let host_complete = optional_bool(value, "complete").unwrap_or(false)
+    let capture_complete = optional_bool(value, "complete").unwrap_or(false)
         && integrity_ok
         && integrity_complete
         && !phase_unknown
         && !samples_suppressed
         && !flag_timeout
+        && !flag_ovr
+        && !flag_dma_err
         && !breaks_overflow
         && gaps.is_empty()
         && bad_frames == 0
         && leftover_bytes == 0
         && overwritten == 0
         && !counters.has_anomaly();
+    // 非尾页（eof=false）绝不得上报为 complete=true。
+    let host_complete = capture_complete && eof;
 
-    let reported_sample_count = status_obj
-        .and_then(|s| optional_u64(s, "samples_captured"))
-        .unwrap_or(samples.len() as u64);
+    let explicit_reported = status_obj.and_then(|s| optional_u64(s, "samples_captured"));
+    let reported_count_explicit = explicit_reported.is_some();
+    let reported_sample_count = explicit_reported.unwrap_or(if eof {
+        samples.len() as u64
+    } else {
+        0
+    });
 
     let mut capture = LogicCapture {
         capture_id: generation.max(1),
@@ -1518,10 +1598,12 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
         offset_bytes,
         sample_start,
         leftover_bytes,
-        eof: optional_bool(value, "eof").unwrap_or(false),
+        eof,
         next_offset: optional_u64(value, "nextOffset"),
         next_cursor: optional_string(value, "nextCursor"),
         complete: host_complete,
+        capture_complete,
+        reported_count_explicit,
         capture,
     })
 }
@@ -1739,6 +1821,13 @@ pub fn execute_logic_op(
                 fields.push(format!("\"offsetBytes\":{off}"));
             }
             if let Some(lim) = limit {
+                if *lim == 0 || *lim > LOGIC_MAX_PAGE_BYTES {
+                    return LogicLiveResult::Samples(Err(LogicLiveError::new(
+                        "logic/invalid-argument",
+                        "invalid-limit",
+                        format!("limit={lim} 超出 Host 上限 {LOGIC_MAX_PAGE_BYTES}"),
+                    )));
+                }
                 fields.push(format!("\"limit\":{lim}"));
             }
             let params = format!("{{{}}}", fields.join(","));
@@ -2466,6 +2555,9 @@ mod tests {
             session_id: Some("logic-1".into()),
             result: LogicLiveResult::Samples(Ok(parse_samples_page(&p1_json).unwrap())),
         }));
+        assert!(!state.eof);
+        assert!(!state.latest_capture.as_ref().unwrap().complete, "non-EOF page must not be marked complete");
+        assert_eq!(state.latest_capture.as_ref().unwrap().reported_sample_count, 0);
         let id2 = state.next_cmd_request_id();
         assert!(state.apply_event(LogicLiveEvent {
             request_id: id2,
@@ -2475,6 +2567,247 @@ mod tests {
             result: LogicLiveResult::Samples(Ok(parse_samples_page(&p2_json).unwrap())),
         }));
         assert!(state.eof);
-        assert_eq!(state.latest_capture.as_ref().unwrap().samples, vec![0, 1, 1, 0]);
+        let merged = state.latest_capture.as_ref().unwrap();
+        assert_eq!(merged.samples, vec![0, 1, 1, 0]);
+        assert!(merged.complete, "clean capture reaching EOF should become complete");
+        assert_eq!(merged.reported_sample_count, 4);
+    }
+
+    #[test]
+    fn read_samples_rejects_limit_above_host_max_16384_before_network() {
+        let dead = HostTarget {
+            host: "127.0.0.1".into(),
+            port: 1,
+            token: "tok".into(),
+        };
+        for bad in [0u32, LOGIC_MAX_PAGE_BYTES + 1, 65536] {
+            let LogicLiveResult::Samples(Err(err)) = execute_logic_op(
+                &dead,
+                &LogicLiveOp::ReadSamples {
+                    project_key: "proj-a".into(),
+                    session_id: "logic-1".into(),
+                    capture_id: Some("cap-1".into()),
+                    generation: Some(1),
+                    cursor: None,
+                    offset_bytes: Some(0),
+                    limit: Some(bad),
+                },
+                Duration::from_millis(200),
+            ) else {
+                panic!("limit={bad} must be rejected before network");
+            };
+            assert_eq!(err.code, "logic/invalid-argument");
+            assert_eq!(err.reason, "invalid-limit");
+        }
+    }
+
+    #[test]
+    fn confirmed_stop_still_rejects_late_started_status_and_replays_and_project_roundtrip() {
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-1".into());
+        state.capture_state = CaptureLifecycle::Streaming;
+
+        let in_flight_start = state.next_cmd_request_id();
+        let in_flight_status = state.next_cmd_request_id();
+        let stop_req = state.next_stop_request("proj-a", "logic-1");
+
+        // Independent STOP confirms StreamStopped first.
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: stop_req.stop_seq,
+            is_stop: true,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Stopped(Ok(LogicStopResult {
+                session_id: "logic-1".into(),
+                capture_state: CaptureLifecycle::StreamStopped,
+                dirty: false,
+                revision: Some(5),
+                generation: Some(2),
+                lease_id: Some("l1".into()),
+                confirmed_stopped: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
+        assert!(!state.dirty);
+
+        // Duplicate STOP replay MUST be rejected.
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: stop_req.stop_seq,
+            is_stop: true,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Stopped(Err(LogicLiveError::new(
+                CODE_TIMEOUT,
+                "replay",
+                "replayed stop error",
+            ))),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
+
+        // Late Started(Ok) and Status(Ok) issued BEFORE confirmed STOP MUST still be rejected!
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: in_flight_start,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Started(Ok(LogicControlAck {
+                session_id: Some("logic-1".into()),
+                capture_state: Some(CaptureLifecycle::Streaming),
+                dirty: Some(false),
+                revision: Some(9),
+                generation: Some(3),
+                lease_id: None,
+                capture_id: None,
+            })),
+        }));
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: in_flight_status,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
+                session_id: "logic-1".into(),
+                capture_state: CaptureLifecycle::Streaming,
+                dirty: false,
+                revision: 9,
+                generation: 3,
+                lease_id: None,
+                capture_id: None,
+                complete: Some(false),
+                reconciled: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
+        assert_eq!(state.revision, 5);
+
+        // Fresh Status issued AFTER STOP succeeds, but duplicate replay of the same ID fails.
+        let fresh_id = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: fresh_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
+                session_id: "logic-1".into(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                revision: 6,
+                generation: 2,
+                lease_id: Some("l1".into()),
+                capture_id: None,
+                complete: Some(false),
+                reconciled: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::Idle);
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: fresh_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
+                session_id: "logic-1".into(),
+                capture_state: CaptureLifecycle::Streaming,
+                dirty: false,
+                revision: 99,
+                generation: 99,
+                lease_id: None,
+                capture_id: None,
+                complete: Some(false),
+                reconciled: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::Idle);
+
+        // Project roundtrip A -> B -> A must reject the boundary ID issued before switching away.
+        let boundary_id = state.next_cmd_request_id();
+        state.set_project_key("proj-b");
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-2".into());
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: boundary_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-2".into()),
+            result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
+                session_id: "logic-2".into(),
+                capture_state: CaptureLifecycle::Streaming,
+                dirty: false,
+                revision: 77,
+                generation: 77,
+                lease_id: None,
+                capture_id: None,
+                complete: Some(false),
+                reconciled: true,
+            })),
+        }));
+        assert_eq!(state.revision, 0);
+    }
+
+    #[test]
+    fn non_eof_page_not_complete_global_zero_break_stays_at_zero_and_ovr_dma_flags_preserved() {
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-1".into());
+        state.capture_state = CaptureLifecycle::BurstDone;
+
+        // Global break at offsetSamples=0 repeated across page 1 (eof=false) and page 2 (eof=true).
+        let p1 = parse_samples_page(
+            &parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-z","generation":1,"revision":1,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[0,1],"eof":false,"nextOffset":2,"nextCursor":"c1","complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000},"capture":{"breaks":[{"offsetBytes":0,"offsetSamples":0,"aligned":true,"reason":"start-break"}]}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!p1.complete);
+        assert!(!p1.capture.complete);
+        assert!(!matches!(p1.capture.integrity_status(), IntegrityStatus::Complete));
+        assert_eq!(p1.capture.gaps[0].at_sample, 0);
+
+        let id1 = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: id1,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Samples(Ok(p1)),
+        }));
+
+        let p2 = parse_samples_page(
+            &parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-z","generation":1,"revision":1,"width":8,"offsetBytes":2,"sampleStart":2,"samples":[1,0],"eof":true,"complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000},"capture":{"breaks":[{"offsetBytes":0,"offsetSamples":0,"aligned":true,"reason":"start-break"}]}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let id2 = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: id2,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Samples(Ok(p2)),
+        }));
+        let merged = state.latest_capture.as_ref().unwrap();
+        assert!(!merged.complete);
+        assert_eq!(merged.gaps.len(), 1, "global offset-0 break must not drift or duplicate at page boundary");
+        assert_eq!(merged.gaps[0].at_sample, 0);
+
+        // OVR and DMA_ERR flag bits must be preserved even when counters are 0.
+        let flags_val = LA_STAT_FLAG_OVR | LA_STAT_FLAG_DMA_ERR;
+        let flagged = parse_samples_page(
+            &parse_json_strict(&format!(
+                r#"{{"sessionId":"logic-1","captureId":"cap-f","generation":2,"revision":2,"width":8,"samples":[0,1],"eof":true,"complete":true,"integrity":{{"ok":true,"complete":true,"flags":{flags_val},"pssi_ovr_count":0,"dma_error_count":0}},"rate":{{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!flagged.complete);
+        assert!(!flagged.capture.complete);
+        assert!(flagged.capture.counters.ovr >= 1);
+        assert!(flagged.capture.counters.dma_err >= 1);
+        assert!(flagged.capture.integrity_reasons.iter().any(|r| r == "flags-ovr"));
+        assert!(flagged.capture.integrity_reasons.iter().any(|r| r == "flags-dma-err"));
     }
 }
