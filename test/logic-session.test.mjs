@@ -296,6 +296,35 @@ test('stream capture: boundary seq gap and bounded host ring overwrite are conse
   }
 });
 
+test('odd ring head preserves 16-bit sample coordinates across reads, edges and measurements', async () => {
+  const { fake, session } = await makeSession({}, { ringCapacityBytes: 8 });
+  try {
+    const started = await session.startStream({ config: { ...CONFIG_8, width: 16 } });
+    assert.equal(started.ok, true);
+    fake.emitStream(Uint8Array.of(9, 9, 9, 9, 0, 0, 1, 0, 0, 0, 1));
+    await new Promise((resolve) => setImmediate(resolve));
+    const read = session.readSamples({});
+    assert.equal(read.ok, true, JSON.stringify(read));
+    assert.equal(read.value.oldestOffset, 3);
+    assert.equal(read.value.sampleStart, 2);
+    assert.deepEqual(read.value.samples, [0, 1, 0]);
+    const edges = session.readEdges({ channels: [0], limit: 1 }).value;
+    const measurement = session.measure({ channels: [0] }).value;
+    for (const view of [edges, measurement]) {
+      assert.equal(view.oldestSampleOffset, read.value.sampleStart);
+      assert.equal(view.sampleStart, 2);
+      assert.equal(view.sampleEnd, 5);
+    }
+    assert.deepEqual(edges.edges.map(e => e.sampleIndex), [3]);
+    const next = session.readEdges({ channels: [0], cursor: edges.nextCursor }).value;
+    assert.deepEqual(next.edges.map(e => e.sampleIndex), [4]);
+    assert.equal(measurement.channels[0].lastEdgeSample, 4);
+    assert.equal(session.measure({ channels: [0], offsetSamples: 1 }).error.code, LOGIC_ERROR_CODES.CURSOR_EXPIRED);
+  } finally {
+    await session.close();
+  }
+});
+
 test('seq wrap 0xffff -> 0 is accepted without a false gap', async () => {
   const { fake, session } = await makeSession();
   try {
@@ -516,6 +545,40 @@ test('STOP drains four delayed SKYL frames across reads and preserves DMA_ERR', 
     } finally {
       await session.close();
     }
+  }
+});
+
+test('expired STOP queued behind CONFIG and START leaves the first split SKYL frame intact', async () => {
+  const { fake, session } = await makeSession({}, { stopTimeoutMs: 30 });
+  const payload = fixtureBytes(64);
+  const frame = encodeSkylFrame(0, payload);
+  const write = fake.transport.write;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let writes = 0;
+  fake.transport.write = async (...args) => {
+    if (++writes === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    await write(...args);
+    if (writes === 2) fake.transport.pushRaw(frame.slice(0, 20));
+  };
+  try {
+    const starting = session.startStream({ config: CONFIG_8 });
+    await entered.promise;
+    const stopped = await session.stop();
+    release.resolve();
+    assert.equal(stopped.error.code, LOGIC_ERROR_CODES.TIMEOUT);
+    assert.equal((await starting).ok, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    fake.transport.pushRaw(frame.slice(20));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 0);
+    assert.deepEqual(session.readSamples({ limit: 64 }).value.samples, [...payload]);
+  } finally {
+    release.resolve();
+    await session.close();
   }
 });
 

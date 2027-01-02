@@ -448,6 +448,24 @@ function analysisFailure(code, message, details) {
   };
 }
 
+function prepareAnalysis({ bytes, width, sampleBaseOffset, byteBase, breaks, unit }) {
+  if (!Number.isInteger(sampleBaseOffset) || sampleBaseOffset < 0) {
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
+  }
+  if (width === LA_WIDTH_16 && byteBase !== undefined && (!Number.isSafeInteger(byteBase) || byteBase < 0)) {
+    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'byteBase must be a non-negative integer', { reason: 'invalid-byte-base' });
+  }
+  const normalizedBreaks = normalizeBreakOffsets(breaks, {
+    width,
+    sampleBaseOffset,
+    unit: unit === 'sample' ? 'sample' : 'byte',
+  });
+  const unpacked = width === LA_WIDTH_16
+    ? build16BitModel({ bytes, byteBase: byteBase ?? sampleBaseOffset * 2, normalizedBreaks })
+    : unpackSamples(bytes, width);
+  return { ok: true, unpacked, base: unpacked.base ?? sampleBaseOffset, normalizedBreaks };
+}
+
 export function extractEdges({
   bytes,
   width = 8,
@@ -464,6 +482,7 @@ export function extractEdges({
   complete = null,
   integrity = null,
   sampleBaseOffset = 0,
+  byteBase = undefined,
   breaks = undefined,
   breakOffsets = undefined,
   gapOffsets = undefined,
@@ -482,13 +501,15 @@ export function extractEdges({
   if (!Number.isInteger(limit) || limit < 1 || limit > LOGIC_LIMITS.maxEdgesPage) {
     return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, `limit must be an integer 1..${LOGIC_LIMITS.maxEdgesPage}`, { reason: 'invalid-limit' });
   }
-  if (!Number.isInteger(sampleBaseOffset) || sampleBaseOffset < 0) {
-    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
-  }
-  const base = sampleBaseOffset;
+  const view = prepareAnalysis({
+    bytes, width, sampleBaseOffset, byteBase,
+    breaks: breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [],
+    unit: breaksUnit ?? breakUnit,
+  });
+  if (!view.ok) return view;
+  const { unpacked, base, normalizedBreaks } = view;
   const currentCaptureId = typeof captureId === 'string' && captureId !== '' ? captureId : null;
   const currentGeneration = Number.isInteger(generation) && generation >= 0 ? generation : null;
-  let unpacked = unpackSamples(bytes, width);
   const totalRelative = unpacked.sampleCount;
   const totalSamples = base + totalRelative;
   let startRelative = 0;
@@ -561,28 +582,18 @@ export function extractEdges({
     }
     endRelative = Math.min(totalRelative, startRelative + sampleCount);
   }
-  const defaultUnit = (breaksUnit ?? breakUnit) === 'sample' ? 'sample' : 'byte';
-  const rawBreaks = breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [];
-  const normalizedBreaks = normalizeBreakOffsets(rawBreaks, {
-    width,
-    sampleBaseOffset: base,
-    unit: defaultUnit,
-  });
   // Full-buffer segmentation distinguishes a true break boundary from a plain
   // offsetSamples/cursor start inside a continuous segment.
   let fullLayout;
   let windowLayout;
   const is16Bit = width === LA_WIDTH_16;
   if (is16Bit) {
-    const model = build16BitModel({ bytes, base, normalizedBreaks });
-    unpacked = { samples: model.samples, sampleCount: model.totalRelative, truncatedBytes: model.truncatedBytes };
     fullLayout = null;
     windowLayout = build16BitWindowLayout({
       start: startRelative,
       end: endRelative,
       base,
-      byteLength: model.sampleCount * 2 + model.truncatedBytes,
-      model,
+      model: unpacked,
     });
   } else {
     fullLayout = buildWindowSegmentation({ start: 0, end: totalRelative, base, breaks: normalizedBreaks });
@@ -1535,7 +1546,7 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
   const length = Number.isInteger(byteLength) && byteLength > 0 ? byteLength : 0;
   const initialPhase = mod2(byteBase);
   const baseSample = Math.floor(byteBase / 2);
-  const totalSamplesAbs = baseSample + Math.floor(length / 2);
+  const totalSamplesAbs = Math.floor((byteBase + length) / 2);
   // Normalize through the shared table so sorting, same-offset grouping,
   // conflicting-proof poisoning and overflow priority match normalize,
   // describe, the break store and readSamples for raw entries passed directly.
@@ -1681,14 +1692,18 @@ export function build16BitPhaseRuns({ byteLength = 0, byteBase = 0, breaks = [] 
   };
 }
 
-function build16BitModel({ bytes, base, normalizedBreaks }) {
+function build16BitModel({ bytes, byteBase, normalizedBreaks }) {
   const data = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes ?? []);
-  const totalRelative = Math.floor(data.length / 2);
   const phase = build16BitPhaseRuns({
     byteLength: data.length,
-    byteBase: base * 2,
+    byteBase,
     breaks: normalizedBreaks,
   });
+  // An odd ring head can be an orphan high byte or a reanchored low byte.
+  // Keep absolute coordinates for unknown runs so gaps remain addressable.
+  const base = phase.runs[0]?.firstAbsoluteSample ?? Math.floor(byteBase / 2);
+  const totalRelative = phase.totalSamplesAbs - base;
+  const skippedHead = Math.max(0, base * 2 - byteBase);
   const samples = new Array(totalRelative);
   for (const run of phase.runs) {
     if (!run.phaseKnown) continue;
@@ -1702,19 +1717,20 @@ function build16BitModel({ bytes, base, normalizedBreaks }) {
     }
   }
   return {
+    base,
     samples,
     sampleCount: totalRelative,
-    truncatedBytes: data.length % 2,
+    truncatedBytes: skippedHead + (data.length - skippedHead) % 2,
     phase,
   };
 }
 
-function build16BitWindowLayout({ start, end, base, byteLength, model }) {
+function build16BitWindowLayout({ start, end, base, model }) {
   const phase = model.phase;
   const byteBase = phase.byteBase;
   const windowStartAbs = base + start;
   const windowEndAbs = base + end;
-  const totalSamplesAbs = base + Math.floor(byteLength / 2);
+  const totalSamplesAbs = phase.totalSamplesAbs;
   const segments = [];
   const phaseUnknownRanges = [];
   let phaseUnknown = false;
@@ -2001,6 +2017,7 @@ export function measureChannels({
   complete = null,
   integrity = null,
   sampleBaseOffset = 0,
+  byteBase = undefined,
   breaks = undefined,
   breakOffsets = undefined,
   gapOffsets = undefined,
@@ -2013,11 +2030,13 @@ export function measureChannels({
   if (selection.ok !== true) {
     return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, selection.message, { reason: selection.reason });
   }
-  if (!Number.isInteger(sampleBaseOffset) || sampleBaseOffset < 0) {
-    return analysisFailure(LOGIC_ERROR_CODES.INVALID_ARGUMENT, 'sampleBaseOffset must be a non-negative integer', { reason: 'invalid-sample-base' });
-  }
-  const base = sampleBaseOffset;
-  let unpacked = unpackSamples(bytes, width);
+  const view = prepareAnalysis({
+    bytes, width, sampleBaseOffset, byteBase,
+    breaks: breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [],
+    unit: breaksUnit ?? breakUnit,
+  });
+  if (!view.ok) return view;
+  const { unpacked, base, normalizedBreaks } = view;
   const totalRelative = unpacked.sampleCount;
   const totalSamples = base + totalRelative;
   const requestedStart = offsetSamples === undefined ? base : offsetSamples;
@@ -2043,24 +2062,14 @@ export function measureChannels({
     end = Math.min(totalRelative, start + sampleCount);
   }
   const limitWindow = Math.min(end, start + LOGIC_LIMITS.maxMeasureSamples);
-  const defaultUnit = (breaksUnit ?? breakUnit) === 'sample' ? 'sample' : 'byte';
-  const rawBreaks = breaks ?? breakOffsets ?? gapOffsets ?? gaps ?? discontinuities ?? [];
-  const normalizedBreaks = normalizeBreakOffsets(rawBreaks, {
-    width,
-    sampleBaseOffset: base,
-    unit: defaultUnit,
-  });
   const is16Bit = width === LA_WIDTH_16;
   let layout;
   if (is16Bit) {
-    const model = build16BitModel({ bytes, base, normalizedBreaks });
-    unpacked = { samples: model.samples, sampleCount: model.totalRelative, truncatedBytes: model.truncatedBytes };
     layout = build16BitWindowLayout({
       start,
       end: limitWindow,
       base,
-      byteLength: model.sampleCount * 2 + model.truncatedBytes,
-      model,
+      model: unpacked,
     });
   } else {
     layout = buildWindowSegmentation({ start, end: limitWindow, base, breaks: normalizedBreaks });

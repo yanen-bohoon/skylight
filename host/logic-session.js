@@ -1686,6 +1686,8 @@ export class LogicSession {
     const stopTimeoutMs = Math.max(1, this.#timeouts.stop);
     const stopDeadlineAt = Date.now() + stopTimeoutMs;
     const stopTask = this.#withWriteLock(async () => {
+      // A queued STOP can outlive its caller and acquire the lock in a new stream.
+      if (Date.now() >= stopDeadlineAt) return { kind: 'timeout', expiredBeforeSend: true };
       const tail = this.#capture;
       if (tail?.mode === 'stream' && !tail.final && this.#parser.pendingBytes > 0) {
         // A read can finish one frame and start another. Only flush a stalled
@@ -1694,6 +1696,7 @@ export class LogicSession {
         const stalled = () => this.#parser.pendingBytes > 0 && tail.receivedBytes === received;
         const graceMs = Math.min(LOGIC_LIMITS.readPollMs, Math.floor((stopDeadlineAt - Date.now()) / 4));
         await this.#waitForStreamTail(tail, stalled, Date.now() + graceMs);
+        if (Date.now() >= stopDeadlineAt) return { kind: 'timeout', expiredBeforeSend: true };
         if (this.#isCurrentCapture(tail) && stalled()) this.#recordTailParserBreak(tail);
       }
       const remainingMs = stopDeadlineAt - Date.now();
@@ -2065,7 +2068,8 @@ export class LogicSession {
       });
     }
     const stats = capture.store.stats();
-    if (offsetBytes === undefined || offsetBytes === null) {
+    const implicitOffset = offsetBytes === undefined || offsetBytes === null;
+    if (implicitOffset) {
       offsetBytes = stats.oldestOffset;
     }
     if (!Number.isInteger(offsetBytes) || offsetBytes < 0) {
@@ -2077,7 +2081,7 @@ export class LogicSession {
     // Bare caller offsets must stay even for 16-bit reads, but a cursor issued
     // by this reader can legitimately point at an odd low-byte boundary after
     // an odd byte loss / odd anchor reanchored the rebuilt sample stream.
-    if (width === LA_WIDTH_16 && !fromCursor && offsetBytes % 2 !== 0) {
+    if (width === LA_WIDTH_16 && !implicitOffset && !fromCursor && offsetBytes % 2 !== 0) {
       return logicError(LOGIC_ERROR_CODES.INVALID_ARGUMENT, '16-bit sample offset must be even', {
         reason: 'unaligned-16bit',
       });
@@ -2336,6 +2340,7 @@ export class LogicSession {
       complete: capture.complete === true,
       integrity: capture.integrity,
       sampleBaseOffset,
+      byteBase: stats.oldestOffset,
       breaks,
     });
     if (result.ok !== true) {
@@ -2393,6 +2398,7 @@ export class LogicSession {
       complete: capture.complete === true,
       integrity: capture.integrity,
       sampleBaseOffset,
+      byteBase: stats.oldestOffset,
       breaks,
     });
     if (result.ok !== true) {
