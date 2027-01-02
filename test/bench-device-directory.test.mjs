@@ -171,3 +171,23 @@ test('Host directory identify requires a trusted backend and feeds only matching
     assert.equal(bound.ok, mode === 'success', JSON.stringify(bound));
   }
 });
+
+test('two ESP MI_00 requests require a complete one-to-one reply before publishing any role', async () => {
+  const usb = 'USB\\VID_303A&PID_1001';
+  const ports = [1, 2].map(n => ({ path: 'COM' + n, vendorId: '303A', productId: '1001',
+    pnpId: usb + '&MI_00\\7&1' + n + '&0&00' }));
+  const rows = ports.map(({ pnpId }, i) => {
+    const parent = usb + '\\AA:BB:CC:DD:EE:0' + (i + 1);
+    return { instanceId: pnpId, reportedInstanceId: pnpId, exists: true, parent,
+      parentInfo: { instanceId: parent, busRelations: [pnpId, pnpId.replace('MI_00', 'MI_02').replace(/00$/, '02')] } };
+  });
+  let reply = rows.toReversed();
+  const d = discovery({ listSerial: () => [...ports, serial], queryPnp: () => reply });
+  assert.equal((await d.refresh()).snapshot.records.length, 5);
+  const [a, b] = rows;
+  for (reply of [[a], [a, a], [a, b, b], [a, { ...b, exists: false }],
+    [a, { ...b, instanceId: 'other', reportedInstanceId: 'other' }], [a, { ...b, reportedInstanceId: a.instanceId }]]) {
+    assert.equal((await d.refresh()).ok, false);
+    assert.equal(d.snapshot(), null);
+  }
+});

@@ -75,7 +75,25 @@ export function createBenchDeviceDirectory({
     const requests = [...ids, ...power.map(device => device.pnpId)];
     const [rows, esp] = await Promise.all([
       requests.length ? queryPnp(requests, { timeoutMs: 4000 }) : [],
-      resolveWindowsProbePlan({ ports, queryPnp, queryTimeoutMs: 4000 }),
+      resolveWindowsProbePlan({
+        ports, queryTimeoutMs: 4000,
+        async queryPnp(requested, options) {
+          // The debug planner can return partial results. Directory snapshots
+          // require one present interface per request, regardless of row order.
+          const pending = new Set(requested.map(id => id.toUpperCase()));
+          requireObservation(pending.size === requested.length);
+          const reply = await queryPnp(requested, options);
+          const rows = Array.isArray(reply) ? reply : reply?.interfaces;
+          requireObservation(Array.isArray(rows));
+          for (const row of rows) {
+            const key = row?.instanceId?.toUpperCase();
+            requireObservation(row?.exists === true && pending.delete(key)
+              && row.reportedInstanceId?.toUpperCase() === key);
+          }
+          requireObservation(pending.size === 0);
+          return rows;
+        },
+      }),
     ]);
     signal?.throwIfAborted();
     requireObservation(Array.isArray(rows) && rows.length === requests.length && !esp?.failed);
