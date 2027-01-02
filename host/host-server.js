@@ -31,6 +31,7 @@ import {
   TOKEN_QUERY,
   VALIDATION_FAILED_CODE,
 } from './protocol.js';
+import { benchAuditAction } from './bench-audit-actions.js';
 import { failure, operationErrorMessage } from './operation-result.js';
 import {
   initializeResult,
@@ -40,8 +41,6 @@ import {
   toolArgumentFailure,
 } from './mcp-face.js';
 import {
-  BENCH_LIST_AUDIT_ACTION,
-  BENCH_RESOLVE_AUDIT_ACTION,
   BENCH_MCP_ERROR_CODES,
   BENCH_REJECTION_AUDIT_SYMBOL,
   benchToolArgumentFailure,
@@ -342,7 +341,7 @@ export function createHostServer({
   mcpModules = null,
   // Environment flags resolved with the same function as the stdio proxy.
   env = null,
-  // Optional read-only bench inventory service (discovery + bench_list).
+  // Optional Bench inventory and controlled registry writes.
   bench = null,
   // Optional HostAuditLog for authoritative Host-gate rejection auditing.
   audit = null,
@@ -714,7 +713,7 @@ export function createHostServer({
 
   async function recordBenchScopeRejection({ tool, projectKey, client, reason, code }) {
     const safeReason = typeof reason === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(reason) ? reason : 'rejected';
-    if (bench !== null && typeof bench === 'object' && typeof bench[BENCH_REJECTION_AUDIT_SYMBOL] === 'function') {
+    if (['bench_list', 'bench_resolve'].includes(tool) && bench !== null && typeof bench === 'object' && typeof bench[BENCH_REJECTION_AUDIT_SYMBOL] === 'function') {
       try {
         const handled = await bench[BENCH_REJECTION_AUDIT_SYMBOL]({
           projectKey,
@@ -735,7 +734,7 @@ export function createHostServer({
           sessionId: tool,
           sessionType: 'bench',
           ...(typeof projectKey === 'string' && projectKey !== '' ? { project: projectKey } : {}),
-          action: tool === 'bench_resolve' ? BENCH_RESOLVE_AUDIT_ACTION : BENCH_LIST_AUDIT_ACTION,
+          action: benchAuditAction(tool),
           outcome: 'failed',
           ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
           details: { event: 'rejected', reason: safeReason },
@@ -769,9 +768,10 @@ export function createHostServer({
         const argFailure = benchToolArgumentFailure(entry.tool, args);
         if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
       }
-      if (!resolving && entry.name !== 'bench_list') {
+      const writing = entry.name === 'bench_bind' || entry.name === 'bench_unbind';
+      if (entry.name === 'bench_identify' || (writing && typeof bench?.write !== 'function')) {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
-          `${entry.name} is not implemented in this package yet`, {
+          `${entry.name} is not installed on this Host`, {
             details: { reason: 'tool-not-implemented', module: entry.moduleId, tool: entry.name },
           }), entry.name));
       }
@@ -779,7 +779,7 @@ export function createHostServer({
       if (scope === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, 'unknown token scope');
       const projectKey = args.project.trim();
       const client = benchClientOf(token);
-      if (scope.level !== 'project' && scope.level !== 'global') {
+      if (scope.level !== 'project' && (writing || scope.level !== 'global')) {
         await recordBenchScopeRejection({
           tool: entry.name,
           projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
@@ -803,7 +803,7 @@ export function createHostServer({
           details: { reason: 'scope-mismatch' },
         }), entry.name));
       }
-      const method = resolving ? 'resolve' : 'list';
+      const method = writing ? 'write' : resolving ? 'resolve' : 'list';
       if (typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
           'bench discovery service is unavailable', {
@@ -812,6 +812,12 @@ export function createHostServer({
       }
       try {
         const result = await bench[method]({
+          ...(writing ? {
+            tool: entry.name,
+            liveAuthorize: () => {
+              try { return clientRegistry.authorize(token, { projectKey }); } catch { return null; }
+            },
+          } : {}),
           projectKey,
           args,
           scope,
@@ -821,9 +827,9 @@ export function createHostServer({
         });
         return mcpReply(id, mcpResult(result, entry.name));
       } catch (error) {
-        if (resolving) {
+        if (resolving || writing) {
           return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
-            'bench resolution failed', { details: { reason: 'discovery-unavailable' } }), entry.name));
+            'bench operation failed', { details: { reason: 'discovery-unavailable' } }), entry.name));
         }
         return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
       }

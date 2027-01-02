@@ -15,6 +15,8 @@ import { basename, dirname, join } from 'node:path';
 import { ChannelArchiveWriter, resolveLogArchiveDirectory, resolveLogArchiveSettings } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { BENCH_REGISTRY_FILENAME, createBenchRegistry } from '../host/bench-registry.js';
+import { authorizeHostAction } from '../host/actions.js';
+import { createBenchControl } from '../host/bench-control.js';
 import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
 import { deploymentPolicyFromEnv } from '../host/mcp-catalog.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
@@ -294,6 +296,7 @@ export function createHostServices({
   benchRegistry = null,
   benchReadDeviceDirectory = null,
   benchScheduler = null,
+  updateActivity = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -625,7 +628,7 @@ export function createHostServices({
     ? benchListEnabled === true
     : benchPolicy.benchList === true;
   let bench = null;
-  if (resolvedBenchListEnabled || benchPolicy.benchResolve) {
+  if (resolvedBenchListEnabled || benchPolicy.benchResolve || benchPolicy.benchBind) {
     const benchStorageRoot = basename(dataDir).toLowerCase() === 'ssh' ? dirname(dataDir) : dataDir;
     const resolvedBenchPath = typeof benchRegistryPath === 'string' && benchRegistryPath.trim() !== ''
       ? benchRegistryPath.trim()
@@ -651,12 +654,18 @@ export function createHostServices({
       now,
       ...(benchScheduler !== null && benchScheduler !== undefined ? { scheduler: benchScheduler } : {}),
     });
-    bench = createBenchListService({
+    const inventory = createBenchListService({
       discovery: benchDiscovery,
       registry: resolvedBenchRegistry,
       audit: hostAudit,
       now,
     });
+    bench = benchPolicy.benchBind || benchPolicy.benchResolve ? createBenchControl({
+      physicalPortLock, allowWrites: benchPolicy.benchBind,
+      inventory, registry: resolvedBenchRegistry, controlAuthorizer, authorizeHostAction, audit: hostAudit, updateActivity,
+      occupied: (conflicts) => serial.listSessions({ scope: GLOBAL_SCOPE }).some(row => conflicts(row.sessionType, row.path))
+        || debugTools.stats().reservations > 0 || power.hasActiveSessions || (logic?.sessions().length ?? 0) > 0,
+    }) : inventory;
   }
 
   return {

@@ -143,7 +143,11 @@ function safeClues(raw) {
 }
 
 /** Normalize one injected observation (pure; no I/O). Returns null for malformed/unknown. */
+const evidenceByObservation = new WeakMap();
+export const observationEvidence = (record) => evidenceByObservation.get(record);
+
 function normalizeObservation(raw) {
+  let evidence = null;
   if (!isPlainObject(raw)) return null;
   const channel = channelOf(raw);
   if (channel === null) return null;
@@ -164,6 +168,7 @@ function normalizeObservation(raw) {
         stableDeviceId = derived.stableDeviceId;
         identitySource = derived.identitySource;
         identityVerified = true;
+        evidence = issued;
         resolvedRole = derived.role;
         auxiliary = {
           vidPid: derived.auxiliary?.vidPid ?? null,
@@ -219,7 +224,7 @@ function normalizeObservation(raw) {
   const capabilities = Array.isArray(raw.capabilities)
     ? Object.freeze(raw.capabilities.filter((entry) => typeof entry === 'string' && entry.length <= 64))
     : Object.freeze([]);
-  return Object.freeze({
+  const observation = Object.freeze({
     channel,
     role: resolvedRole,
     stableDeviceId,
@@ -238,6 +243,8 @@ function normalizeObservation(raw) {
     capabilities,
     ambiguous: raw.ambiguous === true,
   });
+  if (evidence) evidenceByObservation.set(observation, evidence);
+  return observation;
 }
 
 function mergeDebug(records) {
@@ -1174,6 +1181,11 @@ export function createBenchDiscovery({
       lastError = 'cancelled';
       invalidateSnapshot();
       return Promise.resolve(observationFailure('cancelled', 'read-only device observation was cancelled'));
+    }
+    // A commit needs an enumeration started after its staging fsync. Wait
+    // for an older enumeration to finish, then request a new generation.
+    if (inFlight !== null && options?.fresh === true) {
+      return inFlight.then(() => refresh({ signal }));
     }
     if (inFlight !== null) return inFlight;
     const epoch = lifecycleEpoch;
