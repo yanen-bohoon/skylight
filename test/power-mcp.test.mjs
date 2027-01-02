@@ -194,6 +194,7 @@ test('HTTP: core /mcp tools/list stays byte-identical whether power module is di
     const serialized = JSON.stringify(body.result.tools);
     assert.equal(Buffer.byteLength(serialized, 'utf8'), CORE_TOOLS_BASELINE_BYTES);
     assert.equal(serialized, JSON.stringify(TOOLS));
+    assert.deepEqual(body.result.tools, TOOLS);
     assert.equal(body.result.tools.some((tool) => tool.name.startsWith('power_')), false);
   }
 });

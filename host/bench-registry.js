@@ -1856,6 +1856,78 @@ export class BenchRegistry {
     });
   }
 
+  /**
+   * 只读占用查询：对调用方给出的 stableDeviceIds / targetIds，返回每个身份是
+   * `free` / `current-project` / `other-project`。绝不返回其他项目的 projectKey、
+   * benchId 或记录内容；键集只包含调用方自己传入的 id，因此缺失项与占用项的差异
+   * 不会泄露其他项目的存在信息。
+   */
+  async ownershipQuery(projectKey, input = undefined) {
+    return this.#enqueue(async (canonicalPath) => {
+      try {
+        const projectFailure = this.#projectKeyFailure(projectKey);
+        if (projectFailure !== null) return projectFailure;
+        const source = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};
+        const stableRaw = source.stableDeviceIds === undefined ? [] : source.stableDeviceIds;
+        const targetRaw = source.targetIds === undefined ? [] : source.targetIds;
+        const stableSnap = snapshotArrayData(stableRaw, { accessors: 'reject' });
+        const targetSnap = snapshotArrayData(targetRaw, { accessors: 'reject' });
+        if (!stableSnap.ok || !targetSnap.ok || stableSnap.value.length > 1024 || targetSnap.value.length > 1024) {
+          return registryFailure(
+            BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT,
+            'ownershipQuery ids must be bounded string arrays',
+            { field: !stableSnap.ok ? 'stableDeviceIds' : 'targetIds' },
+            'invalid-argument',
+          );
+        }
+        for (const [field, list] of [['stableDeviceIds', stableSnap.value], ['targetIds', targetSnap.value]]) {
+          for (const value of list) {
+            if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
+              return registryFailure(
+                BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT,
+                `ownershipQuery ${field} entries must be non-empty strings`,
+                { field },
+                'invalid-argument',
+              );
+            }
+          }
+        }
+        const state = await this.#readState(canonicalPath);
+        if (!state.ok) return state.failure;
+        const stableOwners = new Map();
+        const targetOwners = new Map();
+        for (const otherProjectKey of Object.keys(state.document.projects)) {
+          const bucket = state.document.projects[otherProjectKey];
+          for (const benchId of Object.keys(bucket)) {
+            const record = bucket[benchId];
+            const owner = otherProjectKey === projectKey ? 'current-project' : 'other-project';
+            if (!targetOwners.has(record.targetId)) targetOwners.set(record.targetId, owner);
+            for (const binding of record.bindings) {
+              if (!stableOwners.has(binding.stableDeviceId)) stableOwners.set(binding.stableDeviceId, owner);
+            }
+          }
+        }
+        const stableDeviceIds = Object.create(null);
+        for (const id of stableSnap.value) {
+          defineDataProperty(stableDeviceIds, id, stableOwners.get(id) ?? 'free');
+        }
+        const targetIds = Object.create(null);
+        for (const id of targetSnap.value) {
+          defineDataProperty(targetIds, id, targetOwners.get(id) ?? 'free');
+        }
+        return Object.freeze({
+          ok: true,
+          projectKey,
+          revision: state.document.revision,
+          stableDeviceIds: Object.freeze(stableDeviceIds),
+          targetIds: Object.freeze(targetIds),
+        });
+      } catch {
+        return registryFailure(BENCH_REGISTRY_ERROR_CODES.INVALID_SCHEMA, 'bench registry read failed', {}, 'read-failed');
+      }
+    });
+  }
+
   /* ─────────────────────────── band 写事务（记录级 revision CAS） ─────────────────────────── */
 
   /**

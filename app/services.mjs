@@ -11,9 +11,12 @@
  * L5：什么都可以 import，但只在这里 `new`。
  */
 
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { ChannelArchiveWriter, resolveLogArchiveDirectory, resolveLogArchiveSettings } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
+import { BENCH_REGISTRY_FILENAME, createBenchRegistry } from '../host/bench-registry.js';
+import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
+import { deploymentPolicyFromEnv } from '../host/mcp-catalog.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
@@ -283,6 +286,14 @@ export function createHostServices({
   powerTransportFactory = null,
   powerStableInstanceIds = null,
   powerMcpEnabled = undefined,
+  // item 346 P3 optional read-only bench inventory service (enabled when SKYLIGHT_BENCH_LIST=1
+  // or explicit benchListEnabled=true). Defaults to a read-only empty directory enumerator
+  // without probing physical hardware when no explicit enumerator is injected.
+  benchListEnabled = undefined,
+  benchRegistryPath = null,
+  benchRegistry = null,
+  benchReadDeviceDirectory = null,
+  benchScheduler = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -605,6 +616,48 @@ export function createHostServices({
     ? powerMcpEnabled === true
     : env?.SKYLIGHT_POWER_MCP === '1';
 
+  // ⑩ item 346 P3：可选只读 Bench 目录服务。默认关闭（SKYLIGHT_BENCH_LIST=1 开启）；
+  //    启用时装配真实 BenchRegistry（<storageRoot>/benches.json）+ 只读 discovery + HostAuditLog。
+  //    未注入硬件枚举器时使用只读空目录枚举器（不触碰物理串口/USB/WinUSB），
+  //    使真实 Host composition 下的 bench_list 返回明确只读盘点语义，而非缺少服务注入。
+  const resolvedBenchListEnabled = benchListEnabled !== undefined && benchListEnabled !== null
+    ? benchListEnabled === true
+    : deploymentPolicyFromEnv(env).benchList === true;
+  let bench = null;
+  if (resolvedBenchListEnabled) {
+    const benchStorageRoot = basename(dataDir).toLowerCase() === 'ssh' ? dirname(dataDir) : dataDir;
+    const resolvedBenchPath = typeof benchRegistryPath === 'string' && benchRegistryPath.trim() !== ''
+      ? benchRegistryPath.trim()
+      : join(benchStorageRoot, BENCH_REGISTRY_FILENAME);
+    const resolvedBenchRegistry = benchRegistry ?? createBenchRegistry({
+      path: resolvedBenchPath,
+      platform,
+      now,
+    });
+    const readOnlyEmptyBenchDirectory = async ({ signal } = {}) => {
+      if (signal?.aborted === true) {
+        const error = new Error('bench discovery aborted');
+        error.name = 'AbortError';
+        throw error;
+      }
+      return { interfaces: [], candidates: [] };
+    };
+    const benchDiscovery = createBenchDiscovery({
+      readDeviceDirectory: typeof benchReadDeviceDirectory === 'function'
+        ? benchReadDeviceDirectory
+        : readOnlyEmptyBenchDirectory,
+      registry: resolvedBenchRegistry,
+      now,
+      ...(benchScheduler !== null && benchScheduler !== undefined ? { scheduler: benchScheduler } : {}),
+    });
+    bench = createBenchListService({
+      discovery: benchDiscovery,
+      registry: resolvedBenchRegistry,
+      audit: hostAudit,
+      now,
+    });
+  }
+
   return {
     controlAuthorizer,
     sessions: serial,
@@ -626,10 +679,13 @@ export function createHostServices({
     logicMcpEnabled: logicEnabled,
     power,
     powerMcpEnabled: resolvedPowerMcp,
+    bench,
+    benchListEnabled: resolvedBenchListEnabled,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      bench?.stop?.();
       await logic?.dispose?.();
       await power.dispose?.();
       await debugTools.dispose?.();

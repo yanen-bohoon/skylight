@@ -367,8 +367,10 @@ test('stdio: tools/list and initialize are the host/mcp-face.js definitions', as
 
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
   const listed = await client.next();
-  // 逐字就是那唯一一份：代理里没有第二张表（G2 / §9.1 第 8 条）。
+  // 逐字节就是那唯一一份：代理里没有第二张表（G2 / §9.1 第 8 条）。
   assert.deepEqual(listed.result.tools, TOOLS);
+  assert.equal(JSON.stringify(listed.result.tools), JSON.stringify(TOOLS));
+  assert.equal(Buffer.byteLength(JSON.stringify(listed.result.tools), 'utf8'), 18418);
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), [
     'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
     'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',

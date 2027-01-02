@@ -237,7 +237,19 @@ export function createHostClient({
       }
       const payload = answer.payload;
       if (payload?.error !== undefined) {
-        return { kind: 'response', result: { ok: false, error: errorOf(payload, 'MCP tools/call 失败') } };
+        const result = { ok: false, error: errorOf(payload, 'MCP tools/call 失败') };
+        // Preserve the numeric JSON-RPC error code non-enumerably so the proxy can
+        // distinguish an old Host rejecting extension tools (-32602) without changing
+        // the serialized error envelope of existing tools.
+        if (typeof payload.error?.code === 'number') {
+          Object.defineProperty(result, 'jsonRpcErrorCode', {
+            value: payload.error.code,
+            enumerable: false,
+            writable: false,
+            configurable: true,
+          });
+        }
+        return { kind: 'response', result };
       }
       const content = payload?.result?.content;
       const text = Array.isArray(content) && content[0] !== null && typeof content[0] === 'object' ? content[0].text : null;

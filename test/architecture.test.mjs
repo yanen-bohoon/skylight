@@ -41,6 +41,7 @@ import { ACTION_PARAMS } from '../host/actions.js';
 import { TIMELINE_EVENT_KINDS, DeviceTimelineStore } from '../host/device-timeline.js';
 import { EVENT_KINDS } from '../host/devsession-contract.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
+import { BENCH_AUDIT_ACTION_LIST } from '../host/bench-audit-actions.js';
 
 /**
  * Executable structural guards.
@@ -632,6 +633,7 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
     `experiment.${DEBUG_ACTIONS.debug_experiment[1]}`,
     ...DEBUG_ROWS.map((row) => row.action),
     ...Object.values(INTERNAL_ACTION_NAMES.RUNS),
+    ...BENCH_AUDIT_ACTION_LIST,
     'debug.approval',
   ];
   const offenders = PROTOCOL_NAME_SOURCES()
@@ -689,7 +691,7 @@ const HOST_EVIDENCE_ISSUER_MODULE = 'host/bench-host-issuer.js';
 const HOST_EVIDENCE_STORAGE_MODULE = 'host/bench-host-evidence.js';
 const HOST_EVIDENCE_CONTRACT_MODULE = 'host/bench-contract.js';
 /** 允许导入 issuer 的 Host 枚举层模块（尚未接线，初始为空；新增接线时在此登记）。 */
-const HOST_EVIDENCE_ISSUER_IMPORTERS = Object.freeze([]);
+const HOST_EVIDENCE_ISSUER_IMPORTERS = Object.freeze(['host/bench-discovery.js']);
 const HOST_EVIDENCE_STORAGE_READERS = Object.freeze([HOST_EVIDENCE_CONTRACT_MODULE]);
 const HOST_EVIDENCE_STORAGE_WRITERS = Object.freeze([HOST_EVIDENCE_ISSUER_MODULE]);
 

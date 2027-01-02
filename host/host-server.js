@@ -39,6 +39,22 @@ import {
   TOOLS,
   toolArgumentFailure,
 } from './mcp-face.js';
+import {
+  BENCH_LIST_AUDIT_ACTION,
+  BENCH_MCP_ERROR_CODES,
+  BENCH_REJECTION_AUDIT_SYMBOL,
+  benchToolArgumentFailure,
+} from './bench-mcp-face.js';
+import {
+  INVALID_TOOL_NAME_MESSAGE,
+  LEGACY_MCP_COMPATIBILITY_VERSION,
+  createCatalogCursorStore,
+  deploymentPolicyFromEnv,
+  extensionToolEntry,
+  normalizeDeploymentPolicy,
+  toolNameOf,
+  toolsListPage,
+} from './mcp-catalog.js';
 import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerChannelStream } from './stream.js';
 import { observeClientRevocations } from './client-registry.js';
@@ -319,9 +335,31 @@ export function createHostServer({
   // tools/list stays byte-identical to the baseline.
   powerMcp = false,
   powerProfile = null,
+  // item 346 P3: static deployment policy (module pages independent of hardware).
+  deploymentPolicy = null,
+  mcpModules = null,
+  // Environment flags resolved with the same function as the stdio proxy.
+  env = null,
+  // Optional read-only bench inventory service (discovery + bench_list).
+  bench = null,
+  // Optional HostAuditLog for authoritative Host-gate rejection auditing.
+  audit = null,
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
+  // Deployment policy is static: explicit policy wins; otherwise env + legacy module
+  // flags map through the shared catalog resolver (same source as the stdio proxy).
+  // Hardware online/binding never changes it.
+  const resolvedDeploymentPolicy = deploymentPolicy !== null && deploymentPolicy !== undefined
+    ? normalizeDeploymentPolicy(deploymentPolicy)
+    : mcpModules !== null && mcpModules !== undefined
+      ? normalizeDeploymentPolicy(mcpModules)
+      : deploymentPolicyFromEnv(env ?? {}, {
+        ...(powerMcp === true ? { powerMcp: true } : {}),
+        ...(logicMcp === true ? { logicMcp: true } : {}),
+      });
+  // Instance-owned catalog cursor store: cursors never cross Host instances and are wiped on close().
+  const catalogCursors = createCatalogCursorStore();
   const sockets = new Set();
   // 挂上来的 upgrade 路由：`/events` 是本文件的，两条流是传输层自己的。
   const upgradeRoutes = new Map();
@@ -515,7 +553,7 @@ export function createHostServer({
         && typeof dispatcher.handlesLogic === 'function'
         && dispatcher.handlesLogic(body.action) === true
         && typeof dispatcher.dispatchLogic === 'function';
-      if (logicAction && logicMcp !== true) {
+      if (logicAction && resolvedDeploymentPolicy.logic !== true) {
         // Reject before touch/transient operation registration: disabled module
         // leaves no ghost liveness, lease, session, revision or device access.
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, '逻辑分析仪模块未启用', {
@@ -528,7 +566,7 @@ export function createHostServer({
         && typeof dispatcher.dispatchPower === 'function';
       // Disabled power actions must reject before any transient liveness operation
       // is registered; otherwise a root cli/mcp client leaks an unreleased op.
-      if (powerAction && powerMcp !== true) {
+      if (powerAction && resolvedDeploymentPolicy.power !== true) {
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, '低功耗分析仪模块未启用', {
           details: { reason: 'power-module-disabled' },
         }));
@@ -594,8 +632,16 @@ export function createHostServer({
         return mcpReply(id, initializeResult(params));
       case 'ping':
         return mcpReply(id, {});
-      case 'tools/list':
-        return mcpReply(id, { tools: TOOLS });
+      case 'tools/list': {
+        const page = toolsListPage({
+          cursor: params?.cursor,
+          policy: resolvedDeploymentPolicy,
+          now: now(),
+          cursorStore: catalogCursors,
+        });
+        if (!page.ok) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, page.error.message);
+        return mcpReply(id, page.result);
+      }
       case 'tools/call':
         return callMcpTool(id, params, token, operation);
       default:
@@ -609,8 +655,14 @@ export function createHostServer({
   /** 一次工具调用：结果与错误形状由 `mcp-face` 的 `mcpResult` 统一（与 stdio 代理逐字一致）。 */
   async function callMcpTool(id, params, token, operation) {
     const args = params?.arguments ?? {};
-    const tool = TOOLS.find((entry) => entry.name === params?.name);
-    if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+    const name = toolNameOf(params);
+    if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+    const tool = TOOLS.find((entry) => entry.name === name);
+    if (tool === undefined) {
+      const extension = extensionToolEntry(name);
+      if (extension === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
+      return callExtensionMcpTool(id, extension, args, token, operation);
+    }
     const argFailure = toolArgumentFailure(tool, args);
     if (argFailure !== null) {
       // 工具层判的参数错不落主机：码固定 `tool/invalid-arguments`，与 stdio 代理同一条路，
@@ -646,6 +698,153 @@ export function createHostServer({
     }
   }
 
+  function benchClientOf(token) {
+    const identity = authorizedIdentityOf(token);
+    const record = identity.record;
+    return record !== null && typeof record === 'object'
+      ? {
+        kind: ['mcp', 'cli', 'shell'].includes(record.kind) ? record.kind : 'mcp',
+        pid: Number.isInteger(record.pid) && record.pid >= 1 ? record.pid : process.pid,
+        ...(typeof record.agent === 'string' && record.agent.trim() !== '' ? { name: record.agent.trim() } : {}),
+      }
+      : { kind: 'mcp', pid: process.pid };
+  }
+
+  async function recordBenchScopeRejection({ projectKey, client, reason, code }) {
+    const safeReason = typeof reason === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(reason) ? reason : 'rejected';
+    if (bench !== null && typeof bench === 'object' && typeof bench[BENCH_REJECTION_AUDIT_SYMBOL] === 'function') {
+      try {
+        const handled = await bench[BENCH_REJECTION_AUDIT_SYMBOL]({
+          projectKey,
+          client,
+          reason: safeReason,
+          code,
+        });
+        if (handled === true) return;
+      } catch {
+        // Best-effort audit must not break deterministic scope rejection.
+      }
+    }
+    if (audit !== null && typeof audit?.recordBestEffort === 'function') {
+      try {
+        await audit.recordBestEffort({
+          client,
+          sessionId: 'bench_list',
+          sessionType: 'bench',
+          ...(typeof projectKey === 'string' && projectKey !== '' ? { project: projectKey } : {}),
+          action: BENCH_LIST_AUDIT_ACTION,
+          outcome: 'failed',
+          ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
+          details: { event: 'rejected', reason: safeReason },
+        });
+      } catch {
+        // Best-effort audit must not break deterministic scope rejection.
+      }
+    }
+  }
+
+  /**
+   * Extension-family dispatch on the unified `/mcp` face: one authoritative path for
+   * bench/power/logic tools. Unknown names are -32602; a disabled module fails closed
+   * with a structured error before touching any service; validation is per-family and
+   * shared with the legacy module endpoints.
+   */
+  async function callExtensionMcpTool(id, entry, args, token, operation) {
+    if (resolvedDeploymentPolicy[entry.policyKey] !== true) {
+      return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.MODULE_DISABLED,
+        `MCP module ${entry.moduleId} is disabled in the deployment policy`, {
+          details: { reason: 'module-disabled', module: entry.moduleId, tool: entry.name },
+        }), entry.name));
+    }
+    if (entry.family === 'bench') {
+      const argFailure = benchToolArgumentFailure(entry.tool, args);
+      if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
+      if (entry.name !== 'bench_list') {
+        return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
+          `${entry.name} is not implemented in this package yet`, {
+            details: { reason: 'tool-not-implemented', module: entry.moduleId, tool: entry.name },
+          }), entry.name));
+      }
+      const scope = scopeOfToken(token);
+      if (scope === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, 'unknown token scope');
+      const projectKey = args.project.trim();
+      const client = benchClientOf(token);
+      if (scope.level !== 'project' && scope.level !== 'global') {
+        await recordBenchScopeRejection({
+          projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
+          client,
+          reason: 'scope-required',
+          code: 'bench/scope-required',
+        });
+        return mcpReply(id, mcpResult(failure('bench/scope-required', 'bench_list requires a project scope', {
+          details: { reason: 'scope-required' },
+        }), entry.name));
+      }
+      if (scope.level === 'project' && scope.projectKey !== projectKey) {
+        await recordBenchScopeRejection({
+          projectKey: scope.projectKey,
+          client,
+          reason: 'scope-mismatch',
+          code: 'session/scope-required',
+        });
+        return mcpReply(id, mcpResult(failure('session/scope-required', 'project does not match token scope', {
+          details: { reason: 'scope-mismatch' },
+        }), entry.name));
+      }
+      if (bench === null || typeof bench?.list !== 'function') {
+        return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+          'bench discovery service is unavailable', {
+            details: { reason: 'discovery-unavailable' },
+          }), entry.name));
+      }
+      try {
+        const result = await bench.list({
+          projectKey,
+          args,
+          scope,
+          client,
+          now: now(),
+          signal: operation?.signal ?? null,
+        });
+        return mcpReply(id, mcpResult(result, entry.name));
+      } catch (error) {
+        return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
+      }
+    }
+    const face = entry.family === 'power' ? await loadPowerFace() : await loadLogicFace();
+    const isPower = entry.family === 'power';
+    const argFailure = isPower
+      ? face.powerToolArgumentFailure(entry.tool, args)
+      : face.logicToolArgumentFailure(entry.tool, args);
+    const toResult = isPower ? face.powerMcpResult : face.logicMcpResult;
+    if (argFailure !== null) return mcpReply(id, toResult(argFailure, entry.name));
+    if (dispatcher === null || typeof dispatcher !== 'object' || typeof dispatcher?.dispatch !== 'function') {
+      return mcpReply(id, toResult(failure(INTERNAL, '动作面尚未装配'), entry.name));
+    }
+    try {
+      const request = {
+        ...(isPower ? face.powerRpcRequest(entry.name, args) : face.logicRpcRequest(entry.name, args)),
+        client: { kind: 'mcp' },
+      };
+      const handles = isPower ? dispatcher.handlesPower : dispatcher.handlesLogic;
+      const dispatch = isPower ? dispatcher.dispatchPower : dispatcher.dispatchLogic;
+      const run = typeof handles === 'function'
+        && handles.call(dispatcher, request.action) === true
+        && typeof dispatch === 'function'
+        ? dispatch
+        : dispatcher.dispatch;
+      const result = await run.call(dispatcher, request, {
+        token,
+        operationId: operation?.operationId,
+        deadlineAt: operation?.deadlineAt,
+        signal: operation?.signal,
+      });
+      return mcpReply(id, toResult(result, entry.name));
+    } catch (error) {
+      return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
+    }
+  }
+
   /* ── `/mcp/logic`：可选独立 logic 工具面，停用时连模块都不加载 ── */
 
   let logicFacePromise = null;
@@ -673,8 +872,10 @@ export function createHostServer({
         return mcpReply(id, { tools: face.TOOLS });
       case 'tools/call': {
         const args = params?.arguments ?? {};
-        const tool = face.TOOLS.find((entry) => entry.name === params?.name);
-        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+        const name = toolNameOf(params);
+        if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+        const tool = face.TOOLS.find((entry) => entry.name === name);
+        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
         const argFailure = face.logicToolArgumentFailure(tool, args);
         if (argFailure !== null) return mcpReply(id, face.logicMcpResult(argFailure, tool.name));
         if (dispatcher === null || typeof dispatcher !== 'object') {
@@ -770,8 +971,10 @@ export function createHostServer({
         return mcpReply(id, { tools: powerTools });
       case 'tools/call': {
         const args = params?.arguments ?? {};
-        const tool = powerTools.find((entry) => entry.name === params?.name);
-        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+        const name = toolNameOf(params);
+        if (name === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, INVALID_TOOL_NAME_MESSAGE);
+        const tool = powerTools.find((entry) => entry.name === name);
+        if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${name}`);
         const argFailure = face.powerToolArgumentFailure(tool, args);
         if (argFailure !== null) return mcpReply(id, face.powerMcpResult(argFailure, tool.name));
         if (dispatcher === null || typeof dispatcher !== 'object') {
@@ -1202,13 +1405,15 @@ export function createHostServer({
     if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.MCP) return handleMcp(request, response);
     if (request.method === 'POST' && pathname === '/mcp/logic') {
-      if (logicMcp !== true) {
+      response.setHeader?.('x-skylight-mcp-compat-version', String(LEGACY_MCP_COMPATIBILITY_VERSION));
+      if (resolvedDeploymentPolicy.logic !== true) {
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
       }
       return handleLogicMcp(request, response);
     }
     if (request.method === 'POST' && pathname === '/mcp/power') {
-      if (powerMcp !== true) {
+      response.setHeader?.('x-skylight-mcp-compat-version', String(LEGACY_MCP_COMPATIBILITY_VERSION));
+      if (resolvedDeploymentPolicy.power !== true) {
         return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
       }
       return handlePowerMcp(request, response);
@@ -1250,6 +1455,8 @@ export function createHostServer({
       created.listen(port, listenHost, resolve);
     });
     listening = created.address().port;
+    // Host startup observation: start injected read-only discovery/rescan once listening.
+    try { Promise.resolve(bench?.start?.()).catch(() => {}); } catch { /* best-effort observation start */ }
     // 监听器不拖住进程：进程什么时候退由 S4 决定，不是"还有一条连接"。
     created.unref?.();
     return listening;
@@ -1257,6 +1464,8 @@ export function createHostServer({
 
   /** 关服务器：先撤传输路由，再断连接，最后 close。幂等。 */
   async function close() {
+    catalogCursors.clear();
+    try { await bench?.stop?.(); } catch { /* best-effort observation stop */ }
     if (stopClientRevocationObserver !== null) {
       stopClientRevocationObserver();
       stopClientRevocationObserver = null;
