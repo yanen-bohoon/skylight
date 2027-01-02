@@ -14,6 +14,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod bench_live;
 mod debug_takeover;
 mod display;
 mod event_hub;
@@ -22,6 +23,7 @@ mod guard;
 mod history;
 mod layout;
 mod logic_analyzer;
+mod logic_live;
 mod observe;
 mod persistent;
 mod power;
@@ -314,12 +316,13 @@ struct DebugCleanupFailure {
     reason: String,
 }
 
-/// 主区统一活动视图：Host 会话或 Bench 闭环（sidebar bench/channel 点击进入 Bench 路由）。
+/// 主区统一活动视图：Host 会话、Bench 闭环或实时逻辑分析仪视图。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum ActiveView {
     #[default]
     Host,
     Bench,
+    Logic,
 }
 
 struct State {
@@ -635,8 +638,12 @@ struct State {
     project_dialog: projects::ProjectDialog,
     /// 客户端自动更新（正式生产入口启用；策略/空闲安全门/失败回滚状态见 `update`）。
     update: update::Update,
-    /// item 327：8/16-bit 数字逻辑分析仪（纯 Rune UI + 可替换数据源；host 模式默认 None，不把 Mock 当真实会话）。
+    /// item 327：8/16-bit 数字逻辑分析仪（纯 Rune UI + 真实 Host 捕获数据；生产默认 None，禁 Mock）。
     logic_analyzer: Option<logic_analyzer::LogicAnalyzerState>,
+    /// item 346 P7：真实 Host 逻辑分析仪会话状态（生产默认不可用；STOP 独立通道）。
+    logic_live: logic_live::LogicLiveState,
+    /// item 346 P7：直连专用 STOP 线程的独立有界通道（绕过 `host_cmd` 与 `run_commands`）。
+    logic_stop_tx: Option<std::sync::mpsc::SyncSender<logic_live::LogicStopRequest>>,
     /// item 346：目标板卡四通道前端状态；生产默认无 provider = 显式不可用，不静默回退模拟数据。
     bench: bench::BenchUi,
 }
@@ -695,6 +702,55 @@ impl State {
         self.bench_explicit_host = true;
         if self.host_selected.is_none() {
             self.host_selected = self.bench_return_host.take();
+        }
+    }
+
+    pub(crate) fn open_logic_view(&mut self) {
+        if self.active_view == ActiveView::Host {
+            self.bench_return_host = self.host_selected.clone();
+        }
+        self.active_view = ActiveView::Logic;
+        self.bench_explicit_host = true;
+    }
+
+    /// 解析当前唯一确定的已校验项目键（绝不静默猜测多项目，也不回落 `uncategorized`）。
+    /// 若已选中的会话显式携带 `uncategorized` 或非法 `projectKey`，一律 fail-closed 返回 `None`。
+    pub(crate) fn active_project_key(&self) -> Option<String> {
+        let valid = |k: &str| {
+            !k.is_empty()
+                && k != "uncategorized"
+                && bench::validate_project_key_strict(k).is_ok()
+        };
+        if let Some(id) = self.host_selected.as_deref() {
+            if let Some(sess) = self.host_sessions.iter().find(|h| h.id == id) {
+                if valid(&sess.project_key) {
+                    return Some(sess.project_key.clone());
+                }
+                if !sess.project_key.is_empty() {
+                    return None;
+                }
+            }
+        }
+        if valid(self.bench.active_project_key()) {
+            return Some(self.bench.active_project_key().to_string());
+        }
+        if let Some(pk) = self.logic_live.project_key.as_deref() {
+            if valid(pk) {
+                return Some(pk.to_string());
+            }
+        }
+        if self.host_projects.len() == 1 && valid(&self.host_projects[0].key) {
+            return Some(self.host_projects[0].key.clone());
+        }
+        None
+    }
+
+    /// 切换逻辑分析仪项目上下文：项目键变化时同步清空旧波形 `logic_analyzer`，防止跨项目泄漏。
+    pub(crate) fn set_logic_project(&mut self, project_key: &str) {
+        let changed = self.logic_live.project_key.as_deref() != Some(project_key);
+        self.logic_live.set_project_key(project_key);
+        if changed {
+            self.logic_analyzer = None;
         }
     }
 
@@ -1229,6 +1285,8 @@ impl Default for State {
             host_action_error: None,
             host_rename: None,
             logic_analyzer: None,
+            logic_live: logic_live::LogicLiveState::default(),
+            logic_stop_tx: None,
             bench: bench::BenchUi::unavailable(),
             persistent: persistent::PersistentState::default(),
             host_connection: 0,
@@ -1376,6 +1434,7 @@ fn r2_scene_base(s: &mut State) {
     s.thumb_top = 13.0;
 }
 
+#[cfg(test)]
 fn la_scene_base(
     s: &mut State,
     width: logic_analyzer::LogicWidth,
@@ -1391,11 +1450,11 @@ fn la_scene_base(
     s.host_sessions_loaded = true;
     s.host_sessions = vec![
         r1_scene_session(
-            "la-1",
-            "Mock 逻辑预览",
-            "MOCK",
+            "logic-test-1",
+            "Logic Test Session",
+            "TEST",
             0,
-            "MockPreview",
+            "TestProject",
             "logic",
             "open",
             "online",
@@ -1408,7 +1467,7 @@ fn la_scene_base(
             "串口日志镜像 (模拟)",
             "SIM_UART",
             115200,
-            "MockPreview",
+            "TestProject",
             "serial",
             "open",
             "online",
@@ -1417,8 +1476,8 @@ fn la_scene_base(
             1730000000000.0,
         ),
     ];
-    s.host_tabs = vec!["la-1".to_string(), "s2".to_string()];
-    s.host_selected = Some("la-1".to_string());
+    s.host_tabs = vec!["logic-test-1".to_string(), "s2".to_string()];
+    s.host_selected = Some("logic-test-1".to_string());
     s.host_split = split.map(str::to_string);
     s.host_split_vertical = split_vertical;
     let mut b = SessionBuffer::default();
@@ -1662,19 +1721,34 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.send_focused = true;
     }),
     ("la8", |s| {
+        #[cfg(test)]
         la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, true);
+        #[cfg(not(test))]
+        { s.scene = Scene::LogicAnalyzer; s.host_mode = true; s.logic_analyzer = None; }
     }),
     ("la16", |s| {
+        #[cfg(test)]
         la_scene_base(s, logic_analyzer::LogicWidth::Bits16, None, false, true);
+        #[cfg(not(test))]
+        { s.scene = Scene::LogicAnalyzer; s.host_mode = true; s.logic_analyzer = None; }
     }),
     ("la-light", |s| {
+        #[cfg(test)]
         la_scene_base(s, logic_analyzer::LogicWidth::Bits8, None, false, false);
+        #[cfg(not(test))]
+        { s.scene = Scene::LogicAnalyzer; s.dark = false; s.host_mode = true; s.logic_analyzer = None; }
     }),
     ("la-split-h", |s| {
+        #[cfg(test)]
         la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), false, true);
+        #[cfg(not(test))]
+        { s.scene = Scene::LogicAnalyzer; s.host_mode = true; s.logic_analyzer = None; }
     }),
     ("la-split-v", |s| {
+        #[cfg(test)]
         la_scene_base(s, logic_analyzer::LogicWidth::Bits8, Some("s2"), true, true);
+        #[cfg(not(test))]
+        { s.scene = Scene::LogicAnalyzer; s.host_mode = true; s.logic_analyzer = None; }
     }),
     ("r1-startup", |s| {
         // 启动体验场景：Host 尚未确认（未知态）首帧——顶栏/侧栏骨架/内容骨架完整框架，
