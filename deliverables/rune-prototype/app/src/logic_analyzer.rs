@@ -695,6 +695,12 @@ pub struct LogicCapture {
     pub ovr_coverage: Option<GapLossCoverage>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CONTINUITY_EXCLUDED_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl LogicCapture {
     /// Returns a safe, finite origin timestamp in microseconds (only meaningful when `rate.is_exact()`).
     pub fn safe_origin_us(&self) -> f64 {
@@ -1222,6 +1228,7 @@ impl LogicCapture {
             merged_excluded.push((ex_start, ex_end));
         }
         let mut segments: Vec<SampleSegment> = Vec::new();
+        let mut ex_idx = 0usize;
         for pair in cuts.windows(2) {
             let seg_start = pair[0];
             let seg_end = pair[1];
@@ -1229,21 +1236,33 @@ impl LogicCapture {
                 continue;
             }
             let mut cursor = seg_start;
-            for &(ex_start, ex_end) in &merged_excluded {
-                if ex_end <= cursor || ex_start >= seg_end {
+            // `cuts` is strictly increasing and `merged_excluded` is sorted and
+            // disjoint, so advance `ex_idx` monotonically for an O(|cuts| + |excluded|) scan.
+            while ex_idx < merged_excluded.len() {
+                #[cfg(test)]
+                CONTINUITY_EXCLUDED_COMPARISONS.with(|c| c.set(c.get() + 1));
+                let (ex_start, ex_end) = merged_excluded[ex_idx];
+                if ex_end <= cursor {
+                    ex_idx += 1;
                     continue;
                 }
-                if ex_start > cursor {
-                    let chunk_end = ex_start.min(seg_end);
-                    if chunk_end > cursor {
-                        segments.push(SampleSegment {
-                            start: cursor,
-                            end: chunk_end,
-                        });
-                    }
+                if ex_start >= seg_end {
+                    break;
                 }
-                cursor = cursor.max(ex_end.min(seg_end));
-                if cursor >= seg_end {
+                if ex_start > cursor {
+                    segments.push(SampleSegment {
+                        start: cursor,
+                        end: ex_start,
+                    });
+                }
+                if ex_end <= seg_end {
+                    cursor = ex_end;
+                    ex_idx += 1;
+                    if cursor >= seg_end {
+                        break;
+                    }
+                } else {
+                    cursor = seg_end;
                     break;
                 }
             }
@@ -10279,5 +10298,246 @@ mod tests {
         assert!(!summary.contains('\n') && !summary.contains('\r'));
         la.pin_measurement();
         assert!(!la.op_logs.last().unwrap().fact.contains('\n'));
+    }
+
+    fn count_continuity_excluded_comparisons<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        CONTINUITY_EXCLUDED_COMPARISONS.with(|c| c.set(0));
+        let result = f();
+        let comparisons = CONTINUITY_EXCLUDED_COMPARISONS.with(|c| c.get());
+        (result, comparisons)
+    }
+
+    fn make_disjoint_excluded_capture(gap_count: usize) -> LogicCapture {
+        // Place each 1-sample excluded gap at [3k + 2, 3k + 3), leaving g + 1
+        // continuous 2-sample segments in [0, 3g + 2).
+        let len = gap_count * 3 + 2;
+        let gaps: Vec<CaptureGap> = (0..gap_count)
+            .map(|k| {
+                let start = k * 3 + 2;
+                CaptureGap::excluded_range(start, start + 1, start, "seq-gap")
+            })
+            .collect();
+        make_continuity_cap(vec![0u16; len], gaps)
+    }
+
+    fn expected_disjoint_segments(gap_count: usize) -> Vec<SampleSegment> {
+        (0..=gap_count)
+            .map(|k| SampleSegment {
+                start: k * 3,
+                end: k * 3 + 2,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn continuity_in_linear_scan_matches_disjoint_gap_count_and_measurement_path() {
+        let mut counts = Vec::new();
+        for gap_count in [100usize, 1000usize] {
+            let cap = make_disjoint_excluded_capture(gap_count);
+            let len = cap.samples.len();
+            let expected = expected_disjoint_segments(gap_count);
+
+            let (continuity, comparisons) =
+                count_continuity_excluded_comparisons(|| cap.continuity_in(0, len));
+            match continuity {
+                CaptureContinuity::Known {
+                    segments,
+                    gap_ranges,
+                    crosses_gap,
+                } => {
+                    assert!(crosses_gap);
+                    assert_eq!(gap_ranges.len(), gap_count);
+                    assert_eq!(segments.len(), gap_count + 1);
+                    assert_eq!(segments, expected);
+                }
+                other => panic!("expected known continuity, got {other:?}"),
+            }
+            // Previously O(g^2): 15_150 comparisons at g=100 and 1_501_500 at g=1000.
+            // With monotonic excluded index advancement: 2 * g comparisons exactly.
+            assert_eq!(
+                comparisons,
+                gap_count * 2,
+                "gap_count={gap_count} comparisons={comparisons}"
+            );
+            counts.push(comparisons);
+
+            // Also verify the LogicAnalyzerState::measurement() call path.
+            let state = la_with_capture(cap, 0, len);
+            let la = state.logic_analyzer.as_ref().unwrap();
+            let (summary, meas_comparisons) =
+                count_continuity_excluded_comparisons(|| la.measurement());
+            assert_eq!(summary.gap_count, gap_count);
+            assert_eq!(summary.segment_count, gap_count + 1);
+            assert_eq!(summary.segments.len(), gap_count + 1);
+            assert_eq!(meas_comparisons, gap_count * 2);
+            for (seg, exp) in summary.segments.iter().zip(expected.iter()) {
+                assert_eq!((seg.start, seg.end), (exp.start, exp.end));
+            }
+        }
+        assert_eq!(counts[1], counts[0] * 10);
+    }
+
+    #[test]
+    fn continuity_in_multi_gap_boundaries_preserve_exact_segments() {
+        // Overlapping + adjacent excluded ranges, zero-width breaks inside kept,
+        // inside excluded, and on excluded boundaries, plus a taint_to_end suffix.
+        let mut gaps = vec![
+            CaptureGap::taint_to_end(24, "break-table-overflow"),
+            CaptureGap::boundary(26, "break-in-taint"),
+            CaptureGap::boundary(20, "kept-split"),
+            CaptureGap::excluded_range(12, 16, 12, "adj-right"),
+            CaptureGap::excluded_range(8, 12, 8, "adj-left"),
+            CaptureGap::excluded_range(10, 14, 10, "overlap-mid"),
+            CaptureGap::boundary(11, "break-in-excluded"),
+            CaptureGap::boundary(16, "break-at-ex-end"),
+            CaptureGap::boundary(8, "break-at-ex-start"),
+            CaptureGap::boundary(4, "kept-split-early"),
+            CaptureGap::excluded_range(0, 2, 0, "leading-excluded"),
+            CaptureGap::boundary(0, "break-at-origin"),
+        ];
+        // Intentionally unsorted input order.
+        gaps.reverse();
+        let cap = make_continuity_cap(vec![0u16; 30], gaps);
+
+        // Full capture view.
+        let (full, full_comparisons) =
+            count_continuity_excluded_comparisons(|| cap.continuity_in(0, 30));
+        match full {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert!(crosses_gap);
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 2, end: 4 },
+                        SampleSegment { start: 4, end: 8 },
+                        SampleSegment { start: 16, end: 20 },
+                        SampleSegment { start: 20, end: 24 },
+                    ]
+                );
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+        assert!(full_comparisons <= 20, "full_comparisons={full_comparisons}");
+
+        // Window starting and ending strictly inside merged excluded ranges.
+        match cap.continuity_in(9, 25) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert!(crosses_gap);
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 16, end: 20 },
+                        SampleSegment { start: 20, end: 24 },
+                    ]
+                );
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+
+        // Window entirely inside merged excluded range [8, 16).
+        match cap.continuity_in(9, 15) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert!(crosses_gap);
+                assert!(segments.is_empty());
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+
+        // Window bounded exactly by zero-width breaks [4, 8): continuous, no split.
+        match cap.continuity_in(4, 8) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert!(!crosses_gap);
+                assert!(gap_ranges.is_empty());
+                assert_eq!(segments, vec![SampleSegment { start: 4, end: 8 }]);
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+
+        // Trailing excluded range touching window end [20, 26).
+        match cap.continuity_in(20, 26) {
+            CaptureContinuity::Known {
+                segments,
+                crosses_gap,
+                ..
+            } => {
+                assert!(crosses_gap);
+                assert_eq!(segments, vec![SampleSegment { start: 20, end: 24 }]);
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn continuity_in_exact_boundary_and_empty_merged_cases() {
+        // Excluded gaps covering the entire capture end-to-end when merged.
+        let covered = make_continuity_cap(
+            vec![0u16; 9],
+            vec![
+                CaptureGap::excluded_range(0, 3, 0, "g0"),
+                CaptureGap::excluded_range(3, 6, 3, "g1"),
+                CaptureGap::excluded_range(6, 9, 6, "g2"),
+            ],
+        );
+        match covered.continuity_in(0, 9) {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert!(crosses_gap);
+                assert_eq!(gap_ranges.len(), 3);
+                assert!(segments.is_empty());
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
+
+        // Non-excluded zero-width breaks only: merged_excluded is empty, 0 comparisons.
+        let breaks_only = make_continuity_cap(
+            vec![0u16; 12],
+            vec![
+                CaptureGap::boundary(3, "b0"),
+                CaptureGap::boundary(6, "b1"),
+                CaptureGap::boundary(9, "b2"),
+            ],
+        );
+        let (continuity, comparisons) =
+            count_continuity_excluded_comparisons(|| breaks_only.continuity_in(0, 12));
+        assert_eq!(comparisons, 0);
+        match continuity {
+            CaptureContinuity::Known {
+                segments,
+                gap_ranges,
+                crosses_gap,
+            } => {
+                assert!(crosses_gap);
+                assert_eq!(gap_ranges.len(), 3);
+                assert_eq!(
+                    segments,
+                    vec![
+                        SampleSegment { start: 0, end: 3 },
+                        SampleSegment { start: 3, end: 6 },
+                        SampleSegment { start: 6, end: 9 },
+                        SampleSegment { start: 9, end: 12 },
+                    ]
+                );
+            }
+            other => panic!("expected known continuity, got {other:?}"),
+        }
     }
 }
