@@ -163,6 +163,32 @@ test('codec: dirty packets and trailing non-zero bytes are counted and never dec
   assert.equal(decoder.stats.frames, beforeFlush.frames);
 });
 
+test('codec: each dirty run counts once across chunk boundaries and split sync words', () => {
+  const dirty = Uint8Array.of(0x11, 0xED, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
+  const stream = concatBytes(dirty, currentFrame([1]), dirty, voltageFrame([960]));
+  const whole = decodeChunks([stream]);
+  assert.equal(whole.out.length, 2);
+  assert.equal(whole.stats.dirtyPackets, 2);
+  assert.equal(whole.stats.rejects['dirty-packet'], 2);
+  assert.equal(whole.stats.discardedBytes, 18);
+  for (let size = 1; size < stream.length; size += 1) {
+    const chunks = [];
+    for (let i = 0; i < stream.length; i += size) chunks.push(stream.slice(i, i + size));
+    assert.deepEqual(decodeChunks(chunks), whole, `chunk size ${size}`);
+  }
+});
+
+test('codec: flush counts a trailing ED in the current dirty run and ends the stream', () => {
+  const decoder = createEmk850Decoder();
+  decoder.push([0x11, 0xED]);
+  decoder.flush();
+  assert.equal(decoder.stats.dirtyPackets, 1);
+  assert.equal(decoder.stats.discardedBytes, 2);
+  assert.equal(decoder.stats.incomplete, 1);
+  decoder.push([0x22]);
+  assert.equal(decoder.stats.dirtyPackets, 2);
+});
+
 test('codec: unknown frame type and malformed stream length are rejected structurally', () => {
   const unknownType = rawFrame(0x99, 3, [0x00], 0x00);
   const shortStream = rawFrame(EMK850_COMMAND_IDS.CURRENT_STREAM, 5, [1, 2, 3], 0x00);
