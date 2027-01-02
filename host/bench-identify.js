@@ -1,4 +1,5 @@
 import { BENCH_IDENTIFY_AUDIT_ACTION } from './bench-audit-actions.js';
+import { observationEvidence } from './bench-discovery.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
 import { benchToolArgumentFailure } from './bench-mcp-face.js';
 import { BENCH_ERROR_CODES, normalizeTargetId } from './bench-contract.js';
@@ -63,7 +64,7 @@ async function readIdentity(tree, check) {
 // start must synchronously transfer ownership of an isolated process tree,
 // or throw before spawning. tree.exited resolves true only when ALL members
 // have exited. A kill request, pipe closure or root exit is insufficient.
-async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
+async function runProbe(backend, probe, guard, signal, timeoutMs, release, commit) {
   let tree;
   let stopped = false;
   let timer;
@@ -103,16 +104,21 @@ async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
   }
   if (tree == null) return result;
   try { Promise.resolve(tree.killTree()).catch(() => {}); } catch { /* still require independent confirmation */ }
-  const exited = Promise.resolve(exitConfirmation).then(async confirmed => {
-    if (confirmed !== true) return false;
-    await release();
-    return true;
-  }).catch(() => false);
+  const exited = Promise.resolve(exitConfirmation);
   // Late confirmation still releases the lease. Unknown exit retains it.
   const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); });
   const confirmed = await Promise.race([exited, deadline]);
   clearTimeout(timer);
-  return confirmed ? guard() ?? result : failure('tree-exit-unconfirmed');
+  if (confirmed !== true) {
+    exited.then(ok => ok === true && release()).catch(() => {});
+    return failure('tree-exit-unconfirmed');
+  }
+  try {
+    if (result.ok && commit) return guard() ?? await commit(result, guard);
+  } finally {
+    await release();
+  }
+  return guard() ?? result;
 }
 
 /**
@@ -122,7 +128,7 @@ async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
  * build, startup, reads and teardown leave the running target untouched.
  */
 export function createBenchIdentifyAdapter({
-  resolveCandidate, debugEnabled, authorize, reserve, audit, backend, timeoutMs = 3000,
+  resolveCandidate, debugEnabled, authorize, reserve, audit, backend, publishEvidence, timeoutMs = 3000,
 }) {
   return async function benchIdentify(args, ctx) {
     const project = ctx?.scope?.projectKey;
@@ -165,14 +171,70 @@ export function createBenchIdentifyAdapter({
       if (revoked) return revoked;
       const lease = await reserve(probe);
       if (!lease || typeof lease.release !== 'function') return failure('probe-busy', 'device/busy');
-      return runProbe(backend, probe, guard, ctx.signal, timeoutMs, () => lease.release());
+      async function commit(result, recheck) {
+        if (!await record('succeeded', 'identified')) return failure('audit-unavailable');
+        const denied = recheck();
+        if (denied) return denied;
+        return publishEvidence({ ...result.value, probeRef: probe.probeRef }) === true
+          ? result : failure('evidence-rejected');
+      }
+      return runProbe(backend, probe, guard, ctx.signal, timeoutMs, () => lease.release(), publishEvidence && commit);
     }
     let result;
     try { result = await identify(); } catch { result = failure('identify-unavailable'); }
+    if (result.ok && publishEvidence) return result;
     try {
       if (await record(result.ok ? 'succeeded' : 'failed', result.error?.details.reason ?? 'identified', result.error?.code)) return result;
     } catch { /* No identity can be returned without an audit. */ }
     if (result.error?.code === 'bench/scope-required' || result.error?.code === 'tool/invalid-arguments') return result;
     return failure('audit-unavailable');
   };
+}
+
+// Only the inventory can reproduce its project-specific candidate IDs. Join
+// its authorized view to Host evidence from the very same generation.
+export function createBenchIdentifyService({
+  control, publishEvidence, debugEnabled, authorizeHostAction,
+  controlAuthorizer, audit, backend, timeoutMs,
+}) {
+  async function identify({ args, projectKey, scope, liveAuthorize, client, signal }) {
+    let observation;
+    let selector;
+    function current() {
+      const records = control.snapshot()?.records;
+      return control.discovery.isStale() === false && records?.includes(observation)
+        && !records.some(other => other !== observation && other.role === 'probe'
+          && (other.stableDeviceId === observation.stableDeviceId
+            || other.clues.probeRef === observation.clues.probeRef));
+    }
+    const run = createBenchIdentifyAdapter({
+      debugEnabled, audit, backend, timeoutMs,
+      async resolveCandidate({ project, candidateId }) {
+        if (projectKey !== project || typeof publishEvidence !== 'function') return null;
+        selector = Object.freeze({ projectKey, candidateId });
+        const listed = await control.list({ projectKey, scope, client, signal });
+        const snapshot = control.snapshot();
+        if (!listed.ok || listed.value.projectKey !== projectKey || listed.value.observation.stale
+            || listed.value.observation.generation !== snapshot?.generation) return null;
+        const matches = listed.value.candidates.filter(row => row.candidateId === candidateId);
+        const [row] = matches;
+        if (matches.length !== 1 || row.role !== 'probe' || !row.available || !row.identityVerified) return null;
+        observation = snapshot.records.find(record => record.stableDeviceId === row.stableDeviceId);
+        const evidence = observationEvidence(observation);
+        if (!(evidence?.kind === 'usb-serial' || (evidence?.kind === 'pnp-serial'
+            && evidence.identitySource === 'pnp-serial-verified')) || observation.role !== 'probe' || !current()
+            || observation.occupied || observation.debug.active || observation.debug.debugSessionConflict) return null;
+        const [vid, pid] = (evidence.vidPid ?? '').split(':');
+        const { probeRef, profileRef = backend.profileRef } = observation.clues;
+        return { project, candidateId, vid, pid, serial: evidence.canonical, probeRef, profileRef,
+          online: observation.online, ambiguous: observation.ambiguous };
+      },
+      authorize: (ctx, request) => current() && authorizeHostAction(ctx, request),
+      reserve: probe => control.reserve(probe),
+      // Synchronous compare-and-publish under the same physical reservation.
+      publishEvidence: identity => publishEvidence({ ...selector, observation, ...identity }),
+    });
+    return run(args, { scope, liveAuthorize, client, signal, controlAuthorizer });
+  }
+  return Object.freeze(Object.create(control, { identify: { value: identify } }));
 }

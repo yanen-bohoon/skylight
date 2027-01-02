@@ -769,7 +769,10 @@ export function createHostServer({
         if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
       }
       const writing = entry.name === 'bench_bind' || entry.name === 'bench_unbind';
-      if (entry.name === 'bench_identify' || (writing && typeof bench?.write !== 'function')) {
+      const identifying = entry.name === 'bench_identify';
+      const method = identifying ? 'identify' : writing ? 'write' : resolving ? 'resolve' : 'list';
+      const requiresProject = writing || identifying;
+      if (requiresProject && typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
           `${entry.name} is not installed on this Host`, {
             details: { reason: 'tool-not-implemented', module: entry.moduleId, tool: entry.name },
@@ -779,7 +782,7 @@ export function createHostServer({
       if (scope === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, 'unknown token scope');
       const projectKey = args.project.trim();
       const client = benchClientOf(token);
-      if (scope.level !== 'project' && (writing || scope.level !== 'global')) {
+      if (scope.level !== 'project' && (requiresProject || scope.level !== 'global')) {
         await recordBenchScopeRejection({
           tool: entry.name,
           projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
@@ -803,7 +806,6 @@ export function createHostServer({
           details: { reason: 'scope-mismatch' },
         }), entry.name));
       }
-      const method = writing ? 'write' : resolving ? 'resolve' : 'list';
       if (typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
           'bench discovery service is unavailable', {
@@ -812,7 +814,7 @@ export function createHostServer({
       }
       try {
         const result = await bench[method]({
-          ...(writing ? {
+          ...(requiresProject ? {
             tool: entry.name,
             liveAuthorize: () => {
               try { return clientRegistry.authorize(token, { projectKey }); } catch { return null; }
@@ -827,7 +829,7 @@ export function createHostServer({
         });
         return mcpReply(id, mcpResult(result, entry.name));
       } catch (error) {
-        if (resolving || writing) {
+        if (resolving || requiresProject) {
           return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
             'bench operation failed', { details: { reason: 'discovery-unavailable' } }), entry.name));
         }

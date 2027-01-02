@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createBenchControl } from '../host/bench-control.js';
-import { createBenchDiscovery } from '../host/bench-discovery.js';
+import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createHostServer } from '../host/host-server.js';
+import { TOKEN_HEADER } from '../host/protocol.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 import { BENCH_AUDIT_ACTION_LIST, BENCH_IDENTIFY_AUDIT_ACTION, benchAuditAction } from '../host/bench-audit-actions.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { authorizeHostAction } from '../host/actions.js';
-import { createBenchIdentifyAdapter } from '../host/bench-identify.js';
+import { createBenchIdentifyAdapter, createBenchIdentifyService } from '../host/bench-identify.js';
 
 const args = { project: 'project-a', candidateId: 'candidate-secret' };
 const candidate = {
@@ -283,4 +286,115 @@ test('identify keeps lowercase USB aliases locked through confirmed tree exit', 
   const token = lock.acquire(keys, { ownerId: 'competitor' });
   assert.ok(token);
   lock.release('competitor', token);
+});
+
+async function connected({ backend, change, publish, occupied = false } = {}) {
+  const fixture = setup();
+  const { deps, ctx } = fixture;
+  const lock = new PhysicalPortLock();
+  const published = [];
+  const raw = {
+    role: 'probe', online: true,
+    clues: { probeRef: candidate.probeRef, profileRef: candidate.profileRef },
+    evidence: { kind: 'usb-serial', identitySource: 'usb-descriptor-serial',
+      serial: candidate.serial, vid: candidate.vid, pid: candidate.pid },
+  };
+  change?.(raw);
+  const discovery = createBenchDiscovery({ readDeviceDirectory: async () => [raw] });
+  const registry = {
+    list: () => ({ ok: true, benches: [] }),
+    ownershipQuery: (_, { stableDeviceIds }) => ({ ok: true,
+      stableDeviceIds: { [stableDeviceIds[0]]: occupied ? 'other-project' : 'free' } }),
+  };
+  const inventory = createBenchListService({ discovery, registry, audit: deps.audit });
+  const control = createBenchControl({ inventory, physicalPortLock: lock, occupied: () => false });
+  const bench = createBenchIdentifyService({
+    control, debugEnabled: deps.debugEnabled, audit: deps.audit,
+    authorizeHostAction, controlAuthorizer: { authorize: deps.authorize },
+    backend: backend === undefined ? deps.backend : backend,
+    publishEvidence(entry) {
+      assert.equal(lock.acquire(['probeRef:' + candidate.probeRef], { ownerId: 'other' }), null);
+      if (publish && !publish(entry)) return false;
+      published.push(entry);
+      return true;
+    },
+  });
+  const selector = async project => {
+    const listed = await bench.list({ projectKey: project, scope: { level: 'project', projectKey: project } });
+    return { project, candidateId: listed.value.candidates[0].candidateId };
+  };
+  const input = await selector(args.project);
+  const identify = (inputArgs = input) => bench.identify({ ...ctx, projectKey: args.project, args: inputArgs });
+  return { ...fixture, input, selector, bench, published, identify, lock };
+}
+
+test('project candidate lookup rejects foreign IDs, unavailable observations and untrusted backends', async () => {
+  for (const options of [
+    { backend: null }, { occupied: true }, { change: raw => { raw.ambiguous = true; } },
+    { change: raw => { raw.clues.probeRef = 'winusb:1209:0001:OTHER'; } },
+    { change: raw => { raw.online = false; } }, { change: raw => { raw.clues.profileRef = 'esp32s3'; } },
+    { foreign: true },
+  ]) {
+    const { identify, events, published, selector, input } = await connected(options);
+    if (options.foreign) input.candidateId = (await selector('project-b')).candidateId;
+    const result = await identify();
+    assert.equal(result.error.code, 'bench/target-unverified');
+    assert.equal(result.error.details.reason, options.backend === null ? 'backend-unverified' : 'candidate-unverified');
+    assert.equal(events.some(event => event[0] === 'start'), false);
+    assert.deepEqual(published, []);
+  }
+});
+
+test('stale snapshot, revoked access, failed audit or refused evidence cannot return identity', async () => {
+  for (const cause of ['stale', 'revoked', 'audit', 'refused']) {
+    const { bench, deps, ctx, published, identify, lock } = await connected({ publish: () => cause !== 'refused' });
+    deps.audit.recordBestEffort = async entry => {
+      if (entry.details.reason === 'identified') {
+        if (cause === 'stale') await bench.refresh();
+        if (cause === 'revoked') ctx.scope.level = 'global';
+        if (cause === 'audit') return false;
+      }
+      return true;
+    };
+    const result = await identify();
+    assert.equal(result.ok, false, cause);
+    assert.deepEqual(published, []);
+    assert.ok(lock.acquire(['probeRef:' + candidate.probeRef], { ownerId: 'other' }));
+  }
+});
+
+test('MCP identify requires project scope and returns evidence under the shared reservation', async t => {
+  const { bench, published, input, deps } = await connected({ change(raw) {
+    delete raw.clues.profileRef;
+    raw.evidence.kind = 'pnp-serial';
+    raw.evidence.identitySource = 'pnp-serial-verified';
+  } });
+  deps.backend.profileRef = candidate.profileRef;
+  const rootToken = Buffer.alloc(32, 7).toString('base64url');
+  const clientRegistry = new ClientRegistry({ rootToken });
+  const { token } = clientRegistry.register({ kind: 'mcp', projectKey: args.project, pid: 777, agent: 'test' });
+  const server = createHostServer({ bench, clientRegistry, deploymentPolicy: { benchResolve: true } });
+  const port = await server.listen();
+  t.after(() => server.close());
+  async function call(auth, params) {
+    const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', [TOKEN_HEADER]: auth },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'bench_identify', arguments: params } }),
+    });
+    const body = await response.json();
+    assert.ok(body.result, JSON.stringify(body));
+    return JSON.parse(body.result.content[0].text);
+  }
+  assert.equal((await call(token, { ...input, project: 'project-b' })).error.code, 'session/scope-required');
+  assert.equal((await call(rootToken, input)).error.code, 'bench/scope-required');
+  const result = await call(token, input);
+  assert.deepEqual(result, { ok: true, verified: true, profileRef: candidate.profileRef,
+    targetId: 'stm32u5a5:12345678000000019abcdef0' });
+  assert.deepEqual(published, [{
+    projectKey: args.project, candidateId: input.candidateId, observation: bench.snapshot().records[0],
+    verified: true, profileRef: result.profileRef, targetId: result.targetId, probeRef: candidate.probeRef,
+  }]);
+  assert.equal(published[0].observation.clues.probeRef, candidate.probeRef);
+  assert.doesNotMatch(JSON.stringify(result), /ABC123|candidate-/u);
 });
