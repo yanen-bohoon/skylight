@@ -36,6 +36,7 @@ import {
   IF5_PIPE_IN,
   IF5_PIPE_OUT,
   deserializeWinUsbError,
+  isInvalidWin32Handle,
   normalizePipeTimeoutMs,
   resolveReadBufferBytes,
 } from './logic-winusb-io.js';
@@ -83,15 +84,12 @@ export async function importKoffi() {
   return koffi;
 }
 
-/** Bind the Win32/SetupAPI/WinUSB functions used by enumeration and I/O. */
-export function createWinUsbApi(koffiModule) {
-  const koffi = normalizeApiModule(koffiModule);
-  if (koffi === null || typeof koffi?.load !== 'function') {
-    throw new Error('koffi native FFI module is not available');
-  }
-  const kernel32 = koffi.load('kernel32.dll');
-  const setupapi = koffi.load('setupapi.dll');
-  const winusb = koffi.load('winusb.dll');
+// Module wrappers can share the same Koffi type registry.
+const typesByStruct = new WeakMap();
+
+function winUsbTypes(koffi) {
+  const cached = typesByStruct.get(koffi.struct);
+  if (cached) return cached;
   const GUID = koffi.struct('GUID', {
     Data1: 'uint32',
     Data2: 'uint16',
@@ -121,6 +119,21 @@ export function createWinUsbApi(koffiModule) {
     MaximumPacketSize: 'uint16',
     Interval: 'uint8',
   });
+  const types = { GUID, SP_DEVICE_INTERFACE_DATA, USB_INTERFACE_DESCRIPTOR, WINUSB_PIPE_INFORMATION };
+  typesByStruct.set(koffi.struct, types);
+  return types;
+}
+
+/** Bind the Win32/SetupAPI/WinUSB functions used by enumeration and I/O. */
+export function createWinUsbApi(koffiModule) {
+  const koffi = normalizeApiModule(koffiModule);
+  if (koffi === null || typeof koffi?.load !== 'function') {
+    throw new Error('koffi native FFI module is not available');
+  }
+  const kernel32 = koffi.load('kernel32.dll');
+  const setupapi = koffi.load('setupapi.dll');
+  const winusb = koffi.load('winusb.dll');
+  const { GUID, SP_DEVICE_INTERFACE_DATA, USB_INTERFACE_DESCRIPTOR, WINUSB_PIPE_INFORMATION } = winUsbTypes(koffi);
   return {
     koffi,
     GUID,
@@ -165,7 +178,7 @@ function decodeDetailPath(koffi, buffer, length) {
 function listInterfacePaths(api, guidText) {
   const guid = parseGuid(guidText);
   const infoSet = api.SetupDiGetClassDevsW(guid, null, null, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-  if (!infoSet) return [];
+  if (isInvalidWin32Handle(infoSet)) return [];
   const paths = [];
   try {
     for (let index = 0; ; index += 1) {
@@ -183,7 +196,7 @@ function listInterfacePaths(api, guidText) {
         infoSet, interfaceData, detail, detail.length,
         required, null,
       );
-      if (!ok && api.GetLastError() === ERROR_INSUFFICIENT_BUFFER && required[0] > 0) {
+      if (!ok && api.GetLastError() === ERROR_INSUFFICIENT_BUFFER && required[0] >= detailSize) {
         detail = Buffer.alloc(required[0]);
         detail.writeUInt32LE(detailSize, 0);
         ok = api.SetupDiGetDeviceInterfaceDetailW(
@@ -291,7 +304,7 @@ export async function enumerateLogicDevices({ koffiModule = null, api = null, pl
       continue;
     }
     const deviceHandle = resolved.CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
-    if (!deviceHandle) {
+    if (isInvalidWin32Handle(deviceHandle)) {
       devices.push({ interfacePath: path, serialNumber: null });
       continue;
     }

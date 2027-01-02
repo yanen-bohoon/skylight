@@ -93,6 +93,13 @@ export function deserializeWinUsbError(payload) {
   return error;
 }
 
+// Koffi returns INVALID_HANDLE_VALUE as an unsigned pointer-sized bigint.
+const INVALID_HANDLE_VALUE = process.arch === 'ia32' || process.arch === 'arm' ? 0xffffffffn : 0xffffffffffffffffn;
+
+export function isInvalidWin32Handle(handle) {
+  return !handle || handle === -1 || handle === -1n || handle === INVALID_HANDLE_VALUE;
+}
+
 function lastErrorCode(api) {
   if (typeof api?.GetLastError !== 'function') return null;
   try {
@@ -329,7 +336,7 @@ export function createWinUsbIoSession({
           0x80,
           null,
         );
-        if (!handle) {
+        if (isInvalidWin32Handle(handle)) {
           const errorCode = lastErrorCode(api);
           throw ioError(`CreateFileW failed for logic interface (${errorCode ?? 'unknown'})`, 'LOGIC_OPEN_FAILED', {
             reason: 'create-file-failed',
