@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -713,6 +716,95 @@ test('legacy /mcp/power and /mcp/logic stay compatible, mark compatibility versi
     assert.equal(absent.status, 404);
     assert.equal(absent.headers.get('x-skylight-mcp-compat-version'), compatHeader);
   }
+});
+
+test('power and logic via the stdio executable match unified and legacy HTTP only on opt-in', async (t) => {
+  const enabled = { SKYLIGHT_POWER_MCP: '1', SKYLIGHT_LOGIC_MCP: '1' };
+  const host = await startHost(t, { policy: null, env: enabled });
+  const register = t.mock.method(host.clients, 'register');
+  const cases = [
+    ['power_session', { action: 'list' }],
+    ['power_control', { action: 'stop_output', sessionId: 'p' }],
+    ['power_read', { action: 'raw', sessionId: 'p', limit: 10 }],
+    ['power_events', { action: 'read' }],
+    ['logic_session', { action: 'list' }],
+    ['logic_capture', { action: 'stop', sessionId: 'l' }],
+    ['logic_read', { action: 'samples', sessionId: 'l', limit: 10 }],
+    ['logic_edges', { action: 'edges', sessionId: 'l' }],
+  ];
+  assert.deepEqual(cases.map(([name]) => name), [...POWER_TOOL_NAMES, ...LOGIC_TOOL_NAMES]);
+
+  // Keep the Host enabled even for the default proxy so it cannot mask a local gate regression.
+  for (const optIn of [false, true]) {
+    const child = spawn(process.execPath, [path.join(ROOT, 'mcp/proxy.mjs'),
+      '--url', host.baseUrl, '--root-token', ROOT_TOKEN, '--pid', String(process.pid)], {
+      env: { SystemRoot: process.env.SystemRoot, ...(optIn ? enabled : {}) },
+      timeout: 20_000,
+    });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    let id = 0;
+    const request = async (method, params) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n');
+      const line = await lines.next();
+      assert.equal(line.done, false, stderr);
+      const response = JSON.parse(line.value);
+      assert.equal(response.id, id);
+      assert.equal(response.error, undefined);
+      return response.result;
+    };
+    const core = await request('tools/list');
+    assert.deepEqual(core.tools, TOOLS);
+    assert.equal(Buffer.byteLength(JSON.stringify(core.tools)), 18418);
+    let cursor = core.nextCursor;
+    if (optIn) {
+      for (const names of [POWER_TOOL_NAMES, LOGIC_TOOL_NAMES]) {
+        const page = await request('tools/list', { cursor });
+        assert.deepEqual(page.tools.map((tool) => tool.name), names);
+        assert.ok(Buffer.byteLength(JSON.stringify(page.tools)) <= MAX_PAGE_TOOLS_BYTES);
+        cursor = page.nextCursor;
+      }
+    }
+    assert.equal(cursor, undefined);
+    assert.equal(register.mock.callCount(), 0, 'static listing must not register a Host client');
+    assert.equal(host.dispatches.length, 0);
+    for (const [name, args] of cases) {
+      const params = { name, arguments: { project: PROJECT_A, ...args } };
+      const result = await request('tools/call', params);
+      if (!optIn) {
+        assert.equal(result.isError, true);
+        assert.equal(JSON.parse(result.content[0].text).error.code, 'mcp/module-disabled');
+        assert.equal(host.dispatches.length, 0);
+        continue;
+      }
+      const family = name.split('_')[0];
+      assert.equal(result.isError, undefined, result.content[0].text);
+      assert.equal(JSON.parse(result.content[0].text).action, name.replace('_', '.'));
+      assert.equal(host.dispatches.at(-1).kind, family === 'power' ? 'dispatchPower' : 'dispatchLogic');
+      for (const endpoint of ['/mcp', `/mcp/${family}`]) {
+        const httpCall = await postRpc(host.baseUrl, endpoint, {
+          jsonrpc: '2.0', id, method: 'tools/call', params,
+        }, host.token);
+        assert.deepEqual(result, httpCall.body.result, name);
+      }
+    }
+    if (optIn) {
+      for (const name of ['power_control', 'logic_capture']) {
+        const args = { project: PROJECT_A, action: name === 'power_control' ? 'stop_output' : 'stop' };
+        const invalid = await request('tools/call', { name, arguments: args });
+        assert.equal(invalid.isError, true);
+        assert.equal(JSON.parse(invalid.content[0].text).error.code, 'tool/invalid-arguments');
+        assert.deepEqual(invalid, (await mcpCall(host.baseUrl, host.token, name, args)).body.result);
+      }
+    }
+    assert.equal(register.mock.callCount(), optIn ? 1 : 0);
+    const closed = once(child, 'close');
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null], stderr);
+  }
+  assert.equal(host.dispatches.length, cases.length * 3);
 });
 
 test('Host and proxy share one deployment policy source; default never advertises bench_list', async (t) => {
