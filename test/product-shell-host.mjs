@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';
+﻿import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,7 +28,7 @@ const [, , payload, work, mode] = process.argv;
     launcherMigration: null, storageMigration: null,
     env: { SKYLIGHT_HOME: home, DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__',
       SKYLIGHT_BENCH_LIST: '1', SKYLIGHT_BENCH_RESOLVE: '1', SKYLIGHT_BENCH_BIND: '1',
-      SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: join(work, 'unused.exe'), SKYLIGHT_LOGIC_MCP: '1' },
+      SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: process.execPath, SKYLIGHT_LOGIC_MCP: '1' },
     debugServiceOptions: {
       benchReadDeviceDirectory: async () => devices,
       benchIdentifyBackend: { version, zeroSideEffectVerified: true,
@@ -82,3 +82,4 @@ const [, , payload, work, mode] = process.argv;
     console.log('Host + Rune UI session passed', mode);
   } finally { await host.dispose(); }
 }
+
