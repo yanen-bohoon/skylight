@@ -114,3 +114,14 @@ test('ESP serial and JTAG require a shared PnP parent, never a COM-derived ident
   row.parentInfo.busRelations.pop();
   assert.deepEqual((await d.refresh()).snapshot.records.map(r => r.stableDeviceId), [null]);
 });
+
+test('Windows COM catalog only: Linux and macOS skip serial and PnP enumeration', async () => {
+  for (const platform of ['linux', 'darwin']) {
+    const forbidden = () => assert.fail('unsupported platform enumeration');
+    const read = createBenchDeviceDirectory({ platform, listSerial: forbidden, listSky: forbidden, queryPnp: forbidden });
+    assert.deepEqual(await read(), { interfaces: [] });
+  }
+  const read = createBenchDeviceDirectory({ platform: 'win32', listSky: () => [], queryPnp,
+    listSerial: () => [serial, { path: '/dev/ttyUSB0', serialNumber: 'Unit2' }] });
+  assert.deepEqual((await read()).interfaces.map(row => row.clues.comPort), ['COM11']);
+});

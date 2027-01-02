@@ -59,8 +59,9 @@ export function createBenchDeviceDirectory({
 }) {
   return async ({ signal } = {}) => {
     signal?.throwIfAborted();
-    const windows = platform === 'win32';
-    const [raw, ids] = await Promise.all([listSerial(), windows ? listSky(signal) : []]);
+    // The Host port catalog accepts Windows COM paths only.
+    if (platform !== 'win32') return { interfaces: [] };
+    const [raw, ids] = await Promise.all([listSerial(), listSky(signal)]);
     signal?.throwIfAborted();
     requireObservation(Array.isArray(raw) && Array.isArray(ids));
     requireObservation(new Set(ids.map(id => id.toUpperCase())).size === ids.length);
@@ -69,12 +70,12 @@ export function createBenchDeviceDirectory({
     requireObservation(devices.every(Boolean));
     const byPath = new Map(devices.map(device => [device.canonicalPath, device]));
     requireObservation(byPath.size === raw.length);
-    const power = windows ? devices.filter(device => device.vendorId === powerProfile.deviceMatch.vendorId
-      && device.productId === powerProfile.deviceMatch.productId && device.pnpId) : [];
+    const power = devices.filter(device => device.vendorId === powerProfile.deviceMatch.vendorId
+      && device.productId === powerProfile.deviceMatch.productId && device.pnpId);
     const requests = [...ids, ...power.map(device => device.pnpId)];
     const [rows, esp] = await Promise.all([
-      windows && requests.length ? queryPnp(requests, { timeoutMs: 4000 }) : [],
-      windows ? resolveWindowsProbePlan({ ports, queryPnp, queryTimeoutMs: 4000 }) : null,
+      requests.length ? queryPnp(requests, { timeoutMs: 4000 }) : [],
+      resolveWindowsProbePlan({ ports, queryPnp, queryTimeoutMs: 4000 }),
     ]);
     signal?.throwIfAborted();
     requireObservation(Array.isArray(rows) && rows.length === requests.length && !esp?.failed);
@@ -96,8 +97,6 @@ export function createBenchDeviceDirectory({
         && parsed.productId === port.productId && !parsed.suffix.includes('&')
         && (!port.serialNumber || port.serialNumber.toUpperCase() === parsed.suffix.toUpperCase())) {
         evidence = pnpEvidence(parsed.suffix, parsed);
-      } else if (!windows && !port.pnpId && port.serialNumber) {
-        evidence = { kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: port.serialNumber };
       }
       const index = power.indexOf(device);
       if (index >= 0) {
