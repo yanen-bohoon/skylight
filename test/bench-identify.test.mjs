@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createBenchControl } from '../host/bench-control.js';
+import { createBenchDiscovery } from '../host/bench-discovery.js';
+import { PhysicalPortLock } from '../host/physical-port-lock.js';
+import { BENCH_AUDIT_ACTION_LIST, BENCH_IDENTIFY_AUDIT_ACTION, benchAuditAction } from '../host/bench-audit-actions.js';
+import { HostAuditLog } from '../host/host-audit.js';
+import { authorizeHostAction } from '../host/actions.js';
+import { createBenchIdentifyAdapter } from '../host/bench-identify.js';
+
+const args = { project: 'project-a', candidateId: 'candidate-secret' };
+const candidate = {
+  ...args, online: true, profileRef: 'stm32u5a5', vid: '1209', pid: '0001', serial: 'ABC123',
+  probeRef: 'winusb:1209:0001:ABC123',
+};
+const probe = {
+  profileRef: 'stm32u5a5', probeRef: candidate.probeRef, physicalId: 'usb:1209:0001:ABC123', version: 'v0.12.0',
+};
+const uid = '0x12345678 0x1 0x9abcdef0';
+
+function setup() {
+  const controller = new AbortController();
+  const ctx = { liveAuthorize: () => ({ scope: ctx.scope }), scope: { level: 'project', projectKey: args.project }, signal: controller.signal };
+  const events = [];
+  const audits = [];
+  const grants = [];
+  const tree = {
+    version: probe.version,
+    read(command) {
+      events.push(command);
+      return events.filter(e => typeof e === 'string' && e.startsWith('read_memory')).length === 1 ? '0x10000481' : uid;
+    },
+    killTree() { events.push('kill'); },
+    exited: Promise.resolve(true),
+  };
+  const deps = {
+    debugEnabled: () => true,
+    authorize: (_, request) => { grants.push(request); return { ok: true }; },
+    resolveCandidate: () => candidate,
+    audit: { recordBestEffort(entry) { audits.push(entry); events.push(entry.details.reason); return true; } },
+    reserve(plan) {
+      events.push(['reserve', plan]);
+      return { release() { events.push('release'); } };
+    },
+    backend: {
+      version: probe.version, zeroSideEffectVerified: true,
+      start(plan) { events.push(['start', plan]); return tree; },
+    },
+  };
+  const run = (input = args) => createBenchIdentifyAdapter(deps)(input, ctx);
+  return { controller, ctx, events, audits, grants, tree, deps, run };
+}
+
+test('only reads chip and UID on the reserved probe and redacts audits', async () => {
+  const { run, events, grants, audits } = setup();
+  assert.deepEqual(await run({ ...args, profileRef: candidate.profileRef, probeRef: candidate.probeRef }), {
+    ok: true, value: { targetId: 'stm32u5a5:12345678000000019abcdef0', profileRef: 'stm32u5a5', verified: true },
+  });
+  assert.deepEqual(events, [
+    'probe-read-authorized', ['reserve', probe], ['start', probe],
+    'read_memory 0xe0044000 32 1', 'read_memory 0x0bfa0700 32 3', 'kill', 'release', 'identified',
+  ]);
+  assert.ok(grants.length >= 5);
+  for (const request of grants) assert.deepEqual(request, { action: 'probe', impacts: ['read'], deviceId: probe.probeRef });
+  assert.ok(audits.every(entry => entry.action === 'bench.identify'));
+  assert.doesNotMatch(JSON.stringify(audits), /ABC123|12345678|candidate-secret|read_memory/u);
+});
+
+test('schema, scope, probe and trusted preconditions fail before launch', async () => {
+  for (const [change, input, reason] of [
+    [() => {}, { ...args, tcl: 'reset halt' }, 'invalid-arguments'],
+    [() => {}, { ...args, project: 'project-b' }, 'scope-mismatch'],
+    [() => {}, { ...args, probeRef: 'other' }, 'candidate-unverified'],
+    [() => {}, { ...args, profileRef: 'esp32s3' }, 'candidate-unverified'],
+    [d => { d.resolveCandidate = () => ({ ...candidate, serial: 'x;halt' }); }, args, 'candidate-unverified'],
+    [d => { d.debugEnabled = () => false; }, args, 'debug-disabled'],
+    [d => { d.authorize = () => ({ ok: false }); }, args, 'probe-read-denied'],
+    [d => { d.audit.recordBestEffort = () => false; }, args, 'audit-unavailable'],
+    [d => { d.reserve = () => null; }, args, 'probe-busy'],
+    [d => { delete d.backend; }, args, 'backend-unverified'],
+    [d => { d.backend.version += '-custom'; }, args, 'backend-unverified'],
+    [d => { d.backend.zeroSideEffectVerified = false; }, args, 'backend-unverified'],
+  ]) {
+    const { deps, run, events } = setup();
+    change(deps);
+    const { error } = await run(input);
+    assert.equal(error.details.reason, reason);
+    if (reason === 'backend-unverified') {
+      assert.equal(error.code, 'bench/target-unverified');
+      assert.equal(error.details.manualConfirmationRequired, true);
+    }
+    assert.ok(!events.some(e => e[0] === 'start'));
+  }
+});
+
+test('rechecks live permission after reservation before starting', async () => {
+  const { deps, run, events } = setup();
+  const reserve = deps.reserve;
+  let allowed = true;
+  deps.authorize = () => ({ ok: allowed });
+  deps.reserve = plan => { allowed = false; return reserve(plan); };
+  assert.equal((await run()).error.details.reason, 'probe-read-denied');
+  assert.deepEqual(events, ['probe-read-authorized', ['reserve', probe], 'release', 'probe-read-denied']);
+});
+
+for (const cause of ['revoked', 'cancelled', 'timeout']) {
+  test(`${cause} interrupts a hung read, waits for tree exit, and suppresses late reads`, async () => {
+    const { controller, deps, run, tree, events } = setup();
+    const killed = Promise.withResolvers();
+    const exit = Promise.withResolvers();
+    const read = Promise.withResolvers();
+    let live = true;
+    deps.authorize = () => ({ ok: live });
+    if (cause === 'timeout') deps.timeoutMs = 50;
+    tree.read = command => {
+      events.push(command);
+      if (cause === 'revoked') live = false;
+      if (cause === 'cancelled') controller.abort();
+      return read.promise;
+    };
+    tree.killTree = () => killed.resolve();
+    tree.exited = exit.promise;
+    const result = run();
+    await killed.promise;
+    assert.ok(!events.includes('release'));
+    exit.resolve(true);
+    assert.equal((await result).error.details.reason, cause === 'revoked' ? 'probe-read-denied' : cause);
+    read.resolve('0x481');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(events.filter(e => e === 'release').length, 1);
+    assert.ok(!events.includes('read_memory 0x0bfa0700 32 3'));
+  });
+}
+
+test('unconfirmed exit holds reservation even when kill fails', async () => {
+  const { tree, run, events, deps } = setup();
+  deps.timeoutMs = 30;
+  tree.killTree = () => { throw new Error('sensitive'); };
+  const exit = Promise.withResolvers();
+  tree.exited = exit.promise;
+  assert.equal((await run()).error.details.reason, 'tree-exit-unconfirmed');
+  assert.ok(!events.includes('release'));
+  exit.resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.at(-1), 'release');
+});
+
+test('runtime version, chip and exact word count are required', async () => {
+  for (const [version, chip, raw, expectedReads] of [
+    ['v0.12.0-extra', '0x481', uid, 0],
+    [probe.version, '0x482', uid, 1],
+    [probe.version, '0x481', uid + ' 0x0', 2],
+    [probe.version, '0x481', '0x0 0x0 0x0', 2],
+  ]) {
+    const { run, tree, events } = setup();
+    let reads = 0;
+    tree.version = version;
+    tree.read = () => ++reads === 1 ? chip : raw;
+    assert.equal((await run()).error.code, 'bench/target-unverified');
+    assert.equal(reads, expectedReads);
+    assert.deepEqual(events.slice(-3, -1), ['kill', 'release']);
+  }
+});
+
+test('Host token revocation between chip and UID prevents the second read', async () => {
+  const { ctx, deps, tree, events, run } = setup();
+  deps.authorize = authorizeHostAction;
+  ctx.controlAuthorizer = { authorize: () => ({ ok: true }) };
+  tree.read = command => {
+    events.push(command);
+    ctx.liveAuthorize = () => null;
+    return '0x481';
+  };
+  assert.equal((await run()).error.details.reason, 'probe-read-denied');
+  assert.deepEqual(events.slice(-4), ['read_memory 0xe0044000 32 1', 'kill', 'release', 'probe-read-denied']);
+});
+
+test('a refused launch releases its lease and redacts the error', async () => {
+  const { deps, events, run, audits } = setup();
+  deps.backend.start = () => { throw new Error('secret path'); };
+  const result = await run();
+  assert.equal(result.error.details.reason, 'backend-failed');
+  assert.deepEqual(events.slice(-2), ['release', 'backend-failed']);
+  assert.doesNotMatch(JSON.stringify({ result, audits }), /secret/u);
+});
+
+test('null and undefined launch handles release the unused reservation exactly once', async () => {
+  for (const handle of [null, undefined]) {
+    const { deps, run, events } = setup();
+    deps.backend.start = () => handle;
+    assert.equal((await run()).error.details.reason, 'backend-failed');
+    assert.deepEqual(events, ['probe-read-authorized', ['reserve', probe], 'release', 'backend-failed']);
+  }
+});
+
+test('successful reads retain the reservation until the entire tree exits', async () => {
+  const { tree, events, run } = setup();
+  const exit = Promise.withResolvers();
+  const killed = Promise.withResolvers();
+  tree.killTree = () => killed.resolve();
+  tree.exited = exit.promise;
+  const result = run();
+  await killed.promise;
+  assert.ok(!events.includes('release'));
+  exit.resolve(true);
+  assert.equal((await result).ok, true);
+  assert.equal(events.filter(event => event === 'release').length, 1);
+});
+
+test('revocation or cancellation during pre-audit prevents even a busy reservation', async () => {
+  for (const cancel of [false, true]) {
+    const { deps, run, controller } = setup();
+    let live = true;
+    let reservations = 0;
+    deps.authorize = () => ({ ok: live });
+    deps.audit.recordBestEffort = async () => {
+      if (cancel) controller.abort();
+      else live = false;
+      return true;
+    };
+    deps.reserve = () => { reservations++; return null; };
+    assert.equal((await run()).error.code, cancel ? 'operation/cancelled' : 'permission_denied');
+    assert.equal(reservations, 0);
+  }
+});
+
+test('HostAuditLog accepts identify and records scope and validation codes without disclosing identity', async () => {
+  const { deps, ctx, run } = setup();
+  let document;
+  deps.audit = new HostAuditLog({ documentStore: {
+    read: () => structuredClone(document),
+    write: value => { document = structuredClone(value); },
+  } });
+  assert.equal((await run()).ok, true);
+  assert.equal((await run({ ...args, project: 'other' })).error.code, 'bench/scope-required');
+  ctx.scope = { level: 'global' };
+  assert.equal((await run()).error.code, 'bench/scope-required');
+  delete ctx.scope;
+  assert.equal((await run({ project: args.project })).error.code, 'tool/invalid-arguments');
+  assert.equal((await run({})).error.code, 'tool/invalid-arguments');
+  assert.deepEqual(document.entries.map(row => row.code), [
+    null, null, 'bench/scope-required', 'bench/scope-required', 'tool/invalid-arguments',
+  ]);
+  assert.ok(document.entries.every(row => row.action === 'bench.identify' && row.project === args.project));
+  assert.doesNotMatch(JSON.stringify(document), /ABC123|12345678|candidate-secret|read_memory/u);
+});
+
+test('ambiguous and non-allowlisted probes cannot reserve', async () => {
+  for (const fields of [{ ambiguous: true }, { vid: 'FFFF', probeRef: 'winusb:FFFF:0001:ABC123' }]) {
+    const { deps, run, events } = setup();
+    deps.resolveCandidate = () => ({ ...candidate, ...fields });
+    assert.equal((await run()).error.details.reason, 'candidate-unverified');
+    assert.deepEqual(events, ['candidate-unverified']);
+  }
+});
+
+test('identify keeps lowercase USB aliases locked through confirmed tree exit', async () => {
+  const { deps, tree, run } = setup();
+  assert.equal(benchAuditAction('bench_identify'), BENCH_IDENTIFY_AUDIT_ACTION);
+  assert.equal(BENCH_AUDIT_ACTION_LIST.filter(a => a === BENCH_IDENTIFY_AUDIT_ACTION).length, 1);
+  const serial = 'abc123';
+  const lock = new PhysicalPortLock();
+  const inventory = createBenchDiscovery({
+    readDeviceDirectory: async () => [{
+      role: 'serial', online: true, clues: { probeRef: candidate.probeRef, comPort: 'COM7' },
+      evidence: { kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial },
+    }],
+  });
+  await inventory.refresh();
+  assert.equal(inventory.snapshot().records[0].clues.probeRef, candidate.probeRef);
+  deps.resolveCandidate = () => ({ ...candidate, serial });
+  deps.reserve = createBenchControl({ inventory, physicalPortLock: lock, occupied: () => false }).reserve;
+  const exited = Promise.withResolvers();
+  const killed = Promise.withResolvers();
+  tree.exited = exited.promise;
+  tree.killTree = () => killed.resolve();
+  const pending = run();
+  await Promise.race([killed.promise, pending.then(result => assert.fail(JSON.stringify(result)))]);
+  const keys = ['id:abc123', 'path:COM7', 'probeRef:' + candidate.probeRef];
+  for (const key of keys) assert.equal(lock.acquire([key], { ownerId: 'competitor' }), null, key);
+  exited.resolve(true);
+  assert.equal((await pending).ok, true);
+  const token = lock.acquire(keys, { ownerId: 'competitor' });
+  assert.ok(token);
+  lock.release('competitor', token);
+});
