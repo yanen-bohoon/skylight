@@ -36,6 +36,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     s.host_hub = Some(hub);
     s.waker = Some(waker);
     s.host_cmd = Some(cmd_tx);
+    if let Some(rows) = crate::ui_session::projects() { s.host_projects = rows; }
     if s.host_legacy {
         // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
         // 保留给定向测试与历史证据；正常入口不走这里。B2 起也接受会话控制命令。
@@ -2148,7 +2149,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                             crate::logic_analyzer::LogicAnalyzerState::from_live_capture(cap),
                         );
                     }
-                } else if is_closed_ok || is_opened_ok {
+                } else if is_closed_ok || is_opened_ok || s.logic_live.latest_capture.is_none() {
                     // 打开新会话或关闭会话时必须清掉旧波形，避免跨会话/跨项目残留。
                     s.logic_analyzer = None;
                 }
@@ -2240,6 +2241,14 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 offset_bytes,
                 outcome,
             );
+        }
+        HostEvent::UiProject { key, generation } => {
+            if generation != 0 && generation == crate::ui_session::generation()
+                && crate::ui_session::selected().as_deref() == Some(&key) {
+                s.bench.set_active_project(&key);
+                s.set_logic_project(&key);
+                s.mark_dirty(region::SIDEBAR | region::STATUS | region::TOPBAR | region::OVERLAY);
+            }
         }
         HostEvent::ProjectsList { request_id, outcome } => {
             if request_id != s.projects_seq {
@@ -4246,6 +4255,40 @@ mod tests {
             );
             assert!(s.logic_live.dirty);
             let _ = saw_endpoint_race.load(Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn first_read_after_capture_change_never_uses_previous_cursor() {
+        use crate::logic_live::{LogicLiveEvent, LogicLiveOp, LogicLiveResult, LogicControlAck, parse_samples_page};
+        let mut s = State::default();
+        s.set_logic_project("proj-a");
+        s.logic_live.active_session_id = Some("logic-1".into());
+        let json = host_source::parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"A","generation":3,"revision":2,"width":8,"samples":[0,1],"eof":false,"nextOffset":2,"nextCursor":"c1","complete":true}"#,
+        ).unwrap();
+        for result in [
+            LogicLiveResult::Samples(Ok(parse_samples_page(&json).unwrap())),
+            LogicLiveResult::Started(Ok(LogicControlAck {
+                session_id: Some("logic-1".into()), capture_state: None, dirty: Some(false),
+                revision: Some(3), generation: Some(4), lease_id: None, capture_id: Some("B".into()),
+            })),
+        ] {
+            let request_id = s.logic_live.next_cmd_request_id();
+            assert!(s.logic_live.apply_event(LogicLiveEvent {
+                request_id, is_stop: false, project_key: Some("proj-a".into()),
+                session_id: Some("logic-1".into()), result,
+            }));
+            let op = crate::display::build_live_read_samples_op(&s, "proj-a".into(), "logic-1".into());
+            let LogicLiveOp::ReadSamples { capture_id, generation, cursor, offset_bytes, .. } = op else { panic!() };
+            if generation == Some(3) {
+                assert_eq!(cursor.as_deref(), Some("c1"));
+                assert_eq!(offset_bytes, Some(2));
+            } else {
+                assert_eq!(generation, Some(4));
+                assert_eq!(capture_id.as_deref(), Some("B"));
+                assert_eq!((cursor, offset_bytes), (None, None));
+            }
         }
     }
 

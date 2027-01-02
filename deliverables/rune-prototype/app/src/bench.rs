@@ -1601,7 +1601,7 @@ fn write_json(value: &Json, out: &mut String) {
     }
 }
 
-fn validate_bindings_json(value: &Json) -> Result<Vec<Binding>, BenchFailure> {
+pub(crate) fn validate_bindings_json(value: &Json) -> Result<Vec<Binding>, BenchFailure> {
     let Some(items) = value.as_array() else {
         return Err(invalid_binding("bindings-not-array", "bindings must be an array"));
     };
@@ -2383,6 +2383,8 @@ pub struct BenchUi {
     last_error: Option<BenchFailure>,
     /// item 346 P7：真实 Host `bench_list` 只读实时快照（不含持久 bindings 原文）。
     live_inventory: Option<crate::bench_live::LiveBenchInventory>,
+    live_slots: std::collections::BTreeMap<BindingRole, String>,
+    identified: Option<(String, String, String)>,
     live_unavailable: Option<crate::bench_live::LiveBenchUnavailable>,
     active_project_key: String,
     live_request_seq: u64,
@@ -2408,6 +2410,8 @@ impl BenchUi {
             note: None,
             last_error: None,
             live_inventory: None,
+            live_slots: Default::default(),
+            identified: None,
             live_unavailable: None,
             active_project_key: String::new(),
             live_request_seq: 0,
@@ -2436,6 +2440,8 @@ impl BenchUi {
                     note: None,
                     last_error: Some(invalid.failure()),
                     live_inventory: None,
+                    live_slots: Default::default(),
+                    identified: None,
                     live_unavailable: None,
                     active_project_key: project_key.to_string(),
                     live_request_seq: 0,
@@ -2459,6 +2465,8 @@ impl BenchUi {
                 note: None,
                 last_error: None,
                 live_inventory: None,
+                live_slots: Default::default(),
+                identified: None,
                 live_unavailable: None,
                 active_project_key: project_key.to_string(),
                 live_request_seq: 0,
@@ -2485,6 +2493,8 @@ impl BenchUi {
             note: None,
             last_error: None,
             live_inventory: None,
+            live_slots: Default::default(),
+            identified: None,
             live_unavailable: None,
             active_project_key: project_key.to_string(),
             live_request_seq: 0,
@@ -2500,6 +2510,8 @@ impl BenchUi {
         if self.active_project_key == project_key {
             return;
         }
+        self.live_slots.clear();
+        self.identified = None;
         self.active_project_key = project_key.to_string();
         self.project_key = project_key.to_string();
         self.live_inventory = None;
@@ -2585,6 +2597,10 @@ impl BenchUi {
         if !matches_pending {
             return false;
         }
+        if matches!(&ev.result, LiveBenchResult::Bound(Ok(_)) | LiveBenchResult::Unbound(Ok(_))) {
+            self.live_inventory = None;
+            self.pending_list_request_id = Some(self.pending_list_request_id.unwrap_or(0).max(ev.request_id));
+        }
         match ev.result {
             LiveBenchResult::Listed(Ok(inventory)) => {
                 if inventory.project_key != self.active_project_key {
@@ -2599,6 +2615,8 @@ impl BenchUi {
                 }
                 self.unavailable = None;
                 self.live_unavailable = None;
+                self.live_slots.clear();
+                self.identified = None;
                 self.live_inventory = Some(inventory);
                 self.note = None;
                 true
@@ -2634,8 +2652,17 @@ impl BenchUi {
                 ));
                 true
             }
-            LiveBenchResult::Identified(Ok(_))
-            | LiveBenchResult::Bound(Ok(_))
+            LiveBenchResult::Identified(Ok(value)) => {
+                if value.get("verified").and_then(Json::as_bool) != Some(true) { return false; }
+                let (Some(target), Some(profile), Some(probe)) = (
+                    value.get("targetId").and_then(Json::as_str),
+                    value.get("profileRef").and_then(Json::as_str),
+                    self.live_slots.get(&BindingRole::Probe),
+                ) else { return false };
+                self.identified = Some((probe.clone(), target.into(), profile.into()));
+                true
+            }
+            LiveBenchResult::Bound(Ok(_))
             | LiveBenchResult::Unbound(Ok(_)) => {
                 self.live_unavailable = None;
                 self.note = Some("Host 操作已提交，请刷新实时盘点以核实最新状态".to_string());
@@ -2907,10 +2934,15 @@ impl BenchUi {
                 return Some(binding);
             }
         }
-        self.selected_bench()?.binding(role)
+        self.persisted_binding(role)
     }
 
     pub fn persisted_binding(&self, role: BindingRole) -> Option<&Binding> {
+        if let Some(live) = &self.live_inventory {
+            let id = self.selected_bench_id.as_deref()?;
+            return live.benches.iter().find(|b| b.bench_id == id)?
+                .bindings.iter().find(|binding| binding.role == role);
+        }
         self.selected_bench()?.binding(role)
     }
 
@@ -3493,7 +3525,7 @@ fn send_bench_live_op(
         _ => s.bench.next_live_write_request(&project_key),
     };
     if cmd_tx
-        .try_send(crate::host_source::HostCommand::BenchLive { request_id, op })
+        .try_send(crate::host_source::HostCommand::BenchLive { request_id, op, generation: crate::ui_session::generation() })
         .is_err()
     {
         s.bench.note = Some("Host 命令队列已满，Bench 请求未提交".to_string());
@@ -3538,12 +3570,8 @@ pub(crate) fn request_live_identify(s: &mut State) -> bool {
         s.bench.note = Some("未选择唯一项目（projectKey），拒绝发起 bench_identify".to_string());
         return false;
     };
-    let Some(candidate_id) = s
-        .bench
-        .live_inventory()
-        .and_then(|inv| inv.candidates.first())
-        .map(|c| c.candidate_id.clone())
-    else {
+    s.bench.identified = None;
+    let Some(candidate_id) = s.bench.live_slots.get(&BindingRole::Probe).cloned() else {
         s.bench.note = Some("当前无未绑定候选设备可供识别".to_string());
         return false;
     };
@@ -3559,43 +3587,70 @@ pub(crate) fn request_live_identify(s: &mut State) -> bool {
     )
 }
 
+impl BenchUi {
+    fn choose_candidate(&mut self, candidate_id: &str) -> bool {
+        let Some(inventory) = self.live_inventory() else { return false };
+        let Some(c) = inventory.candidates.iter().find(|c| c.candidate_id == candidate_id) else { return false };
+        let Some(role) = c.role.as_deref().and_then(BindingRole::parse) else { return false };
+        if inventory.observation.stale || !BindingRole::FOUR_SLOTS.contains(&role)
+            || !c.available || !c.identity_verified || !c.online || c.occupied || c.ambiguous {
+            return false;
+        }
+        if self.live_slots.get(&role).is_some_and(|id| id == candidate_id) {
+            self.live_slots.remove(&role);
+            return true;
+        }
+        if role == BindingRole::Probe { self.identified = None; self.pending_write_request_id = None; }
+        self.live_slots.insert(role, candidate_id.to_string());
+        true
+    }
+
+    fn live_bind_request(&self) -> Option<crate::bench_live::LiveBindRequest> {
+        let inv = self.live_inventory()?;
+        if inv.observation.stale || inv.project_key != self.active_project_key { return None; }
+        let (bench_id, expected_revision, target_id, alias, profile_ref) =
+            if let Some(id) = self.selected_bench_id() {
+                let b = inv.benches.iter().find(|b| b.bench_id == id)?;
+                if b.ambiguous || b.occupied || b.bindings.is_empty()
+                    || self.live_slots.keys().any(|role| !b.bindings.iter().any(|slot| slot.role == *role))
+                    || b.channel("ssh").is_some_and(|c| c.bound) { return None; }
+                (Some(id.to_owned()), b.binding_revision, b.target_id.clone(), b.alias.clone(), b.profile_ref.clone())
+            } else {
+                let (probe, target, profile) = self.identified.as_ref()?;
+                if self.live_slots.get(&BindingRole::Probe).is_some_and(|id| id != probe) { return None; }
+                (None, 0, target.clone(), target.clone(), profile.clone())
+            };
+        let mut slots = Vec::new();
+        for role in BindingRole::FOUR_SLOTS {
+            let binding = if let Some(id) = self.live_slots.get(&role) {
+                let c = inv.candidates.iter().find(|c| &c.candidate_id == id)?;
+                if !c.allowed_to_bind || !c.identity_verified || !c.available || !c.online
+                    || c.ambiguous || c.occupied || c.role.as_deref()? != role.as_str() { return None; }
+                Binding::new(role, c.stable_device_id.clone()?, c.identity_source.clone()?)
+            } else if let Some(existing) = self.persisted_binding(role) {
+                existing.clone()
+            } else { continue };
+            slots.push(binding.to_json());
+        }
+        if slots.is_empty() { return None; }
+        let value = Json::Array(slots);
+        validate_bindings_json(&value).ok()?;
+        let mut bindings_json = String::new();
+        write_json(&value, &mut bindings_json);
+        Some(crate::bench_live::LiveBindRequest {
+            project_key: inv.project_key.clone(), bench_id, expected_revision, target_id,
+            alias, profile_ref, bindings_json,
+        })
+    }
+}
+
 pub(crate) fn request_live_bind(s: &mut State) -> bool {
-    let Some(project_key) = s.active_project_key() else {
-        s.bench.note = Some("未选择唯一项目（projectKey），拒绝发起 bench_bind".to_string());
+    let Some(req) = s.bench.live_bind_request() else {
+        s.bench.note = Some("请选择可用槽位并核实目标身份".into());
         return false;
     };
-    let selected = s.bench.live_inventory().and_then(|inv| {
-        s.bench
-            .selected_bench_id()
-            .and_then(|id| inv.benches.iter().find(|b| b.bench_id == id))
-            .or_else(|| inv.benches.first())
-    });
-    let (bench_id, expected_revision, target_id, alias, profile_ref) = match selected {
-        Some(b) => (
-            Some(b.bench_id.clone()),
-            b.binding_revision,
-            b.target_id.clone(),
-            b.alias.clone(),
-            b.profile_ref.clone(),
-        ),
-        None => {
-            s.bench.note = Some("无已选板卡，仅在后端就绪后支持新建绑定".to_string());
-            (None, 0, String::new(), String::new(), String::new())
-        }
-    };
-    send_bench_live_op(
-        s,
-        crate::bench_live::LiveBenchOp::Bind(crate::bench_live::LiveBindRequest {
-            project_key,
-            bench_id,
-            expected_revision,
-            target_id,
-            alias,
-            profile_ref,
-            bindings_json: "[]".to_string(),
-        }),
-        2,
-    )
+    if s.active_project_key().as_deref() != Some(&req.project_key) { return false; }
+    send_bench_live_op(s, crate::bench_live::LiveBenchOp::Bind(req), 2)
 }
 
 pub(crate) fn request_live_unbind(s: &mut State) -> bool {
@@ -3607,7 +3662,7 @@ pub(crate) fn request_live_unbind(s: &mut State) -> bool {
         s.bench
             .selected_bench_id()
             .and_then(|id| inv.benches.iter().find(|b| b.bench_id == id))
-            .or_else(|| inv.benches.first())
+            .filter(|_| inv.project_key == project_key && !inv.observation.stale)
             .map(|b| (b.bench_id.clone(), b.binding_revision))
     }) else {
         s.bench.note = Some("无已选目标板卡可供解绑".to_string());
@@ -4690,6 +4745,7 @@ fn live_closure_view(
     }
     let mut body = col().w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0).scroll(ScrollSpec { stick_bottom: false });
     for bench in &inventory.benches {
+        let id = bench.bench_id.clone();
         let mut cards = row().w_full().gap(8.0);
         for role in BindingRole::FOUR_SLOTS {
             let card = bench.slot_card(role);
@@ -4717,6 +4773,11 @@ fn live_closure_view(
         body = body.child(
             col()
                 .key(format!("bench-live-entry-{}", bench.bench_id))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    s.bench.live_slots.clear();
+                    s.bench.identified = None;
+                    s.bench.selected_bench_id = Some(id.clone());
+                })
                 .w_full()
                 .gap(6.0)
                 .child(text(format!("{} ({}) · rev {}", bench.alias, bench.profile_ref, bench.binding_revision)).font(tokens::UI_12_MED).color(t.text1))
@@ -4726,8 +4787,10 @@ fn live_closure_view(
     if !inventory.candidates.is_empty() {
         body = body.child(text(format!("未绑定候选设备（{}）", inventory.candidates.len())).font(tokens::UI_12_MED).color(t.text2));
         for cand in &inventory.candidates {
+            let id = cand.candidate_id.clone();
             body = body.child(
                 text(format!("{} · {} · status={} · identity={}", cand.candidate_id, cand.channel, cand.status, cand.identity_status))
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| { s.bench.choose_candidate(&id); })
                     .font(tokens::MONO_11)
                     .color(t.text3),
             );
@@ -7514,6 +7577,7 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
             project_key: "proj-a".into(),
             observation: LiveBenchObservation { generation: 2, observed_at: 2.0, stale: false },
             benches: vec![LiveBenchEntry {
+                bindings: vec![Binding::new(BindingRole::Serial, CH340_ID, SERIALIZER)],
                 bench_id: "b1".into(),
                 alias: "dev-board".into(),
                 target_id: "t1".into(),
@@ -7552,7 +7616,7 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         assert!(ui.apply_live_event(LiveBenchEvent {
             request_id: req2,
             project_key: "proj-a".into(),
-            result: LiveBenchResult::Listed(Ok(inv_ok)),
+            result: LiveBenchResult::Listed(Ok(inv_ok.clone())),
         }));
         assert!(ui.has_live_inventory());
         assert!(!ui.is_unavailable());
@@ -7573,5 +7637,27 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
             ui.live_unavailable().map(|e| e.code.as_str()),
             Some(crate::bench_live::CODE_TOOL_NOT_IMPLEMENTED)
         );
+        assert_eq!(ui.persisted_binding(BindingRole::Serial).unwrap().stable_device_id, CH340_ID);
+        let old = ui.next_live_list_request("proj-a");
+        let write = ui.next_live_write_request("proj-a");
+        assert!(ui.apply_live_event(LiveBenchEvent {
+            request_id: write, project_key: "proj-a".into(),
+            result: LiveBenchResult::Unbound(Ok(Json::Null)),
+        }));
+        assert!(!ui.apply_live_event(LiveBenchEvent {
+            request_id: old, project_key: "proj-a".into(),
+            result: LiveBenchResult::Listed(Ok(inv_ok.clone())),
+        }));
+        let mut empty = inv_ok;
+        empty.benches.clear();
+        empty.bench_count = 0;
+        assert!(ui.apply_live_event(LiveBenchEvent {
+            request_id: write, project_key: "proj-a".into(),
+            result: LiveBenchResult::Listed(Ok(empty)),
+        }));
+        assert!(ui.persisted_binding(BindingRole::Serial).is_none());
     }
 }
+
+#[cfg(all(windows, test))]
+include!("../../../../test/product-shell-client.rs");

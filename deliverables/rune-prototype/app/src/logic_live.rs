@@ -501,18 +501,30 @@ impl LogicLiveState {
         request_id <= self.min_cmd_id_after_stop
     }
 
+    fn update_capture(&mut self, generation: Option<u64>, id: Option<&str>) {
+        let generation = generation.unwrap_or(self.generation);
+        if generation == self.generation
+            && (id.is_none() || id == self.active_capture_id.as_deref())
+        {
+            return;
+        }
+        self.generation = generation;
+        self.active_capture_id = id.map(str::to_owned);
+        self.latest_capture = None;
+        self.next_cursor = None;
+        self.next_offset = None;
+        self.eof = false;
+        self.capture_complete_so_far = false;
+        self.capture_reported_explicit = false;
+    }
+
     fn apply_control_ack(&mut self, ack: &LogicControlAck) {
         if let Some(rev) = ack.revision {
             self.revision = rev;
         }
-        if let Some(generation) = ack.generation {
-            self.generation = generation;
-        }
+        self.update_capture(ack.generation, ack.capture_id.as_deref());
         if let Some(lease) = &ack.lease_id {
             self.lease_id = Some(lease.clone());
-        }
-        if let Some(cap_id) = &ack.capture_id {
-            self.active_capture_id = Some(cap_id.clone());
         }
     }
 
@@ -536,7 +548,7 @@ impl LogicLiveState {
                         self.revision = rev;
                     }
                     if let Some(generation) = stopped.generation {
-                        self.generation = generation;
+                        self.update_capture(Some(generation), None);
                     }
                     if let Some(lease) = stopped.lease_id {
                         self.lease_id = Some(lease);
@@ -557,7 +569,7 @@ impl LogicLiveState {
                         self.revision = rev;
                     }
                     if let Some(generation) = stopped.generation {
-                        self.generation = generation;
+                        self.update_capture(Some(generation), None);
                     }
                     // 未确认已停止：强制按未知态处理，禁止显示“已停止”。
                     self.capture_state = CaptureLifecycle::Unknown;
@@ -737,12 +749,9 @@ impl LogicLiveState {
                 self.unavailable = None;
                 self.last_error = None;
                 self.revision = status.revision;
-                self.generation = status.generation;
+                self.update_capture(Some(status.generation), status.capture_id.as_deref());
                 if let Some(lease_id) = status.lease_id {
                     self.lease_id = Some(lease_id);
-                }
-                if let Some(cap_id) = status.capture_id {
-                    self.active_capture_id = Some(cap_id);
                 }
                 self.capture_state = status.capture_state;
                 self.dirty = status.dirty;
@@ -829,7 +838,7 @@ impl LogicLiveState {
                 self.unavailable = None;
                 self.last_error = None;
                 self.revision = page.revision;
-                self.generation = page.generation;
+                self.update_capture(Some(page.generation), Some(&page.capture_id));
                 self.eof = page.eof;
                 self.next_offset = page.next_offset;
                 self.next_cursor = page.next_cursor.clone();
@@ -1004,6 +1013,16 @@ fn call_logic_rpc(
     params_json: &str,
     timeout: Duration,
 ) -> Result<Json, LogicLiveError> {
+    if let Some(epoch) = target.ui_generation() {
+        let result = crate::ui_session::call(epoch, action, params_json, false, timeout)
+            .map_err(|e| LogicLiveError::new(CODE_TRANSPORT, "ui-session", e))?;
+        if result.get("ok").and_then(Json::as_bool) == Some(true) {
+            return Ok(result.get("value").cloned().unwrap_or(Json::Null));
+        }
+        let code = result.get("error").and_then(|e| optional_string(e, "code"))
+            .unwrap_or_else(|| CODE_INVALID_RESPONSE.to_string());
+        return Err(LogicLiveError::new(code, "ui-denied", "Host rejected Logic request"));
+    }
     let body = format!(
         "{{\"action\":\"{}\",\"params\":{params_json},\"client\":{{\"kind\":\"shell\"}}}}",
         json_escape(action)
@@ -1845,6 +1864,27 @@ pub fn execute_logic_stop(
     req: &LogicStopRequest,
     timeout: Duration,
 ) -> LogicLiveResult {
+    if let Some(epoch) = target.ui_generation() {
+        let response = crate::ui_session::call(epoch, "stop", "{}", true, timeout);
+        let reply = response.as_ref().ok();
+        let value = reply.and_then(|reply| reply.get("value"));
+        let ok = reply.and_then(|r| optional_bool(r, "ok")) == Some(true);
+        return LogicLiveResult::Stopped(match value {
+            Some(v) if ok && optional_bool(v, "stopped") == Some(true) => {
+                Ok(parse_stop_value(&req.session_id, v))
+            }
+            Some(v) if optional_bool(v, "accepted") == Some(true) => {
+                let mut err = LogicLiveError::new(CODE_TRANSPORT, "stop-accepted", "STOP 已受理，停机未确认");
+                err.outcome = Some("unknown".into());
+                Err(err)
+            }
+            _ => {
+                let mut err = LogicLiveError::new(CODE_TRANSPORT, "stop-unconfirmed", "STOP 未确认");
+                err.outcome = Some("unknown".into());
+                Err(err)
+            }
+        });
+    }
     let project = match validate_project_key(&req.project_key) {
         Ok(p) => p,
         Err(e) => return LogicLiveResult::Stopped(Err(e)),
@@ -2013,6 +2053,7 @@ mod tests {
         });
         (
             HostTarget {
+                ui_epoch: None,
                 host: "127.0.0.1".into(),
                 port,
                 token: "root-token".into(),
@@ -2025,6 +2066,7 @@ mod tests {
     #[test]
     fn logic_rejects_invalid_project_key_before_network() {
         let dead = HostTarget {
+            ui_epoch: None,
             host: "127.0.0.1".into(),
             port: 1,
             token: "tok".into(),
@@ -2345,6 +2387,7 @@ mod tests {
             let _ = ev_tx.send(ev);
         });
         let target = HostTarget {
+            ui_epoch: None,
             host: "127.0.0.1".into(),
             port,
             token: "tok".into(),
@@ -2533,6 +2576,35 @@ mod tests {
     }
 
     #[test]
+    fn capture_change_discards_only_previous_capture_pagination() {
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-1".into());
+        let page = parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"A","generation":3,"revision":2,"width":8,"samples":[0,1],"eof":false,"nextOffset":2,"nextCursor":"c1","complete":true}"#,
+        ).unwrap();
+        let request_id = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id, is_stop: false, project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Samples(Ok(parse_samples_page(&page).unwrap())),
+        }));
+        state.update_capture(Some(3), Some("A"));
+        assert_eq!(state.next_cursor.as_deref(), Some("c1"));
+        assert_eq!(state.next_offset, Some(2));
+        state.apply_control_ack(&LogicControlAck {
+            session_id: Some("logic-1".into()), capture_state: None, dirty: Some(false),
+            revision: Some(3), generation: Some(3), lease_id: None, capture_id: Some("B".into()),
+        });
+        assert_eq!(state.active_capture_id.as_deref(), Some("B"));
+        assert!(state.latest_capture.is_none() && !state.eof);
+        assert_eq!((state.next_cursor.take(), state.next_offset), (None, None));
+        state.next_offset = Some(4);
+        state.update_capture(Some(4), Some("B"));
+        assert_eq!(state.next_offset, None);
+    }
+
+    #[test]
     fn pagination_accumulates_pages_and_records_sample_start_jump() {
         let mut state = LogicLiveState::default();
         state.set_project_key("proj-a");
@@ -2576,6 +2648,7 @@ mod tests {
     #[test]
     fn read_samples_rejects_limit_above_host_max_16384_before_network() {
         let dead = HostTarget {
+            ui_epoch: None,
             host: "127.0.0.1".into(),
             port: 1,
             token: "tok".into(),

@@ -58,10 +58,10 @@ function createHarness({
   fakeOptions = {},
   sessionOptions = {},
   maxSessions,
+  authorizer = createControlAuthorizer(),
 } = {}) {
   const fake = createFakeProbeTransport(fakeOptions);
   const records = [];
-  const authorizer = createControlAuthorizer();
   const lock = new PhysicalPortLock();
   let enumerateCalls = 0;
   let transportCalls = 0;
@@ -666,4 +666,48 @@ test('maxSessions bounds concurrently open logic sessions without touching a sec
   } finally {
     await h.service.dispose();
   }
+});
+
+test('capture rechecks device control and live project after audit preflight before any write', async () => {
+  for (const revoke of [h => h.authorizer.revoke(SCOPE, h.record, 7), h => h.setLive(null)]) {
+    const h = createHarness();
+    try {
+      const { sessionId } = (await h.open()).value;
+      const before = h.fake.writes.length;
+      h.audit.ensureWritable = async () => { revoke(h); return true; };
+      const result = await h.captureAction('start_stream', sessionId, { config: CONFIG });
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, LOGIC_ERROR_CODES.AUTHORIZATION_DENIED);
+      assert.equal(result.executed, false);
+      assert.equal(h.fake.writes.length, before);
+    } finally { await h.service.dispose(); }
+  }
+});
+
+test('device grant expiry during preflight blocks all capture effects and is audited', async () => {
+  let now = 100;
+  const h = createHarness({ authorizer: createControlAuthorizer({ now: () => now, ttlMs: 50 }) });
+  try {
+    const { sessionId } = (await h.open()).value;
+    const before = h.fake.writes.length;
+    h.audit.ensureWritable = async () => { now += 51; return true; };
+    const result = await h.captureAction('start_burst', sessionId, { config: CONFIG });
+    assert.equal(result.error.code, LOGIC_ERROR_CODES.AUTHORIZATION_DENIED);
+    assert.equal(result.error.details.reason, 'grant-expired');
+    assert.equal(result.executed, false);
+    assert.equal(h.fake.writes.length, before);
+    assert.equal(h.audit.records.at(-1).outcome, 'blocked');
+  } finally { await h.service.dispose(); }
+});
+
+test('failed initialization with restart-required handles keeps the physical reservation through dispose', async () => {
+  const h = createHarness();
+  h.fake.transport.open = () => { throw new Error('initialization failed'); };
+  h.fake.transport.resourceStatus = () => ({ resourceReclaim: 'requires-process-restart' });
+  assert.equal((await h.open()).ok, false);
+  assert.equal(h.service.sessions().length, 1);
+  assert.equal((await h.open()).error.code, LOGIC_ERROR_CODES.LEASE_CONFLICT);
+  assert.equal(h.transportCalls, 1);
+  await h.service.dispose();
+  assert.equal(h.service.sessions().length, 1);
 });

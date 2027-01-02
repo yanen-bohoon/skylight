@@ -1,319 +1,293 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, mkdirSync, rmSync, renameSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { createBenchShellPipe } from '../host/bench-shell-pipe.js';
+import { createHostServices } from '../app/services.mjs';
+import { createHostServer } from '../host/host-server.js';
+import { createFakeProbeTransport, sampleDevice, SERIAL_A } from './logic-test-helpers.mjs';
 
-test('unverified launch has no fallback or request entry', () => {
-  const host = createBenchShellPipe({});
-  assert.deepEqual(Object.keys(host), ['open', 'emergencyStop']);
-  assert.throws(() => host.open({ rootToken: 'fake', kind: 'shell' }), /denied/);
-  assert.throws(() => host.open(), /denied/);
+async function fixture(t, options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ui-session-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  const folder = join(dir, 'workspace');
+  mkdirSync(folder);
+  const other = join(dir, 'other');
+  mkdirSync(other);
+  let now = Date.now(), reads = 0, opens = 0, closes = 0;
+  const blocked = Promise.withResolvers(), released = Promise.withResolvers();
+  const services = createHostServices({
+    dataDir: join(dir, 'data'), logsDir: join(dir, 'logs'), now: () => now,
+    env: { DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__', SKYLIGHT_BENCH_LIST: '1' },
+    benchReadDeviceDirectory: async () => { reads++; return []; },
+    logicMcpEnabled: true,
+    logicSessionOptions: { closeTimeoutMs: 60 },
+    logicEnumerateDevices: async () => {
+      if (opens && !options.close) { blocked.resolve(); await released.promise; }
+      return [sampleDevice()];
+    },
+    logicTransportFactory: async () => {
+      opens++;
+      await options.beforeOpen?.();
+      const { transport } = createFakeProbeTransport();
+      return { ...transport, resourceStatus: options.status,
+        close() { closes++; released.resolve(); return options.close ? options.close() : transport.close(); },
+      };
+    },
+  });
+  t.after(() => services.dispose());
+  const { key } = await services.projects.create({ name: 'Lab', folders: [folder] });
+  const second = await services.projects.create({ name: 'Other', folders: [other] });
+  const ui = services.uiSession;
+  const params = { project: key };
+  const request = (token, action, generation = 0, args = params) => ui.dispatch(token, { action, generation, params: args });
+  const select = (token, project = key) => request(token, 'select', 0, { key: project });
+  const launch = () => {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    t.after(() => child.kill());
+    return { child, token: ui.attach(child) };
+  };
+  return { ui, services, launch, request, select, key, second, folder, blocked, params, released,
+    async stopAudit() {
+      await services.audit.ensureWritable();
+      return JSON.parse(readFileSync(join(dir, 'data', 'host-audit.json'), 'utf8')).entries
+        .filter(e => e.action === 'shell-emergency-stop').map(e => [e.details.reason, e.outcome]);
+    },
+    expire() { now += 600000; }, counts: () => ({ reads, opens, closes }) };
+}
+
+test('unverified launch has no fallback or request entry', async t => {
+  const { ui, request, select, counts, key } = await fixture(t);
+  assert.throws(() => ui.attach({ pid: process.pid, kind: 'shell' }));
+  assert.throws(() => ui.attach(null));
+  assert.equal((await select(undefined)).ok, false);
+  assert.equal((await select('root')).ok, false);
+  assert.equal((await request('', 'bench.list')).ok, false);
+  assert.equal((await request('agent', 'bench.list', 1, { project: key, kind: 'shell' })).ok, false);
+  assert.equal((await ui.stop(undefined)).ok, false);
+  assert.deepEqual(counts(), { reads: 0, opens: 0, closes: 0 });
 });
 
-test('private shell with a real, device-free Windows child', {
-  timeout: 30000,
-}, async t => {
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
-    return t.skip('The private pipe launcher uses Windows x64 STARTUPINFOEXW layouts');
-  }
-  const compiler = spawnSync('gcc', ['-dumpmachine'], { encoding: 'utf8' });
-  if (compiler.error?.code === 'ENOENT') {
-    return t.skip('GCC is required to compile the device-free Windows child fixture');
-  }
-  assert.ifError(compiler.error);
-  assert.equal(compiler.status, 0, compiler.stderr);
-  const installRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'bench-shell-')));
-  const image = path.join(installRoot, 'SkylightShell.exe');
-  t.after(() => rmSync(installRoot, { recursive: true, force: true, maxRetries: 10 }));
-  execFileSync('gcc', [path.join(import.meta.dirname, 'bench-shell-child.c'), '-o', image]);
-  const sha256 = createHash('sha256').update(readFileSync(image)).digest('hex');
-  const previous = process.env.BENCH_TEST_SECRET;
-  process.env.BENCH_TEST_SECRET = 'must not leak';
-  t.after(() => {
-    if (previous === undefined) delete process.env.BENCH_TEST_SECRET;
-    else process.env.BENCH_TEST_SECRET = previous;
+test('private shell with a real, device-free Windows child', { timeout: 30000 }, async t => {
+  const { ui, launch, key, request, select, counts, second } = await fixture(t);
+  const { token, child } = launch();
+  assert.ok(child.pid > 0);
+  assert.notEqual(child.pid, process.pid);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(child.spawnargs.includes(token), false);
+  assert.throws(() => ui.attach(child));
+  assert.equal((await request(token, 'bench.list')).ok, false);
+  assert.equal((await select(token, 'missing')).ok, false);
+  const first = await select(token);
+  assert.equal(first.ok, true);
+  assert.equal(first.value.projectKey, key);
+  const epoch = first.value.generation;
+  assert.ok(epoch > 0);
+  assert.equal((await request('root', 'bench.list', epoch)).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch + 1)).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: second.key })).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: key, agent: 'cli' })).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: key, root: true })).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: key, client: { kind: 'shell' } })).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: key, scope: 'global' })).ok, false);
+  assert.equal((await request(token, 'bench.list', epoch, { project: key, token })).ok, false);
+  assert.equal((await request(token, 'host.shutdown', epoch)).ok, false);
+  assert.equal((await request(token, 'bench.bind', epoch)).ok, false);
+  assert.equal((await request(token, 'logic.capture', epoch, { action: 'stop', projectKey: key })).ok, false);
+  assert.equal(counts().reads, 0);
+  const list = await request(token, 'bench.list', epoch);
+  assert.equal(list.ok, true);
+  assert.equal(list.value.projectKey, key);
+  assert.deepEqual(list.value.benches, []);
+  assert.deepEqual(list.value.candidates, []);
+  assert.ok(counts().reads > 0);
+  const switched = await select(token, second.key);
+  assert.equal(switched.ok, true);
+  assert.equal(switched.value.projectKey, second.key);
+  assert.ok(switched.value.generation > epoch);
+  assert.equal((await request(token, 'bench.list', epoch)).ok, false);
+  assert.equal((await request(token, 'bench.list', switched.value.generation)).ok, false);
+  const exited = once(child, 'exit');
+  child.stdin.end();
+  await exited;
+  assert.equal((await select(token)).ok, false);
+  assert.equal((await ui.stop(token)).ok, false);
+  const next = launch();
+  assert.notEqual(next.token, token);
+  assert.equal((await select(token)).ok, false);
+  assert.equal((await select(next.token)).ok, true);
+});
+
+test('expiry, directory replacement, registration changes and revocation invalidate live grants', async t => {
+  const { ui, services, launch, request, select, key, folder, expire, counts } = await fixture(t);
+  const { token } = launch();
+  const first = await select(token);
+  assert.equal(first.ok, true);
+  renameSync(folder, folder + '-old');
+  mkdirSync(folder);
+  assert.equal((await request(token, 'bench.list', first.value.generation)).ok, false);
+  const next = await select(token);
+  assert.equal(next.ok, true);
+  await services.projects.rename({ key, name: 'Changed' });
+  assert.equal((await request(token, 'bench.list', next.value.generation)).ok, false);
+  const live = await select(token);
+  assert.equal(live.ok, true);
+  services.controlAuthorizer.revoke({ level: 'project', projectKey: key });
+  assert.equal((await request(token, 'bench.list', live.value.generation)).ok, false);
+  assert.equal((await select(token)).ok, false);
+  expire();
+  assert.equal((await ui.stop(token)).ok, false);
+  assert.equal(counts().reads, 0);
+});
+
+test('STOP bypasses a blocked enumeration and closes only the launched session', { timeout: 10000 }, async t => {
+  const { ui, services, launch, request, select, key, blocked, counts } = await fixture(t);
+  const { token } = launch();
+  const { generation } = (await select(token)).value;
+  const logic = args => request(token, 'logic.session', generation, { projectKey: key, ...args });
+  const opened = await logic({ action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+  assert.equal(opened.ok, true);
+  assert.equal(services.logic.sessions().length, 1);
+  assert.equal(counts().opens, 1);
+  const waiting = logic({ action: 'list' });
+  await blocked.promise;
+  assert.equal((await logic({ action: 'list' })).ok, false);
+  assert.equal((await ui.stop('root')).ok, false);
+  assert.equal(counts().closes, 0);
+  const stopped = await ui.stop(token);
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.stopped, true);
+  assert.equal((await waiting).ok, false);
+  assert.equal(counts().closes, 1);
+  assert.equal(services.logic.sessions().length, 0);
+  assert.equal((await select(token)).ok, false);
+  assert.equal((await ui.stop(token)).ok, true);
+  assert.equal(counts().closes, 1);
+});
+
+test('project revocation cancels a blocked request and releases the owned Logic lease', { timeout: 10000 }, async t => {
+  const { services, launch, request, select, key, second, blocked, counts } = await fixture(t);
+  const { token } = launch();
+  const { generation } = (await select(token)).value;
+  const logic = args => request(token, 'logic.session', generation, { projectKey: key, ...args });
+  const opened = await logic({ action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+  assert.equal(opened.ok, true);
+  const waiting = logic({ action: 'list' });
+  await blocked.promise;
+  services.controlAuthorizer.revoke({ level: 'project', projectKey: second.key });
+  assert.equal(services.logic.sessions().length, 1);
+  services.controlAuthorizer.revoke({ level: 'project', projectKey: key });
+  assert.equal((await waiting).ok, false);
+  assert.equal((await select(token)).ok, false);
+  assert.equal(counts().closes, 1);
+  assert.equal(services.logic.sessions().length, 0);
+  assert.equal((await select(token, second.key)).ok, false);
+});
+
+test('UI cannot take over or stop another client’s Logic session in the same project', async t => {
+  const { services, launch, request, select, key, counts, ui } = await fixture(t);
+  const scope = { level: 'project', projectKey: key };
+  const client = { kind: 'mcp', pid: process.pid };
+  const opened = await services.logic.command({
+    action: 'logic.session', client,
+    ctx: { scope, controlAuthorizer: services.controlAuthorizer, liveAuthorize: () => ({ scope, record: client }) },
+    params: { projectKey: key, action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A },
   });
+  assert.equal(opened.ok, true);
+  const { token } = launch();
+  const { generation } = (await select(token)).value;
+  const denied = await request(token, 'logic.session', generation,
+    { action: 'close', projectKey: key, sessionId: opened.value.sessionId });
+  assert.equal(denied.ok, false);
+  assert.equal((await ui.stop(token)).ok, true);
+  assert.equal(counts().closes, 0);
+  assert.equal(services.logic.sessions().length, 1);
+});
 
-  let project, controller, received, checks = 0;
-  let allowed = true;
-  let writable = false;
-  function renew(ms) {
-    controller = new AbortController();
-    project = Object.freeze({
-      projectKey: 'lab', folder: installRoot, signal: controller.signal,
-      expiresAt: ms === undefined ? undefined : Date.now() + ms,
+test('ordinary Host endpoints cannot mint or substitute a UI session', async t => {
+  const { ui, launch, key, counts } = await fixture(t);
+  const server = createHostServer({ uiSession: ui });
+  const port = await server.listen();
+  t.after(() => server.close());
+  const send = (route, token, body) => fetch('http://127.0.0.1:' + port + route, {
+    method: 'POST', headers: { 'x-skylight-token': token }, body: JSON.stringify(body),
+  });
+  const { token } = launch();
+  const select = { action: 'select', generation: 0, params: { key } };
+  assert.equal((await send('/ui/issue', token, {})).status, 404);
+  assert.equal((await send('/ui/session', 'root', select)).status, 401);
+  assert.equal((await send('/ui/stop', 'agent', {})).status, 401);
+  assert.equal((await send('/ui/session', token, select)).status, 200);
+  assert.equal((await send('/ui/session', token, { ...select, kind: 'shell' })).status, 401);
+  assert.equal((await send('/ui/stop', token, {})).status, 200);
+  assert.equal((await send('/ui/session', token, select)).status, 401);
+  assert.equal(counts().opens, 0);
+});
+
+test('ordinary close cannot hide unconfirmed transport release from STOP or free the probe', { timeout: 15000 }, async t => {
+  for (const options of [
+    { close: () => new Promise(() => {}) },
+    { close: () => { throw new Error('close failed'); } },
+    { close: () => ({ transportUnconfirmed: true }) },
+    { close: () => true, status: () => ({ resourceReclaim: 'requires-process-restart' }) },
+    { close: () => true, status: () => ({ nativeHandlesReclaimPending: true }) },
+  ]) {
+    const { ui, services, launch, request, select, key, counts, second, stopAudit } = await fixture(t, options);
+    const { token } = launch();
+    const { generation } = (await select(token)).value;
+    const logic = args => request(token, 'logic.session', generation, { projectKey: key, ...args });
+    const open = () => logic({ action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+    const opened = await open();
+    assert.equal(opened.ok, true);
+    const closed = await logic({ action: 'close', sessionId: opened.value.sessionId });
+    assert.equal(closed.ok, false);
+    assert.equal(closed.error.code, 'logic/state-unknown');
+    assert.equal(services.logic.sessions().length, 1);
+    assert.equal((await open()).ok, false);
+    assert.equal((await select(token, second.key)).ok, false);
+    const stop = await ui.stop(token);
+    assert.equal(stop.ok, false);
+    assert.equal(stop.value.accepted, true);
+    assert.equal(stop.value.stopped, false);
+    assert.deepEqual(await ui.stop(token), stop);
+    assert.equal(services.logic.sessions()[0].quarantined, true);
+    assert.deepEqual((await stopAudit()).sort(), [['accepted', 'succeeded'], ['unconfirmed', 'failed']]);
+    assert.equal(services.logic.sessions().length, 1);
+    assert.deepEqual(counts(), { reads: 0, opens: 1, closes: 1 });
+  }
+});
+
+test('STOP is accepted during a hung open and expiry or switch also fence late transports', { timeout: 10000 }, async t => {
+  for (const reason of ['stop', 'expire', 'switch']) {
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const { ui, services, launch, request, select, key, counts, second, expire, released } = await fixture(t, {
+      beforeOpen() { entered.resolve(); return resume.promise; },
     });
-    received = Promise.withResolvers();
-  }
-  function fixture(data = 's1 bench.list\n') {
-    writeFileSync(path.join(installRoot, 'fixture.txt'), data);
-  }
-  const lookups = new WeakMap();
-  const options = {
-    installRoot, sha256,
-    trustedInstall(file) { checks++; return file === image; },
-    withExclusiveLaunch(launch) { launch(); return true; },
-    currentProject: () => project,
-    createGrants({ connection, authenticatedPipe, selector }) {
-      lookups.set(connection, authenticatedPipe);
-      const pipe = authenticatedPipe(connection);
-      assert.ok(Object.isFrozen(pipe) && pipe.hostCreated && pipe.privatePipe && pipe.sameUser && pipe.sameLoginSession);
-      assert.ok(Object.isFrozen(pipe.request) && Object.isFrozen(selector));
-      assert.equal(pipe.request.connection, connection);
-      assert.equal(pipe.request.session, pipe.session);
-      assert.equal(pipe.request.selector, selector);
-      assert.equal(authenticatedPipe(connection).request, pipe.request);
-      let consumed = false;
-      return {
-        authenticatedShell: peer => authenticatedPipe(peer)?.session,
-        hasAccess: (session, context) => pipe.isCurrent() && context.action === selector.action
-          && session === pipe.session && options.hasAccess(session, context),
-        hasWriteAccess: (session, context) => writable && pipe.isCurrent() && session === pipe.session
-          && context.action === selector.action,
-        commit(peer, context, start) {
-          if (consumed || peer !== connection || !pipe.isCurrent()) return false;
-          consumed = true;
-          return start();
-        },
-      };
-    },
-    createBinding({ authenticatedShell, hasAccess }) {
-      return {
-        capture(peer, selector) {
-          const session = authenticatedShell(peer);
-          const { projectKey, generation, signal } = session;
-          const context = Object.freeze({ projectKey, generation, signal, ...selector });
-          return hasAccess(session, context) ? context : null;
-        },
-        async run(peer, ticket, handlers) {
-          const prepared = await handlers.prepare(ticket);
-          if (hasAccess(authenticatedShell(peer), ticket)) await handlers.commit(ticket, prepared);
-        },
-      };
-    },
-    hasAccess(session, context) {
-      return allowed && session.generation === context.generation && session.signal === context.signal
-        && session.projectKey === context.projectKey && session.actor === 'human' && session.kind === 'shell';
-    },
-
-    prepare(context) {
-      received.resolve(context);
-      return new Promise(resolve => context.signal.addEventListener('abort', resolve, { once: true }));
-    },
-    commit() { assert.fail('invalidated request reached commit'); },
-  };
-  const host = createBenchShellPipe(options);
-  t.after(host.emergencyStop);
-  renew();
-  fixture();
-  for (const change of [
-    { installRoot: '.' }, { sha256: 'fake' }, { trustedInstall: () => false },
-    { withExclusiveLaunch: () => true }, { withExclusiveLaunch: launch => { launch(); return false; } },
-    { currentProject: () => ({ ...project }) }, { currentProject: () => ({ rootToken: 'fake' }) },
-    ...[{ actor: 'agent' }, { agent: true }, { projectKey: ' lab' }, { folder: image }, { expiresAt: 0 }]
-      .map(fields => {
-        const invalid = Object.freeze({ ...project, ...fields });
-        return { currentProject: () => invalid };
-      }),
-  ]) assert.throws(() => createBenchShellPipe({ ...options, ...change }).open(), /denied/);
-
-  // Keep real process creation, corrupt only the child comparison evidence.
-  const koffi = createRequire(import.meta.url)('koffi');
-  const load = koffi.load;
-  for (const mismatch of ['sid', 'logon', 'session']) {
-    let injected = false;
-    let queries = 0;
-    const mock = t.mock.method(koffi, 'load', name => {
-      const library = load(name);
-      if (name !== 'advapi32.dll') return library;
-      return { func(signature) {
-        const native = library.func(signature);
-        if (signature.includes('EqualSid') && mismatch === 'sid') return () => {
-          injected = true;
-          return 0;
-        };
-        if (!signature.includes('GetTokenInformation')) return native;
-        return (...args) => {
-          const ok = native(...args);
-          if (++queries > 3 && args[1] === (mismatch === 'logon' ? 10 : 12) && mismatch !== 'sid') {
-            injected = true;
-            args[2][mismatch === 'logon' ? 8 : 0] ^= 1;
-          }
-          return ok;
-        };
-      } };
-    });
-    try {
-      assert.throws(() => host.open(), /denied/);
-      assert.ok(injected, mismatch);
-    } finally { mock.mock.restore(); }
-  }
-
-  async function start(mode = 's', ms, frame = 'bench.list') {
-    renew(ms);
-    fixture(mode + '1 ' + frame + '\n');
-    const before = checks;
-    const session = host.open();
-    assert.equal(checks, before + 1);
-    assert.throws(() => host.open(), /denied/);
-    const context = await Promise.race([received.promise, session.closed]);
-    assert.equal(context.action, frame.split(' ')[0], String(context));
-    assert.equal(context.operation, frame.split(' ')[1]);
-    assert.equal(context.projectKey, 'lab');
-    assert.equal(context.isCurrent(), true);
-    const lookup = lookups.get(context.connection);
-    const shell = lookup(context.connection).session;
-    assert.ok(Object.isFrozen(shell) && shell.pid > 0 && shell.pid !== process.pid);
-    assert.equal(shell.folder, installRoot);
-    assert.equal(shell.generation, context.generation);
-    assert.equal(lookup({ ...context.connection }), null);
-    assert.equal(lookup({ ...shell, rootToken: 'fake' }), null);
-    return { ...session, context };
-  }
-  // A second inheritable Host handle must not pass the launch allowlist.
-  const kernel = koffi.load('kernel32.dll');
-  const event = kernel.func('uint64 CreateEventW(void*, int, int, void*)')(null, 1, 0, null);
-  assert.ok(event);
-  const sentinel = path.join(installRoot, 'sentinel.txt');
-  try {
-    writeFileSync(sentinel, String(event));
-    assert.ok(kernel.func('int SetHandleInformation(uint64, uint32, uint32)')(event, 1, 1));
-    const isolated = await start();
-    isolated.close();
-    assert.equal(await isolated.closed, 'closed');
-    assert.equal(kernel.func('uint32 WaitForSingleObject(uint64, uint32)')(event, 0), 258);
-  } finally {
-    kernel.func('int CloseHandle(uint64)')(event);
-    rmSync(sentinel, { force: true });
-  }
-  for (const [mode, reason] of [['d', 'disconnect'], ['x', 'exit'], ['s', 'expired']]) {
-    const session = await start(mode, reason === 'expired' ? 700 : undefined);
-    assert.equal(await session.closed, reason);
-    assert.equal(session.context.signal.aborted, true);
-    assert.equal(session.context.isCurrent(), false);
-  }
-  const old = await start();
-  controller.abort();
-  assert.equal(old.context.signal.aborted, true);
-  assert.equal(await old.closed, 'revoked');
-  const next = await start('s', undefined, 'logic.session list');
-  old.close();
-  assert.equal(old.context.isCurrent(), false);
-  assert.equal(lookups.get(old.context.connection)(old.context.connection), null);
-  assert.ok(next.context.generation > old.context.generation);
-  assert.equal(next.context.isCurrent(), true);
-  project = Object.freeze({ ...project, projectKey: 'other' });
-  assert.equal(next.context.isCurrent(), false);
-  assert.equal(await next.closed, 'revoked');
-
-  for (const data of ['{"rootToken":"fake"}', '{"kind":"shell","pid":1}', '{"event":"click","trusted":true}',
-    'request 12', 'bench.list agent', 'logic.session', 'logic.capture fake', 'bench.list\nbench.bind', 'x'.repeat(1500)]) {
-    renew();
-    fixture('s1 ' + data + '\n');
-    const session = host.open();
-    assert.equal(await Promise.race([received.promise, session.closed]), 'protocol');
-  }
-  renew();
-  fixture('s1 bench.bind\n');
-  assert.equal(await Promise.race([received.promise, host.open().closed]), 'revoked');
-  writable = true;
-  const write = await start('s', undefined, 'bench.bind');
-  writable = false;
-  assert.equal(await write.closed, 'revoked');
-  const invalid = await start();
-  project = null;
-  assert.equal(await invalid.closed, 'revoked');
-
-  for (const race of ['none', 'prepare', 'commit', 'abort']) {
-    renew();
-    fixture();
-    const gate = Promise.withResolvers();
-    const finished = Promise.withResolvers();
-    let commits = 0;
-    const local = createBenchShellPipe({
-      ...options,
-      prepare(context) { received.resolve(context); return gate.promise; },
-      commit(context, value) {
-        assert.equal(context.start(() => ++commits), 1);
-        assert.equal(context.start(() => ++commits), false);
-        assert.equal(value, 123);
-        assert.equal(context.isCurrent(), true);
-        if (race === 'commit') allowed = false;
-        finished.resolve();
-      },
-    });
-    const run = local.open();
-    const context = await received.promise;
-    assert.equal(context.start(() => ++commits), false);
-    if (race === 'prepare') allowed = false;
-    if (race === 'abort') controller.abort();
-    gate.resolve(123);
-    if (race === 'none') {
-      await finished.promise;
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(context.isCurrent(), false);
-      assert.equal(lookups.get(context.connection)(context.connection), null);
-      run.close();
+    const { token } = launch();
+    const { generation } = (await select(token)).value;
+    const opening = request(token, 'logic.session', generation,
+      { projectKey: key, action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+    await entered.promise;
+    if (reason === 'stop') {
+      const accepted = await ui.stop(token);
+      assert.equal(accepted.value.accepted, true);
+      assert.equal(accepted.value.stopped, false);
+      assert.equal(accepted.value.captureState, 'stopping');
+      assert.equal((await select(token)).ok, false);
+    } else {
+      if (reason === 'expire') expire();
+      assert.equal((await select(token, second.key)).ok, false);
     }
-    assert.equal(await run.closed, race === 'none' ? 'closed' : 'revoked');
-    assert.equal(commits, ['none', 'commit'].includes(race) ? 1 : 0);
-    allowed = true;
+    assert.equal(counts().closes, 0);
+    resume.resolve();
+    assert.equal((await opening).ok, false);
+    await released.promise;
+    assert.equal(services.logic.sessions().length, 0);
+    assert.equal(counts().closes, 1);
+    assert.equal((await request(token, 'bench.list', generation)).ok, false);
+    if (reason === 'stop') assert.equal((await ui.stop(token)).value.stopped, true);
+    if (reason === 'switch') assert.equal((await select(token, second.key)).ok, true);
   }
-  for (const frame of ['bench.list', '0 bench.list', '01 bench.list', '2 bench.list',
-    '1 bench.list {"request":{}}', '1 bench.list {"selector":"bench.bind"}']) {
-    renew();
-    fixture('s' + frame + '\n');
-    assert.equal(await Promise.race([received.promise, host.open().closed]), 'protocol');
-  }
-
-  // Repeat the same frame after commit, then send a genuine second request
-  // for the same action. Reusing its number with another action must fail.
-  renew();
-  fixture('r1 bench.list\n1 bench.list\n2 bench.list\n2 bench.bind\n');
-  const requests = [];
-  const effects = [];
-  const committed = [Promise.withResolvers(), Promise.withResolvers()];
-  const replay = createBenchShellPipe({
-    ...options,
-    createGrants(deps) {
-      requests.push(deps.authenticatedPipe(deps.connection).request);
-      return options.createGrants(deps);
-    },
-    prepare: ctx => ctx.action,
-    commit(ctx, action) {
-      ctx.start(() => effects.push(action));
-      ctx.start(() => effects.push('duplicate'));
-      committed[effects.length - 1]?.resolve();
-    },
-  });
-  const run = replay.open();
-  const release = index => writeFileSync(path.join(installRoot, 'frame-' + index), '');
-  try {
-    release(0);
-    await Promise.race([committed[0].promise, run.closed]);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(effects, ['bench.list']);
-    assert.equal(requests.length, 1);
-    release(1);
-    release(2);
-    await Promise.race([committed[1].promise, run.closed]);
-    await new Promise(resolve => setImmediate(resolve));
-    release(3);
-    assert.equal(await run.closed, 'protocol');
-    assert.deepEqual(effects, ['bench.list', 'bench.list']);
-    assert.equal(requests.length, 2);
-    assert.notEqual(requests[0], requests[1]);
-    assert.equal(requests[0].connection, requests[1].connection);
-    assert.equal(requests[0].session, requests[1].session);
-  } finally { run.close(); }
-  const last = await start();
-  host.emergencyStop();
-  assert.equal(last.context.signal.aborted, true);
-  assert.equal(await last.closed, 'emergency-stop');
-  assert.throws(() => host.open(), /denied/);
 });

@@ -196,7 +196,13 @@ function structuredTransportFault(error, {
   return details;
 }
 
+export function releaseUnconfirmed(state) {
+  return !!(state?.transportUnconfirmed || state?.nativeHandlesReclaimPending
+    || state?.resourceReclaim === 'requires-process-restart');
+}
+
 export class LogicSession {
+  #openReleaseUnconfirmed = false;
   #adapter;
   #transport;
   #parser = new LogicStreamParser();
@@ -676,10 +682,10 @@ export class LogicSession {
     }, Math.max(1, timeoutMs));
     this.#waiters.set(key, { resolve: resolveWaiter, timer, opcode, seq });
     const writeController = new AbortController();
-    const writeFailure = Promise.resolve().then(() => {
+    const writeFailure = (async () => {
       if (typeof this.#transport.write !== 'function') throw new Error('transport has no write()');
       return this.#transport.write(frame, { timeoutMs, signal: writeController.signal });
-    }).then(() => null, (error) => error ?? new Error('logic transport write failed'));
+    })().then(() => null, (error) => error ?? new Error('logic transport write failed'));
     const result = await Promise.race([
       promise,
       writeFailure.then((error) => (error === null ? new Promise(() => {}) : { kind: 'write-error', error })),
@@ -779,32 +785,40 @@ export class LogicSession {
     };
   }
 
-  async #command({ opcode, payload, timeoutMs, client = null }) {
+  async #command({ opcode, payload, timeoutMs, client = null, authorize }) {
+    const denied = authorize?.();
+    if (denied) return { kind: 'denied', error: denied, executed: false, outcome: 'not-executed' };
     const result = await this.#sendLocked({ opcode, payload, timeoutMs });
     const failure = this.#responseStatus(result, opcode, { timeoutMs, client });
     if (failure.kind !== 'response') return failure;
     return result;
   }
 
-  async initialize({ client = null } = {}) {
+  async initialize({ client = null, authorize } = {}) {
     if (this.#linkState !== 'opening') {
       return logicError(LOGIC_ERROR_CODES.BUSY, 'logic session was already initialized', { reason: 'already-initialized' });
     }
     try {
       if (typeof this.#transport.open === 'function') await this.#transport.open();
     } catch (error) {
+      this.#openReleaseUnconfirmed = releaseUnconfirmed(error);
       this.#linkState = 'disconnected';
       return mapValidity(logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'failed to open logic transport', {
         reason: 'transport-open-failed',
         detail: error instanceof Error ? error.message : String(error),
       }), { executed: false, outcome: 'not-executed' });
     }
+    const denied = authorize?.();
+    if (denied) {
+      await this.#abortInitialization();
+      return denied;
+    }
     this.#linkState = 'open';
     this.#startPump();
     try {
       const hello = await this.#withWriteLock(() => this.#command({
         opcode: SKY_OPCODES.HELLO,
-        timeoutMs: this.#timeouts.handshake,
+        timeoutMs: this.#timeouts.handshake, authorize,
       }));
       if (hello.kind !== 'response') {
         await this.#abortInitialization();
@@ -830,7 +844,7 @@ export class LogicSession {
       this.#firmware = decodedHello;
       const caps = await this.#withWriteLock(() => this.#command({
         opcode: SKY_OPCODES.CAPABILITIES,
-        timeoutMs: this.#timeouts.handshake,
+        timeoutMs: this.#timeouts.handshake, authorize,
       }));
       if (caps.kind !== 'response' || caps.status !== SKY_STATUS.OK) {
         await this.#abortInitialization();
@@ -847,7 +861,7 @@ export class LogicSession {
       this.#capabilities = decodedCaps;
       const status = await this.#withWriteLock(() => this.#command({
         opcode: SKY_OPCODES.STATUS,
-        timeoutMs: this.#timeouts.handshake,
+        timeoutMs: this.#timeouts.handshake, authorize,
       }));
       if (status.kind !== 'response' || status.status !== SKY_STATUS.OK) {
         await this.#abortInitialization();
@@ -883,11 +897,7 @@ export class LogicSession {
   }
 
   async #abortInitialization() {
-    this.#linkState = 'closing';
-    this.#closed = true;
-    this.#unsubscribeAll();
-    try { await this.#transport.close?.(); } catch { /* best effort */ }
-    this.#linkState = 'closed';
+    await this.close();
   }
 
   #captureSummary(capture, extra = {}) {
@@ -1070,10 +1080,10 @@ export class LogicSession {
     return { config: null, sideEffects: null };
   }
 
-  async #sendConfigLocked(config, client = null) {
+  async #sendConfigLocked(config, client = null, authorize) {
     const framePayload = this.#adapter.encodeConfig(config);
     const result = await this.#command({
-      opcode: SKY_OPCODES.LA_CONFIG,
+      opcode: SKY_OPCODES.LA_CONFIG, authorize,
       payload: framePayload,
       timeoutMs: this.#timeouts.command,
       client,
@@ -1096,7 +1106,7 @@ export class LogicSession {
     return { ok: true };
   }
 
-  async config(configParams, { client = null } = {}) {
+  async config(configParams, { client = null, authorize } = {}) {
     const problem = this.#requireWritableControl();
     if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
     const selected = this.#configFromParams(configParams, { required: true });
@@ -1104,7 +1114,7 @@ export class LogicSession {
       return mapValidity(selected.error, { executed: false, outcome: 'not-executed' });
     }
     return this.#withWriteLock(async () => {
-      const sent = await this.#sendConfigLocked(selected.config, client);
+      const sent = await this.#sendConfigLocked(selected.config, client, authorize);
       if (sent.ok !== true) return sent;
       this.#revision += 1;
       const sideEffects = selected.sideEffects;
@@ -1379,7 +1389,7 @@ export class LogicSession {
     return integrity;
   }
 
-  async startBurst({ config = undefined, client = null } = {}) {
+  async startBurst({ config = undefined, client = null, authorize } = {}) {
     const problem = this.#requireWritableControl();
     if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
     const selected = this.#configFromParams(config, { required: true });
@@ -1389,14 +1399,14 @@ export class LogicSession {
     return this.#withWriteLock(async () => {
       const priorCaptureState = this.#captureState;
       this.#captureState = 'configuring';
-      const configured = await this.#sendConfigLocked(selected.config, client);
+      const configured = await this.#sendConfigLocked(selected.config, client, authorize);
       if (configured.ok !== true) {
         this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
         return configured;
       }
       this.#captureState = 'burst_running';
       const started = await this.#command({
-        opcode: SKY_OPCODES.LA_START_BURST,
+        opcode: SKY_OPCODES.LA_START_BURST, authorize,
         timeoutMs: this.#timeouts.startBurst,
         client,
       });
@@ -1546,7 +1556,7 @@ export class LogicSession {
     });
   }
 
-  async startStream({ config = undefined, client = null } = {}) {
+  async startStream({ config = undefined, client = null, authorize } = {}) {
     const problem = this.#requireWritableControl();
     if (problem !== null) return mapValidity(problem, { executed: false, outcome: 'not-executed' });
     const selected = this.#configFromParams(config, { required: true });
@@ -1562,7 +1572,7 @@ export class LogicSession {
     return this.#withWriteLock(async () => {
       const priorCaptureState = this.#captureState;
       this.#captureState = 'configuring';
-      const configured = await this.#sendConfigLocked(selected.config, client);
+      const configured = await this.#sendConfigLocked(selected.config, client, authorize);
       if (configured.ok !== true) {
         this.#captureState = this.#dirty ? 'unknown' : priorCaptureState;
         return configured;
@@ -1598,7 +1608,7 @@ export class LogicSession {
       };
       this.#pendingStreamCapture = pending;
       const started = await this.#command({
-        opcode: SKY_OPCODES.LA_START_STREAM,
+        opcode: SKY_OPCODES.LA_START_STREAM, authorize,
         timeoutMs: this.#timeouts.startBurst,
         client,
       });
@@ -1932,17 +1942,6 @@ export class LogicSession {
 
   close() {
     if (this.#closePromise !== null) return this.#closePromise;
-    if (this.#closed) {
-      this.#closePromise = Promise.resolve(logicOk({
-        sessionId: this.#sessionId,
-        closed: true,
-        captureState: this.#captureState,
-        stopAttempted: false,
-        stopSucceeded: null,
-        leaseReleased: false,
-      }));
-      return this.#closePromise;
-    }
     this.#closing = true;
     this.#closePromise = this.#performClose();
     return this.#closePromise;
@@ -1953,7 +1952,8 @@ export class LogicSession {
     const remainingCloseMs = () => Math.max(1, closeDeadlineAt - Date.now());
     let stopAttempted = false;
     let stopSucceeded = null;
-    const active = this.#capture !== null && this.#capture.final !== true;
+    const active = (this.#capture !== null && this.#capture.final !== true)
+      || this.#pendingStreamCapture !== null || this.#captureState === 'burst_running';
     if (this.#linkState === 'open' && (active || this.#captureState === 'streaming' || this.#dirty)) {
       stopAttempted = true;
       const stopBudgetMs = Math.max(1, Math.min(this.#timeouts.close, remainingCloseMs()));
@@ -1978,8 +1978,17 @@ export class LogicSession {
     this.#failAllWaiters({ kind: 'disconnected', error: logicError(LOGIC_ERROR_CODES.DISCONNECTED, 'logic session closed') });
     this.#failBurstCollector({ kind: 'disconnected' });
     const closeBudgetMs = remainingCloseMs();
-    const transportClose = Promise.resolve().then(() => this.#transport.close?.({ timeoutMs: closeBudgetMs }));
-    await raceWithTimeout(transportClose, closeBudgetMs);
+    const transportClose = Promise.resolve().then(() => this.#transport.close({ timeoutMs: closeBudgetMs }));
+    const closed = await raceWithTimeout(transportClose, closeBudgetMs);
+    let transportUnconfirmed = this.#openReleaseUnconfirmed || closed.timedOut || Object.hasOwn(closed, 'error') || closed.value === false;
+    try {
+      for (const state of [closed.value, closed.value?.value, this.#transport.resourceStatus?.()]) {
+        if (state?.ok === false || state?.closed === false || releaseUnconfirmed(state)) transportUnconfirmed = true;
+      }
+      if (releaseUnconfirmed(this.#transport)) transportUnconfirmed = true;
+    } catch { transportUnconfirmed = true; }
+    const stopped = stopSucceeded !== false && !this.#dirty && this.#captureState !== 'unknown'
+      && (!active || stopSucceeded === true);
     this.#linkState = 'closed';
     if (this.#captureState !== 'unknown') this.#captureState = 'closed';
     this.#appendEvent('session.closed', {
@@ -1988,21 +1997,21 @@ export class LogicSession {
       stopSucceeded,
       captureState: this.#captureState,
     });
-    return logicOk({
-      sessionId: this.#sessionId,
-      closed: true,
-      captureState: this.#captureState,
-      stopAttempted,
-      stopSucceeded,
-      dirty: this.#dirty,
-      revision: this.#revision,
-      leaseId: this.#leaseId,
+    const value = {
+      sessionId: this.#sessionId, closed: stopped && !transportUnconfirmed,
+      captureState: this.#captureState, stopAttempted, stopSucceeded, stopped,
+      transportUnconfirmed, dirty: this.#dirty, revision: this.#revision, leaseId: this.#leaseId,
       capture: this.#capture === null ? null : this.#captureSummary(this.#capture),
-    });
+    };
+    if (!value.closed) return logicError(LOGIC_ERROR_CODES.STATE_UNKNOWN, 'Logic shutdown unconfirmed',
+      { reason: transportUnconfirmed ? 'transport-unconfirmed' : 'stop-unconfirmed',
+        transportUnconfirmed, stopped, leaseReleased: false },
+      { executed: true, outcome: 'unknown', value });
+    return logicOk(value);
   }
 
   async dispose() {
-    try { await this.close(); } catch { /* best effort */ }
+    return this.close();
   }
 
   /* ───────────────────────── read / edges / measure ───────────────────────── */

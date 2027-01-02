@@ -17,8 +17,8 @@ function fixture(t) {
   const scope = { generation: 7, signal: controller.signal, projectKey: 'alpha' };
   const session = Object.freeze({ ...scope, folder, pid: 42, actor: 'human', kind: 'shell' });
   const state = { live: true, projects: Object.freeze([{ key: 'alpha', folders: [dir] }]) };
-  state.pipe = Object.freeze({
-    session, hostCreated: true, privatePipe: true, sameUser: true, sameLoginSession: true,
+  state.admission = Object.freeze({
+    session, hostCreated: true,
     isCurrent: () => state.live,
   });
   const options = {
@@ -27,15 +27,15 @@ function fixture(t) {
   };
   function request(action = 'bench.list', operation, extra = {}) {
     const selector = Object.freeze({ action, operation });
-    const launch = state.pipe;
+    const launch = state.admission;
     const proof = Object.freeze({ connection, session: launch.session, selector });
-    const pipe = Object.freeze({ ...launch, request: proof });
-    const authenticatedPipe = peer => peer === connection && state.pipe === launch ? pipe : null;
-    const replay = overrides => createShellProjectGrants({ ...options, selector, authenticatedPipe, ...extra, ...overrides });
+    const admission = Object.freeze({ ...launch, request: proof });
+    const authenticatedRequest = peer => peer === connection && state.admission === launch ? admission : null;
+    const replay = overrides => createShellProjectGrants({ ...options, selector, authenticatedRequest, ...extra, ...overrides });
     const gate = replay();
     const context = Object.freeze({ ...scope, ...selector });
     return {
-      gate, context, replay, pipe,
+      gate, context, replay, admission,
       check: () => gate.hasAccess(session, context),
       write: () => gate.hasWriteAccess(session, context),
       commit: start => gate.commit(connection, context, start),
@@ -98,22 +98,22 @@ test('Host selects one concrete operation, with separate first bind and unbind p
 
 test('no caller-selected identity, scope, root or fallback transport', t => {
   const { request, state, session } = fixture(t);
-  const pipe = state.pipe;
-  for (const extra of [{ authenticatedPipe: undefined }, { registeredProjects: undefined },
-    { connection: { ...pipe } }, { authenticatedPipe: async () => pipe },
+  const admission = state.admission;
+  for (const extra of [{ authenticatedRequest: undefined }, { registeredProjects: undefined },
+    { connection: { ...admission } }, { authenticatedRequest: async () => admission },
     { registeredProjects: () => { throw new Error('unavailable'); } },
     { selector: { action: 'bench.list', projectKey: 'alpha' } },
     { selector: { action: 'bench.list', root: true } }]) {
     assert.equal(request('bench.list', undefined, extra).check(), false);
   }
-  for (const key of ['hostCreated', 'privatePipe', 'sameUser', 'sameLoginSession']) {
-    state.pipe = Object.freeze({ ...pipe, [key]: false });
+  for (const key of ['hostCreated']) {
+    state.admission = Object.freeze({ ...admission, [key]: false });
     assert.equal(request().check(), false);
   }
   for (const changes of [{ kind: 'mcp' }, { actor: 'agent' }, { agent: 'cli' }, { root: true }, { token: 'root' }]) {
-    state.pipe = Object.freeze({ ...pipe, session: Object.freeze({ ...session, ...changes }) });
+    state.admission = Object.freeze({ ...admission, session: Object.freeze({ ...session, ...changes }) });
     const { gate, context } = request();
-    assert.equal(gate.hasAccess(state.pipe.session, context), false);
+    assert.equal(gate.hasAccess(state.admission.session, context), false);
   }
 });
 
@@ -128,12 +128,12 @@ test('reject legacy, wrong key, ambiguous nested projects and unavailable direct
 });
 
 for (const [reason, invalidate] of [
-  ['project switch', f => { f.state.pipe = Object.freeze({ ...f.state.pipe,
+  ['project switch', f => { f.state.admission = Object.freeze({ ...f.state.admission,
     session: Object.freeze({ ...f.session, generation: 8, projectKey: 'beta' }) }); }],
   ['project removal', f => { f.state.projects = Object.freeze([]); }],
   ['same-key re-registration', f => { f.state.projects = Object.freeze([...f.state.projects]); }],
   ['workspace replacement', f => { renameSync(f.folder, join(f.dir, 'old')); mkdirSync(f.folder); }],
-  ['disconnect', f => { f.state.pipe = null; }],
+  ['disconnect', f => { f.state.admission = null; }],
   ['revocation', f => { f.state.live = false; }],
   ['emergency stop', f => f.controller.abort()],
 ]) {
@@ -190,11 +190,11 @@ test('the authenticated frame pins selector, connection and session before the f
   const bind = Object.freeze({ action: 'bench.bind' });
   const altered = r.replay({ selector: bind });
   assert.equal(altered.hasWriteAccess(session, Object.freeze({ ...r.context, ...bind })), false);
-  const proof = r.pipe.request;
+  const proof = r.admission.request;
   for (const bad of [undefined, { ...proof }, Object.freeze({ ...proof, connection: {} }),
     Object.freeze({ ...proof, session: Object.freeze({ ...session }) }), Object.freeze({ ...proof, selector: bind })]) {
-    const pipe = Object.freeze({ ...r.pipe, request: bad });
-    assert.equal(r.replay({ authenticatedPipe: () => pipe }).hasAccess(session, r.context), false);
+    const admission = Object.freeze({ ...r.admission, request: bad });
+    assert.equal(r.replay({ authenticatedRequest: () => admission }).hasAccess(session, r.context), false);
   }
   assert.equal(r.check(), true);
 });
@@ -230,4 +230,30 @@ test('BenchRegistry final CAS veto after revocation leaves no committed file or 
   assert.equal(accepted.ok, true);
   assert.equal(accepted.revision, 1);
   assert.equal(fs.renames.length, 1);
+});
+
+test('eight registered roots require one workspace and eight directory checks per grant pass', async t => {
+  const { state, request, dir } = fixture(t);
+  const roots = [dir];
+  while (roots.length < 8) {
+    const folder = join(dir, 'sibling-' + roots.length);
+    mkdirSync(folder);
+    roots.push(folder);
+  }
+  state.projects = Object.freeze([{ key: 'alpha', folders: roots }]);
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const stats = t.mock.method(fs, 'statSync');
+  const paths = t.mock.method(fs.realpathSync, 'native');
+  syncBuiltinESMExports();
+  try {
+    const grant = request();
+    assert.equal(grant.check(), true);
+    assert.deepEqual([stats.mock.callCount(), paths.mock.callCount()], [18, 18]);
+    assert.equal(grant.commit(() => true), true);
+    assert.deepEqual([stats.mock.callCount(), paths.mock.callCount()], [27, 27]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });

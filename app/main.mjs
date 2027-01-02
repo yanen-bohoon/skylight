@@ -448,6 +448,7 @@ export function productShellExecutable({
  * Rune GUI 子系统，无控制台）。找不到就抛错，由调用方报 `host/shell-failed`。
  */
 export async function spawnShellProcess({
+  bootstrap,
   spawn = nodeSpawn,
   env = process.env,
   exists = existsSync,
@@ -456,11 +457,12 @@ export async function spawnShellProcess({
   if (command === '') {
     throw new Error('找不到壳可执行文件：安装根下没有 明窗.exe');
   }
-  const child = spawn(command, [], {
+  const deliver = bootstrap && command === PRODUCT_SHELL_EXECUTABLE;
+  const child = spawn(command, deliver ? ['--ui-session'] : [], {
     env: { ...env },
     detached: true,
     // 壳有自己的窗口与日志：不让它继承主机的 stdio（detached 后主机退出也不拖住壳）。
-    stdio: 'ignore',
+    stdio: deliver ? ['pipe', 'ignore', 'ignore'] : 'ignore',
     // 明窗.exe 是 GUI 子系统；windowsHide 再兜一层，确保没有控制台闪窗。
     windowsHide: true,
   });
@@ -468,6 +470,18 @@ export async function spawnShellProcess({
     child.once('spawn', resolve);
     child.once('error', reject);
   });
+  if (deliver) {
+    try {
+      const data = bootstrap(child);
+      await new Promise((resolve, reject) => {
+        child.stdin.once('error', reject);
+        child.stdin.end(JSON.stringify(data), resolve);
+      });
+    } catch (error) {
+      child.kill();
+      throw error;
+    }
+  }
   child.unref?.();
   return child;
 }
@@ -675,6 +689,9 @@ export async function createMainHost({
         return state.attached === true || state.windowOpen === true;
       },
       spawnShell: (options) => spawnShell({
+        ...(spawnShell === spawnShellProcess && host.services?.uiSession ? {
+          bootstrap: child => ({ token: host.services.uiSession.attach(child), port: host.httpPort }),
+        } : {}),
         reason: options?.reason ?? 'host-ready',
         env: shellSpawnEnv,
       }),
@@ -827,6 +844,7 @@ export async function createMainHost({
       host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
       liveness,
       projects: wired?.projects ?? null,
+      uiSession: wired?.uiSession ?? null,
       occupancyContext: () => ({ protectedWork: protectedWork() }),
       logicMcp: wired?.logicMcpEnabled === true,
       powerMcp: wired?.powerMcpEnabled === true,

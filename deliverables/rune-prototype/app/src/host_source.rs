@@ -534,6 +534,7 @@ impl Default for LogStatus {
 
 #[derive(Debug)]
 pub enum HostEvent {
+    UiProject { key: String, generation: u64 },
     Ssh(String, &'static str, Result<Json,String>),
     Pty(String, u64, crate::ssh::Frame),
     Serial(String, crate::serial::Op, Result<Json,String>),
@@ -611,7 +612,7 @@ pub enum HostEvent {
         offset_bytes: u64,
         outcome: Result<PersistentTimeline, RpcFailure>,
     },
-    /// item 346 P7：真实 Host Bench `/mcp` 异步结果（不写入 ALLOWED_RPC_ACTIONS）。
+    /// item 346 P7：真实 Host Bench 界面会话 异步结果（不写入 ALLOWED_RPC_ACTIONS）。
     BenchLive(crate::bench_live::LiveBenchEvent),
     /// item 346 P7：真实 Host Logic 分析仪异步结果（含独立 STOP 通道）。
     LogicLive(crate::logic_live::LogicLiveEvent),
@@ -741,13 +742,15 @@ pub(crate) enum HostCommand {
         offset_bytes: u64,
         max_bytes: Option<u64>,
     },
-    /// item 346 P7：真实 Host Bench `/mcp` 请求（经独立后台线程，不阻塞输入）。
+    /// item 346 P7：真实 Host Bench 界面会话 请求（经独立后台线程，不阻塞输入）。
     BenchLive {
+        generation: u64,
         request_id: u64,
         op: crate::bench_live::LiveBenchOp,
     },
     /// item 346 P7：真实 Host Logic 普通请求（与 STOP 通道物理隔离）。
     LogicLive {
+        generation: u64,
         request_id: u64,
         op: crate::logic_live::LogicLiveOp,
     },
@@ -851,46 +854,19 @@ fn spawn_with_commands(
     let (logic_stop_tx, logic_stop_rx) =
         std::sync::mpsc::sync_channel::<crate::logic_live::LogicStopRequest>(4);
     {
-        let stop_endpoint = Arc::clone(&endpoint);
         let stop_events = tx.clone();
         thread::spawn(move || {
             while let Ok(req) = logic_stop_rx.recv() {
-                let current = stop_endpoint.lock().ok().and_then(|guard| guard.clone());
-                let event = match current {
-                    Some(ep) => {
-                        let target = crate::bench_live::HostTarget {
-                            host: ep.host,
-                            port: ep.port,
-                            token: ep.token,
-                        };
-                        let result = crate::logic_live::execute_logic_stop(
-                            &target,
-                            &req,
-                            crate::logic_live::LOGIC_STOP_TIMEOUT,
-                        );
-                        crate::logic_live::LogicLiveEvent {
-                            request_id: req.stop_seq,
-                            is_stop: true,
-                            project_key: Some(req.project_key),
-                            session_id: Some(req.session_id),
-                            result,
-                        }
-                    }
-                    None => {
-                        let mut err = crate::logic_live::LogicLiveError::new(
-                            crate::logic_live::CODE_TRANSPORT,
-                            "host-not-ready",
-                            "Host 尚未就绪，STOP 未发送，当前状态未知",
-                        );
-                        err.outcome = Some("unknown".to_string());
-                        crate::logic_live::LogicLiveEvent {
-                            request_id: req.stop_seq,
-                            is_stop: true,
-                            project_key: Some(req.project_key),
-                            session_id: Some(req.session_id),
-                            result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
-                        }
-                    }
+                let target = crate::bench_live::HostTarget::ui(crate::ui_session::generation());
+                let result = crate::logic_live::execute_logic_stop(
+                    &target, &req, crate::logic_live::LOGIC_STOP_TIMEOUT,
+                );
+                let event = crate::logic_live::LogicLiveEvent {
+                    request_id: req.stop_seq,
+                    is_stop: true,
+                    project_key: Some(req.project_key),
+                    session_id: Some(req.session_id),
+                    result,
                 };
                 send_main(&stop_events, HostEvent::LogicLive(event));
             }
@@ -991,46 +967,24 @@ fn run_commands(
             send_main(&events, HostEvent::Ports { request_id, outcome });
         });
     }
-    // item 346 P7：Bench `/mcp` 异步工作线程（独立于会话控制）。
+    // item 346 P7：Bench 界面会话 异步工作线程（独立于会话控制）。
     let (bench_tx, bench_rx) =
-        std::sync::mpsc::sync_channel::<(Endpoint, u64, crate::bench_live::LiveBenchOp)>(8);
+        std::sync::mpsc::sync_channel::<(u64, u64, crate::bench_live::LiveBenchOp)>(8);
     {
         let events = tx.clone();
-        thread::spawn(move || while let Ok((ep, request_id, op)) = bench_rx.recv() {
-            let project_key = match &op {
-                crate::bench_live::LiveBenchOp::List { project_key }
-                | crate::bench_live::LiveBenchOp::Resolve { project_key, .. }
-                | crate::bench_live::LiveBenchOp::Identify { project_key, .. } => project_key.clone(),
-                crate::bench_live::LiveBenchOp::Bind(req) => req.project_key.clone(),
-                crate::bench_live::LiveBenchOp::Unbind(req) => req.project_key.clone(),
-            };
-            let target = crate::bench_live::HostTarget {
-                host: ep.host,
-                port: ep.port,
-                token: ep.token,
-            };
-            let result = crate::bench_live::execute_bench_op(
-                &target,
-                request_id,
-                &op,
-                crate::bench_live::BENCH_MCP_TIMEOUT,
-            );
-            send_main(
-                &events,
-                HostEvent::BenchLive(crate::bench_live::LiveBenchEvent {
-                    request_id,
-                    project_key,
-                    result,
-                }),
-            );
+        thread::spawn(move || while let Ok((generation, request_id, op)) = bench_rx.recv() {
+            let target = crate::bench_live::HostTarget::ui(generation);
+            crate::bench_live::dispatch_bench_op(&target, request_id, op, |event| {
+                send_main(&events, HostEvent::BenchLive(event));
+            });
         });
     }
     // item 346 P7：Logic 普通命令线程与独立 STOP 线程物理隔离。
     let (logic_tx, logic_rx) =
-        std::sync::mpsc::sync_channel::<(Endpoint, u64, crate::logic_live::LogicLiveOp)>(8);
+        std::sync::mpsc::sync_channel::<(u64, u64, crate::logic_live::LogicLiveOp)>(8);
     {
         let events = tx.clone();
-        thread::spawn(move || while let Ok((ep, request_id, op)) = logic_rx.recv() {
+        thread::spawn(move || while let Ok((generation, request_id, op)) = logic_rx.recv() {
             let (project_key, session_id) = match &op {
                 crate::logic_live::LogicLiveOp::SessionClose { project_key, session_id }
                 | crate::logic_live::LogicLiveOp::SessionStatus { project_key, session_id, .. }
@@ -1045,11 +999,7 @@ fn run_commands(
                     (Some(project_key.clone()), None)
                 }
             };
-            let target = crate::bench_live::HostTarget {
-                host: ep.host,
-                port: ep.port,
-                token: ep.token,
-            };
+            let target = crate::bench_live::HostTarget::ui(generation);
             let result = crate::logic_live::execute_logic_op(
                 &target,
                 &op,
@@ -1164,7 +1114,7 @@ fn run_commands(
     let stream_generation=Arc::new(AtomicU64::new(0));
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
-        if let HostCommand::BenchLive { request_id, op } = command {
+        if let HostCommand::BenchLive { request_id, op, generation } = command {
             let project_key = match &op {
                 crate::bench_live::LiveBenchOp::List { project_key }
                 | crate::bench_live::LiveBenchOp::Resolve { project_key, .. }
@@ -1194,9 +1144,9 @@ fn run_commands(
                     result,
                 })
             };
-            match current {
-                Some(ep) => {
-                    if bench_tx.try_send((ep, request_id, op)).is_err() {
+            match (generation != 0).then_some(generation) {
+                Some(epoch) => {
+                    if bench_tx.try_send((epoch, request_id, op)).is_err() {
                         send_main(&tx, mk_err(crate::bench_live::CODE_QUEUE_FULL, "queue-full", "Bench 请求队列已满"));
                     }
                 }
@@ -1204,7 +1154,7 @@ fn run_commands(
             }
             continue;
         }
-        if let HostCommand::LogicLive { request_id, op } = command {
+        if let HostCommand::LogicLive { request_id, op, generation } = command {
             let (project_key, session_id) = match &op {
                 crate::logic_live::LogicLiveOp::SessionClose { project_key, session_id }
                 | crate::logic_live::LogicLiveOp::SessionStatus { project_key, session_id, .. }
@@ -1248,9 +1198,9 @@ fn run_commands(
                     result,
                 })
             };
-            match current {
-                Some(ep) => {
-                    if logic_tx.try_send((ep, request_id, op)).is_err() {
+            match (generation != 0).then_some(generation) {
+                Some(epoch) => {
+                    if logic_tx.try_send((epoch, request_id, op)).is_err() {
                         send_main(&tx, mk_err(crate::logic_live::CODE_QUEUE_FULL, "queue-full", "逻辑分析仪请求队列已满"));
                     }
                 }

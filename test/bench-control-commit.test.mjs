@@ -47,7 +47,7 @@ function fixture() {
     state.frame = { connection, context, gate };
     return grant;
   }
-  const write = (args = bind, tool = 'bench_bind') => control.write({ projectKey, tool, args, signal });
+  const write = (args = bind, tool = 'bench_bind') => control.write({ projectKey, tool, args, signal, client: { kind: 'shell' } });
   return { fs, state, rows, frame, write, unbind: () => write(remove, 'bench_unbind') };
 }
 
@@ -105,7 +105,8 @@ for (const action of ['bench.bind', 'bench.unbind']) {
     assert.equal(grant.attempts, 1);
     assert.equal(fs.renames.length, count);
     assert.deepEqual([...fs.files], saved);
-    assert.equal(rows.at(-1).outcome, 'failed');
+    assert.equal(rows.at(-1).outcome, 'blocked');
+    assert.equal(rows.at(-1).code, 'host/unauthorized');
     frame(action);
     assert.equal((await change()).value.revision, count + 1);
   });

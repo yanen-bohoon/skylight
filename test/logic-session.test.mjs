@@ -645,8 +645,8 @@ test('disconnect during capture marks unknown/dirty and close does not pretend s
     assert.equal(session.writeBlocked, true);
     assert.equal(fake.countRequests(SKY_OPCODES.LA_STOP), 0);
     const closed = await session.close();
-    assert.equal(closed.ok, true);
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false);
+    assert.equal(closed.value.closed, false);
     assert.equal(closed.value.stopAttempted, false);
     assert.equal(session.captureState, 'unknown');
   } finally {
@@ -1047,10 +1047,13 @@ test('close total budget spans STOP and transport close without per-step stackin
     const closeStarted = Date.now();
     const closed = await session.close();
     const elapsed = Date.now() - closeStarted;
-    assert.equal(closed.ok, true, JSON.stringify(closed));
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.value.closed, false);
     assert.equal(closed.value.stopAttempted, true);
     assert.equal(closed.value.stopSucceeded, false);
+    assert.equal(closed.value.stopped, false);
+    assert.equal(closed.value.transportUnconfirmed, true);
+    assert.equal(closed.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
     assert.equal(closed.value.captureState, 'unknown');
     assert.ok(elapsed >= 80 && elapsed < 220, `close took ${elapsed}ms with closeTimeoutMs 120`);
     assert.ok(closeTimeoutSeen !== null && closeTimeoutSeen <= 20, `transport close budget was ${closeTimeoutSeen}ms, expected remaining budget only`);
@@ -1192,13 +1195,13 @@ test('structured active timeout read error invalidates a session exactly once wi
     const closed = await session.close();
     const closeElapsed = Date.now() - closeStart;
     assert.ok(closeElapsed < 600, `close took ${closeElapsed}ms after structured fault`);
-    assert.equal(closed.ok, true, JSON.stringify(closed));
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.value.closed, false);
     assert.equal(closed.value.stopAttempted, false);
     assert.equal(closed.value.captureState, 'unknown');
     const closedAgain = await session.close();
-    assert.equal(closedAgain.ok, true);
-    assert.equal(closedAgain.value.closed, true);
+    assert.equal(closedAgain.ok, false);
+    assert.equal(closedAgain.value.closed, false);
   } finally {
     await session.close().catch(() => {});
   }

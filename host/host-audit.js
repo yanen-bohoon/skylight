@@ -110,7 +110,10 @@ const TAKEOVER_CONTROL_AUDIT_ACTIONS = Object.freeze([
   ACTION_NAMES.SSH[7],
 ]);
 
+export const SHELL_REJECTION_AUDIT = 'shell-rejected';
 const ALL_AUDIT_ACTIONS = Object.freeze([
+  SHELL_REJECTION_AUDIT,
+  'shell-emergency-stop',
   ...HOST_AUDIT_ACTIONS,
   ...INTERNAL_AUDIT_ACTIONS,
   ...TAKEOVER_CONTROL_AUDIT_ACTIONS,

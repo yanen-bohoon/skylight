@@ -412,8 +412,9 @@ test('STOP and close stay bounded when the native WinUsb_WritePipe blocks in the
     const closeStarted = Date.now();
     const closed = await session.close();
     const closeElapsed = Date.now() - closeStarted;
-    assert.equal(closed.ok, true);
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false);
+    assert.equal(closed.value.closed, false);
+    assert.equal(closed.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
     assert.ok(closeElapsed < 500, `close took ${closeElapsed}ms with closeTimeoutMs 150`);
     assert.equal(session.captureState, 'unknown');
   } finally {
@@ -1128,14 +1129,15 @@ test('active native read timeout disconnects a logic session once and keeps stat
     const closeStarted = Date.now();
     const closed = await session.close();
     const closeElapsed = Date.now() - closeStarted;
-    assert.equal(closed.ok, true, JSON.stringify(closed));
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.value.closed, false);
+    assert.equal(closed.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
     assert.equal(closed.value.stopAttempted, false);
     assert.equal(closed.value.captureState, 'unknown');
     assert.ok(closeElapsed < 800, `session close took ${closeElapsed}ms after a fault`);
     const closedAgain = await session.close();
-    assert.equal(closedAgain.ok, true);
-    assert.equal(closedAgain.value.closed, true);
+    assert.equal(closedAgain.ok, false);
+    assert.equal(closedAgain.value.closed, false);
     const eventsAfterClose = session.readEvents({ afterCursor: 0, limit: 100 });
     assert.equal(eventsAfterClose.ok, true);
     assert.equal(eventsAfterClose.value.events.filter((event) => event.type === 'capture_unknown').length, 1);
@@ -1246,8 +1248,9 @@ test('active native write timeout during STOP disconnects a logic session once, 
     const closeStarted = Date.now();
     const closed = await session.close();
     const closeElapsed = Date.now() - closeStarted;
-    assert.equal(closed.ok, true, JSON.stringify(closed));
-    assert.equal(closed.value.closed, true);
+    assert.equal(closed.ok, false, JSON.stringify(closed));
+    assert.equal(closed.value.closed, false);
+    assert.equal(closed.error.code, LOGIC_ERROR_CODES.STATE_UNKNOWN);
     assert.equal(closed.value.stopAttempted, false);
     assert.ok(closeElapsed < 800, `session close took ${closeElapsed}ms after write fault`);
     await wait(30);

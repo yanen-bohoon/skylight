@@ -51,24 +51,24 @@ function resolveProject(projects, session) {
 
 // The Host creates one frozen request { connection, session, selector } per
 // accepted frame, before queueing. Reuse that identity across all gate instances
-// and retries. Only authenticatedPipe may supply it, never the caller. Session
+// and retries. Only authenticatedRequest may supply it, never the caller. Session
 // identity pins the project, generation and abort signal. The selector is frozen.
 const frames = new WeakMap();
 
 // registeredProjects returns a stable immutable ProjectRegistry.list() snapshot
 // per revision, invalidated synchronously before mutation. Abort the session on
 // switch, disconnect, revocation or emergency stop. No RPC or token fallback.
-export function createShellProjectGrants({ connection, selector, authenticatedPipe, registeredProjects } = {}) {
-  let pipe, request, session, frame, action, operation, write;
+export function createShellProjectGrants({ connection, selector, authenticatedRequest, registeredProjects } = {}) {
+  let admission, request, session, frame, action, operation, write;
   let bound;
   const owner = Symbol();
 
   function current() {
     if (!frame || frame.revoked || (frame.owner && frame.owner !== owner)) return false;
     try {
-      if (authenticatedPipe(connection) !== pipe || pipe.session !== session || pipe.request !== request
+      if (authenticatedRequest(connection) !== admission || admission.session !== session || admission.request !== request
         || registeredProjects() !== frame.projects || resolveProject(frame.projects, session) !== frame.identity
-        || pipe.isCurrent() !== true || session.signal.aborted) frame.revoked = true;
+        || admission.isCurrent() !== true || session.signal.aborted) frame.revoked = true;
     } catch {
       frame.revoked = true;
     }
@@ -82,11 +82,10 @@ export function createShellProjectGrants({ connection, selector, authenticatedPi
     write = action === 'bench.bind' || action === 'bench.unbind';
     if (write ? operation !== undefined : !readsAndControls.get(action)?.includes(operation)) return;
 
-    pipe = authenticatedPipe(connection);
-    if (!Object.isFrozen(pipe) || pipe.hostCreated !== true || pipe.privatePipe !== true
-      || pipe.sameUser !== true || pipe.sameLoginSession !== true) return;
-    session = pipe.session;
-    request = pipe.request;
+    admission = authenticatedRequest(connection);
+    if (!Object.isFrozen(admission) || admission.hostCreated !== true) return;
+    session = admission.session;
+    request = admission.request;
     if (!request || typeof request !== 'object' || !Object.isFrozen(request)
       || request.connection !== connection || request.session !== session
       || request.selector !== selector || !Object.isFrozen(selector)) return;
@@ -96,7 +95,7 @@ export function createShellProjectGrants({ connection, selector, authenticatedPi
       || !Number.isSafeInteger(session.generation) || session.generation < 0
       || !(session.signal instanceof AbortSignal) || session.signal.aborted
       || mcpProjectKeyProblem(session.projectKey) !== null || session.projectKey.trim() !== session.projectKey
-      || pipe.isCurrent() !== true) return;
+      || admission.isCurrent() !== true) return;
     const projects = registeredProjects();
     if (!Array.isArray(projects) || !Object.isFrozen(projects)) return;
     const identity = resolveProject(projects, session);

@@ -263,7 +263,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     let gate;
     try {
       let commit;
-      if (shellGrant !== undefined) {
+      if (request.client?.kind === 'shell') {
         try { commit = capture(request, action); } catch { /* deny below */ }
         if (!commit) return reject('host/unauthorized', 'shell-write-denied');
       }
@@ -288,7 +288,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     const result = await run(request, action);
     await audit.recordBestEffort({
       client, sessionId: tool, sessionType: 'bench', project: projectKey, action,
-      outcome: result.ok ? 'succeeded' : 'failed',
+      outcome: result.ok ? 'succeeded' : result.error.code === 'host/unauthorized' ? 'blocked' : 'failed',
       ...(result.ok ? {} : { code: result.error.code, details: { reason: result.error.details.reason } }),
     });
     return result;
