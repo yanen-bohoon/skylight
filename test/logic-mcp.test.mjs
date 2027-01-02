@@ -327,12 +327,20 @@ test('enabled: /mcp/logic and /rpc share face validation, authorization and resu
     assert.equal(listPayload.devices.length, 1);
     assert.equal(listPayload.devices[0].deviceRef, DEVICE_REF);
 
+    const deniedOpen = await postJson(rpcUrl, {
+      action: 'logic.session', params: { projectKey: 'other', action: 'open', deviceRef: DEVICE_REF }, client: { kind: 'mcp' },
+    }, { 'x-skylight-token': token });
+    assert.equal(deniedOpen.body.error.code, 'session/scope-required');
+    assert.equal(deniedOpen.body.value, undefined);
+    assert.equal(h.transportCalls, 0);
+
     const opened = await callMcp({
       jsonrpc: '2.0', id: 7, method: 'tools/call',
       params: { name: 'logic_session', arguments: { project: PROJECT, action: 'open', deviceRef: DEVICE_REF } },
     });
     const openedPayload = JSON.parse(opened.result.content[0].text);
     assert.equal(openedPayload.ok, true, JSON.stringify(openedPayload));
+    assert.equal(openedPayload.projectKey, PROJECT);
     const sessionId = openedPayload.sessionId;
 
     const burst = await callMcp({
