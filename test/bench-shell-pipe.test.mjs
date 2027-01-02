@@ -14,11 +14,18 @@ test('unverified launch has no fallback or request entry', () => {
   assert.throws(() => host.open(), /denied/);
 });
 
-const supported = process.platform === 'win32' && process.arch === 'x64';
 test('private shell with a real, device-free Windows child', {
-  skip: !supported || spawnSync('gcc', ['-dumpmachine']).status !== 0,
   timeout: 30000,
 }, async t => {
+  if (process.platform !== 'win32' || process.arch !== 'x64') {
+    return t.skip('The private pipe launcher uses Windows x64 STARTUPINFOEXW layouts');
+  }
+  const compiler = spawnSync('gcc', ['-dumpmachine'], { encoding: 'utf8' });
+  if (compiler.error?.code === 'ENOENT') {
+    return t.skip('GCC is required to compile the device-free Windows child fixture');
+  }
+  assert.ifError(compiler.error);
+  assert.equal(compiler.status, 0, compiler.stderr);
   const installRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'bench-shell-')));
   const image = path.join(installRoot, 'SkylightShell.exe');
   t.after(() => rmSync(installRoot, { recursive: true, force: true, maxRetries: 10 }));
