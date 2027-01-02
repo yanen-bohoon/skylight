@@ -1833,9 +1833,9 @@ impl ChannelRuntime {
             ChannelBadge::Ambiguous
         } else if self.occupied {
             ChannelBadge::Occupied
-        } else if self.online && self.verified {
+        } else if self.presence == Presence::Online && self.online && self.verified {
             ChannelBadge::Online
-        } else if self.online {
+        } else if self.online || self.presence != Presence::Offline {
             ChannelBadge::Unverified
         } else {
             ChannelBadge::Offline
@@ -1883,6 +1883,7 @@ impl BenchRuntime {
     fn has_unverified_channel(&self) -> bool {
         self.channels.iter().any(|channel| {
             channel.presence == Presence::Unverified
+                || (!channel.online && channel.presence == Presence::Online)
                 || (channel.online && (!channel.verified || channel.presence != Presence::Online))
         })
     }
@@ -6530,26 +6531,44 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         assert!(has_key(&elements, "presence-banner"));
         assert!(has_text(&elements, codes::TARGET_UNVERIFIED));
 
-        // 2) runtime.verified=true 但在线通道未核验或处于 Unverified/矛盾状态时同样不得返回 UniqueOnline。
-        for (name, mutate) in [
+        // 2) runtime.verified=true 但在线通道未核验或处于 Unverified/矛盾状态时同样不得返回 UniqueOnline，
+        //    且侧栏 channel_badge 与渲染标签必须显示为 Unverified 而非绿色在线。
+        let online_elements = render_view(bench_state(full_snapshot()), 1280.0, 900.0);
+        let online_badge_fill = find_key(&online_elements, &format!("bench-badge-{BENCH_ID}-serial"))
+            .expect("online serial badge rendered")
+            .fill;
+        for (name, role, mutate) in [
             (
                 "channel-online-unverified",
+                BindingRole::Probe,
                 (|snapshot: &mut DirectorySnapshot| {
                     snapshot.runtime[0].channels[0].online = true;
                     snapshot.runtime[0].channels[0].verified = false;
                 }) as fn(&mut DirectorySnapshot),
             ),
-            ("channel-presence-unverified", |snapshot| {
+            ("channel-presence-unverified", BindingRole::Serial, |snapshot| {
                 snapshot.runtime[0].channels[1].presence = Presence::Unverified;
             }),
-            ("channel-contradictory-presence", |snapshot| {
+            ("channel-contradictory-presence", BindingRole::Serial, |snapshot| {
                 snapshot.runtime[0].channels[1].online = true;
                 snapshot.runtime[0].channels[1].presence = Presence::Offline;
+            }),
+            ("offline-presence-online-verified", BindingRole::Serial, |snapshot| {
+                let channel = &mut snapshot.runtime[0].channels[1];
+                channel.online = false;
+                channel.presence = Presence::Online;
+                channel.verified = true;
+            }),
+            ("offline-presence-online-unverified", BindingRole::Serial, |snapshot| {
+                let channel = &mut snapshot.runtime[0].channels[1];
+                channel.online = false;
+                channel.presence = Presence::Online;
+                channel.verified = false;
             }),
         ] {
             let mut snapshot = full_snapshot();
             mutate(&mut snapshot);
-            let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+            let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot.clone())));
             assert!(
                 matches!(
                     ui.resolve_outcome(),
@@ -6557,6 +6576,29 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
                 ),
                 "{name}: expected Unavailable(TARGET_UNVERIFIED), got {:?}",
                 ui.resolve_outcome()
+            );
+            assert_eq!(
+                ui.channel_badge(BENCH_ID, role),
+                ChannelBadge::Unverified,
+                "{name}: expected ChannelBadge::Unverified"
+            );
+            let elements = render_view(bench_state(snapshot), 1280.0, 900.0);
+            assert!(!has_key(&elements, "bench-auto-resolve"), "{name}: unexpected auto-resolve hint");
+            let badge_key = format!("bench-badge-{BENCH_ID}-{}", role.as_str());
+            let badge_label = label_of(&elements, &badge_key);
+            assert!(
+                badge_label.contains("未验证") && !badge_label.contains("在线"),
+                "{name}: unexpected badge label {badge_label}"
+            );
+            let badge_fill = find_key(&elements, &badge_key).expect("badge rendered").fill;
+            assert_ne!(
+                badge_fill, online_badge_fill,
+                "{name}: unverified badge must not reuse online fill"
+            );
+            let row_label = label_of(&elements, &format!("bench-channel-{BENCH_ID}-{}", role.as_str()));
+            assert!(
+                row_label.contains("未验证") && !row_label.contains("在线"),
+                "{name}: unexpected channel row label {row_label}"
             );
         }
 
@@ -6583,6 +6625,35 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         missing_runtime.runtime.clear();
         let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(missing_runtime)));
         assert_eq!(ui.resolve_outcome(), ResolveOutcome::NoOnlineBench);
+    }
+
+    #[test]
+    fn channel_badge_preserves_priority_and_rejects_contradictory_presence() {
+        let make = |online, verified, occupied, ambiguous, presence| ChannelRuntime {
+            role: BindingRole::Serial,
+            online,
+            presence,
+            verified,
+            occupied,
+            ambiguous,
+            locator: Some("COM23".to_string()),
+        };
+        // 歧义优先级最高，其次占用。
+        assert_eq!(make(true, true, true, true, Presence::Online).badge(), ChannelBadge::Ambiguous);
+        assert_eq!(make(false, false, true, false, Presence::Ambiguous).badge(), ChannelBadge::Ambiguous);
+        assert_eq!(make(true, true, true, false, Presence::Unverified).badge(), ChannelBadge::Occupied);
+        assert_eq!(make(true, true, true, false, Presence::Offline).badge(), ChannelBadge::Occupied);
+        // 仅 presence=Online 且 online、verified 同时成立才返回 Online。
+        assert_eq!(make(true, true, false, false, Presence::Online).badge(), ChannelBadge::Online);
+        // 其余矛盾或未验证状态显示 Unverified。
+        assert_eq!(make(true, true, false, false, Presence::Unverified).badge(), ChannelBadge::Unverified);
+        assert_eq!(make(true, true, false, false, Presence::Offline).badge(), ChannelBadge::Unverified);
+        assert_eq!(make(true, false, false, false, Presence::Online).badge(), ChannelBadge::Unverified);
+        assert_eq!(make(false, true, false, false, Presence::Online).badge(), ChannelBadge::Unverified);
+        assert_eq!(make(false, false, false, false, Presence::Unverified).badge(), ChannelBadge::Unverified);
+        // 纯离线（presence=Offline 且 online=false）保持 Offline（即使旧 verified 标志未清零）。
+        assert_eq!(make(false, false, false, false, Presence::Offline).badge(), ChannelBadge::Offline);
+        assert_eq!(make(false, true, false, false, Presence::Offline).badge(), ChannelBadge::Offline);
     }
 
     #[test]
