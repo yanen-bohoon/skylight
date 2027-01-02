@@ -1883,6 +1883,7 @@ impl BenchRuntime {
     fn has_unverified_channel(&self) -> bool {
         self.channels.iter().any(|channel| {
             channel.presence == Presence::Unverified
+                || (!channel.online && channel.presence == Presence::Online)
                 || (channel.online && (!channel.verified || channel.presence != Presence::Online))
         })
     }
@@ -6552,6 +6553,18 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
                 snapshot.runtime[0].channels[1].online = true;
                 snapshot.runtime[0].channels[1].presence = Presence::Offline;
             }),
+            ("offline-presence-online-verified", BindingRole::Serial, |snapshot| {
+                let channel = &mut snapshot.runtime[0].channels[1];
+                channel.online = false;
+                channel.presence = Presence::Online;
+                channel.verified = true;
+            }),
+            ("offline-presence-online-unverified", BindingRole::Serial, |snapshot| {
+                let channel = &mut snapshot.runtime[0].channels[1];
+                channel.online = false;
+                channel.presence = Presence::Online;
+                channel.verified = false;
+            }),
         ] {
             let mut snapshot = full_snapshot();
             mutate(&mut snapshot);
@@ -6570,6 +6583,7 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
                 "{name}: expected ChannelBadge::Unverified"
             );
             let elements = render_view(bench_state(snapshot), 1280.0, 900.0);
+            assert!(!has_key(&elements, "bench-auto-resolve"), "{name}: unexpected auto-resolve hint");
             let badge_key = format!("bench-badge-{BENCH_ID}-{}", role.as_str());
             let badge_label = label_of(&elements, &badge_key);
             assert!(
