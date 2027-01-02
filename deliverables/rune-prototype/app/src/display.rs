@@ -1060,7 +1060,14 @@ fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32, open: bool, sidebar_width:
         .child(section_header(s, t))
         // R1-18/19 复核：树区左右 8 = 旧 sidebar padding（section_header 改 pl12 → 绝对20；
         // skeleton 8+8=16、tree_empty 12+8=20），树行 w_full 无 margin 随拖宽伸缩。
-        .child(col().w_full().px(8.0).child(tree(s, t)));
+        .child(
+            col()
+                .w_full()
+                .px(8.0)
+                .child(tree(s, t))
+                // item 346：项目 → 目标板卡 → 四通道会话 + 未归属裸设备（或显式不可用态）。
+                .child(crate::bench::sidebar_section(s, t)),
+        );
     inner = inner.child(body);
     inner = inner.child(sidebar_bottom(s, t));
     // R1 item 5：侧栏右缘 6px 拖宽带。
@@ -4317,7 +4324,7 @@ pub(crate) enum PresenceTone {
 
 /// R2 32：旧 panel-css.js:1278-1436 的 `.dsl-presence` 双行彩色条 —— padding 6/9、12px/1.45、
 /// 标题 + 副文，底色按 warn/danger/primary/success 混色。
-fn presence_banner(
+pub(crate) fn presence_banner(
     t: &tokens::Tokens,
     tone: PresenceTone,
     title: impl Into<String>,
@@ -5046,6 +5053,12 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     // PR-B：选中的调试会话（或清理未确认现场）占用主区，不建 tab / 日志 buffer。
     if let Some(pane) = debug_pane(s, t) {
         return body.child(pane);
+    }
+    // item 346：统一活动视图。显式进入 Bench 路由、或默认无 Host 会话占位时呈现目标板卡闭环；
+    // Host 选中项（含 route 暂存）优先于闭环展示，返回 Host 后不再被旧 bench 目录抢回。
+    let bench_route_active = s.active_view == crate::ActiveView::Bench || !s.bench_explicit_host;
+    if bench_route_active && s.host_selected.is_none() && s.bench.has_directory() {
+        return body.child(crate::bench::closure_view(s, t));
     }
     // PR-3：选中的持久会话使用固定标题 + 按轮时间线（无审批 UI；不显示 tab/发送栏）。
     if s.host_mode {
@@ -9838,7 +9851,15 @@ fn new_session_modal_type(s: &State, kind: u8, label: &'static str, t: &tokens::
 /// 距侧栏边 6、r16、0.5px 边框、shadow-1、padding 4；贴设备入口上方弹出（不是固定 y=452）。
 /// 打开时 translateY(8px) scale(.98) + 淡入 180ms（Rune Transition 的进入动画等价）。
 fn device_drawer(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    let h = 320.0f32.min(win_h * 0.52);
+    // item 346：目标板卡四槽位面板更高（原型 495 上限）；不可用态留出说明卡高度。
+    let base_h: f32 = if s.bench.has_directory() {
+        495.0
+    } else if s.bench.is_unavailable() {
+        360.0
+    } else {
+        320.0
+    };
+    let h = base_h.min(win_h * 0.72);
     // 侧栏底部一行：36 高 + margin 4/6 → 抽屉底 = 窗口底 - 6 - 36 - 6（旧 bottom:100%+6）。
     let y = (win_h - 6.0 - 36.0 - 6.0 - h).max(0.0);
     let w = (s.sidebar_width - 12.0).max(0.0);
@@ -9858,7 +9879,18 @@ fn device_drawer(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         color: t.border2,
         inset: true,
     };
-    let mut list = col().w_full().grow(1.0).pt(2.0).pb(4.0).gap(8.0);
+    let mut list = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(2.0)
+        .pb(4.0)
+        .gap(8.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    // item 346：目标板卡四槽位绑定 / 复合探针一键挂载 / 未注入 provider 的显式不可用态。
+    if s.bench.has_directory() || s.bench.is_unavailable() {
+        list = list.child(crate::bench::drawer_panel(s, t));
+    }
     // R3 54：空列表不画任何内容；数据来自 Host devices.list（observe::Store.devices）。
     for device in &s.observe.devices {
         // 旧 busy：该设备被在线会话占用（stableId / 端点匹配）。

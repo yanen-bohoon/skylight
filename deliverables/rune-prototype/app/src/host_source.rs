@@ -4164,9 +4164,22 @@ impl Json {
     }
 }
 
+pub(crate) const JSON_MAX_DEPTH: usize = 128;
+
+/// 严格 JSON 解析：拒绝重复对象键（解码后比较）、非规范数字与超深嵌套，
+/// 与 `host/bench-registry.js::parseJsonStrict` 的重复键拒绝语义一致（不留首项掩盖重复键）。
 pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
-    let mut parser = Parser { bytes: text.as_bytes(), at: 0 };
-    let value = parser.value()?;
+    parse_json_with(text, false)
+}
+
+/// 面向 bench 文本输入的更严格 JSON 解析：在重复键/数字/深度之外再拒绝未转义控制字符。
+pub(crate) fn parse_json_strict(text: &str) -> Result<Json, String> {
+    parse_json_with(text, true)
+}
+
+fn parse_json_with(text: &str, reject_raw_controls: bool) -> Result<Json, String> {
+    let mut parser = Parser { bytes: text.as_bytes(), at: 0, reject_raw_controls };
+    let value = parser.value(0)?;
     parser.ws();
     if parser.at != parser.bytes.len() {
         return Err("JSON 尾部有多余字符".to_string());
@@ -4177,18 +4190,24 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
+    reject_raw_controls: bool,
 }
 
 impl Parser<'_> {
     fn ws(&mut self) {
-        while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_whitespace() {
+        while self.at < self.bytes.len()
+            && matches!(self.bytes[self.at], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.at += 1;
         }
     }
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > JSON_MAX_DEPTH {
+            return Err("JSON 嵌套超过最大深度".to_string());
+        }
         self.ws();
         match self.peek() {
             Some(b'n') => { self.expect(b"null")?; Ok(Json::Null) }
@@ -4201,7 +4220,7 @@ impl Parser<'_> {
                 self.ws();
                 if self.peek() == Some(b']') { self.at += 1; return Ok(Json::Array(values)); }
                 loop {
-                    values.push(self.value()?);
+                    values.push(self.value(depth + 1)?);
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.at += 1,
@@ -4214,15 +4233,19 @@ impl Parser<'_> {
             Some(b'{') => {
                 self.at += 1;
                 let mut entries = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 self.ws();
                 if self.peek() == Some(b'}') { self.at += 1; return Ok(Json::Object(entries)); }
                 loop {
                     self.ws();
                     let key = self.string()?;
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("JSON 对象包含重复键: {key}"));
+                    }
                     self.ws();
                     if self.peek() != Some(b':') { return Err("JSON 对象缺少冒号".to_string()); }
                     self.at += 1;
-                    entries.push((key, self.value()?));
+                    entries.push((key, self.value(depth + 1)?));
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.at += 1,
@@ -4308,18 +4331,62 @@ impl Parser<'_> {
                         _ => return Err("JSON 转义无效".to_string()),
                     }
                 }
-                _ => out.push(byte),
+                _ => {
+                    if self.reject_raw_controls && byte < 0x20 {
+                        return Err("JSON 字符串包含未转义控制字符".to_string());
+                    }
+                    out.push(byte);
+                }
             }
         }
         Err("JSON 字符串未结束".to_string())
     }
     fn number(&mut self) -> Result<Json, String> {
         let start = self.at;
-        while self.peek().is_some_and(|b| matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        if self.peek() == Some(b'-') {
             self.at += 1;
         }
+        match self.peek() {
+            Some(b'0') => {
+                self.at += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("JSON 数字无效".to_string());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.at += 1;
+                }
+            }
+            _ => return Err("JSON 数字无效".to_string()),
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("JSON 数字无效".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.at += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("JSON 数字无效".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.at += 1;
+            }
+        }
         let slice = std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| "JSON 数字无效".to_string())?;
-        slice.parse::<f64>().map(Json::Number).map_err(|_| "JSON 数字无效".to_string())
+        let value = slice.parse::<f64>().map_err(|_| "JSON 数字无效".to_string())?;
+        if !value.is_finite() {
+            return Err("JSON 数字超出范围".to_string());
+        }
+        Ok(Json::Number(value))
     }
 }
 
@@ -4768,6 +4835,39 @@ mod r1_review_fixes {
             r#""\uZZZZ""#,
         ] {
             assert!(parse_json(bad).is_err(), "应当拒绝非法代理/转义：{bad}");
+        }
+    }
+
+    #[test]
+    fn json_whitespace_strictly_follows_rfc8259_and_rejects_form_feed_and_vtab() {
+        // RFC 8259 §2 仅允许 SP (0x20), HTAB (0x09), LF (0x0A), CR (0x0D)。
+        let valid = " \t\r\n{\t\"a\" \r\n:\t[ 1 ,\n2 ]\r}\n ";
+        assert!(parse_json(valid).is_ok());
+        assert!(parse_json_strict(valid).is_ok());
+        // 字符串内的合法转义 \f 仍应接受，但原始 U+000C / U+000B 控制字符严格解析必须拒绝。
+        assert_eq!(parse_json_strict(r#""\f""#).unwrap().as_str(), Some("\u{000c}"));
+        assert!(parse_json_strict("\"\u{000c}\"").is_err());
+        assert!(parse_json_strict("\"\u{000b}\"").is_err());
+
+        for bad in [
+            "\u{000c}{\"a\":1}",
+            "{\"a\":1}\u{000c}",
+            "{\u{000c}\"a\":1}",
+            "{\"a\"\u{000c}:1}",
+            "{\"a\":\u{000c}1}",
+            "{\"a\":1\u{000c},\"b\":2}",
+            "[1,\u{000c}2]",
+            "\u{000b}{\"a\":1}",
+            "{\"a\":1}\u{000b}",
+            "{\u{000b}\"a\":1}",
+            "{\"a\":\u{000b}1}",
+            "[1,\u{000b}2]",
+        ] {
+            assert!(parse_json(bad).is_err(), "parse_json 必须拒绝非 RFC 8259 空白：{bad:?}");
+            assert!(
+                parse_json_strict(bad).is_err(),
+                "parse_json_strict 必须拒绝非 RFC 8259 空白：{bad:?}"
+            );
         }
     }
 
