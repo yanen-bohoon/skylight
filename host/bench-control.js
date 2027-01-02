@@ -89,7 +89,7 @@ function observe(records, projectKey, previous, candidate) {
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -143,7 +143,20 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     } };
   }
 
-  async function change({ projectKey, args, scope, liveAuthorize, signal }, action, reservation) {
+  // Resolve only from Host state at ingress, never from RPC arguments. When
+  // configured, a missing frame cannot fall back to the ordinary write path.
+  function capture(request, action) {
+    const { gate, connection, context } = shellGrant(request);
+    const session = gate.authenticatedShell(connection);
+    if (!session || !Object.isFrozen(context) || context.action !== action
+      || context.generation !== session.generation || context.signal !== session.signal
+      || context.projectKey !== session.projectKey || session.signal.aborted
+      || context.projectKey !== request.projectKey || context.signal !== request.signal
+      || context.operation !== undefined || gate.hasWriteAccess(session, context) !== true) return null;
+    return start => gate.commit(connection, context, start);
+  }
+
+  async function change({ projectKey, args, scope, liveAuthorize, signal }, action, reservation, commit) {
     const binding = action === 'bench.bind';
     const target = binding ? normalizeTargetId(args.targetId) : null;
     if (binding && !target.ok) return unverified();
@@ -219,27 +232,41 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
         return !veto;
       };
     }
+    const guard = commit && (start => {
+      try {
+        const result = commit(start);
+        if (result !== false) return result;
+      } catch { /* a lost grant is a veto */ }
+      veto = reject('host/unauthorized', 'shell-write-denied');
+      return false;
+    });
     const cas = { projectKey, expectedRevision: args.expectedRevision };
     const result = binding
-      ? await registry.put({ ...cas, bench: candidate, hostEvidence: first.hostEvidence }, beforeCommit)
-      : await registry.removeBench({ ...cas, benchId }, beforeCommit);
+      ? await registry.put({ ...cas, bench: candidate, hostEvidence: first.hostEvidence }, beforeCommit, guard)
+      : await registry.removeBench({ ...cas, benchId }, beforeCommit, guard);
     if (!result.ok) return veto ?? reject(result.code);
     return { ok: true, value: { benchId, bindingRevision: (result.bench ?? result.removed).bindingRevision,
       revision: result.revision, ...(binding ? { created: result.created } : { removed: true }) } };
   }
 
   async function run(request, action) {
+    if (action !== 'bench.bind' && action !== 'bench.unbind') return reject('host/unauthorized');
     if (changing || controls.size > 0) return busy();
     changing = all;
     const reservation = { ownerId: action };
     let gate;
     try {
+      let commit;
+      if (shellGrant !== undefined) {
+        try { commit = capture(request, action); } catch { /* deny below */ }
+        if (!commit) return reject('host/unauthorized', 'shell-write-denied');
+      }
       if (updateActivity) {
         gate = beginHostHardwareOperation(updateActivity, action);
         if (!gate.allowed) return reject('device/busy', gate.reason);
       }
       if (await audit.ensureWritable() !== true) return reject('host/internal', 'audit-unavailable');
-      return await change(request, action, reservation);
+      return await change(request, action, reservation, commit);
     } catch {
       return reject('host/internal', 'bench-control-unavailable');
     } finally {
