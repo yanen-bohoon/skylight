@@ -1,3 +1,4 @@
 // item 346 P3 bench audit action names (L0 pure data; separate file keeps P1 bench-contract exports frozen).
 export const BENCH_LIST_AUDIT_ACTION = 'bench.list';
-export const BENCH_AUDIT_ACTION_LIST = Object.freeze([BENCH_LIST_AUDIT_ACTION]);
+export const BENCH_RESOLVE_AUDIT_ACTION = 'bench.resolve';
+export const BENCH_AUDIT_ACTION_LIST = Object.freeze([BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION]);
