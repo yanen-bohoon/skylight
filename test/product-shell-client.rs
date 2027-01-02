@@ -2,33 +2,33 @@
 pub fn exercise() {
     use crate::bench_live::*;
     use crate::logic_live::*;
-    use crate::private_shell as pipe;
+    use crate::ui_session;
     use std::time::Duration;
     let timeout = Duration::from_secs(10);
-    let rows = pipe::projects().unwrap();
+    let rows = ui_session::projects().unwrap();
     assert_eq!(rows.len(), 1);
     if std::path::Path::new(&rows[0].folders[0]).join("stop-first").exists() {
-        let stop = execute_logic_stop(&HostTarget::private(0), &LogicStopRequest {
+        let stop = execute_logic_stop(&HostTarget::ui(0), &LogicStopRequest {
             stop_seq: 1, project_key: String::new(), session_id: String::new(),
         }, timeout);
         assert!(matches!(stop, LogicLiveResult::Stopped(Ok(ref result)) if result.confirmed_stopped));
-        assert!(!pipe::select("lab"));
+        assert!(!ui_session::select("lab"));
         return;
     }
     let key = "lab";
     let denied = |epoch, params| {
-        let reply = pipe::call(epoch, "bench.list", params, false, timeout).unwrap();
+        let reply = ui_session::call(epoch, "bench.list", params, false, timeout).unwrap();
         assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(false), "{reply:?}");
     };
     denied(0, r#"{"project":"lab"}"#);
-    assert!(!pipe::select("unknown"));
-    assert!(pipe::select(key));
-    let stale = pipe::generation();
-    assert!(pipe::select(key));
+    assert!(!ui_session::select("unknown"));
+    assert!(ui_session::select(key));
+    let stale = ui_session::generation();
+    assert!(ui_session::select(key));
     denied(stale, r#"{"project":"lab"}"#);
-    denied(pipe::generation(), r#"{"project":"other"}"#);
-    denied(pipe::generation(), r#"{"project":"lab","root":true}"#);
-    let target = HostTarget::private(pipe::generation());
+    denied(ui_session::generation(), r#"{"project":"other"}"#);
+    denied(ui_session::generation(), r#"{"project":"lab","root":true}"#);
+    let target = HostTarget::ui(ui_session::generation());
     let mut ui = BenchUi::unavailable();
     ui.set_active_project(key);
     let run = |ui: &mut BenchUi, op| {
@@ -45,23 +45,40 @@ pub fn exercise() {
         }
     };
     run(&mut ui, LiveBenchOp::List { project_key: key.into() });
-    let candidates = ui.live_inventory().unwrap().candidates.clone();
-    assert_eq!(candidates.len(), 4, "{candidates:?}");
-    for c in &candidates { assert!(ui.choose_candidate(&c.candidate_id), "{c:?}"); }
-    let candidate_id = ui.live_slots[&BindingRole::Probe].clone();
-    run(&mut ui, LiveBenchOp::Identify {
-        project_key: key.into(), candidate_id, profile_ref: None, probe_ref: None,
-    });
-    let request = ui.live_bind_request().expect("verified slots");
-    run(&mut ui, LiveBenchOp::Bind(request));
-    let row = &ui.live_inventory().unwrap().benches[0];
-    assert_eq!(row.bindings.len(), 4);
-    let unbind = LiveUnbindRequest {
-        project_key: key.into(), bench_id: row.bench_id.clone(), expected_revision: row.binding_revision,
-    };
-    run(&mut ui, LiveBenchOp::Unbind(unbind));
-    assert!(ui.live_inventory().unwrap().benches.is_empty());
+    // The role set is part of benchId. Each distinct set needs its own CAS lifecycle.
+    for roles in [vec!["probe"], vec!["serial"], vec!["power"], vec!["logic"],
+                  vec!["probe", "serial", "power", "logic"]] {
+        let candidates = ui.live_inventory().unwrap().candidates.clone();
+        assert_eq!(candidates.len(), 4);
+        let candidate = |role: &str| candidates.iter()
+            .find(|c| c.role.as_deref() == Some(role)).unwrap().candidate_id.clone();
+        let probe = candidate("probe");
+        assert!(ui.choose_candidate(&probe));
+        run(&mut ui, LiveBenchOp::Identify {
+            project_key: key.into(), candidate_id: probe.clone(), profile_ref: None, probe_ref: None,
+        });
+        if !roles.contains(&"probe") { assert!(ui.choose_candidate(&probe)); }
+        for role in roles.iter().filter(|role| **role != "probe") {
+            assert!(ui.choose_candidate(&candidate(role)));
+        }
+        let request = ui.live_bind_request().expect("verified slots");
+        run(&mut ui, LiveBenchOp::Bind(request));
+        let row = &ui.live_inventory().unwrap().benches[0];
+        assert_eq!(row.bindings.len(), roles.len());
+        for role in roles {
+            let slot = row.bindings.iter().find(|b| b.role.as_str() == role).unwrap();
+            let expected = candidates.iter().find(|c| c.candidate_id == candidate(role)).unwrap();
+            assert_eq!(Some(&slot.stable_device_id), expected.stable_device_id.as_ref());
+        }
+        let unbind = LiveUnbindRequest {
+            project_key: key.into(), bench_id: row.bench_id.clone(), expected_revision: row.binding_revision,
+        };
+        run(&mut ui, LiveBenchOp::Unbind(unbind));
+        assert!(ui.live_inventory().unwrap().benches.is_empty());
+    }
     let logic = |op| execute_logic_op(&target, &op, timeout);
+    let listed = logic(LogicLiveOp::SessionList { project_key: key.into() });
+    assert!(matches!(listed, LogicLiveResult::Listed(Ok(_))), "{listed:?}");
     let opened = logic(LogicLiveOp::SessionOpen {
         project_key: key.into(), device_ref: Some("skylight-probe:0123456789ABCDEF01234567".into()),
         stable_id: None, serial_number: None,
@@ -79,9 +96,9 @@ pub fn exercise() {
         expected_device_ref: None, lease_id: None, revision: None,
     });
     assert!(matches!(capture, LogicLiveResult::Started(Ok(_))), "{capture:?}");
-    let epoch = pipe::generation();
+    let epoch = ui_session::generation();
     let pending = std::thread::spawn(move || execute_logic_op(
-        &HostTarget::private(epoch), &LogicLiveOp::SessionList { project_key: "lab".into() }, timeout,
+        &HostTarget::ui(epoch), &LogicLiveOp::SessionList { project_key: "lab".into() }, timeout,
     ));
     let marker = std::path::Path::new(&rows[0].folders[0]).join("enumerating");
     for _ in 0..200 {
@@ -94,5 +111,5 @@ pub fn exercise() {
     }, timeout);
     assert!(matches!(stop, LogicLiveResult::Stopped(Ok(ref result)) if result.confirmed_stopped), "{stop:?}");
     assert!(matches!(pending.join().unwrap(), LogicLiveResult::Listed(Err(_))));
-    assert!(!pipe::select(key));
+    assert!(!ui_session::select(key));
 }

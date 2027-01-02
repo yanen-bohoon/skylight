@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createFakeProbeTransport, sampleDevice } from './logic-test-helpers.mjs';
 
 const [, , payload, work, mode] = process.argv;
-const { protectedProjects, packaged } = await import(new URL('app/shell-install.mjs', payload));
-assert.equal(packaged, true);
-if (mode === 'reject') {
-  await assert.rejects(protectedProjects, /writable/);
-} else {
+{
   const { createMainHost } = await import(new URL('app/main.mjs', payload));
   const home = join(work, 'home');
+  const dataDir = join(home, 'ssh');
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'projects.json'), JSON.stringify({ version: 1,
+    projects: { lab: { key: 'lab', name: 'Lab', folders: [work] } } }));
   const devices = ['probe', 'serial', 'power', 'logic'].map((role, i) => ({
-    role, online: true, clues: i ? {} : { probeRef: 'winusb:1209:0001:ABC123', profileRef: 'stm32u5a5' },
+    role, online: true,
+    debug: i ? { targetRef: 'stm32u5a5:12345678000000019abcdef0', targetVerified: true } : {},
+    clues: i ? {} : { probeRef: 'winusb:1209:0001:ABC123', profileRef: 'stm32u5a5' },
     evidence: { kind: 'usb-serial', serial: i ? 'UNIT00' + i : 'ABC123',
       identitySource: 'usb-descriptor-serial', vid: '1209', pid: '0001' },
   }));
@@ -21,7 +23,7 @@ if (mode === 'reject') {
   let reads = 0, opens = 0, interrupted = false;
   const closed = Promise.withResolvers();
   const host = await createMainHost({
-    directory: home, home, instance: 'p7-' + process.pid, shellMode: 'auto',
+    directory: home, home, dataDir, instance: 'p7-' + process.pid, shellMode: 'auto',
     acquire: async () => ({ ok: true, mode: 'spawn', pid: process.pid, takeover: false }),
     launcherMigration: null, storageMigration: null,
     env: { SKYLIGHT_HOME: home, DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__',
@@ -31,7 +33,7 @@ if (mode === 'reject') {
       benchReadDeviceDirectory: async () => devices,
       benchIdentifyBackend: { version, zeroSideEffectVerified: true,
         start: () => ({ version, exited: Promise.resolve(true), killTree() {},
-          read: () => ++reads === 1 ? '0x10000481' : '0x12345678 0x1 0x9abcdef0' }) },
+          read: () => ++reads % 2 === 1 ? '0x10000481' : '0x12345678 0x1 0x9abcdef0' }) },
       logicEnumerateDevices: async () => {
         if (opens) {
           writeFileSync(join(work, 'enumerating'), '');
@@ -53,10 +55,25 @@ if (mode === 'reject') {
     for (let i = 0; i < 600 && !existsSync(report); i++) await delay(50);
     assert.equal(readFileSync(report, 'utf8'), 'passed');
     const emergencyOnly = mode === 'stop-first';
-    assert.equal(reads, emergencyOnly ? 0 : 2);
+    assert.equal(reads, emergencyOnly ? 0 : 10);
     assert.equal(opens, emergencyOnly ? 0 : 1);
     assert.equal(interrupted, !emergencyOnly);
     assert.equal(host.services.logic.sessions().length, 0);
-    console.log('Protected Host + Rune private pipeline passed', mode);
+    if (!emergencyOnly) {
+      const { entries } = JSON.parse(readFileSync(join(dataDir, 'host-audit.json'), 'utf8'));
+      const ui = entries.filter(e => e.sessionId.startsWith('shell-'));
+      assert.ok(ui.some(e => e.action === 'shell-rejected' && e.outcome === 'blocked'));
+      for (const action of ['bench.bind', 'bench.unbind', 'bench.identify']) {
+        assert.equal(ui.filter(e => e.action === action && e.outcome === 'succeeded').length, 5);
+      }
+      assert.ok(ui.every(e => e.project === 'lab' && e.actor === 'human' && e.clientKind === 'shell'));
+      assert.ok(ui.some(e => e.action === 'logic.capture' && e.details.action === 'start_stream'));
+    }
+    const response = await fetch('http://127.0.0.1:' + host.httpPort + '/ui/session', {
+      method: 'POST', headers: { 'x-skylight-token': host.token },
+      body: JSON.stringify({ action: 'projects', generation: 0, params: {} }),
+    });
+    assert.equal(response.status, 401);
+    console.log('Host + Rune UI session passed', mode);
   } finally { await host.dispose(); }
 }

@@ -316,6 +316,7 @@ function rejectUpgrade(socket, status) {
  * }} [options]
  */
 export function createHostServer({
+  uiSession = null,
   dispatcher = null,
   clientRegistry = null,
   service = null,
@@ -1439,6 +1440,16 @@ export function createHostServer({
   async function route(request, response) {
     sweepIdleClients();
     const pathname = pathnameOf(request);
+    if (uiSession && request.method === 'POST' && (pathname === '/ui/session' || pathname === '/ui/stop')) {
+      const token = request.headers['x-skylight-token'];
+      let body;
+      try { body = JSON.parse(await readBody(request)); }
+      catch { return sendJson(response, STATUS_BAD_REQUEST, unauthorizedFailure()); }
+      const result = pathname === '/ui/stop'
+        ? await uiSession.stop(token)
+        : await uiSession.dispatch(token, body);
+      return sendJson(response, result.ok ? STATUS_OK : STATUS_UNAUTHORIZED, result);
+    }
     if (request.method === 'GET' && pathname === ENDPOINTS.HEALTH) return handleHealth(response);
     if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.MCP) return handleMcp(request, response);

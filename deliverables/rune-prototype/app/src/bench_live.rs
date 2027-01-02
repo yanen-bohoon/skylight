@@ -35,15 +35,15 @@ pub struct HostTarget {
     pub host: String,
     pub port: u16,
     pub token: String,
-    pub(crate) private_epoch: Option<u64>,
+    pub(crate) ui_epoch: Option<u64>,
 }
 
 impl HostTarget {
-    pub(crate) fn private(generation: u64) -> Self {
-        Self { host: String::new(), port: 0, token: String::new(), private_epoch: Some(generation) }
+    pub(crate) fn ui(generation: u64) -> Self {
+        Self { host: String::new(), port: 0, token: String::new(), ui_epoch: Some(generation) }
     }
-    pub(crate) fn private_generation(&self) -> Option<u64> {
-        self.private_epoch
+    pub(crate) fn ui_generation(&self) -> Option<u64> {
+        self.ui_epoch
     }
 }
 
@@ -624,14 +624,14 @@ fn call_mcp_tool(
     arguments_json: &str,
     timeout: Duration,
 ) -> Result<Json, LiveBenchUnavailable> {
-    if let Some(epoch) = target.private_generation() {
+    if let Some(epoch) = target.ui_generation() {
         let action = tool_name.replacen('_', ".", 1);
-        let response = crate::private_shell::call(epoch, &action, arguments_json, false, timeout)
-            .map_err(|e| LiveBenchUnavailable::new(CODE_TRANSPORT, "private-pipe", e))?;
+        let response = crate::ui_session::call(epoch, &action, arguments_json, false, timeout)
+            .map_err(|e| LiveBenchUnavailable::new(CODE_TRANSPORT, "ui-session", e))?;
         if response.get("ok").and_then(Json::as_bool) != Some(true) {
             let code = response.get("error").and_then(|e| optional_string(e, "code"))
                 .unwrap_or_else(|| CODE_INVALID_RESPONSE.to_string());
-            return Err(LiveBenchUnavailable::new(code, "private-denied", "Host rejected Bench request"));
+            return Err(LiveBenchUnavailable::new(code, "ui-denied", "Host rejected Bench request"));
         }
         return response.get("value").cloned().ok_or_else(||
             LiveBenchUnavailable::new(CODE_INVALID_RESPONSE, "missing-value", "Missing Host result"));
@@ -886,7 +886,7 @@ mod tests {
         });
         (
             HostTarget {
-                private_epoch: None,
+                ui_epoch: None,
                 host: "127.0.0.1".to_string(),
                 port,
                 token: "test-token".to_string(),
@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn bench_rejects_invalid_project_and_forbidden_secret_fields_before_network() {
         let dead = HostTarget {
-            private_epoch: None,
+            ui_epoch: None,
             host: "127.0.0.1".into(),
             port: 1,
             token: "tok".into(),

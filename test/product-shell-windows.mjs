@@ -1,5 +1,5 @@
 // Explicit offline Windows acceptance. Run with a local Rune checkout, cargo
-// cache and administrative rights to create a disposable, protected payload.
+// cache and a disposable copy of the runtime layout.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 
 assert.equal(process.platform, 'win32');
 const work = realpathSync.native(mkdtempSync(join(tmpdir(), 'rune-accept-')));
-const pkg = mkdtempSync('C:\\Rune-accept-');
+const pkg = work;
 try {
   const app = 'deliverables/rune-prototype/app';
   const build = join(work, app);
@@ -34,8 +34,6 @@ try {
   writeFileSync(join(build, 'src/bench.rs'), '\n' + readFileSync('test/product-shell-client.rs'), { flag: 'a' });
   execFileSync('cargo', ['rustc', '--locked', '--offline', '--bin', 'rune-shell-acceptance', '--', '-C', 'link-arg=/DEBUG:NONE'], { cwd: build, stdio: 'inherit' });
   const target = resolve(process.env.CARGO_TARGET_DIR ?? join(build, 'target'));
-  execFileSync('icacls', [pkg, '/inheritance:r', '/grant:r',
-    '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX']);
   const payload = join(pkg, 'payload');
   mkdirSync(payload);
   const node = join(payload, 'runtime/node.exe');
@@ -48,18 +46,12 @@ try {
         || dep.cpu && !dep.cpu.includes('x64')) continue;
     cpSync(path, join(payload, path), { recursive: true });
   }
-  writeFileSync(join(payload, 'projects.json'), JSON.stringify({ version: 1,
-    projects: { lab: { key: 'lab', name: 'Lab', folders: [work] } } }));
   const run = mode => execFileSync(node, ['test/product-shell-host.mjs', pathToFileURL(payload + '/').href, work, mode],
     { stdio: 'inherit', timeout: 180000 });
-  const registry = join(payload, 'projects.json');
-  execFileSync('icacls', [registry, '/grant', '*S-1-5-32-545:M']);
-  run('reject');
-  execFileSync('icacls', [registry, '/reset']);
   run('exercise');
   rmSync(join(work, 'report'));
   writeFileSync(join(work, 'stop-first'), '');
   run('stop-first');
 } finally {
-  for (const dir of [work, pkg]) rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+  rmSync(work, { recursive: true, force: true, maxRetries: 10 });
 }

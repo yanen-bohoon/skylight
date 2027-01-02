@@ -94,7 +94,7 @@ function observe(records, projectKey, previous, candidate, identifiedTarget) {
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, shellCommits, captureIdentity }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, captureIdentity }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -263,11 +263,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     let gate;
     try {
       let commit;
-      if (shellCommits && request.client?.kind === 'shell') {
-        commit = shellCommits.get(request);
-        shellCommits.delete(request);
-        if (!commit) return reject('host/unauthorized', 'shell-write-denied');
-      } else if (shellGrant !== undefined) {
+      if (request.client?.kind === 'shell') {
         try { commit = capture(request, action); } catch { /* deny below */ }
         if (!commit) return reject('host/unauthorized', 'shell-write-denied');
       }

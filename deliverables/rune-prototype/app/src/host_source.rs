@@ -534,7 +534,7 @@ impl Default for LogStatus {
 
 #[derive(Debug)]
 pub enum HostEvent {
-    PrivateProject { key: String, generation: u64 },
+    UiProject { key: String, generation: u64 },
     Ssh(String, &'static str, Result<Json,String>),
     Pty(String, u64, crate::ssh::Frame),
     Serial(String, crate::serial::Op, Result<Json,String>),
@@ -612,7 +612,7 @@ pub enum HostEvent {
         offset_bytes: u64,
         outcome: Result<PersistentTimeline, RpcFailure>,
     },
-    /// item 346 P7：真实 Host Bench 私管道 异步结果（不写入 ALLOWED_RPC_ACTIONS）。
+    /// item 346 P7：真实 Host Bench 界面会话 异步结果（不写入 ALLOWED_RPC_ACTIONS）。
     BenchLive(crate::bench_live::LiveBenchEvent),
     /// item 346 P7：真实 Host Logic 分析仪异步结果（含独立 STOP 通道）。
     LogicLive(crate::logic_live::LogicLiveEvent),
@@ -742,7 +742,7 @@ pub(crate) enum HostCommand {
         offset_bytes: u64,
         max_bytes: Option<u64>,
     },
-    /// item 346 P7：真实 Host Bench 私管道 请求（经独立后台线程，不阻塞输入）。
+    /// item 346 P7：真实 Host Bench 界面会话 请求（经独立后台线程，不阻塞输入）。
     BenchLive {
         generation: u64,
         request_id: u64,
@@ -857,7 +857,7 @@ fn spawn_with_commands(
         let stop_events = tx.clone();
         thread::spawn(move || {
             while let Ok(req) = logic_stop_rx.recv() {
-                let target = crate::bench_live::HostTarget::private(crate::private_shell::generation());
+                let target = crate::bench_live::HostTarget::ui(crate::ui_session::generation());
                 let result = crate::logic_live::execute_logic_stop(
                     &target, &req, crate::logic_live::LOGIC_STOP_TIMEOUT,
                 );
@@ -967,13 +967,13 @@ fn run_commands(
             send_main(&events, HostEvent::Ports { request_id, outcome });
         });
     }
-    // item 346 P7：Bench 私管道 异步工作线程（独立于会话控制）。
+    // item 346 P7：Bench 界面会话 异步工作线程（独立于会话控制）。
     let (bench_tx, bench_rx) =
         std::sync::mpsc::sync_channel::<(u64, u64, crate::bench_live::LiveBenchOp)>(8);
     {
         let events = tx.clone();
         thread::spawn(move || while let Ok((generation, request_id, op)) = bench_rx.recv() {
-            let target = crate::bench_live::HostTarget::private(generation);
+            let target = crate::bench_live::HostTarget::ui(generation);
             crate::bench_live::dispatch_bench_op(&target, request_id, op, |event| {
                 send_main(&events, HostEvent::BenchLive(event));
             });
@@ -999,7 +999,7 @@ fn run_commands(
                     (Some(project_key.clone()), None)
                 }
             };
-            let target = crate::bench_live::HostTarget::private(generation);
+            let target = crate::bench_live::HostTarget::ui(generation);
             let result = crate::logic_live::execute_logic_op(
                 &target,
                 &op,
@@ -1311,10 +1311,6 @@ fn run_commands(
             transport: false,
         };
         if let HostCommand::ProjectsList { request_id } = command {
-            if let Some(rows) = crate::private_shell::projects() {
-                send_main(&tx, HostEvent::ProjectsList { request_id, outcome: Ok(rows) });
-                continue;
-            }
             match current {
                 Some(ep) => {
                     if projects_tx.try_send((ep, ProjectCommand::List { request_id })).is_err() {

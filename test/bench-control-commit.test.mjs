@@ -47,7 +47,7 @@ function fixture() {
     state.frame = { connection, context, gate };
     return grant;
   }
-  const write = (args = bind, tool = 'bench_bind') => control.write({ projectKey, tool, args, signal });
+  const write = (args = bind, tool = 'bench_bind') => control.write({ projectKey, tool, args, signal, client: { kind: 'shell' } });
   return { fs, state, rows, frame, write, unbind: () => write(remove, 'bench_unbind') };
 }
 

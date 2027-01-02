@@ -3525,7 +3525,7 @@ fn send_bench_live_op(
         _ => s.bench.next_live_write_request(&project_key),
     };
     if cmd_tx
-        .try_send(crate::host_source::HostCommand::BenchLive { request_id, op, generation: crate::private_shell::generation() })
+        .try_send(crate::host_source::HostCommand::BenchLive { request_id, op, generation: crate::ui_session::generation() })
         .is_err()
     {
         s.bench.note = Some("Host 命令队列已满，Bench 请求未提交".to_string());
@@ -3596,6 +3596,10 @@ impl BenchUi {
             || !c.available || !c.identity_verified || !c.online || c.occupied || c.ambiguous {
             return false;
         }
+        if self.live_slots.get(&role).is_some_and(|id| id == candidate_id) {
+            self.live_slots.remove(&role);
+            return true;
+        }
         if role == BindingRole::Probe { self.identified = None; self.pending_write_request_id = None; }
         self.live_slots.insert(role, candidate_id.to_string());
         true
@@ -3608,11 +3612,12 @@ impl BenchUi {
             if let Some(id) = self.selected_bench_id() {
                 let b = inv.benches.iter().find(|b| b.bench_id == id)?;
                 if b.ambiguous || b.occupied || b.bindings.is_empty()
+                    || self.live_slots.keys().any(|role| !b.bindings.iter().any(|slot| slot.role == *role))
                     || b.channel("ssh").is_some_and(|c| c.bound) { return None; }
                 (Some(id.to_owned()), b.binding_revision, b.target_id.clone(), b.alias.clone(), b.profile_ref.clone())
             } else {
                 let (probe, target, profile) = self.identified.as_ref()?;
-                if self.live_slots.get(&BindingRole::Probe) != Some(probe) { return None; }
+                if self.live_slots.get(&BindingRole::Probe).is_some_and(|id| id != probe) { return None; }
                 (None, 0, target.clone(), target.clone(), profile.clone())
             };
         let mut slots = Vec::new();
@@ -3623,7 +3628,7 @@ impl BenchUi {
                     || c.ambiguous || c.occupied || c.role.as_deref()? != role.as_str() { return None; }
                 Binding::new(role, c.stable_device_id.clone()?, c.identity_source.clone()?)
             } else if let Some(existing) = self.persisted_binding(role) {
-                Binding::new(role, existing.stable_device_id.clone(), existing.identity_source.clone())
+                existing.clone()
             } else { continue };
             slots.push(binding.to_json());
         }
