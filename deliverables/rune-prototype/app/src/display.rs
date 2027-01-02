@@ -5057,8 +5057,19 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     // item 346：统一活动视图。显式进入 Bench 路由、或默认无 Host 会话占位时呈现目标板卡闭环；
     // Host 选中项（含 route 暂存）优先于闭环展示，返回 Host 后不再被旧 bench 目录抢回。
     let bench_route_active = s.active_view == crate::ActiveView::Bench || !s.bench_explicit_host;
-    if bench_route_active && s.host_selected.is_none() && s.bench.has_directory() {
+    if bench_route_active
+        && s.host_selected.is_none()
+        && (s.bench.has_directory() || s.bench.has_live_inventory())
+    {
         return body.child(crate::bench::closure_view(s, t));
+    }
+    // item 346 P7：独立实时逻辑分析仪视图（即使无 Host tab 选中也完整可达）。
+    if s.active_view == crate::ActiveView::Logic {
+        let mut page = body;
+        if let Some(banner) = startup_banner(s, t) {
+            page = page.child(banner);
+        }
+        return render_live_logic_body(s, t, page, false);
     }
     // PR-3：选中的持久会话使用固定标题 + 按轮时间线（无审批 UI；不显示 tab/发送栏）。
     if s.host_mode {
@@ -5116,113 +5127,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             && s.logic_analyzer.is_some()
             && host_selected_session(s).is_some_and(|sess| sess.session_type == "logic");
         if live_logic_selected {
-            let status_text = s.logic_live.status_badge_text();
-            let stop_unknown = s.logic_live.capture_state == crate::logic_live::CaptureLifecycle::Unknown
-                || s.logic_live.dirty;
-            let bar_bg = if s.logic_live.unavailable.is_some() || stop_unknown {
-                t.warn_soft
-            } else {
-                t.bg2
-            };
-            let bar_fg = if s.logic_live.unavailable.is_some() || stop_unknown {
-                t.warn_ink
-            } else {
-                t.text1
-            };
-            let mut live_bar = row()
-                .key("logic-live-status-bar")
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(8.0)
-                .items_center()
-                .justify_between()
-                .fill(bar_bg)
-                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-                .child(
-                    text(format!("逻辑分析仪状态：{status_text}"))
-                        .key("logic-live-status-text")
-                        .font(tokens::UI_11)
-                        .color(bar_fg)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate(),
-                );
-            if let (Some(project_key), Some(session_id)) = (
-                s.logic_live.project_key.clone(),
-                s.logic_live.active_session_id.clone(),
-            ) {
-                live_bar = live_bar.child(
-                    row()
-                        .key("logic-live-stop-btn")
-                        .h(22.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .fill(t.danger_soft)
-                        .border(0.5, t.danger)
-                        .hover_fill(t.hover)
-                        .center()
-                        .focusable(true)
-                        .role("button")
-                        .label("停止逻辑采样")
-                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                            let req = s.logic_live.next_stop_request(&project_key, &session_id);
-                            if let Some(cmd_tx) = s.host_cmd.as_ref() {
-                                if cmd_tx.try_send(crate::host_source::HostCommand::LogicStop(req.clone())).is_err() {
-                                    let mut err = crate::logic_live::LogicLiveError::new(
-                                        crate::logic_live::CODE_QUEUE_FULL,
-                                        "stop-submit-failed",
-                                        "STOP 提交失败，当前状态未知",
-                                    );
-                                    err.outcome = Some("unknown".to_string());
-                                    s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
-                                        request_id: req.stop_seq,
-                                        is_stop: true,
-                                        session_id: Some(req.session_id),
-                                        result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
-                                    });
-                                }
-                            } else {
-                                let mut err = crate::logic_live::LogicLiveError::new(
-                                    crate::logic_live::CODE_TRANSPORT,
-                                    "host-not-ready",
-                                    "Host 尚未就绪，STOP 未发送，当前状态未知",
-                                );
-                                err.outcome = Some("unknown".to_string());
-                                s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
-                                    request_id: req.stop_seq,
-                                    is_stop: true,
-                                    session_id: Some(req.session_id),
-                                    result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
-                                });
-                            }
-                        })
-                        .child(text("STOP").font(tokens::UI_10_5).color(t.danger_ink)),
-                );
-            }
-            page = page.child(live_bar);
-            if s.logic_analyzer.is_none() {
-                let note = s
-                    .logic_live
-                    .last_status_note
-                    .clone()
-                    .or_else(|| s.logic_live.unavailable.as_ref().map(|e| e.message.clone()))
-                    .unwrap_or_else(|| "尚无真实捕获数据（生产模式禁止 Mock）".to_string());
-                return page.child(
-                    col()
-                        .key("logic-live-empty")
-                        .w_full()
-                        .grow(1.0)
-                        .center()
-                        .gap(6.0)
-                        .padding(16.0)
-                        .child(text(status_text).font(tokens::UI_13_MED).color(bar_fg))
-                        .child(text(note).font(tokens::UI_11).color(t.text2).max_lines(4)),
-                );
-            }
+            return render_live_logic_body(s, t, page, true);
         }
-        if (live_logic_selected || logic_scene_selected) && s.logic_analyzer.is_some() {
+        if logic_scene_selected && s.logic_analyzer.is_some() {
             let (win_w, win_h) = s.layout_window.get();
             let narrow = crate::persistent::is_narrow(win_w);
             let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
@@ -9957,12 +9864,338 @@ fn new_session_modal_type(s: &State, kind: u8, label: &'static str, t: &tokens::
         .child(text(label).font(tokens::UI_12).color(t.text1))
 }
 
+/// 真实 Host 逻辑分析仪生产控制栏 + 独立 STOP + 波形/空态视图。
+fn logic_ctrl_btn(
+    key: impl Into<String>,
+    label: &'static str,
+    t: &tokens::Tokens,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    row()
+        .key(key.into())
+        .h(22.0)
+        .px(7.0)
+        .radius(5.0)
+        .fill(t.bg1)
+        .border(0.5, t.border2)
+        .hover_fill(t.hover)
+        .center()
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(on_press)
+        .child(text(label).font(tokens::UI_10_5).color(t.text1))
+}
+
+fn submit_logic_live(s: &mut State, op: crate::logic_live::LogicLiveOp, is_open: bool) {
+    let project_key = match &op {
+        crate::logic_live::LogicLiveOp::SessionList { project_key }
+        | crate::logic_live::LogicLiveOp::SessionOpen { project_key, .. }
+        | crate::logic_live::LogicLiveOp::SessionClose { project_key, .. }
+        | crate::logic_live::LogicLiveOp::SessionStatus { project_key, .. }
+        | crate::logic_live::LogicLiveOp::CaptureConfig { project_key, .. }
+        | crate::logic_live::LogicLiveOp::CaptureStartBurst { project_key, .. }
+        | crate::logic_live::LogicLiveOp::CaptureStartStream { project_key, .. }
+        | crate::logic_live::LogicLiveOp::ReadSamples { project_key, .. } => project_key.clone(),
+    };
+    if let Err(err) = crate::logic_live::validate_project_key(&project_key) {
+        s.logic_live.last_status_note = Some(format!("{}（{}）", err.message, err.code));
+        s.logic_live.last_error = Some(err);
+        return;
+    }
+    s.logic_live.set_project_key(&project_key);
+    let Some(cmd_tx) = s.host_cmd.as_ref() else {
+        s.logic_live.last_status_note = Some("Host 尚未就绪，Logic 请求未发送".to_string());
+        return;
+    };
+    let request_id = if is_open {
+        s.logic_live.next_open_request(&project_key)
+    } else {
+        s.logic_live.next_cmd_request_id()
+    };
+    if cmd_tx
+        .try_send(crate::host_source::HostCommand::LogicLive { request_id, op })
+        .is_err()
+    {
+        s.logic_live.last_status_note = Some("Host 命令队列已满，Logic 请求未提交".to_string());
+    }
+}
+
+/// 独立 STOP 提交通道：直接向 `s.logic_stop_tx` 发送，完全绕过 `s.host_cmd` 与 `run_commands`。
+pub(crate) fn submit_logic_stop(s: &mut State, project_key: String, session_id: String) {
+    if let Err(mut err) = crate::logic_live::validate_project_key(&project_key) {
+        err.outcome = Some("unknown".to_string());
+        let req = s.logic_live.next_stop_request(&project_key, &session_id);
+        s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
+            request_id: req.stop_seq,
+            is_stop: true,
+            project_key: Some(project_key),
+            session_id: Some(req.session_id),
+            result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+        });
+        return;
+    }
+    let req = s.logic_live.next_stop_request(&project_key, &session_id);
+    if let Some(stop_tx) = s.logic_stop_tx.as_ref() {
+        if stop_tx.try_send(req.clone()).is_err() {
+            let mut err = crate::logic_live::LogicLiveError::new(
+                crate::logic_live::CODE_QUEUE_FULL,
+                "stop-submit-failed",
+                "STOP 独立通道已满或已断开，当前状态未知",
+            );
+            err.outcome = Some("unknown".to_string());
+            s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
+                request_id: req.stop_seq,
+                is_stop: true,
+                project_key: Some(req.project_key),
+                session_id: Some(req.session_id),
+                result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+            });
+        }
+    } else {
+        let mut err = crate::logic_live::LogicLiveError::new(
+            crate::logic_live::CODE_TRANSPORT,
+            "stop-channel-unavailable",
+            "STOP 独立通道未就绪，STOP 未发送，当前状态未知",
+        );
+        err.outcome = Some("unknown".to_string());
+        s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
+            request_id: req.stop_seq,
+            is_stop: true,
+            project_key: Some(req.project_key),
+            session_id: Some(req.session_id),
+            result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+        });
+    }
+}
+
+fn render_live_logic_body(s: &State, t: &tokens::Tokens, mut page: El, has_tabs: bool) -> El {
+    let status_text = s.logic_live.status_badge_text();
+    let stop_unknown = s.logic_live.capture_state == crate::logic_live::CaptureLifecycle::Unknown
+        || s.logic_live.dirty;
+    let bar_bg = if s.logic_live.unavailable.is_some() || stop_unknown {
+        t.warn_soft
+    } else {
+        t.bg2
+    };
+    let bar_fg = if s.logic_live.unavailable.is_some() || stop_unknown {
+        t.warn_ink
+    } else {
+        t.text1
+    };
+    let mut live_bar = row()
+        .key("logic-live-status-bar")
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(5.0)
+        .items_center()
+        .fill(bar_bg)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .child(
+            text(format!("逻辑：{status_text}"))
+                .key("logic-live-status-text")
+                .font(tokens::UI_11)
+                .color(bar_fg)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
+        )
+        .child(logic_ctrl_btn("logic-live-list-btn", "刷新设备", t, |s, _| {
+            let Some(project_key) = s.active_project_key() else {
+                s.logic_live.last_status_note = Some("未选择唯一项目（projectKey）".to_string());
+                return;
+            };
+            submit_logic_live(s, crate::logic_live::LogicLiveOp::SessionList { project_key }, false);
+        }))
+        .child(logic_ctrl_btn("logic-live-open-btn", "打开", t, |s, _| {
+            let Some(project_key) = s.active_project_key() else {
+                s.logic_live.last_status_note = Some("未选择唯一项目（projectKey）".to_string());
+                return;
+            };
+            let device_ref = s.logic_live.devices.first().map(|d| d.device_ref.clone());
+            submit_logic_live(
+                s,
+                crate::logic_live::LogicLiveOp::SessionOpen {
+                    project_key,
+                    device_ref,
+                    stable_id: None,
+                    serial_number: None,
+                },
+                true,
+            );
+        }));
+
+    if let (Some(project_key), Some(session_id)) = (
+        s.logic_live.project_key.clone(),
+        s.logic_live.active_session_id.clone(),
+    ) {
+        let pk_status = project_key.clone();
+        let sid_status = session_id.clone();
+        let pk_cfg = project_key.clone();
+        let sid_cfg = session_id.clone();
+        let pk_burst = project_key.clone();
+        let sid_burst = session_id.clone();
+        let pk_stream = project_key.clone();
+        let sid_stream = session_id.clone();
+        let pk_read = project_key.clone();
+        let sid_read = session_id.clone();
+        let pk_close = project_key.clone();
+        let sid_close = session_id.clone();
+        let pk_stop = project_key;
+        let sid_stop = session_id;
+        let read_label = if !s.logic_live.eof && s.logic_live.next_offset.is_some() {
+            "下一页"
+        } else {
+            "读取"
+        };
+        live_bar = live_bar
+            .child(logic_ctrl_btn("logic-live-status-btn", "对账", t, move |s, _| {
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::SessionStatus {
+                        project_key: pk_status.clone(),
+                        session_id: sid_status.clone(),
+                        refresh: true,
+                    },
+                    false,
+                );
+            }))
+            .child(logic_ctrl_btn("logic-live-cfg-btn", "配置", t, move |s, _| {
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::CaptureConfig {
+                        project_key: pk_cfg.clone(),
+                        session_id: sid_cfg.clone(),
+                        width: s.logic_live.ui_width,
+                        clk_src: s.logic_live.ui_clk_src,
+                        sample_count: s.logic_live.ui_sample_count,
+                        flags: 0,
+                        clk_param: 0,
+                        pattern_mask: 0,
+                        expected_device_ref: s.logic_live.device_ref.clone(),
+                        lease_id: s.logic_live.lease_id.clone(),
+                        revision: Some(s.logic_live.revision),
+                    },
+                    false,
+                );
+            }))
+            .child(logic_ctrl_btn("logic-live-burst-btn", "Burst", t, move |s, _| {
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::CaptureStartBurst {
+                        project_key: pk_burst.clone(),
+                        session_id: sid_burst.clone(),
+                        expected_device_ref: s.logic_live.device_ref.clone(),
+                        lease_id: s.logic_live.lease_id.clone(),
+                        revision: Some(s.logic_live.revision),
+                    },
+                    false,
+                );
+            }))
+            .child(logic_ctrl_btn("logic-live-stream-btn", "Stream", t, move |s, _| {
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::CaptureStartStream {
+                        project_key: pk_stream.clone(),
+                        session_id: sid_stream.clone(),
+                        expected_device_ref: s.logic_live.device_ref.clone(),
+                        lease_id: s.logic_live.lease_id.clone(),
+                        revision: Some(s.logic_live.revision),
+                    },
+                    false,
+                );
+            }))
+            .child(logic_ctrl_btn("logic-live-read-btn", read_label, t, move |s, _| {
+                let (cursor, offset_bytes) = if !s.logic_live.eof {
+                    (s.logic_live.next_cursor.clone(), s.logic_live.next_offset)
+                } else {
+                    (None, None)
+                };
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::ReadSamples {
+                        project_key: pk_read.clone(),
+                        session_id: sid_read.clone(),
+                        capture_id: s.logic_live.active_capture_id.clone(),
+                        generation: Some(s.logic_live.generation),
+                        cursor,
+                        offset_bytes,
+                        limit: Some(65536),
+                    },
+                    false,
+                );
+            }))
+            .child(logic_ctrl_btn("logic-live-close-btn", "关闭", t, move |s, _| {
+                submit_logic_live(
+                    s,
+                    crate::logic_live::LogicLiveOp::SessionClose {
+                        project_key: pk_close.clone(),
+                        session_id: sid_close.clone(),
+                    },
+                    false,
+                );
+            }))
+            .child(
+                row()
+                    .key("logic-live-stop-btn")
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .fill(t.danger_soft)
+                    .border(0.5, t.danger)
+                    .hover_fill(t.hover)
+                    .center()
+                    .focusable(true)
+                    .role("button")
+                    .label("停止逻辑采样")
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                        submit_logic_stop(s, pk_stop.clone(), sid_stop.clone());
+                    })
+                    .child(text("STOP").font(tokens::UI_10_5).color(t.danger_ink)),
+            );
+    }
+    if !has_tabs {
+        live_bar = live_bar.child(logic_ctrl_btn("logic-live-back-btn", "返回 Host", t, |s, _| {
+            s.return_to_host();
+        }));
+    }
+    page = page.child(live_bar);
+    if s.logic_analyzer.is_none() {
+        let note = s
+            .logic_live
+            .last_status_note
+            .clone()
+            .or_else(|| s.logic_live.unavailable.as_ref().map(|e| e.message.clone()))
+            .unwrap_or_else(|| "尚无真实捕获数据（生产模式禁止 Mock）".to_string());
+        return page.child(
+            col()
+                .key("logic-live-empty")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(6.0)
+                .padding(16.0)
+                .child(text(status_text).font(tokens::UI_13_MED).color(bar_fg))
+                .child(text(note).font(tokens::UI_11).color(t.text2).max_lines(4)),
+        );
+    }
+    let (win_w, win_h) = s.layout_window.get();
+    let narrow = crate::persistent::is_narrow(win_w);
+    let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
+    let content_w = (win_w - side_w).max(320.0);
+    let tab_h = if has_tabs { 40.0 } else { 0.0 };
+    let content_h = (win_h - 40.0 - tab_h - 34.0).max(200.0);
+    page.child(crate::logic_analyzer::logic_pane(s, t, content_w, content_h))
+}
+
 /// R3 53：旧 window.html:743-809 的 .sh-device-panel——320 高、max-height 52vh、
 /// 距侧栏边 6、r16、0.5px 边框、shadow-1、padding 4；贴设备入口上方弹出（不是固定 y=452）。
 /// 打开时 translateY(8px) scale(.98) + 淡入 180ms（Rune Transition 的进入动画等价）。
 fn device_drawer(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     // item 346：目标板卡四槽位面板更高（原型 495 上限）；不可用态留出说明卡高度。
-    let base_h: f32 = if s.bench.has_directory() {
+    let base_h: f32 = if s.bench.has_directory() || s.bench.has_live_inventory() {
         495.0
     } else if s.bench.is_unavailable() {
         360.0
@@ -9998,7 +10231,7 @@ fn device_drawer(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .gap(8.0)
         .scroll(ScrollSpec { stick_bottom: false });
     // item 346：目标板卡四槽位绑定 / 复合探针一键挂载 / 未注入 provider 的显式不可用态。
-    if s.bench.has_directory() || s.bench.is_unavailable() {
+    if s.bench.has_directory() || s.bench.has_live_inventory() || s.bench.is_unavailable() {
         list = list.child(crate::bench::drawer_panel(s, t));
     }
     // R3 54：空列表不画任何内容；数据来自 Host devices.list（observe::Store.devices）。

@@ -40,7 +40,8 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
         // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
         // 保留给定向测试与历史证据；正常入口不走这里。B2 起也接受会话控制命令。
         let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
-        host_source::spawn(discovery, tx, cmd_rx);
+        let stop_tx = host_source::spawn_with_stop(discovery, tx, cmd_rx);
+        s.logic_stop_tx = Some(stop_tx);
         return;
     }
     // 正式生产入口启用客户端自动更新（仅非 debug Windows 构建生效；见 update 模块）。
@@ -52,7 +53,8 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     let (retry_tx, retry_rx) = sync_channel::<()>(1);
     s.host_retry = Some(retry_tx);
     let wake = Arc::new(host_source::SharedWake::new());
-    host_source::spawn_shared(Arc::clone(&shared), Arc::clone(&wake), tx.clone(), cmd_rx);
+    let stop_tx = host_source::spawn_shared_with_stop(Arc::clone(&shared), Arc::clone(&wake), tx.clone(), cmd_rx);
+    s.logic_stop_tx = Some(stop_tx);
     let control = Arc::new(HostControl::new());
     s.host_control = Some(Arc::clone(&control));
     // 后台确认/失败时解除重试中标记（与启动隐藏期的 2s 超时/失败解除等待配合）。
@@ -103,6 +105,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
 pub(crate) fn on_close(s: &mut State) {
     crate::layout::persist(s);
     s.host_cmd = None;
+    s.logic_stop_tx = None;
     s.host_hub = None;
     s.host_retry = None;
     if let Some(control) = s.host_control.take() {
@@ -2130,12 +2133,23 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.mark_dirty(region::SIDEBAR | region::OBSERVE | region::STATUS);
         }
         HostEvent::LogicLive(ev) => {
-            if let crate::logic_live::LogicLiveResult::Samples(Ok(ref page)) = ev.result {
-                s.logic_analyzer = Some(crate::logic_analyzer::LogicAnalyzerState::from_live_capture(
-                    page.capture.clone(),
-                ));
+            let is_samples_ok =
+                matches!(ev.result, crate::logic_live::LogicLiveResult::Samples(Ok(_)));
+            let is_closed_ok =
+                matches!(ev.result, crate::logic_live::LogicLiveResult::Closed(Ok(_)));
+            // 严格先过状态机（request_id / project_key / session_id / STOP 屏障）：
+            // 被拒绝的过期或跨项目事件绝不得修改 s.logic_analyzer！
+            if s.logic_live.apply_event(ev) {
+                if is_samples_ok {
+                    if let Some(cap) = s.logic_live.latest_capture.clone() {
+                        s.logic_analyzer = Some(
+                            crate::logic_analyzer::LogicAnalyzerState::from_live_capture(cap),
+                        );
+                    }
+                } else if is_closed_ok {
+                    s.logic_analyzer = None;
+                }
             }
-            s.logic_live.apply_event(ev);
             s.mark_dirty(region::OBSERVE | region::STATUS | region::TERMINAL | region::SIDEBAR);
         }
         HostEvent::ActionError(message) => {
@@ -3990,6 +4004,245 @@ mod tests {
                 s.debug_pending.as_ref().map(|pending| (pending.request_id, pending.key.clone())),
                 Some((request_id, h1))
             );
+        }
+    }
+
+    #[test]
+    fn logic_live_stale_samples_do_not_overwrite_analyzer_and_closed_clears_it() {
+        use crate::logic_live::{
+            CaptureLifecycle, LogicLiveEvent, LogicLiveResult, LogicSessionSummary,
+            parse_samples_page,
+        };
+        let mut s = State::default();
+        s.logic_live.set_project_key("proj-a");
+        let open_id = s.logic_live.next_open_request("proj-a");
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: open_id,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: None,
+                result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                    session_id: "logic-1".into(),
+                    device_ref: "sky:1".into(),
+                    project_key: String::new(),
+                    capture_state: CaptureLifecycle::Streaming,
+                    dirty: false,
+                    lease_id: Some("l1".into()),
+                    revision: 1,
+                    generation: 1,
+                })),
+            }),
+        );
+        assert_eq!(s.logic_live.active_session_id.as_deref(), Some("logic-1"));
+        assert_eq!(s.logic_live.project_key.as_deref(), Some("proj-a"));
+
+        // First valid samples page populates s.logic_analyzer.
+        let p1 = parse_samples_page(
+            &host_source::parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-1","generation":1,"revision":1,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[1,0],"eof":false,"nextOffset":2,"nextCursor":"c1","complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let req_p1 = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: req_p1,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: Some("logic-1".into()),
+                result: LogicLiveResult::Samples(Ok(p1)),
+            }),
+        );
+        assert_eq!(
+            s.logic_analyzer.as_ref().unwrap().capture.samples,
+            vec![1, 0]
+        );
+
+        // Foreign-project samples event MUST be rejected without overwriting s.logic_analyzer.
+        let bad_proj = parse_samples_page(
+            &host_source::parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-9","generation":9,"revision":9,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[0,0,0],"eof":true,"complete":true}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let bad_req = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: bad_req,
+                is_stop: false,
+                project_key: Some("proj-foreign".into()),
+                session_id: Some("logic-1".into()),
+                result: LogicLiveResult::Samples(Ok(bad_proj)),
+            }),
+        );
+        assert_eq!(
+            s.logic_analyzer.as_ref().unwrap().capture.samples,
+            vec![1, 0]
+        );
+
+        // Second page appends (pagination accumulation reflected in s.logic_analyzer).
+        let p2 = parse_samples_page(
+            &host_source::parse_json_strict(
+                r#"{"sessionId":"logic-1","captureId":"cap-1","generation":1,"revision":1,"width":8,"offsetBytes":2,"sampleStart":2,"samples":[0,1],"eof":true,"complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let req_p2 = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: req_p2,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: Some("logic-1".into()),
+                result: LogicLiveResult::Samples(Ok(p2)),
+            }),
+        );
+        assert_eq!(
+            s.logic_analyzer.as_ref().unwrap().capture.samples,
+            vec![1, 0, 0, 1]
+        );
+
+        // Closed(Ok) clears s.logic_analyzer.
+        let close_req = s.logic_live.next_cmd_request_id();
+        apply_host_event(
+            &mut s,
+            HostEvent::LogicLive(LogicLiveEvent {
+                request_id: close_req,
+                is_stop: false,
+                project_key: Some("proj-a".into()),
+                session_id: Some("logic-1".into()),
+                result: LogicLiveResult::Closed(Ok("logic-1".into())),
+            }),
+        );
+        assert!(s.logic_analyzer.is_none());
+        assert!(s.logic_live.active_session_id.is_none());
+    }
+
+    #[test]
+    fn direct_stop_bypasses_full_host_cmd_channel() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let saw_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_stop_srv = Arc::clone(&saw_stop);
+        let saw_endpoint_race = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_race_srv = Arc::clone(&saw_endpoint_race);
+        let srv = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !saw_stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.contains("\"action\":\"stop\"") {
+                            assert!(!req.contains("expectedDeviceRef"));
+                            assert!(!req.contains("leaseId"));
+                            let body = r#"{"ok":true,"value":{"sessionId":"logic-1","captureState":"stream_stopped","dirty":false,"revision":5,"generation":1}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            saw_stop_srv.store(true, Ordering::SeqCst);
+                        } else {
+                            // Ignore background WS/session discovery requests from spawn_shared_with_stop.
+                            saw_race_srv.store(true, Ordering::SeqCst);
+                            let body = r#"{"sessions":[]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Fill a 1-slot host_cmd channel so run_commands would be completely blocked/full.
+        let (full_cmd_tx, _blocked_cmd_rx) = sync_channel::<HostCommand>(1);
+        full_cmd_tx.try_send(HostCommand::RefreshSessions).unwrap();
+        assert!(full_cmd_tx.try_send(HostCommand::RefreshSessions).is_err());
+
+        let hub = EventHub::new(None);
+        let shared: host_source::SharedDiscovery = Arc::new(std::sync::Mutex::new(Some(
+            host_source::Discovery {
+                url: format!("http://127.0.0.1:{port}"),
+                token: "tok".into(),
+                pid: 1,
+            },
+        )));
+        let wake = Arc::new(host_source::SharedWake::new());
+        let (_cmd_tx, cmd_rx) = sync_channel::<HostCommand>(1);
+        let stop_tx = host_source::spawn_shared_with_stop(
+            shared,
+            wake,
+            EventSink::new(Arc::clone(&hub)),
+            cmd_rx,
+        );
+
+        let mut s = State::default();
+        s.host_cmd = Some(full_cmd_tx);
+        s.logic_stop_tx = Some(stop_tx);
+        s.logic_live.set_project_key("proj-a");
+        s.logic_live.active_session_id = Some("logic-1".into());
+        s.logic_live.capture_state = crate::logic_live::CaptureLifecycle::Streaming;
+
+        // Allow background worker a brief moment to copy SharedDiscovery into SharedEndpoint.
+        thread::sleep(Duration::from_millis(80));
+        // UI STOP submission succeeds immediately even though host_cmd is full!
+        crate::display::submit_logic_stop(&mut s, "proj-a".into(), "logic-1".into());
+        assert_eq!(
+            s.logic_live.capture_state,
+            crate::logic_live::CaptureLifecycle::Stopping
+        );
+        srv.join().unwrap();
+        // Drain control events until the stop worker posts the result (up to 2s).
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while s.logic_live.capture_state == crate::logic_live::CaptureLifecycle::Stopping
+            && Instant::now() < drain_deadline
+        {
+            let limits = crate::event_hub::adaptive_limits(hub.depth(), 0.0, 0.0).1;
+            let drained = hub.drain(&limits);
+            if drained.control.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            } else {
+                for ev in drained.control {
+                    apply_host_event(&mut s, ev);
+                }
+            }
+        }
+        if saw_stop.load(Ordering::SeqCst) {
+            assert_eq!(
+                s.logic_live.capture_state,
+                crate::logic_live::CaptureLifecycle::StreamStopped
+            );
+            assert!(!s.logic_live.dirty);
+        } else {
+            // If endpoint wasn't yet ready, STOP must fail closed into Unknown + dirty (never silently ignored).
+            assert_eq!(
+                s.logic_live.capture_state,
+                crate::logic_live::CaptureLifecycle::Unknown
+            );
+            assert!(s.logic_live.dirty);
+            let _ = saw_endpoint_race.load(Ordering::SeqCst);
         }
     }
 

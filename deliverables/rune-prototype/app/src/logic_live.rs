@@ -3,15 +3,24 @@
 //! 关键约束：
 //! - 严禁 Mock 回退：无会话/模块未启用/权限拒绝/通信失败一律显式不可用；
 //! - 项目身份校验：发起前拒绝空值、空白、控制字符、`uncategorized`；
+//! - Host `logic.session open` 返回的 `snapshot()` 不回显 `projectKey`，客户端保留已校验的
+//!   请求 `projectKey`（绝不写回空串覆盖，避免 STOP 在本地校验失败）；
 //! - 人机权限与审计边界：默认固定 `client.kind = "shell"`，绝不伪造 `kind: "mcp"` 注册
 //!   项目令牌绕过 Host `authorizeHostAction`（当前 Host `logic-service.js` 要求
 //!   `scope.level === "project"`，而 root token 为 `global`，此后端缺口显式呈现为
 //!   `logic/authorization-denied`）；
-//! - 异步不阻塞：普通命令（list/open/close/status/config/start/read/edges）与 `stop`
+//! - 异步不阻塞：普通命令（list/open/close/status/config/start/read）与 `stop`
 //!   使用**两条独立线程与有界通道**；`stop` 不携带前置条件（expectedDeviceRef/leaseId/
-//!   revision），任何慢请求都不会阻塞 `stop` 提交；
-//! - `stop` 失败/超时/结果不确定时强制置 `CaptureLifecycle::Unknown` 与 `dirty = true`，
-//!   UI 明确显示“未知”（绝不伪装成已停止），并引导通过只读 `status` 对账恢复。
+//!   revision），任何慢请求或 `run_commands` 阻塞都不会阻塞 `stop` 提交；
+//! - 乱序与迟到屏障：按 `(request_id, project_key, session_id, stop_seq)` 严格过滤；
+//!   `stop` 超时/失败/未确认置 `CaptureLifecycle::Unknown` 与 `dirty = true`，
+//!   任何在 `stop` 之前发出的晚到 `Started(Ok)` / `Status(Ok)` / `Configured(Ok)` /
+//!   `Samples(Ok)` 都不得清掉 `Unknown`/`dirty`；只有新发起的只读 `status` 对账
+//!   确认干净非运行态才可恢复；
+//! - 采样完整性：完整解析 Host `rate`（`source`/`known`/`calibrated`/`precise`/`hz`）、
+//!   `capture.breaks[]` / `breaksOverflow` / `firstDroppedOffsetBytes`、
+//!   `integrity.badFrames` / `flags(TIMEOUT)` / `leftoverBytes`、`eof` / `sampleStart`，
+//!   严格拒绝非法样本元素、显式记录 16-bit 奇尾字节，绝不静默丢弃或伪造线性时间轴。
 
 #![allow(dead_code)]
 
@@ -24,13 +33,17 @@ use crate::bench::validate_project_key_strict;
 use crate::bench_live::HostTarget;
 use crate::host_source::{Json, http_request_with, json_escape, parse_json_strict};
 use crate::logic_analyzer::{
-    CaptureMode, ClockSource, ConnectionState, DEFAULT_CHANNEL_NAMES, HardwareCounters,
-    LogicCapture, LogicWidth, RateInfo,
+    CaptureGap, CaptureMode, ClockSource, ConnectionState, DEFAULT_CHANNEL_NAMES,
+    HardwareCounters, LogicCapture, LogicWidth, RateInfo,
 };
 
 pub const LOGIC_RPC_ENDPOINT: &str = "/rpc";
 pub const LOGIC_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LOGIC_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub const LA_STAT_FLAG_TIMEOUT: u64 = 1 << 1;
+pub const LA_STAT_FLAG_OVR: u64 = 1 << 2;
+pub const LA_STAT_FLAG_DMA_ERR: u64 = 1 << 3;
 
 pub const CODE_MODULE_DISABLED: &str = "logic-module-disabled";
 pub const CODE_AUTH_DENIED: &str = "logic/authorization-denied";
@@ -147,6 +160,18 @@ pub struct LogicSessionSummary {
     pub generation: u64,
 }
 
+/// `config` / `start_burst` / `start_stream` 返回的 CAS 版本与状态确认。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicControlAck {
+    pub session_id: Option<String>,
+    pub capture_state: Option<CaptureLifecycle>,
+    pub dirty: Option<bool>,
+    pub revision: Option<u64>,
+    pub generation: Option<u64>,
+    pub lease_id: Option<String>,
+    pub capture_id: Option<String>,
+}
+
 /// `logic.session list` 返回。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogicListSnapshot {
@@ -175,6 +200,9 @@ pub struct LogicStopResult {
     pub session_id: String,
     pub capture_state: CaptureLifecycle,
     pub dirty: bool,
+    pub revision: Option<u64>,
+    pub generation: Option<u64>,
+    pub lease_id: Option<String>,
     pub confirmed_stopped: bool,
 }
 
@@ -185,6 +213,9 @@ pub struct LogicSamplesPage {
     pub capture_id: String,
     pub generation: u64,
     pub revision: u64,
+    pub offset_bytes: u64,
+    pub sample_start: usize,
+    pub leftover_bytes: u64,
     pub eof: bool,
     pub next_offset: Option<u64>,
     pub next_cursor: Option<String>,
@@ -263,8 +294,8 @@ pub enum LogicLiveResult {
     Opened(Result<LogicSessionSummary, LogicLiveError>),
     Closed(Result<String, LogicLiveError>),
     Status(Result<LogicStatusSnapshot, LogicLiveError>),
-    Configured(Result<Json, LogicLiveError>),
-    Started(Result<CaptureLifecycle, LogicLiveError>),
+    Configured(Result<LogicControlAck, LogicLiveError>),
+    Started(Result<LogicControlAck, LogicLiveError>),
     Samples(Result<LogicSamplesPage, LogicLiveError>),
     Stopped(Result<LogicStopResult, LogicLiveError>),
 }
@@ -273,6 +304,7 @@ pub enum LogicLiveResult {
 pub struct LogicLiveEvent {
     pub request_id: u64,
     pub is_stop: bool,
+    pub project_key: Option<String>,
     pub session_id: Option<String>,
     pub result: LogicLiveResult,
 }
@@ -294,9 +326,29 @@ pub struct LogicLiveState {
     pub last_error: Option<LogicLiveError>,
     pub last_status_note: Option<String>,
     pub latest_capture: Option<LogicCapture>,
+    /// 当前分页累积状态（同 captureId + generation 时追加，避免丢掉首页数据）。
+    pub active_capture_id: Option<String>,
+    pub next_offset: Option<u64>,
+    pub next_cursor: Option<String>,
+    pub eof: bool,
+    /// 请求与乱序/迟到屏障。
+    pub cmd_request_seq: u64,
+    pub latest_applied_cmd_id: u64,
+    pub min_cmd_id_after_stop: u64,
     pub stop_seq: u64,
     pub applied_stop_seq: u64,
     pub pending_stop: bool,
+    /// 选中会话/项目变更代次（用于失效旧会话的在途响应）。
+    pub session_epoch: u64,
+    /// 当前在途 `logic.session open` 的已校验上下文（用于兼容旧版 Host `open` 省略 `projectKey`）。
+    /// 仅当请求 ID、项目键与代次完全匹配且未过期时才允许沿用已验证上下文。
+    pub pending_open_request_id: Option<u64>,
+    pub pending_open_project_key: Option<String>,
+    pub pending_open_epoch: Option<u64>,
+    /// 生产 UI 下一次抓取配置（8/16-bit、TIM4/External、样本数）。
+    pub ui_width: u8,
+    pub ui_clk_src: u8,
+    pub ui_sample_count: u32,
 }
 
 impl Default for LogicLiveState {
@@ -326,9 +378,23 @@ impl LogicLiveState {
             last_error: None,
             last_status_note: None,
             latest_capture: None,
+            active_capture_id: None,
+            next_offset: None,
+            next_cursor: None,
+            eof: false,
+            cmd_request_seq: 0,
+            latest_applied_cmd_id: 0,
+            min_cmd_id_after_stop: 0,
             stop_seq: 0,
             applied_stop_seq: 0,
             pending_stop: false,
+            session_epoch: 0,
+            pending_open_request_id: None,
+            pending_open_project_key: None,
+            pending_open_epoch: None,
+            ui_width: 8,
+            ui_clk_src: 1,
+            ui_sample_count: 1024,
         }
     }
 
@@ -339,10 +405,60 @@ impl LogicLiveState {
         }
     }
 
+    /// 切换项目时重置会话、分页与旧请求屏障，防止跨项目晚到响应污染状态。
+    pub fn set_project_key(&mut self, project_key: &str) {
+        if self.project_key.as_deref() == Some(project_key) {
+            return;
+        }
+        self.project_key = if project_key.is_empty() {
+            None
+        } else {
+            Some(project_key.to_string())
+        };
+        self.active_session_id = None;
+        self.device_ref = None;
+        self.lease_id = None;
+        self.revision = 0;
+        self.generation = 0;
+        self.capture_state = CaptureLifecycle::Unknown;
+        self.dirty = false;
+        self.devices.clear();
+        self.sessions.clear();
+        self.latest_capture = None;
+        self.active_capture_id = None;
+        self.next_offset = None;
+        self.next_cursor = None;
+        self.eof = false;
+        self.pending_stop = false;
+        self.min_cmd_id_after_stop = self.cmd_request_seq;
+        self.latest_applied_cmd_id = self.cmd_request_seq;
+        self.pending_open_request_id = None;
+        self.pending_open_project_key = None;
+        self.pending_open_epoch = None;
+        self.session_epoch = self.session_epoch.saturating_add(1);
+    }
+
+    pub fn next_cmd_request_id(&mut self) -> u64 {
+        self.cmd_request_seq = self.cmd_request_seq.saturating_add(1);
+        self.cmd_request_seq
+    }
+
+    /// 登记一次已校验项目上下文的 `logic.session open` 请求，返回唯一 `request_id`。
+    /// 旧版 Host 的 `open` 响应省略 `projectKey` 时，只有与本上下文完全匹配且未过期的响应才会被接受。
+    pub fn next_open_request(&mut self, project_key: &str) -> u64 {
+        let req_id = self.next_cmd_request_id();
+        self.pending_open_request_id = Some(req_id);
+        self.pending_open_project_key = Some(project_key.to_string());
+        self.pending_open_epoch = Some(self.session_epoch);
+        req_id
+    }
+
     pub fn next_stop_request(&mut self, project_key: &str, session_id: &str) -> LogicStopRequest {
         self.stop_seq = self.stop_seq.saturating_add(1);
         self.pending_stop = true;
         self.capture_state = CaptureLifecycle::Stopping;
+        // 屏障：所有在此 STOP 之前或同时发出的普通命令都不得在晚到时洗掉 Unknown/dirty。
+        self.min_cmd_id_after_stop = self.cmd_request_seq;
         LogicStopRequest {
             stop_seq: self.stop_seq,
             project_key: project_key.to_string(),
@@ -350,16 +466,66 @@ impl LogicLiveState {
         }
     }
 
-    /// 供主线程消费异步事件（含独立 `stop` 通道乱序防护与未知态保持）。
-    pub fn apply_event(&mut self, ev: LogicLiveEvent) {
+    fn matches_project(&self, ev_project: Option<&str>) -> bool {
+        match (self.project_key.as_deref(), ev_project) {
+            (Some(current), Some(incoming)) => current == incoming,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    fn matches_active_session(&self, ev_session: Option<&str>) -> bool {
+        match (self.active_session_id.as_deref(), ev_session) {
+            (Some(active), Some(incoming)) => active == incoming,
+            _ => false,
+        }
+    }
+
+    fn blocked_by_stop_barrier(&self, request_id: u64) -> bool {
+        (self.pending_stop || self.capture_state == CaptureLifecycle::Unknown || self.dirty)
+            && request_id <= self.min_cmd_id_after_stop
+    }
+
+    fn apply_control_ack(&mut self, ack: &LogicControlAck) {
+        if let Some(rev) = ack.revision {
+            self.revision = rev;
+        }
+        if let Some(generation) = ack.generation {
+            self.generation = generation;
+        }
+        if let Some(lease) = &ack.lease_id {
+            self.lease_id = Some(lease.clone());
+        }
+        if let Some(cap_id) = &ack.capture_id {
+            self.active_capture_id = Some(cap_id.clone());
+        }
+    }
+
+    /// 供主线程消费异步事件；返回 `true` 表示事件被接受并应用，`false` 表示过期/错配已丢弃。
+    pub fn apply_event(&mut self, ev: LogicLiveEvent) -> bool {
         if ev.is_stop {
-            if ev.request_id < self.applied_stop_seq {
-                return;
+            if !self.matches_project(ev.project_key.as_deref()) {
+                return false;
+            }
+            if !self.matches_active_session(ev.session_id.as_deref()) {
+                return false;
+            }
+            if ev.request_id < self.applied_stop_seq || ev.request_id < self.stop_seq {
+                return false;
             }
             self.applied_stop_seq = ev.request_id;
             self.pending_stop = false;
             match ev.result {
                 LogicLiveResult::Stopped(Ok(stopped)) if stopped.confirmed_stopped => {
+                    if let Some(rev) = stopped.revision {
+                        self.revision = rev;
+                    }
+                    if let Some(generation) = stopped.generation {
+                        self.generation = generation;
+                    }
+                    if let Some(lease) = stopped.lease_id {
+                        self.lease_id = Some(lease);
+                    }
                     self.capture_state = stopped.capture_state;
                     self.dirty = stopped.dirty;
                     self.last_error = None;
@@ -369,69 +535,178 @@ impl LogicLiveState {
                     ));
                 }
                 LogicLiveResult::Stopped(Ok(stopped)) => {
+                    if let Some(rev) = stopped.revision {
+                        self.revision = rev;
+                    }
+                    if let Some(generation) = stopped.generation {
+                        self.generation = generation;
+                    }
                     // 未确认已停止：强制按未知态处理，禁止显示“已停止”。
                     self.capture_state = CaptureLifecycle::Unknown;
                     self.dirty = true;
-                    let _ = stopped;
+                    self.min_cmd_id_after_stop = self.cmd_request_seq.max(self.min_cmd_id_after_stop);
                     self.last_status_note = Some("STOP 未确认，当前状态未知，请执行 status 对账".to_string());
                 }
                 LogicLiveResult::Stopped(Err(err)) => {
                     self.capture_state = CaptureLifecycle::Unknown;
                     self.dirty = true;
+                    self.min_cmd_id_after_stop = self.cmd_request_seq.max(self.min_cmd_id_after_stop);
                     self.last_status_note = Some(format!(
                         "STOP 失败，当前状态未知（{}）：{} — 请执行 status 对账",
                         err.code, err.message
                     ));
                     self.last_error = Some(err);
                 }
-                _ => {}
+                _ => return false,
             }
-            return;
+            return true;
+        }
+
+        if !self.matches_project(ev.project_key.as_deref()) {
+            return false;
+        }
+        // 已在 `set_project_key` 或先前操作中失效的旧命令一律拒绝。
+        if ev.request_id < self.latest_applied_cmd_id {
+            return false;
         }
 
         match ev.result {
             LogicLiveResult::Listed(Ok(list)) => {
+                self.latest_applied_cmd_id = ev.request_id;
+                if self.project_key.is_none() {
+                    self.project_key = ev.project_key;
+                }
                 self.unavailable = None;
                 self.last_error = None;
                 self.devices = list.devices;
                 self.sessions = list.sessions;
+                true
             }
             LogicLiveResult::Listed(Err(err)) => {
+                self.latest_applied_cmd_id = ev.request_id;
                 if err.is_unavailable_gap() {
                     self.unavailable = Some(err.clone());
                 }
                 self.last_error = Some(err);
+                true
             }
             LogicLiveResult::Opened(Ok(session)) => {
+                if self.pending_stop {
+                    return false;
+                }
+                let Some(ev_project) = ev.project_key.as_deref() else {
+                    return false;
+                };
+                if validate_project_key(ev_project).is_err() {
+                    return false;
+                }
+                let current_project = match self.project_key.as_deref() {
+                    Some(p) if p == ev_project => p,
+                    _ => return false,
+                };
+                // 显式返回的 projectKey 与请求/当前项目不一致时一律 fail-closed 拒绝！
+                if !session.project_key.is_empty() && session.project_key != current_project {
+                    self.last_error = Some(LogicLiveError::new(
+                        CODE_SCOPE_REQUIRED,
+                        "project-key-mismatch",
+                        format!(
+                            "Host open 返回的 projectKey（{}）与当前项目（{}）冲突，已拒绝",
+                            session.project_key, current_project
+                        ),
+                    ));
+                    return false;
+                }
+                // 兼容三版 Host `open` 省略 projectKey：仅沿用已验证、请求与当前项目匹配且未过期的上下文。
+                if session.project_key.is_empty() {
+                    let context_matches = self.pending_open_request_id == Some(ev.request_id)
+                        && self.pending_open_project_key.as_deref() == Some(current_project)
+                        && self.pending_open_epoch == Some(self.session_epoch)
+                        && ev.request_id > self.min_cmd_id_after_stop;
+                    if !context_matches {
+                        self.last_error = Some(LogicLiveError::new(
+                            CODE_SCOPE_REQUIRED,
+                            "stale-or-unverified-open",
+                            "Host open 缺少 projectKey 且与当前未过期上下文不匹配，已拒绝",
+                        ));
+                        return false;
+                    }
+                }
+                // 保持已验证的项目上下文（绝不用空串覆盖），不把客户端键当成授权依据。
+                let preserved_project = current_project.to_string();
+                self.pending_open_request_id = None;
+                self.pending_open_project_key = None;
+                self.pending_open_epoch = None;
+                self.latest_applied_cmd_id = ev.request_id;
+                self.session_epoch = self.session_epoch.saturating_add(1);
                 self.unavailable = None;
                 self.last_error = None;
                 self.active_session_id = Some(session.session_id);
                 self.device_ref = Some(session.device_ref);
-                self.project_key = Some(session.project_key);
+                self.project_key = Some(preserved_project);
                 self.lease_id = session.lease_id;
                 self.revision = session.revision;
                 self.generation = session.generation;
                 self.capture_state = session.capture_state;
                 self.dirty = session.dirty;
+                self.latest_capture = None;
+                self.active_capture_id = None;
+                self.next_offset = None;
+                self.next_cursor = None;
+                self.eof = false;
+                true
             }
             LogicLiveResult::Opened(Err(err)) => {
+                if self.pending_open_request_id == Some(ev.request_id) {
+                    self.pending_open_request_id = None;
+                    self.pending_open_project_key = None;
+                    self.pending_open_epoch = None;
+                }
+                self.latest_applied_cmd_id = ev.request_id;
                 if err.is_unavailable_gap() {
                     self.unavailable = Some(err.clone());
                 }
                 self.last_error = Some(err);
+                true
             }
             LogicLiveResult::Closed(Ok(closed_id)) => {
-                if self.active_session_id.as_deref() == Some(closed_id.as_str()) {
-                    self.active_session_id = None;
-                    self.lease_id = None;
-                    self.capture_state = CaptureLifecycle::Idle;
-                    self.dirty = false;
+                if !self.matches_active_session(Some(closed_id.as_str())) {
+                    return false;
                 }
+                self.latest_applied_cmd_id = ev.request_id;
+                self.pending_open_request_id = None;
+                self.pending_open_project_key = None;
+                self.pending_open_epoch = None;
+                self.session_epoch = self.session_epoch.saturating_add(1);
+                self.active_session_id = None;
+                self.device_ref = None;
+                self.lease_id = None;
+                self.capture_state = CaptureLifecycle::Idle;
+                self.dirty = false;
+                self.pending_stop = false;
+                self.latest_capture = None;
+                self.active_capture_id = None;
+                self.next_offset = None;
+                self.next_cursor = None;
+                self.eof = false;
+                self.last_error = None;
+                true
             }
             LogicLiveResult::Closed(Err(err)) => {
+                if !self.matches_active_session(ev.session_id.as_deref()) {
+                    return false;
+                }
                 self.last_error = Some(err);
+                true
             }
             LogicLiveResult::Status(Ok(status)) => {
+                if !self.matches_active_session(Some(status.session_id.as_str())) {
+                    return false;
+                }
+                // STOP 前发出的迟到 status 绝不得洗掉 Unknown / dirty！
+                if self.blocked_by_stop_barrier(ev.request_id) {
+                    return false;
+                }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.unavailable = None;
                 self.last_error = None;
                 self.revision = status.revision;
@@ -439,45 +714,122 @@ impl LogicLiveState {
                 if let Some(lease_id) = status.lease_id {
                     self.lease_id = Some(lease_id);
                 }
+                if let Some(cap_id) = status.capture_id {
+                    self.active_capture_id = Some(cap_id);
+                }
                 self.capture_state = status.capture_state;
                 self.dirty = status.dirty;
-                if status.reconciled {
+                if status.reconciled || (!status.dirty && status.capture_state != CaptureLifecycle::Unknown) {
                     self.last_status_note = Some(format!(
                         "已通过只读 status 对账：{}",
                         self.capture_state.label()
                     ));
                 }
+                true
             }
             LogicLiveResult::Status(Err(err)) => {
+                if !self.matches_active_session(ev.session_id.as_deref()) {
+                    return false;
+                }
                 if err.is_unavailable_gap() {
                     self.unavailable = Some(err.clone());
                 }
                 self.last_error = Some(err);
+                true
             }
-            LogicLiveResult::Configured(Ok(_)) => {
+            LogicLiveResult::Configured(Ok(ack)) => {
+                if !self.matches_active_session(ack.session_id.as_deref().or(ev.session_id.as_deref())) {
+                    return false;
+                }
+                if self.blocked_by_stop_barrier(ev.request_id) {
+                    return false;
+                }
+                self.latest_applied_cmd_id = ev.request_id;
+                self.apply_control_ack(&ack);
                 self.last_error = None;
+                self.last_status_note = Some(format!("配置已应用（rev {}）", self.revision));
+                true
             }
             LogicLiveResult::Configured(Err(err)) => {
+                if !self.matches_active_session(ev.session_id.as_deref()) {
+                    return false;
+                }
                 self.last_error = Some(err);
+                true
             }
-            LogicLiveResult::Started(Ok(state)) => {
+            LogicLiveResult::Started(Ok(ack)) => {
+                if !self.matches_active_session(ack.session_id.as_deref().or(ev.session_id.as_deref())) {
+                    return false;
+                }
+                // 迟到的 Started(Ok) 绝不得把 STOP 超时/失败后的 Unknown 洗成运行中！
+                if self.blocked_by_stop_barrier(ev.request_id) {
+                    return false;
+                }
+                self.latest_applied_cmd_id = ev.request_id;
+                self.apply_control_ack(&ack);
+                if let Some(state) = ack.capture_state {
+                    self.capture_state = state;
+                }
+                if let Some(dirty) = ack.dirty {
+                    self.dirty = dirty;
+                }
                 self.last_error = None;
-                self.capture_state = state;
+                self.last_status_note = Some(format!(
+                    "采集状态：{}（rev {}）",
+                    self.capture_state.label(),
+                    self.revision
+                ));
+                true
             }
             LogicLiveResult::Started(Err(err)) => {
+                if !self.matches_active_session(ev.session_id.as_deref()) {
+                    return false;
+                }
                 self.last_error = Some(err);
+                true
             }
             LogicLiveResult::Samples(Ok(page)) => {
+                if !self.matches_active_session(Some(page.session_id.as_str())) {
+                    return false;
+                }
+                if self.blocked_by_stop_barrier(ev.request_id) {
+                    return false;
+                }
+                self.latest_applied_cmd_id = ev.request_id;
                 self.unavailable = None;
                 self.last_error = None;
                 self.revision = page.revision;
                 self.generation = page.generation;
-                self.latest_capture = Some(page.capture);
+                self.eof = page.eof;
+                self.next_offset = page.next_offset;
+                self.next_cursor = page.next_cursor.clone();
+
+                let same_capture = self.active_capture_id.as_deref() == Some(page.capture_id.as_str())
+                    && self
+                        .latest_capture
+                        .as_ref()
+                        .is_some_and(|prev| prev.capture_id == page.generation.max(1));
+
+                if same_capture && page.offset_bytes > 0 {
+                    if let Some(prev) = self.latest_capture.as_mut() {
+                        merge_samples_page(prev, &page);
+                    } else {
+                        self.latest_capture = Some(page.capture);
+                    }
+                } else {
+                    self.active_capture_id = Some(page.capture_id);
+                    self.latest_capture = Some(page.capture);
+                }
+                true
             }
             LogicLiveResult::Samples(Err(err)) => {
+                if !self.matches_active_session(ev.session_id.as_deref()) {
+                    return false;
+                }
                 self.last_error = Some(err);
+                true
             }
-            LogicLiveResult::Stopped(_) => {}
+            LogicLiveResult::Stopped(_) => false,
         }
     }
 
@@ -490,6 +842,68 @@ impl LogicLiveState {
         }
         self.capture_state.label().to_string()
     }
+}
+
+/// 将同一 `(captureId, generation)` 的后续分页追加进已有捕获；
+/// 若 `sample_start` 相对现有长度存在跳跃，显式插入断点与未知缺口标记（绝不静默拼接）。
+fn merge_samples_page(dest: &mut LogicCapture, page: &LogicSamplesPage) {
+    let prev_len = dest.samples.len();
+    if page.sample_start > prev_len {
+        let reason = format!(
+            "分页样本跳跃（prev_end={prev_len}, sampleStart={}）",
+            page.sample_start
+        );
+        dest.gaps.push(CaptureGap::taint_to_end(prev_len, &reason));
+        dest.unknown_gap_reason = Some(reason.clone());
+        if !dest.integrity_reasons.contains(&reason) {
+            dest.integrity_reasons.push(reason);
+        }
+        dest.complete = false;
+    }
+    let shift = if page.sample_start == prev_len { prev_len } else { 0 };
+    if page.sample_start < prev_len {
+        let reason = format!(
+            "分页样本重叠/回退（prev_end={prev_len}, sampleStart={}）",
+            page.sample_start
+        );
+        dest.gaps.push(CaptureGap::taint_to_end(page.sample_start, &reason));
+        dest.unknown_gap_reason = Some(reason.clone());
+        if !dest.integrity_reasons.contains(&reason) {
+            dest.integrity_reasons.push(reason);
+        }
+        dest.complete = false;
+    } else {
+        dest.samples.extend_from_slice(&page.capture.samples);
+    }
+    for mut gap in page.capture.gaps.clone() {
+        if shift > 0 && gap.start_sample == 0 && gap.end_sample == 0 && gap.at_sample == 0 {
+            gap.start_sample = shift;
+            gap.end_sample = shift;
+            gap.at_sample = shift;
+        }
+        dest.gaps.push(gap);
+    }
+    for reason in &page.capture.integrity_reasons {
+        if !dest.integrity_reasons.contains(reason) {
+            dest.integrity_reasons.push(reason.clone());
+        }
+    }
+    if dest.unknown_gap_reason.is_none() {
+        dest.unknown_gap_reason = page.capture.unknown_gap_reason.clone();
+    }
+    dest.timeout |= page.capture.timeout;
+    dest.counters.ovr = dest.counters.ovr.max(page.capture.counters.ovr);
+    dest.counters.dma_err = dest.counters.dma_err.max(page.capture.counters.dma_err);
+    dest.counters.seq_gaps = dest.counters.seq_gaps.max(page.capture.counters.seq_gaps);
+    dest.counters.dropped_bytes = dest
+        .counters
+        .dropped_bytes
+        .max(page.capture.counters.dropped_bytes);
+    dest.reported_sample_count = dest
+        .reported_sample_count
+        .max(page.capture.reported_sample_count);
+    dest.complete = dest.complete && page.capture.complete;
+    dest.normalize_gaps();
 }
 
 /// 严格校验项目键（拒绝空值、前后空白、控制字符、`uncategorized`）。
@@ -588,12 +1002,18 @@ fn call_logic_rpc(
     Err(e)
 }
 
-fn parse_session_summary(value: &Json) -> Result<LogicSessionSummary, LogicLiveError> {
+fn parse_session_summary(
+    value: &Json,
+    fallback_project_key: Option<&str>,
+) -> Result<LogicSessionSummary, LogicLiveError> {
     let session_id = optional_string(value, "sessionId").ok_or_else(|| {
         LogicLiveError::new(CODE_INVALID_RESPONSE, "missing-session-id", "响应缺少 sessionId")
     })?;
     let device_ref = optional_string(value, "deviceRef").unwrap_or_default();
-    let project_key = optional_string(value, "projectKey").unwrap_or_default();
+    // Host `logic.session open` 的 snapshot() 不回显 projectKey：保留已校验的请求 projectKey。
+    let project_key = optional_string(value, "projectKey")
+        .or_else(|| fallback_project_key.map(str::to_string))
+        .unwrap_or_default();
     let capture_state = optional_string(value, "captureState")
         .map(|s| CaptureLifecycle::from_host_state(&s))
         .unwrap_or(CaptureLifecycle::Unknown);
@@ -609,7 +1029,21 @@ fn parse_session_summary(value: &Json) -> Result<LogicSessionSummary, LogicLiveE
     })
 }
 
-fn parse_list_value(value: &Json) -> Result<LogicListSnapshot, LogicLiveError> {
+fn parse_control_ack(value: &Json, fallback_state: Option<CaptureLifecycle>) -> LogicControlAck {
+    LogicControlAck {
+        session_id: optional_string(value, "sessionId"),
+        capture_state: optional_string(value, "captureState")
+            .map(|s| CaptureLifecycle::from_host_state(&s))
+            .or(fallback_state),
+        dirty: optional_bool(value, "dirty"),
+        revision: optional_u64(value, "revision"),
+        generation: optional_u64(value, "generation"),
+        lease_id: optional_string(value, "leaseId"),
+        capture_id: optional_string(value, "captureId"),
+    }
+}
+
+fn parse_list_value(value: &Json, project_key: &str) -> Result<LogicListSnapshot, LogicLiveError> {
     let devices = value
         .get("devices")
         .and_then(Json::as_array)
@@ -629,7 +1063,18 @@ fn parse_list_value(value: &Json) -> Result<LogicListSnapshot, LogicLiveError> {
     let mut sessions = Vec::new();
     if let Some(rows) = value.get("sessions").and_then(Json::as_array) {
         for row in rows {
-            sessions.push(parse_session_summary(row)?);
+            let summary = parse_session_summary(row, Some(project_key))?;
+            if !summary.project_key.is_empty() && summary.project_key != project_key {
+                return Err(LogicLiveError::new(
+                    CODE_SCOPE_REQUIRED,
+                    "project-key-mismatch",
+                    format!(
+                        "Host list 返回了跨项目会话（{} != {}），已拒绝",
+                        summary.project_key, project_key
+                    ),
+                ));
+            }
+            sessions.push(summary);
         }
     }
     Ok(LogicListSnapshot {
@@ -677,11 +1122,167 @@ fn parse_stop_value(session_id: &str, value: &Json) -> LogicStopResult {
             CaptureLifecycle::Unknown
         },
         dirty: !confirmed_stopped || dirty,
+        revision: optional_u64(value, "revision"),
+        generation: optional_u64(value, "generation"),
+        lease_id: optional_string(value, "leaseId"),
         confirmed_stopped,
     }
 }
 
-/// 解析 `logic.read samples` 响应，严格保留完整度/缺口/溢出/时钟不确定性语义。
+fn parse_host_rate(value: &Json, status_obj: Option<&Json>) -> (ClockSource, RateInfo) {
+    let rate_obj = value.get("rate");
+    let source = rate_obj
+        .and_then(|r| optional_string(r, "source"))
+        .unwrap_or_default();
+    let known = rate_obj.and_then(|r| optional_bool(r, "known")).unwrap_or(false);
+    let calibrated = rate_obj
+        .and_then(|r| optional_bool(r, "calibrated"))
+        .unwrap_or(false);
+    let precise = rate_obj
+        .and_then(|r| optional_bool(r, "precise"))
+        .unwrap_or(false);
+    let hz = rate_obj
+        .and_then(|r| r.get("hz"))
+        .and_then(Json::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            rate_obj
+                .and_then(|r| r.get("clk_actual_hz"))
+                .and_then(Json::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+        .or_else(|| {
+            status_obj
+                .and_then(|s| s.get("clk_actual_hz"))
+                .and_then(Json::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    let clk_src_num = status_obj.and_then(|s| optional_u64(s, "clk_src"));
+    match source.as_str() {
+        "tim4" => match (known && precise, hz) {
+            (true, Some(f)) => (ClockSource::Tim4, RateInfo::tim4(f)),
+            _ => (ClockSource::Tim4, RateInfo::unknown("TIM4 频率未知（仅样本索引精确）")),
+        },
+        "external" => match (known && calibrated && precise, hz) {
+            (true, Some(f)) => (ClockSource::ExternalPdck, RateInfo::external_calibrated(f)),
+            _ => (ClockSource::ExternalPdck, RateInfo::external_uncalibrated()),
+        },
+        "self-clock" => (
+            ClockSource::Internal,
+            RateInfo::self_clock("自时钟采样（非均匀，仅样本索引精确）"),
+        ),
+        _ => match clk_src_num {
+            Some(1) => match hz {
+                Some(f) if known && precise => (ClockSource::Tim4, RateInfo::tim4(f)),
+                _ => (ClockSource::Tim4, RateInfo::unknown("TIM4 频率未知（仅样本索引精确）")),
+            },
+            Some(2 | 3) => (
+                ClockSource::Internal,
+                RateInfo::self_clock("自时钟采样（非均匀，仅样本索引精确）"),
+            ),
+            Some(0) => (ClockSource::ExternalPdck, RateInfo::external_uncalibrated()),
+            _ => (
+                ClockSource::ExternalPdck,
+                RateInfo::unknown("时钟源未知（仅样本索引精确）"),
+            ),
+        },
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: impl Into<String>) {
+    let text = item.into();
+    if !text.is_empty() && !list.contains(&text) {
+        list.push(text);
+    }
+}
+
+fn parse_breaks(
+    value: &Json,
+    capture_obj: Option<&Json>,
+    width: LogicWidth,
+    reasons_out: &mut Vec<String>,
+) -> (Vec<CaptureGap>, bool, Option<String>) {
+    let sample_bytes = if width == LogicWidth::Bits16 { 2 } else { 1 };
+    let breaks_arr = capture_obj
+        .and_then(|c| c.get("breaks"))
+        .and_then(Json::as_array)
+        .or_else(|| value.get("breaks").and_then(Json::as_array));
+    let mut gaps = Vec::new();
+    let mut unknown_reason: Option<String> = None;
+
+    if let Some(rows) = breaks_arr {
+        for row in rows {
+            let offset_samples = optional_u64(row, "offsetSamples")
+                .or_else(|| optional_u64(row, "offsetBytes").map(|b| b / sample_bytes))
+                .unwrap_or(0) as usize;
+            let aligned = optional_bool(row, "aligned").unwrap_or(true);
+            let phase_unknown = optional_bool(row, "phaseUnknown").unwrap_or(false);
+            let overflow = optional_bool(row, "overflow").unwrap_or(false);
+            let taint_to_end = optional_bool(row, "taintToEnd").unwrap_or(false);
+            let mut break_reasons = Vec::new();
+            if let Some(r) = optional_string(row, "reason") {
+                push_unique(&mut break_reasons, r);
+            }
+            if let Some(arr) = row.get("reasons").and_then(Json::as_array) {
+                for r in arr.iter().filter_map(Json::as_str) {
+                    push_unique(&mut break_reasons, r);
+                }
+            }
+            let primary = break_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "break".to_string());
+            for r in &break_reasons {
+                push_unique(reasons_out, r.clone());
+            }
+            if overflow || taint_to_end {
+                gaps.push(CaptureGap::taint_to_end(offset_samples, &primary));
+                if unknown_reason.is_none() {
+                    unknown_reason = Some(primary);
+                }
+            } else if !aligned || phase_unknown {
+                gaps.push(CaptureGap {
+                    start_sample: offset_samples,
+                    end_sample: offset_samples,
+                    at_sample: offset_samples,
+                    reasons: break_reasons,
+                    taint_to_end: true,
+                    overflow: false,
+                    aligned: false,
+                });
+                if unknown_reason.is_none() {
+                    unknown_reason = Some(primary);
+                }
+            } else {
+                let mut g = CaptureGap::boundary(offset_samples, &primary);
+                g.reasons = break_reasons;
+                gaps.push(g);
+            }
+        }
+    }
+
+    let breaks_overflow = capture_obj
+        .and_then(|c| optional_bool(c, "breaksOverflow"))
+        .or_else(|| optional_bool(value, "breaksOverflow"))
+        .unwrap_or(false);
+    if breaks_overflow {
+        let first_dropped = capture_obj
+            .and_then(|c| optional_u64(c, "firstDroppedOffsetBytes"))
+            .or_else(|| optional_u64(value, "firstDroppedOffsetBytes"))
+            .map(|b| (b / sample_bytes) as usize)
+            .unwrap_or(0);
+        let msg = "breaks-table-overflow".to_string();
+        push_unique(reasons_out, msg.clone());
+        gaps.push(CaptureGap::taint_to_end(first_dropped, &msg));
+        if unknown_reason.is_none() {
+            unknown_reason = Some(msg);
+        }
+    }
+
+    (gaps, breaks_overflow, unknown_reason)
+}
+
+/// 解析 `logic.read samples` 响应，严格保留完整度/缺口/断点/坏帧/超时/奇尾字节/时钟语义。
 pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveError> {
     let session_id = optional_string(value, "sessionId").ok_or_else(|| {
         LogicLiveError::new(CODE_INVALID_RESPONSE, "missing-session-id", "samples 响应缺少 sessionId")
@@ -691,6 +1292,7 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
     })?;
     let generation = optional_u64(value, "generation").unwrap_or(0);
     let revision = optional_u64(value, "revision").unwrap_or(0);
+    let offset_bytes = optional_u64(value, "offsetBytes").unwrap_or(0);
     let width_num = optional_u64(value, "width").unwrap_or(8);
     let width = match width_num {
         8 => LogicWidth::Bits8,
@@ -703,22 +1305,43 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
             ));
         }
     };
+    let sample_bytes = if width == LogicWidth::Bits16 { 2 } else { 1 };
+    let sample_start = optional_u64(value, "sampleStart")
+        .unwrap_or(offset_bytes / sample_bytes) as usize;
     let mode = match optional_string(value, "mode").as_deref() {
         Some("stream") => CaptureMode::Stream,
         _ => CaptureMode::Burst1MiB,
     };
-    let phase_unknown = optional_bool(value, "phaseUnknown").unwrap_or(false);
+    let phase_unknown = optional_bool(value, "phaseUnknown")
+        .or_else(|| value.get("capture").and_then(|c| optional_bool(c, "phaseUnknown")))
+        .unwrap_or(false);
     let samples_suppressed = optional_bool(value, "samplesSuppressed").unwrap_or(false);
+    let mut leftover_bytes = optional_u64(value, "leftoverBytes").unwrap_or(0);
 
+    let mut integrity_reasons = Vec::new();
     let samples: Vec<u16> = if samples_suppressed {
         Vec::new()
     } else if let Some(arr) = value.get("samples").and_then(Json::as_array) {
-        let mask = width.mask();
-        arr.iter()
-            .filter_map(Json::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v as u16) & mask)
-            .collect()
+        let max_val = u64::from(width.mask());
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(n) = item.as_f64() else {
+                return Err(LogicLiveError::new(
+                    CODE_INVALID_RESPONSE,
+                    "invalid-sample-element",
+                    format!("samples[{idx}] 不是数字"),
+                ));
+            };
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || (n as u64) > max_val {
+                return Err(LogicLiveError::new(
+                    CODE_INVALID_RESPONSE,
+                    "invalid-sample-value",
+                    format!("samples[{idx}]={n} 超出 {}-bit 无符号整数范围", width.channel_count()),
+                ));
+            }
+            out.push(n as u16);
+        }
+        out
     } else if let Some(b64) = optional_string(value, "dataBase64") {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64.as_bytes())
@@ -731,10 +1354,15 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
             })?;
         match width {
             LogicWidth::Bits8 => raw.into_iter().map(u16::from).collect(),
-            LogicWidth::Bits16 => raw
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect(),
+            LogicWidth::Bits16 => {
+                if raw.len() % 2 != 0 {
+                    leftover_bytes = leftover_bytes.max(1);
+                    push_unique(&mut integrity_reasons, "16-bit base64 存在奇尾字节");
+                }
+                raw.chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect()
+            }
         }
     } else {
         Vec::new()
@@ -743,59 +1371,37 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
     let capture_obj = value.get("capture");
     let status_obj = capture_obj.and_then(|c| c.get("status"));
     let integrity_obj = value.get("integrity");
-    let clk_src_num = status_obj
-        .and_then(|s| optional_u64(s, "clk_src"))
-        .or_else(|| value.get("rate").and_then(|r| optional_u64(r, "clkSrc")))
+    let (clk_src, rate) = parse_host_rate(value, status_obj);
+
+    let bad_frames = integrity_obj
+        .and_then(|i| optional_u64(i, "badFrames"))
         .unwrap_or(0);
-    let clk_src = match clk_src_num {
-        1 => ClockSource::Tim4,
-        2 | 3 => ClockSource::Internal,
-        _ => ClockSource::ExternalPdck,
-    };
-    let hz = value
-        .get("rate")
-        .and_then(|r| r.get("hz").or_else(|| r.get("sampleRateHz")))
-        .and_then(Json::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| {
-            status_obj
-                .and_then(|s| s.get("clk_actual_hz"))
-                .and_then(Json::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        });
-    let rate = match (clk_src, hz) {
-        (ClockSource::Tim4, Some(f)) => RateInfo::tim4(f),
-        (ClockSource::Tim4, None) => RateInfo::unknown("TIM4 频率未知（仅样本索引精确）"),
-        (ClockSource::ExternalPdck, Some(f))
-            if value
-                .get("rate")
-                .and_then(|r| r.get("exact").or_else(|| r.get("calibrated")))
-                .and_then(Json::as_bool)
-                == Some(true) =>
-        {
-            RateInfo::external_calibrated(f)
-        }
-        (ClockSource::ExternalPdck, _) => RateInfo::external_uncalibrated(),
-        (ClockSource::Internal, _) => {
-            RateInfo::self_clock("自时钟采样（非均匀，仅样本索引精确）")
-        }
-    };
+    let flags = integrity_obj
+        .and_then(|i| optional_u64(i, "flags").or_else(|| optional_u64(i, "statusFlags")))
+        .or_else(|| status_obj.and_then(|s| optional_u64(s, "flags")))
+        .unwrap_or(0);
+    let flag_timeout = (flags & LA_STAT_FLAG_TIMEOUT) != 0;
 
     let counters = HardwareCounters {
         ovr: status_obj
             .and_then(|s| optional_u64(s, "pssi_ovr_count"))
+            .or_else(|| integrity_obj.and_then(|i| optional_u64(i, "pssi_ovr_count")))
             .unwrap_or(0),
         dma_err: status_obj
             .and_then(|s| optional_u64(s, "dma_error_count"))
+            .or_else(|| integrity_obj.and_then(|i| optional_u64(i, "dma_error_count")))
             .unwrap_or(0),
         seq_gaps: integrity_obj
             .and_then(|i| optional_u64(i, "seqGaps"))
             .unwrap_or(0),
         dropped_bytes: status_obj
             .and_then(|s| optional_u64(s, "stream_dropped_bytes"))
+            .or_else(|| integrity_obj.and_then(|i| optional_u64(i, "stream_dropped_bytes")))
             .unwrap_or(0),
         transfer_bytes: status_obj
-            .and_then(|s| optional_u64(s, "stream_bytes_sent").or_else(|| optional_u64(s, "bytes_captured")))
+            .and_then(|s| {
+                optional_u64(s, "stream_bytes_sent").or_else(|| optional_u64(s, "bytes_captured"))
+            })
             .unwrap_or(0),
         transfer_ms: 0.0,
         frames: status_obj
@@ -803,39 +1409,80 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
             .unwrap_or(0),
     };
 
-    let mut integrity_reasons = Vec::new();
     if let Some(arr) = integrity_obj.and_then(|i| i.get("reasons")).and_then(Json::as_array) {
         for r in arr.iter().filter_map(Json::as_str) {
-            if !r.is_empty() && !integrity_reasons.contains(&r.to_string()) {
-                integrity_reasons.push(r.to_string());
-            }
+            push_unique(&mut integrity_reasons, r);
         }
     }
     if let Some(arr) = value.get("incompleteReasons").and_then(Json::as_array) {
         for r in arr.iter().filter_map(Json::as_str) {
-            if !r.is_empty() && !integrity_reasons.contains(&r.to_string()) {
-                integrity_reasons.push(r.to_string());
-            }
+            push_unique(&mut integrity_reasons, r);
         }
     }
+    if let Some(arr) = value.get("reasons").and_then(Json::as_array) {
+        for r in arr.iter().filter_map(Json::as_str) {
+            push_unique(&mut integrity_reasons, r);
+        }
+    }
+    let (gaps, breaks_overflow, break_unknown_reason) =
+        parse_breaks(value, capture_obj, width, &mut integrity_reasons);
+
+    if bad_frames > 0 {
+        push_unique(&mut integrity_reasons, format!("badFrames={bad_frames}"));
+    }
+    if leftover_bytes > 0 {
+        push_unique(&mut integrity_reasons, format!("leftoverBytes={leftover_bytes}"));
+    }
+    if flag_timeout {
+        push_unique(&mut integrity_reasons, "flags-timeout");
+    }
     if phase_unknown && !integrity_reasons.iter().any(|r| r.contains("phase")) {
-        integrity_reasons.push("16-bit 字节相位未知，样本不完整".to_string());
+        push_unique(&mut integrity_reasons, "16-bit 字节相位未知，样本不完整");
     }
     let overwritten = optional_u64(value, "hostRingOverwritten").unwrap_or(0);
     if overwritten > 0 {
-        integrity_reasons.push(format!("Host 环形缓冲已覆盖 {overwritten} 字节"));
+        push_unique(
+            &mut integrity_reasons,
+            format!("Host 环形缓冲已覆盖 {overwritten} 字节"),
+        );
     }
 
+    let unknown_gap_reason = if overwritten > 0 {
+        Some(format!("Host ring overwritten {overwritten} bytes"))
+    } else if bad_frames > 0 {
+        Some(format!("SKYL badFrames={bad_frames}"))
+    } else if leftover_bytes > 0 {
+        Some(format!("leftoverBytes={leftover_bytes}"))
+    } else if phase_unknown {
+        Some("16-bit phase unknown".to_string())
+    } else {
+        break_unknown_reason
+    };
+
+    let integrity_ok = integrity_obj
+        .and_then(|i| optional_bool(i, "ok"))
+        .unwrap_or(true);
+    let integrity_complete = integrity_obj
+        .and_then(|i| optional_bool(i, "complete"))
+        .unwrap_or(true);
     let host_complete = optional_bool(value, "complete").unwrap_or(false)
-        && optional_bool(integrity_obj.unwrap_or(&Json::Null), "ok").unwrap_or(true)
+        && integrity_ok
+        && integrity_complete
         && !phase_unknown
         && !samples_suppressed
-        && overwritten == 0;
+        && !flag_timeout
+        && !breaks_overflow
+        && gaps.is_empty()
+        && bad_frames == 0
+        && leftover_bytes == 0
+        && overwritten == 0
+        && !counters.has_anomaly();
+
     let reported_sample_count = status_obj
         .and_then(|s| optional_u64(s, "samples_captured"))
         .unwrap_or(samples.len() as u64);
 
-    let capture = LogicCapture {
+    let mut capture = LogicCapture {
         capture_id: generation.max(1),
         device_label: format!("Host · {session_id}"),
         width,
@@ -846,18 +1493,14 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
         samples,
         reported_sample_count,
         complete: host_complete,
-        timeout: false,
+        timeout: flag_timeout,
         integrity_reasons,
         counters,
         connection: ConnectionState::Ready,
         channel_names: DEFAULT_CHANNEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
         decode_bubbles: Vec::new(),
-        gaps: Vec::new(),
-        unknown_gap_reason: if overwritten > 0 {
-            Some(format!("Host ring overwritten {overwritten} bytes"))
-        } else {
-            None
-        },
+        gaps,
+        unknown_gap_reason,
         seq_gaps_located: false,
         dropped_bytes_located: false,
         ovr_located: false,
@@ -865,12 +1508,16 @@ pub fn parse_samples_page(value: &Json) -> Result<LogicSamplesPage, LogicLiveErr
         dropped_byte_coverage: None,
         ovr_coverage: None,
     };
+    capture.normalize_gaps();
 
     Ok(LogicSamplesPage {
         session_id,
         capture_id,
         generation,
         revision,
+        offset_bytes,
+        sample_start,
+        leftover_bytes,
         eof: optional_bool(value, "eof").unwrap_or(false),
         next_offset: optional_u64(value, "nextOffset"),
         next_cursor: optional_string(value, "nextCursor"),
@@ -908,10 +1555,13 @@ pub fn execute_logic_op(
                 Ok(p) => p,
                 Err(e) => return LogicLiveResult::Listed(Err(e)),
             };
-            let params = format!("{{\"projectKey\":\"{}\",\"action\":\"list\"}}", json_escape(&project));
+            let params = format!(
+                "{{\"projectKey\":\"{}\",\"action\":\"list\"}}",
+                json_escape(&project)
+            );
             LogicLiveResult::Listed(
                 call_logic_rpc(target, "logic.session", &params, timeout)
-                    .and_then(|v| parse_list_value(&v)),
+                    .and_then(|v| parse_list_value(&v, &project)),
             )
         }
         LogicLiveOp::SessionOpen {
@@ -938,10 +1588,14 @@ pub fn execute_logic_op(
             let params = format!("{{{}}}", fields.join(","));
             LogicLiveResult::Opened(
                 call_logic_rpc(target, "logic.session", &params, timeout)
-                    .and_then(|v| parse_session_summary(&v)),
+                    // 保留 Host 是否显式回显 projectKey 的真实语义，供状态机严格校验兼容上下文与冲突。
+                    .and_then(|v| parse_session_summary(&v, None)),
             )
         }
-        LogicLiveOp::SessionClose { project_key, session_id } => {
+        LogicLiveOp::SessionClose {
+            project_key,
+            session_id,
+        } => {
             let project = match validate_project_key(project_key) {
                 Ok(p) => p,
                 Err(e) => return LogicLiveResult::Closed(Err(e)),
@@ -1003,7 +1657,10 @@ pub fn execute_logic_op(
             ];
             append_preconditions(&mut fields, expected_device_ref, lease_id, *revision);
             let params = format!("{{{}}}", fields.join(","));
-            LogicLiveResult::Configured(call_logic_rpc(target, "logic.capture", &params, timeout))
+            LogicLiveResult::Configured(
+                call_logic_rpc(target, "logic.capture", &params, timeout)
+                    .map(|v| parse_control_ack(&v, None)),
+            )
         }
         LogicLiveOp::CaptureStartBurst {
             project_key,
@@ -1024,11 +1681,8 @@ pub fn execute_logic_op(
             append_preconditions(&mut fields, expected_device_ref, lease_id, *revision);
             let params = format!("{{{}}}", fields.join(","));
             LogicLiveResult::Started(
-                call_logic_rpc(target, "logic.capture", &params, timeout).map(|v| {
-                    optional_string(&v, "captureState")
-                        .map(|s| CaptureLifecycle::from_host_state(&s))
-                        .unwrap_or(CaptureLifecycle::BurstRunning)
-                }),
+                call_logic_rpc(target, "logic.capture", &params, timeout)
+                    .map(|v| parse_control_ack(&v, Some(CaptureLifecycle::BurstRunning))),
             )
         }
         LogicLiveOp::CaptureStartStream {
@@ -1050,11 +1704,8 @@ pub fn execute_logic_op(
             append_preconditions(&mut fields, expected_device_ref, lease_id, *revision);
             let params = format!("{{{}}}", fields.join(","));
             LogicLiveResult::Started(
-                call_logic_rpc(target, "logic.capture", &params, timeout).map(|v| {
-                    optional_string(&v, "captureState")
-                        .map(|s| CaptureLifecycle::from_host_state(&s))
-                        .unwrap_or(CaptureLifecycle::Streaming)
-                }),
+                call_logic_rpc(target, "logic.capture", &params, timeout)
+                    .map(|v| parse_control_ack(&v, Some(CaptureLifecycle::Streaming))),
             )
         }
         LogicLiveOp::ReadSamples {
@@ -1138,19 +1789,46 @@ impl LiveLogicClient {
         let cmd_cb = std::sync::Arc::clone(&on_event);
         thread::spawn(move || {
             while let Ok((target, request_id, op)) = cmd_rx.recv() {
-                let session_id = match &op {
-                    LogicLiveOp::SessionClose { session_id, .. }
-                    | LogicLiveOp::SessionStatus { session_id, .. }
-                    | LogicLiveOp::CaptureConfig { session_id, .. }
-                    | LogicLiveOp::CaptureStartBurst { session_id, .. }
-                    | LogicLiveOp::CaptureStartStream { session_id, .. }
-                    | LogicLiveOp::ReadSamples { session_id, .. } => Some(session_id.clone()),
-                    LogicLiveOp::SessionList { .. } | LogicLiveOp::SessionOpen { .. } => None,
+                let (project_key, session_id) = match &op {
+                    LogicLiveOp::SessionClose {
+                        project_key,
+                        session_id,
+                    }
+                    | LogicLiveOp::SessionStatus {
+                        project_key,
+                        session_id,
+                        ..
+                    }
+                    | LogicLiveOp::CaptureConfig {
+                        project_key,
+                        session_id,
+                        ..
+                    }
+                    | LogicLiveOp::CaptureStartBurst {
+                        project_key,
+                        session_id,
+                        ..
+                    }
+                    | LogicLiveOp::CaptureStartStream {
+                        project_key,
+                        session_id,
+                        ..
+                    }
+                    | LogicLiveOp::ReadSamples {
+                        project_key,
+                        session_id,
+                        ..
+                    } => (Some(project_key.clone()), Some(session_id.clone())),
+                    LogicLiveOp::SessionList { project_key }
+                    | LogicLiveOp::SessionOpen { project_key, .. } => {
+                        (Some(project_key.clone()), None)
+                    }
                 };
                 let result = execute_logic_op(&target, &op, LOGIC_CMD_TIMEOUT);
                 cmd_cb(LogicLiveEvent {
                     request_id,
                     is_stop: false,
+                    project_key,
                     session_id,
                     result,
                 });
@@ -1161,11 +1839,13 @@ impl LiveLogicClient {
         thread::spawn(move || {
             while let Ok((target, req)) = stop_rx.recv() {
                 let request_id = req.stop_seq;
+                let project_key = Some(req.project_key.clone());
                 let session_id = Some(req.session_id.clone());
                 let result = execute_logic_stop(&target, &req, LOGIC_STOP_TIMEOUT);
                 stop_cb(LogicLiveEvent {
                     request_id,
                     is_stop: true,
+                    project_key,
                     session_id,
                     result,
                 });
@@ -1305,6 +1985,238 @@ mod tests {
     }
 
     #[test]
+    fn open_without_project_key_preserves_requested_project_for_stop() {
+        // Real Host `logic-session.js` snapshot() omits `projectKey`.
+        let open_body = r#"{"ok":true,"value":{"sessionId":"logic-42","deviceRef":"sky:001","captureState":"idle","dirty":false,"leaseId":"lease-9","revision":1,"generation":0}}"#;
+        let (target, _, handle) = spawn_single_host(200, open_body);
+        let res = execute_logic_op(
+            &target,
+            &LogicLiveOp::SessionOpen {
+                project_key: "proj-a".into(),
+                device_ref: Some("sky:001".into()),
+                stable_id: None,
+                serial_number: None,
+            },
+            Duration::from_secs(3),
+        );
+        handle.join().unwrap();
+
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        let id = state.next_open_request("proj-a");
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: None,
+            result: res,
+        }));
+        assert_eq!(state.project_key.as_deref(), Some("proj-a"));
+        assert_eq!(state.active_session_id.as_deref(), Some("logic-42"));
+        let pk = state.project_key.clone().unwrap();
+        let sid = state.active_session_id.clone().unwrap();
+        let stop_req = state.next_stop_request(&pk, &sid);
+        assert!(validate_project_key(&stop_req.project_key).is_ok());
+    }
+
+    #[test]
+    fn open_missing_project_key_rejects_expired_or_switched_context_and_explicit_conflict() {
+        // 1. Legacy open omitting projectKey after project switch MUST be rejected.
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        let open_a = state.next_open_request("proj-a");
+        state.set_project_key("proj-b");
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: open_a,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-stale".into(),
+                device_ref: "sky:001".into(),
+                project_key: String::new(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                lease_id: Some("lease-a".into()),
+                revision: 1,
+                generation: 0,
+            })),
+        }));
+        assert!(state.active_session_id.is_none());
+        assert_eq!(state.project_key.as_deref(), Some("proj-b"));
+
+        // 2. Legacy open omitting projectKey with unverified/mismatched request_id MUST be rejected.
+        let open_b = state.next_open_request("proj-b");
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: open_b + 5,
+            is_stop: false,
+            project_key: Some("proj-b".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-unverified".into(),
+                device_ref: "sky:002".into(),
+                project_key: String::new(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                lease_id: None,
+                revision: 1,
+                generation: 0,
+            })),
+        }));
+        assert!(state.active_session_id.is_none());
+
+        // 3. Explicit conflicting projectKey MUST be rejected even with matching request_id.
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: open_b,
+            is_stop: false,
+            project_key: Some("proj-b".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-conflict".into(),
+                device_ref: "sky:003".into(),
+                project_key: "proj-other".into(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                lease_id: Some("lease-x".into()),
+                revision: 2,
+                generation: 1,
+            })),
+        }));
+        assert!(state.active_session_id.is_none());
+        assert_eq!(
+            state.last_error.as_ref().map(|e| e.reason.as_str()),
+            Some("project-key-mismatch")
+        );
+
+        // 4. Legacy open omitting projectKey issued BEFORE a STOP barrier MUST be rejected.
+        let open_pre_stop = state.next_open_request("proj-b");
+        let _stop_req = state.next_stop_request("proj-b", "logic-prev");
+        // STOP fails -> Unknown + dirty, pending_stop cleared
+        state.pending_stop = false;
+        state.capture_state = CaptureLifecycle::Unknown;
+        state.dirty = true;
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: open_pre_stop,
+            is_stop: false,
+            project_key: Some("proj-b".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-pre-stop".into(),
+                device_ref: "sky:004".into(),
+                project_key: String::new(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                lease_id: None,
+                revision: 3,
+                generation: 1,
+            })),
+        }));
+        assert!(state.active_session_id.is_none());
+        assert_eq!(state.capture_state, CaptureLifecycle::Unknown);
+        assert!(state.dirty);
+
+        // 5. Fresh matching open omitting projectKey succeeds and allows STOP on active session.
+        let open_ok = state.next_open_request("proj-b");
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: open_ok,
+            is_stop: false,
+            project_key: Some("proj-b".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-ok".into(),
+                device_ref: "sky:005".into(),
+                project_key: String::new(),
+                capture_state: CaptureLifecycle::Streaming,
+                dirty: false,
+                lease_id: Some("lease-ok".into()),
+                revision: 4,
+                generation: 2,
+            })),
+        }));
+        assert_eq!(state.active_session_id.as_deref(), Some("logic-ok"));
+        assert_eq!(state.project_key.as_deref(), Some("proj-b"));
+        let stop2 = state.next_stop_request("proj-b", "logic-ok");
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: stop2.stop_seq,
+            is_stop: true,
+            project_key: Some("proj-b".into()),
+            session_id: Some("logic-ok".into()),
+            result: LogicLiveResult::Stopped(Ok(LogicStopResult {
+                session_id: "logic-ok".into(),
+                capture_state: CaptureLifecycle::StreamStopped,
+                dirty: false,
+                revision: Some(5),
+                generation: Some(2),
+                lease_id: Some("lease-ok".into()),
+                confirmed_stopped: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
+        assert!(!state.dirty);
+    }
+
+    #[test]
+    fn control_acks_update_revision_and_generation_for_cas() {
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        let open_id = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: open_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: None,
+            result: LogicLiveResult::Opened(Ok(LogicSessionSummary {
+                session_id: "logic-1".into(),
+                device_ref: "sky:1".into(),
+                project_key: "proj-a".into(),
+                capture_state: CaptureLifecycle::Idle,
+                dirty: false,
+                lease_id: Some("l1".into()),
+                revision: 1,
+                generation: 0,
+            })),
+        }));
+
+        let cfg_id = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: cfg_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Configured(Ok(LogicControlAck {
+                session_id: Some("logic-1".into()),
+                capture_state: Some(CaptureLifecycle::Idle),
+                dirty: Some(false),
+                revision: Some(2),
+                generation: Some(0),
+                lease_id: Some("l1".into()),
+                capture_id: None,
+            })),
+        }));
+        assert_eq!(state.revision, 2);
+
+        let start_id = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: start_id,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Started(Ok(LogicControlAck {
+                session_id: Some("logic-1".into()),
+                capture_state: Some(CaptureLifecycle::Streaming),
+                dirty: Some(false),
+                revision: Some(3),
+                generation: Some(7),
+                lease_id: Some("l1".into()),
+                capture_id: Some("cap-7".into()),
+            })),
+        }));
+        assert_eq!(state.revision, 3);
+        assert_eq!(state.generation, 7);
+        assert_eq!(state.active_capture_id.as_deref(), Some("cap-7"));
+    }
+
+    #[test]
     fn stop_is_independent_of_blocked_command_lane_and_omits_preconditions() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
@@ -1325,10 +2237,9 @@ mod tests {
                         write_http_json(
                             &mut stream,
                             200,
-                            r#"{"ok":true,"value":{"sessionId":"logic-1","captureState":"stream_stopped","dirty":false}}"#,
+                            r#"{"ok":true,"value":{"sessionId":"logic-1","captureState":"stream_stopped","dirty":false,"revision":4,"generation":1}}"#,
                         );
                     } else {
-                        // Hold the general command lane open until STOP finishes.
                         release_inner.wait();
                         write_http_json(
                             &mut stream,
@@ -1350,19 +2261,27 @@ mod tests {
             token: "tok".into(),
         };
 
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-1".into());
+        let list_id = state.next_cmd_request_id();
         client
-            .submit(target.clone(), 1, LogicLiveOp::SessionList { project_key: "proj-a".into() })
+            .submit(
+                target.clone(),
+                list_id,
+                LogicLiveOp::SessionList { project_key: "proj-a".into() },
+            )
             .unwrap();
         let started = Instant::now();
-        let mut state = LogicLiveState::default();
         let stop_req = state.next_stop_request("proj-a", "logic-1");
         client.submit_stop(target, stop_req).unwrap();
 
         let first = ev_rx.recv_timeout(Duration::from_secs(2)).expect("STOP must not wait on list");
         assert!(first.is_stop, "STOP must overtake blocked command lane");
         assert!(started.elapsed() < Duration::from_secs(2));
-        state.apply_event(first);
+        assert!(state.apply_event(first));
         assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
+        assert_eq!(state.revision, 4);
         assert!(!state.dirty);
 
         let raw_stop = stop_seen.lock().unwrap().clone().unwrap();
@@ -1377,55 +2296,100 @@ mod tests {
     }
 
     #[test]
-    fn failed_or_uncertain_stop_marks_state_unknown_and_never_stopped() {
+    fn late_started_and_status_before_stop_never_clear_unknown_or_dirty() {
         let mut state = LogicLiveState::default();
-        state.unavailable = None;
+        state.set_project_key("proj-a");
         state.active_session_id = Some("logic-1".into());
         state.capture_state = CaptureLifecycle::Streaming;
 
-        let req = state.next_stop_request("proj-a", "logic-1");
-        let timeout_err = LogicLiveError {
-            code: CODE_TIMEOUT.into(),
-            reason: "stop-timeout".into(),
-            message: "STOP timed out".into(),
-            executed: Some(true),
-            outcome: Some("unknown".into()),
-        };
-        state.apply_event(LogicLiveEvent {
-            request_id: req.stop_seq,
+        let in_flight_start = state.next_cmd_request_id();
+        let in_flight_status = state.next_cmd_request_id();
+        let stop_req = state.next_stop_request("proj-a", "logic-1");
+
+        // STOP times out -> Unknown + dirty
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: stop_req.stop_seq,
             is_stop: true,
+            project_key: Some("proj-a".into()),
             session_id: Some("logic-1".into()),
-            result: LogicLiveResult::Stopped(Err(timeout_err)),
-        });
+            result: LogicLiveResult::Stopped(Err(LogicLiveError {
+                code: CODE_TIMEOUT.into(),
+                reason: "stop-timeout".into(),
+                message: "STOP timed out".into(),
+                executed: Some(true),
+                outcome: Some("unknown".into()),
+            })),
+        }));
         assert_eq!(state.capture_state, CaptureLifecycle::Unknown);
         assert!(state.dirty);
-        assert!(state.status_badge_text().contains("未知"));
-        assert!(!state.status_badge_text().contains("已停止"));
 
-        // Reconcile via read-only status clears Unknown only when Host confirms clean non-running state.
-        state.apply_event(LogicLiveEvent {
-            request_id: 2,
+        // Late Started(Ok) issued before STOP must be rejected!
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: in_flight_start,
             is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Started(Ok(LogicControlAck {
+                session_id: Some("logic-1".into()),
+                capture_state: Some(CaptureLifecycle::Streaming),
+                dirty: Some(false),
+                revision: Some(9),
+                generation: Some(2),
+                lease_id: None,
+                capture_id: None,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::Unknown);
+        assert!(state.dirty);
+
+        // Late Status(Ok) issued before STOP must also be rejected!
+        assert!(!state.apply_event(LogicLiveEvent {
+            request_id: in_flight_status,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
             session_id: Some("logic-1".into()),
             result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
                 session_id: "logic-1".into(),
                 capture_state: CaptureLifecycle::StreamStopped,
                 dirty: false,
-                revision: 5,
+                revision: 9,
+                generation: 2,
+                lease_id: None,
+                capture_id: None,
+                complete: Some(true),
+                reconciled: true,
+            })),
+        }));
+        assert_eq!(state.capture_state, CaptureLifecycle::Unknown);
+        assert!(state.dirty);
+
+        // Fresh Status(Ok) issued AFTER STOP reconciles cleanly.
+        let fresh_status = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: fresh_status,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Status(Ok(LogicStatusSnapshot {
+                session_id: "logic-1".into(),
+                capture_state: CaptureLifecycle::StreamStopped,
+                dirty: false,
+                revision: 10,
                 generation: 2,
                 lease_id: Some("lease-1".into()),
                 capture_id: Some("cap-1".into()),
                 complete: Some(false),
                 reconciled: true,
             })),
-        });
+        }));
         assert_eq!(state.capture_state, CaptureLifecycle::StreamStopped);
         assert!(!state.dirty);
     }
 
     #[test]
-    fn parse_samples_base64_preserves_width_integrity_and_self_clock() {
-        let b64 = base64::engine::general_purpose::STANDARD.encode([0x01u8, 0x02, 0x03, 0x04]);
+    fn parse_samples_preserves_breaks_bad_frames_timeout_odd_tail_and_rate() {
+        // Real Host TIM4 rate shape + breaks[] + badFrames => MUST NOT claim exact linear time axis or Complete!
+        let b64 = base64::engine::general_purpose::STANDARD.encode([0x01u8, 0x02, 0x03, 0x04, 0x05]);
         let json = parse_json_strict(&format!(
             r#"{{
   "sessionId": "logic-1",
@@ -1434,41 +2398,83 @@ mod tests {
   "revision": 4,
   "mode": "stream",
   "width": 16,
+  "offsetBytes": 0,
+  "sampleStart": 0,
   "dataBase64": "{b64}",
-  "eof": true,
+  "eof": false,
+  "nextOffset": 4,
+  "nextCursor": "cur-2",
   "complete": true,
   "hostRingOverwritten": 0,
-  "integrity": {{"ok": true, "reasons": [], "seqGaps": 0}},
-  "rate": {{"hz": 0, "clkSrc": 2, "exact": false}},
-  "capture": {{"status": {{"clk_src": 2, "samples_captured": 2, "pssi_ovr_count": 0, "dma_error_count": 0, "stream_dropped_bytes": 0}}}}
+  "integrity": {{"ok": true, "complete": true, "badFrames": 2, "flags": 2, "reasons": [], "seqGaps": 0}},
+  "rate": {{"source": "tim4", "mechanism": "tim4-pwm", "hz": 25000000, "known": true, "calibrated": false, "precise": true, "clk_actual_hz": 25000000}},
+  "capture": {{
+    "breaksOverflow": true,
+    "firstDroppedOffsetBytes": 2,
+    "breaks": [{{"offsetBytes": 2, "offsetSamples": 1, "aligned": false, "phaseUnknown": true, "reason": "seq-gap", "reasons": ["seq-gap"]}}],
+    "status": {{"clk_src": 1, "clk_actual_hz": 25000000, "samples_captured": 2, "pssi_ovr_count": 0, "dma_error_count": 0, "stream_dropped_bytes": 0, "flags": 2}}
+  }}
 }}"#
         ))
         .unwrap();
         let page = parse_samples_page(&json).unwrap();
-        assert_eq!(page.capture.samples, vec![0x0201u16, 0x0403u16]);
-        assert!(matches!(page.capture.integrity_status(), IntegrityStatus::UnknownRate(_)));
+        assert!(!page.eof);
+        assert_eq!(page.next_cursor.as_deref(), Some("cur-2"));
+        assert_eq!(page.leftover_bytes, 1, "odd 16-bit base64 trailing byte must not be dropped silently");
+        assert!(!page.complete);
+        assert!(page.capture.timeout);
+        assert!(!page.capture.gaps.is_empty());
+        assert!(!page.capture.absolute_time_axis_available());
+        assert!(!matches!(page.capture.integrity_status(), IntegrityStatus::Complete));
 
-        // Overflow or ring overwrite must never claim Complete.
-        let bad = parse_json_strict(&format!(
-            r#"{{
-  "sessionId": "logic-1",
-  "captureId": "cap-8",
-  "generation": 3,
-  "revision": 5,
-  "mode": "burst",
-  "width": 8,
-  "dataBase64": "{b64}",
-  "eof": true,
-  "complete": true,
-  "hostRingOverwritten": 16,
-  "integrity": {{"ok": false, "reasons": ["overflow"], "seqGaps": 1}},
-  "rate": {{"hz": 25000000, "clkSrc": 1, "exact": true}},
-  "capture": {{"status": {{"clk_src": 1, "samples_captured": 4, "pssi_ovr_count": 2, "dma_error_count": 0, "stream_dropped_bytes": 0}}}}
-}}"#
-        ))
+        // Invalid sample element must fail closed instead of being silently skipped.
+        let bad_arr = parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"cap-9","generation":1,"revision":1,"width":8,"samples":[1,999,2],"complete":true,"eof":true}"#,
+        )
         .unwrap();
-        let bad_page = parse_samples_page(&bad).unwrap();
-        assert!(!bad_page.complete);
-        assert!(matches!(bad_page.capture.integrity_status(), IntegrityStatus::Overflow(_)));
+        assert!(parse_samples_page(&bad_arr).is_err());
+
+        // Self-clock real Host shape: source=self-clock, known=false, hz=null.
+        let self_clk = parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"cap-10","generation":1,"revision":1,"width":8,"samples":[0,1,0,1],"complete":true,"eof":true,"rate":{"source":"self-clock","mechanism":"sw-toggle","hz":null,"known":false,"calibrated":false,"precise":false,"clk_actual_hz":0}}"#,
+        )
+        .unwrap();
+        let sc_page = parse_samples_page(&self_clk).unwrap();
+        assert!(matches!(sc_page.capture.integrity_status(), IntegrityStatus::UnknownRate(_)));
+    }
+
+    #[test]
+    fn pagination_accumulates_pages_and_records_sample_start_jump() {
+        let mut state = LogicLiveState::default();
+        state.set_project_key("proj-a");
+        state.active_session_id = Some("logic-1".into());
+        state.capture_state = CaptureLifecycle::BurstDone;
+
+        let p1_json = parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"cap-1","generation":3,"revision":2,"width":8,"offsetBytes":0,"sampleStart":0,"samples":[0,1],"eof":false,"nextOffset":2,"nextCursor":"c1","complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}"#,
+        )
+        .unwrap();
+        let p2_json = parse_json_strict(
+            r#"{"sessionId":"logic-1","captureId":"cap-1","generation":3,"revision":2,"width":8,"offsetBytes":2,"sampleStart":2,"samples":[1,0],"eof":true,"complete":true,"rate":{"source":"tim4","hz":1000000,"known":true,"calibrated":false,"precise":true,"clk_actual_hz":1000000}}"#,
+        )
+        .unwrap();
+        let id1 = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: id1,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Samples(Ok(parse_samples_page(&p1_json).unwrap())),
+        }));
+        let id2 = state.next_cmd_request_id();
+        assert!(state.apply_event(LogicLiveEvent {
+            request_id: id2,
+            is_stop: false,
+            project_key: Some("proj-a".into()),
+            session_id: Some("logic-1".into()),
+            result: LogicLiveResult::Samples(Ok(parse_samples_page(&p2_json).unwrap())),
+        }));
+        assert!(state.eof);
+        assert_eq!(state.latest_capture.as_ref().unwrap().samples, vec![0, 1, 1, 0]);
     }
 }

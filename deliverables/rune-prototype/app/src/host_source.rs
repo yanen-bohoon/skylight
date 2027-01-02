@@ -770,12 +770,21 @@ pub fn spawn(
     tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
+    let _ = spawn_with_stop(discovery, tx, commands);
+}
+
+/// item 346 P7：返回独立 `LogicStopRequest` 发送端，直通专用 STOP 线程（完全绕过 `run_commands` 阻塞队列）。
+pub(crate) fn spawn_with_stop(
+    discovery: Option<String>,
+    tx: EventSink,
+    commands: Receiver<HostCommand>,
+) -> std::sync::mpsc::SyncSender<crate::logic_live::LogicStopRequest> {
     spawn_with_commands(
         DiscoverySource::Legacy { explicit: discovery },
         None,
         tx,
         Some(commands),
-    );
+    )
 }
 
 /// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件）。
@@ -787,12 +796,22 @@ pub(crate) fn spawn_shared(
     tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
+    let _ = spawn_shared_with_stop(discovery, wake, tx, commands);
+}
+
+/// item 346 P7：生产入口共用；返回的 `logic_stop_tx` 与 `endpoint` 共享，但不经过 `run_commands`。
+pub(crate) fn spawn_shared_with_stop(
+    discovery: SharedDiscovery,
+    wake: Arc<SharedWake>,
+    tx: EventSink,
+    commands: Receiver<HostCommand>,
+) -> std::sync::mpsc::SyncSender<crate::logic_live::LogicStopRequest> {
     spawn_with_commands(
         DiscoverySource::Shared(discovery),
         Some(wake),
         tx,
         Some(commands),
-    );
+    )
 }
 
 fn spawn_with_commands(
@@ -800,7 +819,7 @@ fn spawn_with_commands(
     wake: Option<Arc<SharedWake>>,
     tx: EventSink,
     commands: Option<Receiver<HostCommand>>,
-) {
+) -> std::sync::mpsc::SyncSender<crate::logic_live::LogicStopRequest> {
     let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
     let shared_sessions: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let shared_confirmed = Arc::new(AtomicBool::new(false));
@@ -827,11 +846,63 @@ fn spawn_with_commands(
     thread::spawn(move || {
         device_poll_loop(poll_endpoint, poll_sessions, poll_confirmed, poll_tx)
     });
-    if let Some(receiver) = commands {
+    // item 346 P7：真正独立于 `run_commands` 的 STOP 专用线程与有界通道。
+    // UI 按钮直接向该通道提交，即使 `host_cmd` 饱和或 `run_commands` 阻塞在慢 RPC 上也能立即发出。
+    let (logic_stop_tx, logic_stop_rx) =
+        std::sync::mpsc::sync_channel::<crate::logic_live::LogicStopRequest>(4);
+    {
+        let stop_endpoint = Arc::clone(&endpoint);
+        let stop_events = tx.clone();
         thread::spawn(move || {
-            run_commands(receiver, endpoint, tx, shared_sessions)
+            while let Ok(req) = logic_stop_rx.recv() {
+                let current = stop_endpoint.lock().ok().and_then(|guard| guard.clone());
+                let event = match current {
+                    Some(ep) => {
+                        let target = crate::bench_live::HostTarget {
+                            host: ep.host,
+                            port: ep.port,
+                            token: ep.token,
+                        };
+                        let result = crate::logic_live::execute_logic_stop(
+                            &target,
+                            &req,
+                            crate::logic_live::LOGIC_STOP_TIMEOUT,
+                        );
+                        crate::logic_live::LogicLiveEvent {
+                            request_id: req.stop_seq,
+                            is_stop: true,
+                            project_key: Some(req.project_key),
+                            session_id: Some(req.session_id),
+                            result,
+                        }
+                    }
+                    None => {
+                        let mut err = crate::logic_live::LogicLiveError::new(
+                            crate::logic_live::CODE_TRANSPORT,
+                            "host-not-ready",
+                            "Host 尚未就绪，STOP 未发送，当前状态未知",
+                        );
+                        err.outcome = Some("unknown".to_string());
+                        crate::logic_live::LogicLiveEvent {
+                            request_id: req.stop_seq,
+                            is_stop: true,
+                            project_key: Some(req.project_key),
+                            session_id: Some(req.session_id),
+                            result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+                        }
+                    }
+                };
+                send_main(&stop_events, HostEvent::LogicLive(event));
+            }
         });
     }
+    let direct_stop_tx = logic_stop_tx.clone();
+    if let Some(receiver) = commands {
+        thread::spawn(move || {
+            run_commands(receiver, endpoint, tx, shared_sessions, logic_stop_tx)
+        });
+    }
+    direct_stop_tx
 }
 
 enum ProjectCommand {
@@ -864,6 +935,7 @@ fn run_commands(
     endpoint: SharedEndpoint,
     tx: EventSink,
     _shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
+    logic_stop_tx: std::sync::mpsc::SyncSender<crate::logic_live::LogicStopRequest>,
 ) {
     // Slow exec/wait must never hold up human input or Ctrl+C.
     let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
@@ -959,15 +1031,19 @@ fn run_commands(
     {
         let events = tx.clone();
         thread::spawn(move || while let Ok((ep, request_id, op)) = logic_rx.recv() {
-            let session_id = match &op {
-                crate::logic_live::LogicLiveOp::SessionClose { session_id, .. }
-                | crate::logic_live::LogicLiveOp::SessionStatus { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureConfig { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureStartBurst { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureStartStream { session_id, .. }
-                | crate::logic_live::LogicLiveOp::ReadSamples { session_id, .. } => Some(session_id.clone()),
-                crate::logic_live::LogicLiveOp::SessionList { .. }
-                | crate::logic_live::LogicLiveOp::SessionOpen { .. } => None,
+            let (project_key, session_id) = match &op {
+                crate::logic_live::LogicLiveOp::SessionClose { project_key, session_id }
+                | crate::logic_live::LogicLiveOp::SessionStatus { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureConfig { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureStartBurst { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureStartStream { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::ReadSamples { project_key, session_id, .. } => {
+                    (Some(project_key.clone()), Some(session_id.clone()))
+                }
+                crate::logic_live::LogicLiveOp::SessionList { project_key }
+                | crate::logic_live::LogicLiveOp::SessionOpen { project_key, .. } => {
+                    (Some(project_key.clone()), None)
+                }
             };
             let target = crate::bench_live::HostTarget {
                 host: ep.host,
@@ -984,33 +1060,8 @@ fn run_commands(
                 HostEvent::LogicLive(crate::logic_live::LogicLiveEvent {
                     request_id,
                     is_stop: false,
+                    project_key,
                     session_id,
-                    result,
-                }),
-            );
-        });
-    }
-    let (logic_stop_tx, logic_stop_rx) =
-        std::sync::mpsc::sync_channel::<(Endpoint, crate::logic_live::LogicStopRequest)>(4);
-    {
-        let events = tx.clone();
-        thread::spawn(move || while let Ok((ep, req)) = logic_stop_rx.recv() {
-            let target = crate::bench_live::HostTarget {
-                host: ep.host,
-                port: ep.port,
-                token: ep.token,
-            };
-            let result = crate::logic_live::execute_logic_stop(
-                &target,
-                &req,
-                crate::logic_live::LOGIC_STOP_TIMEOUT,
-            );
-            send_main(
-                &events,
-                HostEvent::LogicLive(crate::logic_live::LogicLiveEvent {
-                    request_id: req.stop_seq,
-                    is_stop: true,
-                    session_id: Some(req.session_id),
                     result,
                 }),
             );
@@ -1154,15 +1205,19 @@ fn run_commands(
             continue;
         }
         if let HostCommand::LogicLive { request_id, op } = command {
-            let session_id = match &op {
-                crate::logic_live::LogicLiveOp::SessionClose { session_id, .. }
-                | crate::logic_live::LogicLiveOp::SessionStatus { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureConfig { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureStartBurst { session_id, .. }
-                | crate::logic_live::LogicLiveOp::CaptureStartStream { session_id, .. }
-                | crate::logic_live::LogicLiveOp::ReadSamples { session_id, .. } => Some(session_id.clone()),
-                crate::logic_live::LogicLiveOp::SessionList { .. }
-                | crate::logic_live::LogicLiveOp::SessionOpen { .. } => None,
+            let (project_key, session_id) = match &op {
+                crate::logic_live::LogicLiveOp::SessionClose { project_key, session_id }
+                | crate::logic_live::LogicLiveOp::SessionStatus { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureConfig { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureStartBurst { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::CaptureStartStream { project_key, session_id, .. }
+                | crate::logic_live::LogicLiveOp::ReadSamples { project_key, session_id, .. } => {
+                    (Some(project_key.clone()), Some(session_id.clone()))
+                }
+                crate::logic_live::LogicLiveOp::SessionList { project_key }
+                | crate::logic_live::LogicLiveOp::SessionOpen { project_key, .. } => {
+                    (Some(project_key.clone()), None)
+                }
             };
             let op_kind = match &op {
                 crate::logic_live::LogicLiveOp::SessionList { .. } => 0u8,
@@ -1188,6 +1243,7 @@ fn run_commands(
                 HostEvent::LogicLive(crate::logic_live::LogicLiveEvent {
                     request_id,
                     is_stop: false,
+                    project_key: project_key.clone(),
                     session_id: session_id.clone(),
                     result,
                 })
@@ -1204,24 +1260,25 @@ fn run_commands(
         }
         if let HostCommand::LogicStop(req) = command {
             let stop_seq = req.stop_seq;
+            let project_key = req.project_key.clone();
             let session_id = req.session_id.clone();
-            let mk_unknown = |code: &str, reason: &str, msg: &str| {
-                let mut err = crate::logic_live::LogicLiveError::new(code, reason, msg);
+            if logic_stop_tx.try_send(req).is_err() {
+                let mut err = crate::logic_live::LogicLiveError::new(
+                    crate::logic_live::CODE_QUEUE_FULL,
+                    "stop-queue-full",
+                    "STOP 通道已满，当前状态未知",
+                );
                 err.outcome = Some("unknown".to_string());
-                HostEvent::LogicLive(crate::logic_live::LogicLiveEvent {
-                    request_id: stop_seq,
-                    is_stop: true,
-                    session_id: Some(session_id.clone()),
-                    result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
-                })
-            };
-            match current {
-                Some(ep) => {
-                    if logic_stop_tx.try_send((ep, req)).is_err() {
-                        send_main(&tx, mk_unknown(crate::logic_live::CODE_QUEUE_FULL, "stop-queue-full", "STOP 通道已满，当前状态未知"));
-                    }
-                }
-                None => send_main(&tx, mk_unknown(crate::logic_live::CODE_TRANSPORT, "host-not-ready", "Host 尚未就绪，STOP 未发送，当前状态未知")),
+                send_main(
+                    &tx,
+                    HostEvent::LogicLive(crate::logic_live::LogicLiveEvent {
+                        request_id: stop_seq,
+                        is_stop: true,
+                        project_key: Some(project_key),
+                        session_id: Some(session_id),
+                        result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+                    }),
+                );
             }
             continue;
         }
@@ -4131,7 +4188,17 @@ pub(crate) fn http_request_with(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let mut stream = TcpStream::connect((host, port)).map_err(|error| format!("连接 Host 失败: {error}"))?;
+    use std::net::ToSocketAddrs;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("解析 Host 地址失败: {error}"))?
+        .next()
+        .ok_or_else(|| "无法解析 Host 地址".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|error| format!("连接 Host 失败: {error}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|error| error.to_string())?;

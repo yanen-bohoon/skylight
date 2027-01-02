@@ -111,7 +111,9 @@ impl LiveChannelCard {
         }
     }
 
-    /// 转换为 UI 徽标；当观测整体陈旧（stale）时，绝不显示“在线”。
+    /// 转换为 UI 徽标；对齐真实 Host `host/bench-discovery.js` 输出：
+    /// 在线卡片必须同时满足 `liveState == "verified-online"`、`status == "online"`、`available == true`；
+    /// 当观测整体陈旧（stale）或仅出现未核验 `"online"` 时，绝不显示“在线”。
     pub fn badge(&self, observation_stale: bool) -> ChannelBadge {
         if self.live_state == "ambiguous" {
             ChannelBadge::Ambiguous
@@ -123,7 +125,7 @@ impl LiveChannelCard {
             } else {
                 ChannelBadge::Unverified
             }
-        } else if self.status == "online" && self.live_state == "online" && self.available {
+        } else if self.live_state == "verified-online" && self.status == "online" && self.available {
             ChannelBadge::Online
         } else if self.status == "offline" && self.live_state == "offline" {
             ChannelBadge::Offline
@@ -877,8 +879,8 @@ mod tests {
     "available": true,
     "reason": null,
     "channels": {{
-      "debug": {{"channel":"debug","bound":true,"bindable":false,"identityStatus":"bound","liveState":"online","status":"online","available":true,"verifiedCapabilities":["debug"],"unverifiedCapabilities":["control"],"availableActions":["debug-open"],"preconditions":[]}},
-      "serial": {{"channel":"serial","bound":true,"bindable":true,"identityStatus":"bound","liveState":"online","status":"online","available":true,"verifiedCapabilities":["serial","stream"],"unverifiedCapabilities":["control"],"availableActions":["open"],"preconditions":[]}},
+      "debug": {{"channel":"debug","bound":true,"bindable":false,"identityStatus":"bound","liveState":"verified-online","status":"online","available":true,"verifiedCapabilities":["debug"],"unverifiedCapabilities":["control"],"availableActions":["debug-open"],"preconditions":[]}},
+      "serial": {{"channel":"serial","bound":true,"bindable":true,"identityStatus":"bound","liveState":"verified-online","status":"online","available":true,"verifiedCapabilities":["serial","stream"],"unverifiedCapabilities":["control"],"availableActions":["open"],"preconditions":[]}},
       "power": {{"channel":"power","bound":true,"bindable":true,"identityStatus":"bound","liveState":"occupied","status":"unverified","available":false,"occupied":true,"occupiedReason":"session-occupied","verifiedCapabilities":[],"unverifiedCapabilities":["power"],"availableActions":[],"preconditions":["release-occupancy"],"reason":"channel-occupied"}},
       "logic": {{"channel":"logic","bound":true,"bindable":true,"identityStatus":"bound","liveState":"offline","status":"offline","available":false,"verifiedCapabilities":[],"unverifiedCapabilities":["logic"],"availableActions":[],"preconditions":["device-online"],"reason":"channel-offline"}},
       "rtt": {{"channel":"rtt","bound":false,"bindable":false,"derived":true,"identityStatus":"unbound","liveState":"offline","status":"offline","available":false,"verifiedCapabilities":[],"unverifiedCapabilities":["rtt"],"availableActions":[],"preconditions":["debug-session-active"],"reason":"rtt-unverified"}},
@@ -1054,6 +1056,31 @@ mod tests {
             panic!("secret field must be rejected before network");
         };
         assert_eq!(secret_err.code, "bench/secret-field-forbidden");
+    }
+
+    #[test]
+    fn raw_online_without_verified_online_live_state_stays_unverified() {
+        let card = LiveChannelCard {
+            channel: "serial".into(),
+            bound: true,
+            bindable: true,
+            derived: false,
+            identity_status: "bound".into(),
+            live_state: "online".into(),
+            status: "online".into(),
+            available: true,
+            occupied: false,
+            occupied_reason: None,
+            verified_capabilities: vec!["serial".into()],
+            unverified_capabilities: Vec::new(),
+            available_actions: Vec::new(),
+            preconditions: Vec::new(),
+            reason: None,
+        };
+        assert_eq!(card.badge(false), ChannelBadge::Unverified);
+        let verified = LiveChannelCard { live_state: "verified-online".into(), ..card };
+        assert_eq!(verified.badge(false), ChannelBadge::Online);
+        assert_eq!(verified.badge(true), ChannelBadge::Unverified);
     }
 
     #[test]
