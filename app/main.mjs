@@ -829,7 +829,10 @@ export async function createMainHost({
       occupancyContext: () => ({ protectedWork: protectedWork() }),
       logicMcp: wired?.logicMcpEnabled === true,
       powerMcp: wired?.powerMcpEnabled === true,
+      env,
       powerProfile: wired?.power?.profile ?? null,
+      bench: wired?.bench ?? null,
+      audit: wired?.audit ?? null,
       log: warn,
     })
     : createServer({ clientRegistry: clients, events: host.events, now });

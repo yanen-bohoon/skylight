@@ -952,8 +952,10 @@ test('http: /mcp tools/list equals the proxy\'s', async (t) => {
   const body = await response.json();
   assert.equal(body.jsonrpc, '2.0');
   assert.equal(body.id, 1);
-  // stdio 代理把 `face.TOOLS` 原样交出去；HTTP 这一份必须与它逐字相等（名字、必填、枚举一个不差）。
+  // stdio 代理把 `face.TOOLS` 原样交出去；HTTP 这一份必须与它逐字节相等（名字、描述、必填、枚举一个不差）。
   assert.deepEqual(body.result.tools, face.TOOLS);
+  assert.equal(JSON.stringify(body.result.tools), JSON.stringify(face.TOOLS));
+  assert.equal(Buffer.byteLength(JSON.stringify(body.result.tools), 'utf8'), 18418);
   assert.deepEqual(body.result.tools.map((tool) => tool.name), [...face.TOOL_NAMES]);
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_flash'), 'serial_flash 是 MCP 工具');
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_wait'), 'serial_wait 是 MCP 工具');
