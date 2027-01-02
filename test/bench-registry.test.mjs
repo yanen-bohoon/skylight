@@ -72,6 +72,17 @@ const benchFor = (projectKey, mac, serial, alias) => makeBench({ projectKey, mac
 
 /* ─────────────────────────── 1. 公共模型与路径配置 ─────────────────────────── */
 
+test('ownershipQuery reports the array that exceeds 1024 IDs', async () => {
+  const store = makeStore(createFakeFileSystem());
+  for (const field of ['stableDeviceIds', 'targetIds']) {
+    const ids = Array.from({ length: 1024 }, (_, index) => `id-${index}`);
+    assert.equal((await store.ownershipQuery(PROJECT_A, { [field]: ids })).ok, true);
+    const result = await store.ownershipQuery(PROJECT_A, { [field]: [...ids, 'extra'] });
+    assertFailure(result, BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT);
+    assert.equal(result.details.field, field);
+  }
+});
+
 test('bench registry 常量与组合根：固定文件名/版本、路径必须显式传入且无默认根目录', () => {
   assert.equal(BENCH_REGISTRY_FILENAME, 'benches.json');
   assert.equal(BENCH_REGISTRY_VERSION, 1);
