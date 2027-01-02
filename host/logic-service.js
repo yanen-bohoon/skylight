@@ -716,7 +716,7 @@ export class LogicAnalyzerService {
       return failed;
     }
     this.#sessions.set(sessionId, session);
-    const value = this.#sessionView(session);
+    const value = { ...this.#sessionView(session), projectKey: session.projectKey };
     const result = logicOk(value);
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: 'open', params, device, session, result }))) {
       // Do not leave an un-audited open handle/session behind.
