@@ -5109,15 +5109,125 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             }
             return page.child(active);
         }
-        if s.scene == Scene::LogicAnalyzer
+        // item 346 P7：移除硬编码 la-1 门控；仅当选中真实 Host 逻辑会话（或测试场景）时呈现逻辑面板。
+        let live_logic_selected = s.logic_live.is_active_for(s.host_selected.as_deref());
+        let logic_scene_selected = cfg!(test)
+            && s.scene == Scene::LogicAnalyzer
             && s.logic_analyzer.is_some()
-            && s.host_selected.as_deref() == Some("la-1")
-        {
+            && host_selected_session(s).is_some_and(|sess| sess.session_type == "logic");
+        if live_logic_selected {
+            let status_text = s.logic_live.status_badge_text();
+            let stop_unknown = s.logic_live.capture_state == crate::logic_live::CaptureLifecycle::Unknown
+                || s.logic_live.dirty;
+            let bar_bg = if s.logic_live.unavailable.is_some() || stop_unknown {
+                t.warn_soft
+            } else {
+                t.bg2
+            };
+            let bar_fg = if s.logic_live.unavailable.is_some() || stop_unknown {
+                t.warn_ink
+            } else {
+                t.text1
+            };
+            let mut live_bar = row()
+                .key("logic-live-status-bar")
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(8.0)
+                .items_center()
+                .justify_between()
+                .fill(bar_bg)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                .child(
+                    text(format!("逻辑分析仪状态：{status_text}"))
+                        .key("logic-live-status-text")
+                        .font(tokens::UI_11)
+                        .color(bar_fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                );
+            if let (Some(project_key), Some(session_id)) = (
+                s.logic_live.project_key.clone(),
+                s.logic_live.active_session_id.clone(),
+            ) {
+                live_bar = live_bar.child(
+                    row()
+                        .key("logic-live-stop-btn")
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(t.danger_soft)
+                        .border(0.5, t.danger)
+                        .hover_fill(t.hover)
+                        .center()
+                        .focusable(true)
+                        .role("button")
+                        .label("停止逻辑采样")
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            let req = s.logic_live.next_stop_request(&project_key, &session_id);
+                            if let Some(cmd_tx) = s.host_cmd.as_ref() {
+                                if cmd_tx.try_send(crate::host_source::HostCommand::LogicStop(req.clone())).is_err() {
+                                    let mut err = crate::logic_live::LogicLiveError::new(
+                                        crate::logic_live::CODE_QUEUE_FULL,
+                                        "stop-submit-failed",
+                                        "STOP 提交失败，当前状态未知",
+                                    );
+                                    err.outcome = Some("unknown".to_string());
+                                    s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
+                                        request_id: req.stop_seq,
+                                        is_stop: true,
+                                        session_id: Some(req.session_id),
+                                        result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+                                    });
+                                }
+                            } else {
+                                let mut err = crate::logic_live::LogicLiveError::new(
+                                    crate::logic_live::CODE_TRANSPORT,
+                                    "host-not-ready",
+                                    "Host 尚未就绪，STOP 未发送，当前状态未知",
+                                );
+                                err.outcome = Some("unknown".to_string());
+                                s.logic_live.apply_event(crate::logic_live::LogicLiveEvent {
+                                    request_id: req.stop_seq,
+                                    is_stop: true,
+                                    session_id: Some(req.session_id),
+                                    result: crate::logic_live::LogicLiveResult::Stopped(Err(err)),
+                                });
+                            }
+                        })
+                        .child(text("STOP").font(tokens::UI_10_5).color(t.danger_ink)),
+                );
+            }
+            page = page.child(live_bar);
+            if s.logic_analyzer.is_none() {
+                let note = s
+                    .logic_live
+                    .last_status_note
+                    .clone()
+                    .or_else(|| s.logic_live.unavailable.as_ref().map(|e| e.message.clone()))
+                    .unwrap_or_else(|| "尚无真实捕获数据（生产模式禁止 Mock）".to_string());
+                return page.child(
+                    col()
+                        .key("logic-live-empty")
+                        .w_full()
+                        .grow(1.0)
+                        .center()
+                        .gap(6.0)
+                        .padding(16.0)
+                        .child(text(status_text).font(tokens::UI_13_MED).color(bar_fg))
+                        .child(text(note).font(tokens::UI_11).color(t.text2).max_lines(4)),
+                );
+            }
+        }
+        if (live_logic_selected || logic_scene_selected) && s.logic_analyzer.is_some() {
             let (win_w, win_h) = s.layout_window.get();
             let narrow = crate::persistent::is_narrow(win_w);
             let side_w = if !narrow && s.sidebar_open { s.sidebar_width } else { 0.0 };
             let content_w = (win_w - side_w).max(320.0);
-            let content_h = (win_h - 40.0 - 40.0).max(200.0);
+            let content_h = (win_h - 40.0 - 40.0 - if live_logic_selected { 30.0 } else { 0.0 }).max(200.0);
             let has_split = s.host_split.is_some();
             // Account for split-panes padding (6px*2 = 12px) and gap (1px).
             let pane_w = if has_split {

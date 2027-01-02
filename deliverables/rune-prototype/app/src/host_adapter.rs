@@ -2125,6 +2125,19 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::DebugTakeover { request_id, session_id, generation, op, outcome } => {
             apply_debug_takeover_result(s, request_id, session_id, generation, op, outcome);
         }
+        HostEvent::BenchLive(ev) => {
+            s.bench.apply_live_event(ev);
+            s.mark_dirty(region::SIDEBAR | region::OBSERVE | region::STATUS);
+        }
+        HostEvent::LogicLive(ev) => {
+            if let crate::logic_live::LogicLiveResult::Samples(Ok(ref page)) = ev.result {
+                s.logic_analyzer = Some(crate::logic_analyzer::LogicAnalyzerState::from_live_capture(
+                    page.capture.clone(),
+                ));
+            }
+            s.logic_live.apply_event(ev);
+            s.mark_dirty(region::OBSERVE | region::STATUS | region::TERMINAL | region::SIDEBAR);
+        }
         HostEvent::ActionError(message) => {
             // R3 51 / AUD-0406：改名失败走底部 toast 列表 + 行左 danger 竖条（旧 rename.js:461-487）。
             if let Some(id) = s.rename_pending.take() {

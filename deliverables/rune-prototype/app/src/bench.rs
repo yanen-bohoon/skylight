@@ -300,6 +300,14 @@ fn project_key_failure(project_key: &str) -> Option<BenchFailure> {
     None
 }
 
+/// 供 `bench_live` / `logic_live` 复用的统一项目键校验入口（与契约严格一致）。
+pub(crate) fn validate_project_key_strict(project_key: &str) -> Result<(), &'static str> {
+    match project_key_failure(project_key) {
+        None => Ok(()),
+        Some(failure) => Err(failure.reason),
+    }
+}
+
 fn alias_problem(alias: &str) -> bool {
     alias.trim().is_empty() || alias.trim() != alias || utf16_len(alias) > 128 || has_alias_unsafe_chars(alias)
 }
@@ -2373,6 +2381,9 @@ pub struct BenchUi {
     drafts: std::collections::BTreeMap<String, BenchDraft>,
     note: Option<String>,
     last_error: Option<BenchFailure>,
+    /// item 346 P7：真实 Host `bench_list` 只读实时快照（不含持久 bindings 原文）。
+    live_inventory: Option<crate::bench_live::LiveBenchInventory>,
+    live_unavailable: Option<crate::bench_live::LiveBenchUnavailable>,
 }
 
 impl BenchUi {
@@ -2390,6 +2401,8 @@ impl BenchUi {
             drafts: std::collections::BTreeMap::new(),
             note: None,
             last_error: None,
+            live_inventory: None,
+            live_unavailable: None,
         }
     }
 
@@ -2410,6 +2423,8 @@ impl BenchUi {
                     drafts: std::collections::BTreeMap::new(),
                     note: None,
                     last_error: Some(invalid.failure()),
+                    live_inventory: None,
+                    live_unavailable: None,
                 },
             },
             Err(unavailable) => Self {
@@ -2425,6 +2440,8 @@ impl BenchUi {
                 drafts: std::collections::BTreeMap::new(),
                 note: None,
                 last_error: None,
+                live_inventory: None,
+                live_unavailable: None,
             },
         }
     }
@@ -2443,7 +2460,65 @@ impl BenchUi {
             drafts: std::collections::BTreeMap::new(),
             note: None,
             last_error: None,
+            live_inventory: None,
+            live_unavailable: None,
         }
+    }
+
+    /// 消费真实 Host 异步 `bench_list` / `bench_resolve` / `bench_bind` / `bench_unbind` 事件。
+    pub fn apply_live_event(&mut self, ev: crate::bench_live::LiveBenchEvent) {
+        use crate::bench_live::LiveBenchResult;
+        match ev.result {
+            LiveBenchResult::Listed(Ok(inventory)) => {
+                self.project_key = inventory.project_key.clone();
+                if self.selected_bench_id.is_none() {
+                    self.selected_bench_id = inventory.benches.first().map(|b| b.bench_id.clone());
+                }
+                self.live_unavailable = None;
+                self.live_inventory = Some(inventory);
+            }
+            LiveBenchResult::Listed(Err(err)) => {
+                self.live_inventory = None;
+                self.live_unavailable = Some(err.clone());
+                self.unavailable = Some(BenchUnavailable {
+                    code: codes::PROVIDER_UNAVAILABLE,
+                    message: format!("{}（{} / {}）", err.message, err.code, err.reason),
+                });
+            }
+            LiveBenchResult::Resolved(Ok(res)) => {
+                self.selected_bench_id = Some(res.bench_id.clone());
+                self.note = Some(format!(
+                    "已解析 {}（rev {} · {} · {}）",
+                    res.bench_id, res.binding_revision, res.role, res.device_ref
+                ));
+            }
+            LiveBenchResult::Resolved(Err(err)) => {
+                self.note = Some(format!("解析失败（{}）：{}", err.code, err.message));
+            }
+            LiveBenchResult::Identified(Err(err))
+            | LiveBenchResult::Bound(Err(err))
+            | LiveBenchResult::Unbound(Err(err)) => {
+                self.live_unavailable = Some(err.clone());
+                self.note = Some(format!(
+                    "后端操作不可用（{}）：{}",
+                    err.code, err.message
+                ));
+            }
+            LiveBenchResult::Identified(Ok(_))
+            | LiveBenchResult::Bound(Ok(_))
+            | LiveBenchResult::Unbound(Ok(_)) => {
+                self.live_unavailable = None;
+                self.note = Some("Host 操作已提交，请刷新实时盘点以核实最新状态".to_string());
+            }
+        }
+    }
+
+    pub fn live_inventory(&self) -> Option<&crate::bench_live::LiveBenchInventory> {
+        self.live_inventory.as_ref()
+    }
+
+    pub fn live_unavailable(&self) -> Option<&crate::bench_live::LiveBenchUnavailable> {
+        self.live_unavailable.as_ref()
     }
 
     fn apply_snapshot(&mut self, snapshot: DirectorySnapshot) {
@@ -3616,8 +3691,56 @@ fn unassigned_row(index: usize, device: &DiscoveredDevice, t: &tokens::Tokens) -
         )
 }
 
-/// 设备抽屉内的目标板卡四槽位绑定面板（生产不可用 / 注入数据源两种状态）。
+/// 设备抽屉内的目标板卡四槽位绑定面板（生产不可用 / 真实 Host 只读盘点 / 注入数据源）。
 pub(crate) fn drawer_panel(s: &State, t: &tokens::Tokens) -> El {
+    if let Some(inventory) = s.bench.live_inventory() {
+        let mut panel = col().key("bench-live-drawer").w_full().gap(6.0).padding(8.0).radius(11.0).fill(t.bg1).border(0.5, t.border1);
+        let stale_tag = if inventory.observation.stale { " · 陈旧" } else { "" };
+        panel = panel.child(
+            text(format!(
+                "目标板卡实时状态（只读 · {}{stale_tag}）",
+                inventory.project_key
+            ))
+            .font(tokens::UI_12_STRONG)
+            .color(if inventory.observation.stale { t.warn_ink } else { t.text1 })
+            .max_lines(1)
+            .truncate(),
+        );
+        for bench in &inventory.benches {
+            let mut chips = row().w_full().gap(4.0).items_center();
+            for role in BindingRole::FOUR_SLOTS {
+                let badge = bench
+                    .slot_card(role)
+                    .map(|c| c.badge(inventory.observation.stale))
+                    .unwrap_or(ChannelBadge::Unverified);
+                chips = chips.child(
+                    text(format!("{} {}", role.badge_short(), badge.label()))
+                        .font(tokens::MONO_11)
+                        .color(match badge {
+                            ChannelBadge::Online => t.success_ink,
+                            ChannelBadge::Offline => t.text3,
+                            _ => t.warn_ink,
+                        }),
+                );
+            }
+            panel = panel.child(
+                col()
+                    .key(format!("bench-live-row-{}", bench.bench_id))
+                    .w_full()
+                    .gap(2.0)
+                    .child(text(format!("{} · {}", bench.alias, bench.profile_ref)).font(tokens::UI_11).color(t.text1))
+                    .child(chips),
+            );
+        }
+        panel = panel.child(
+            text("bench_bind / bench_unbind / bench_identify 后端未实现（mcp/tool-not-implemented）")
+                .key("bench-live-write-gap")
+                .font(tokens::UI_10_5)
+                .color(t.warn_ink)
+                .max_lines(2),
+        );
+        return panel;
+    }
     if let Some(unavailable) = s.bench.unavailable_reason() {
         return col()
             .key("bench-unavailable-drawer")
