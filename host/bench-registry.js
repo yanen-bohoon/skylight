@@ -84,7 +84,7 @@
  * 项目生命周期（确定结果）
  * - `deleteProject` 默认拒绝删除仍有 bench 的项目（`bench-registry/project-not-empty`），不产生任何写入；
  *   传 `releaseBenches: true` 时在**同一个事务**里删除项目桶并解除全部 bench/设备占用，返回被释放的
- *   bench 记录（可用于归档/`restoreProject`）。不存在/空项目删除为幂等结果，不递增 revision。
+ *   bench 记录（可用于归档/`restoreProject`）。项目不存在时不递增 revision；删除已存在的空桶也递增一次。
  * - `restoreProject` 原子恢复归档记录：只允许恢复到不存在或空的项目桶；逐条复核 schema、benchId
  *   派生、项目作用域、项目内 target 唯一与全局 targetId/stableDeviceId 唯一；任何冲突整笔失败、
  *   不落盘；旧项目键恢复不会复活已被释放/被其它项目重新占用的目标或设备。
@@ -1870,9 +1870,10 @@ export class BenchRegistry {
         const source = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};
         const stableRaw = source.stableDeviceIds === undefined ? [] : source.stableDeviceIds;
         const targetRaw = source.targetIds === undefined ? [] : source.targetIds;
-        const stableSnap = snapshotArrayData(stableRaw, { accessors: 'reject' });
-        const targetSnap = snapshotArrayData(targetRaw, { accessors: 'reject' });
-        if (!stableSnap.ok || !targetSnap.ok || stableSnap.value.length > 1024 || targetSnap.value.length > 1024) {
+        const options = { accessors: 'reject', maxLength: 1024 };
+        const stableSnap = snapshotArrayData(stableRaw, options);
+        const targetSnap = snapshotArrayData(targetRaw, options);
+        if (!stableSnap.ok || !targetSnap.ok) {
           return registryFailure(
             BENCH_REGISTRY_ERROR_CODES.INVALID_ARGUMENT,
             'ownershipQuery ids must be bounded string arrays',
