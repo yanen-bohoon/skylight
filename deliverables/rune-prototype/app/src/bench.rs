@@ -1851,6 +1851,8 @@ pub struct BenchRuntime {
     pub ambiguous: bool,
     pub occupied: bool,
     pub verified: bool,
+    /// 目标运行时实例代次（同 benchId + 同 bindingRevision 重建目标时变化；仅运行时事实，不落盘）。
+    pub target_generation: u64,
     pub channels: Vec<ChannelRuntime>,
 }
 
@@ -1862,6 +1864,7 @@ impl BenchRuntime {
             ambiguous: false,
             occupied: false,
             verified: true,
+            target_generation: 1,
             channels,
         }
     }
@@ -1875,6 +1878,18 @@ impl BenchRuntime {
             || self.channels.iter().any(|channel| {
                 channel.ambiguous || channel.presence == Presence::Ambiguous || channel.badge() == ChannelBadge::Ambiguous
             })
+    }
+
+    fn has_unverified_channel(&self) -> bool {
+        self.channels.iter().any(|channel| {
+            channel.presence == Presence::Unverified
+                || (channel.online && (!channel.verified || channel.presence != Presence::Online))
+        })
+    }
+
+    /// 唯一在线解析门槛：必须同时满足 online=true、verified=true、无歧义且在线通道均已核验。
+    fn is_verified_online(&self) -> bool {
+        self.online && self.verified && !self.is_ambiguous() && !self.has_unverified_channel()
     }
 }
 
@@ -2023,17 +2038,33 @@ pub struct BenchDraft {
     pub dirty: bool,
     /// Host 原子 CAS 基线：草稿基于该记录的 bindingRevision 创建。
     pub base_binding_revision: u64,
+    /// Host 原子 CAS 基线：草稿起点时的目标逻辑身份（targetId）。
+    pub base_target_id: String,
+    /// Host 原子 CAS 基线：草稿起点时的目标 profile（profileRef）。
+    pub base_profile_ref: String,
+    /// Host 原子 CAS 基线：草稿起点时的目标运行时实例代次（无 runtime 时为 None）。
+    pub base_target_generation: Option<u64>,
     /// 草稿创建时所基于的快照代次（每次成功 load/refresh 递增）。
     pub snapshot_generation: u64,
 }
 
 impl BenchDraft {
-    fn new(bench_id: &str, base_binding_revision: u64, snapshot_generation: u64) -> Self {
+    fn new(
+        bench_id: &str,
+        base_binding_revision: u64,
+        base_target_id: &str,
+        base_profile_ref: &str,
+        base_target_generation: Option<u64>,
+        snapshot_generation: u64,
+    ) -> Self {
         Self {
             bench_id: bench_id.to_string(),
             bindings: Vec::new(),
             dirty: false,
             base_binding_revision,
+            base_target_id: base_target_id.to_string(),
+            base_profile_ref: base_profile_ref.to_string(),
+            base_target_generation,
             snapshot_generation,
         }
     }
@@ -2042,8 +2073,58 @@ impl BenchDraft {
         self.base_binding_revision
     }
 
+    pub fn base_target_id(&self) -> &str {
+        &self.base_target_id
+    }
+
+    pub fn base_profile_ref(&self) -> &str {
+        &self.base_profile_ref
+    }
+
+    pub fn base_target_generation(&self) -> Option<u64> {
+        self.base_target_generation
+    }
+
     pub fn snapshot_generation(&self) -> u64 {
         self.snapshot_generation
+    }
+
+    fn cas_conflict(&self, bench: &BenchRecord, target_generation: Option<u64>) -> Option<BenchFailure> {
+        if bench.binding_revision != self.base_binding_revision {
+            return Some(fail(
+                codes::REVISION_CONFLICT,
+                "draft-revision-conflict",
+                format!(
+                    "板卡 {} 的 bindingRevision 已从 {} 变为 {}；基于旧 revision 的本地草稿已失效",
+                    bench.alias, self.base_binding_revision, bench.binding_revision
+                ),
+            ));
+        }
+        if bench.target_id != self.base_target_id || bench.profile_ref != self.base_profile_ref {
+            return Some(fail(
+                codes::IDENTITY_MISMATCH,
+                "draft-target-identity-conflict",
+                format!(
+                    "板卡 {} 的目标身份已从 {}（{}）变为 {}（{}）；旧草稿已失效",
+                    bench.alias,
+                    self.base_target_id,
+                    self.base_profile_ref,
+                    bench.target_id,
+                    bench.profile_ref
+                ),
+            ));
+        }
+        if target_generation != self.base_target_generation {
+            return Some(fail(
+                codes::REVISION_CONFLICT,
+                "draft-target-generation-conflict",
+                format!(
+                    "板卡 {} 的目标实例代次已从 {:?} 变为 {:?}（同 revision 目标重建）；旧草稿已失效",
+                    bench.alias, self.base_target_generation, target_generation
+                ),
+            ));
+        }
+        None
     }
 
     fn binding(&self, role: BindingRole) -> Option<&Binding> {
@@ -2057,15 +2138,84 @@ impl BenchDraft {
     }
 }
 
-/// 未来写入接口的原子 CAS 请求：expectedBindingRevision 必须等于草稿基线；
-/// Host 侧按该 revision 执行 compare-and-swap，过期即返回 bench/revision-conflict。
+/// 未来写入接口的原子 CAS 请求：expectedBindingRevision、expectedTargetId、expectedProfileRef
+/// 与 expectedTargetGeneration 必须等于草稿基线且与当前快照一致；
+/// Host 侧按该基线执行 compare-and-swap，过期或同 revision 目标重建即返回冲突。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BenchWriteRequest {
     pub bench_id: String,
     pub project_key: String,
     pub expected_binding_revision: u64,
+    pub expected_target_id: String,
+    pub expected_profile_ref: String,
+    pub expected_target_generation: Option<u64>,
     pub snapshot_generation: u64,
     pub bindings: Vec<Binding>,
+}
+
+impl BenchWriteRequest {
+    /// 校验写入请求的完整 CAS 基线（benchId/projectKey/bindingRevision/targetId/profileRef/targetGeneration）。
+    pub fn validate_cas(
+        &self,
+        bench: &BenchRecord,
+        target_generation: Option<u64>,
+    ) -> Result<(), BenchFailure> {
+        if bench.project_key != self.project_key {
+            return Err(fail(
+                codes::SCOPE_REQUIRED,
+                "write-project-mismatch",
+                format!(
+                    "写入请求 projectKey {} 与板卡 {} 的 projectKey {} 不一致",
+                    self.project_key, bench.bench_id, bench.project_key
+                ),
+            ));
+        }
+        if bench.bench_id != self.bench_id {
+            return Err(fail(
+                codes::IDENTITY_MISMATCH,
+                "write-bench-id-mismatch",
+                format!(
+                    "写入请求 benchId {} 与目标板卡 {} 不一致",
+                    self.bench_id, bench.bench_id
+                ),
+            ));
+        }
+        if bench.binding_revision != self.expected_binding_revision {
+            return Err(fail(
+                codes::REVISION_CONFLICT,
+                "draft-revision-conflict",
+                format!(
+                    "板卡 {} 的 bindingRevision 已从 {} 变为 {}；写入请求已过期",
+                    bench.alias, self.expected_binding_revision, bench.binding_revision
+                ),
+            ));
+        }
+        if bench.target_id != self.expected_target_id || bench.profile_ref != self.expected_profile_ref {
+            return Err(fail(
+                codes::IDENTITY_MISMATCH,
+                "draft-target-identity-conflict",
+                format!(
+                    "板卡 {} 的目标身份已从 {}（{}）变为 {}（{}）；写入请求已失效",
+                    bench.alias,
+                    self.expected_target_id,
+                    self.expected_profile_ref,
+                    bench.target_id,
+                    bench.profile_ref
+                ),
+            ));
+        }
+        if target_generation != self.expected_target_generation {
+            return Err(fail(
+                codes::REVISION_CONFLICT,
+                "draft-target-generation-conflict",
+                format!(
+                    "板卡 {} 的目标实例代次已从 {:?} 变为 {:?}（同 revision 目标重建）；写入请求已失效",
+                    bench.alias, self.expected_target_generation, target_generation
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// 设备所有权索引项（跨所有持久记录与本地草稿）。
@@ -2308,18 +2458,28 @@ impl BenchUi {
         let mut conflict: Option<BenchFailure> = None;
         for (bench_id, draft) in &self.drafts {
             match snapshot.benches.iter().find(|bench| bench.bench_id == *bench_id) {
-                None => stale.push(bench_id.clone()),
+                None => {
+                    stale.push(bench_id.clone());
+                    let failure = fail(
+                        codes::REVISION_CONFLICT,
+                        "draft-bench-removed",
+                        format!("板卡 {bench_id} 已从目录移除；基于旧记录的本地草稿已失效"),
+                    );
+                    if conflict.is_none() || self.selected_bench_id.as_deref() == Some(bench_id.as_str()) {
+                        conflict = Some(failure);
+                    }
+                }
                 Some(bench) => {
-                    if bench.binding_revision != draft.base_binding_revision {
+                    let target_generation = snapshot
+                        .runtime
+                        .iter()
+                        .find(|runtime| runtime.bench_id == bench.bench_id)
+                        .map(|runtime| runtime.target_generation);
+                    if let Some(failure) = draft.cas_conflict(bench, target_generation) {
                         stale.push(bench_id.clone());
-                        conflict = Some(fail(
-                            codes::REVISION_CONFLICT,
-                            "draft-revision-conflict",
-                            format!(
-                                "板卡 {} 的 bindingRevision 已从 {} 变为 {}；基于旧 revision 的本地草稿已失效",
-                                bench.alias, draft.base_binding_revision, bench.binding_revision
-                            ),
-                        ));
+                        if conflict.is_none() || self.selected_bench_id.as_deref() == Some(bench_id.as_str()) {
+                            conflict = Some(failure);
+                        }
                     }
                 }
             }
@@ -2328,8 +2488,11 @@ impl BenchUi {
             self.drafts.remove(&bench_id);
         }
         if let Some(failure) = conflict {
-            self.last_error = Some(failure);
-            self.note = Some("板卡 bindingRevision 已更新，过期本地草稿已失效（重新编辑后按新 revision 提交流程）".to_string());
+            self.last_error = Some(failure.clone());
+            self.note = Some(format!(
+                "本地草稿 CAS 基线冲突（{}）：{}（重新编辑后按最新基线提交流程）",
+                failure.reason, failure.message
+            ));
         }
         self.snapshot = Some(snapshot);
         self.unavailable = None;
@@ -2418,16 +2581,74 @@ impl BenchUi {
         self.drafts.len()
     }
 
-    /// 未来 Host 写入接口的原子 CAS 请求（携带草稿基线与 expectedBindingRevision）。
+    /// 未来 Host 写入接口的原子 CAS 请求（携带草稿基线、expectedBindingRevision、
+    /// expectedTargetId/expectedProfileRef 与 expectedTargetGeneration）。
+    /// 若当前快照缺少目标板卡或草稿基线与当前目标 revision/身份/代次不一致，fail-closed 返回 None。
     pub fn pending_write_request(&self) -> Option<BenchWriteRequest> {
+        let bench = self.selected_bench()?;
         let draft = self.draft()?;
+        let target_generation = self.runtime_for(&bench.bench_id).map(|runtime| runtime.target_generation);
+        if draft.cas_conflict(bench, target_generation).is_some() {
+            return None;
+        }
         Some(BenchWriteRequest {
             bench_id: draft.bench_id.clone(),
             project_key: self.project_key.clone(),
             expected_binding_revision: draft.base_binding_revision,
+            expected_target_id: draft.base_target_id.clone(),
+            expected_profile_ref: draft.base_profile_ref.clone(),
+            expected_target_generation: draft.base_target_generation,
             snapshot_generation: draft.snapshot_generation,
             bindings: draft.bindings.clone(),
         })
+    }
+
+    /// 带状态更新的 CAS 写入请求校验：基线变化时立即失效旧草稿并记录冲突错误。
+    pub fn validate_pending_write_request(&mut self) -> Result<Option<BenchWriteRequest>, BenchFailure> {
+        let Some(bench_id) = self.selected_bench_id.clone() else {
+            return Ok(None);
+        };
+        let Some(draft) = self.drafts.get(&bench_id).cloned() else {
+            return Ok(None);
+        };
+        let Some((bench, target_generation)) = self.snapshot.as_ref().and_then(|snapshot| {
+            let bench = snapshot.benches.iter().find(|bench| bench.bench_id == bench_id)?;
+            let target_generation = snapshot
+                .runtime
+                .iter()
+                .find(|runtime| runtime.bench_id == bench_id)
+                .map(|runtime| runtime.target_generation);
+            Some((bench.clone(), target_generation))
+        }) else {
+            self.drafts.remove(&bench_id);
+            let failure = fail(
+                codes::REVISION_CONFLICT,
+                "draft-bench-removed",
+                format!("板卡 {bench_id} 已从目录移除；本地草稿已失效"),
+            );
+            self.last_error = Some(failure.clone());
+            self.note = Some(format!("本地草稿已失效：{}", failure.message));
+            return Err(failure);
+        };
+        if let Some(conflict) = draft.cas_conflict(&bench, target_generation) {
+            self.drafts.remove(&bench_id);
+            self.last_error = Some(conflict.clone());
+            self.note = Some(format!(
+                "本地草稿 CAS 基线冲突（{}）：{}",
+                conflict.reason, conflict.message
+            ));
+            return Err(conflict);
+        }
+        Ok(Some(BenchWriteRequest {
+            bench_id: draft.bench_id,
+            project_key: self.project_key.clone(),
+            expected_binding_revision: draft.base_binding_revision,
+            expected_target_id: draft.base_target_id,
+            expected_profile_ref: draft.base_profile_ref,
+            expected_target_generation: draft.base_target_generation,
+            snapshot_generation: draft.snapshot_generation,
+            bindings: draft.bindings,
+        }))
     }
 
     pub(crate) fn report_failure(&mut self, failure: BenchFailure) {
@@ -2549,29 +2770,35 @@ impl BenchUi {
     }
 
     fn draft_entry_for(&mut self, bench_id: &str) -> Result<&mut BenchDraft, BenchFailure> {
-        let Some(bench_revision) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.benches.iter().find(|bench| bench.bench_id == bench_id))
-            .map(|bench| bench.binding_revision)
-        else {
+        let Some((bench, target_generation)) = self.snapshot.as_ref().and_then(|snapshot| {
+            let bench = snapshot.benches.iter().find(|bench| bench.bench_id == bench_id)?;
+            let target_generation = snapshot
+                .runtime
+                .iter()
+                .find(|runtime| runtime.bench_id == bench_id)
+                .map(|runtime| runtime.target_generation);
+            Some((bench.clone(), target_generation))
+        }) else {
             return Err(fail(codes::PROVIDER_UNAVAILABLE, "provider-unavailable", "没有可用的目标板卡数据源"));
         };
-        let stale = self
+        if let Some(conflict) = self
             .drafts
             .get(bench_id)
-            .is_some_and(|draft| draft.base_binding_revision != bench_revision);
-        if stale {
-            return Err(fail(
-                codes::REVISION_CONFLICT,
-                "draft-revision-conflict",
-                "本地草稿基线 bindingRevision 已过期，请刷新后重新编辑",
-            ));
+            .and_then(|draft| draft.cas_conflict(&bench, target_generation))
+        {
+            return Err(conflict);
         }
         if !self.drafts.contains_key(bench_id) {
             self.drafts.insert(
                 bench_id.to_string(),
-                BenchDraft::new(bench_id, bench_revision, self.snapshot_generation),
+                BenchDraft::new(
+                    bench_id,
+                    bench.binding_revision,
+                    &bench.target_id,
+                    &bench.profile_ref,
+                    target_generation,
+                    self.snapshot_generation,
+                ),
             );
         }
         Ok(self.drafts.get_mut(bench_id).expect("draft inserted"))
@@ -2943,7 +3170,9 @@ impl BenchUi {
         })
     }
 
-    /// bench_resolve 省略 benchId 时的解析结论（唯一在线自动解析；>=2 或 runtime 歧义报结构化错误）。
+    /// bench_resolve 省略 benchId 时的解析结论（仅当唯一在线板卡满足 online=true && verified=true
+    /// 且无歧义/未核验通道时返回 UniqueOnline；>=2 在线或 runtime 歧义报结构化歧义；
+    /// 在线但未 verified/未核验状态 fail-closed 返回 Unavailable(bench/target-unverified)）。
     pub fn resolve_outcome(&self) -> ResolveOutcome {
         let Some(snapshot) = self.snapshot.as_ref() else {
             let unavailable = self.unavailable.clone().unwrap_or_else(default_unavailable);
@@ -2959,33 +3188,46 @@ impl BenchUi {
                 candidates: report.labels,
             };
         }
-        let online: Vec<&BenchRecord> = snapshot
+        let online: Vec<(&BenchRecord, &BenchRuntime)> = snapshot
             .benches
             .iter()
-            .filter(|bench| {
+            .filter_map(|bench| {
                 snapshot
                     .runtime
                     .iter()
                     .find(|runtime| runtime.bench_id == bench.bench_id)
-                    .is_some_and(|runtime| runtime.online)
+                    .filter(|runtime| runtime.online)
+                    .map(|runtime| (bench, runtime))
             })
             .collect();
         match online.as_slice() {
             [] => ResolveOutcome::NoOnlineBench,
-            [bench] => ResolveOutcome::UniqueOnline {
-                bench_id: bench.bench_id.clone(),
-                alias: bench.alias.clone(),
-            },
+            [(bench, runtime)] => {
+                if runtime.is_verified_online() {
+                    ResolveOutcome::UniqueOnline {
+                        bench_id: bench.bench_id.clone(),
+                        alias: bench.alias.clone(),
+                    }
+                } else {
+                    ResolveOutcome::Unavailable {
+                        code: codes::TARGET_UNVERIFIED,
+                        message: format!(
+                            "在线板卡 {} 的运行时状态未通过 verified 核验（verified={}），拒绝自动解析为唯一在线板卡",
+                            bench.alias, runtime.verified
+                        ),
+                    }
+                }
+            }
             _ => ResolveOutcome::Ambiguous {
                 code: codes::DEVICE_AMBIGUOUS,
                 reason: "multiple-online-benches",
-                candidates: online.iter().map(|bench| bench.alias.clone()).collect(),
+                candidates: online.iter().map(|(bench, _)| bench.alias.clone()).collect(),
             },
         }
     }
 
     fn bench_online(&self, bench_id: &str) -> bool {
-        self.runtime_for(bench_id).is_some_and(|runtime| runtime.online)
+        self.runtime_for(bench_id).is_some_and(BenchRuntime::is_verified_online)
     }
 }
 
@@ -3143,16 +3385,13 @@ fn bench_dot(online: bool, ambiguous: bool, t: &tokens::Tokens) -> El {
 }
 
 fn bench_row(s: &State, bench: &BenchRecord, snapshot: &DirectorySnapshot, t: &tokens::Tokens) -> El {
-    let online = snapshot
+    let runtime = snapshot
         .runtime
         .iter()
-        .find(|runtime| runtime.bench_id == bench.bench_id)
-        .is_some_and(|runtime| runtime.online);
-    let ambiguous = snapshot
-        .runtime
-        .iter()
-        .find(|runtime| runtime.bench_id == bench.bench_id)
-        .is_some_and(BenchRuntime::is_ambiguous);
+        .find(|runtime| runtime.bench_id == bench.bench_id);
+    let online = runtime.is_some_and(BenchRuntime::is_verified_online);
+    let ambiguous = runtime
+        .is_some_and(|runtime| runtime.is_ambiguous() || (runtime.online && !runtime.is_verified_online()));
     let selected = s.bench.selected_bench_id() == Some(bench.bench_id.as_str());
     let mut badges = row().key(format!("bench-badges-{}", bench.bench_id)).items_center().gap(3.0);
     for role in BindingRole::FOUR_SLOTS {
@@ -3921,7 +4160,17 @@ pub(crate) fn closure_view(s: &State, t: &tokens::Tokens) -> El {
                         ),
                 );
             }
-            ResolveOutcome::Ambiguous { .. } | ResolveOutcome::Unavailable { .. } => {}
+            ResolveOutcome::Unavailable { code, message } => {
+                page = page.child(display::presence_banner(
+                    t,
+                    display::PresenceTone::Warn,
+                    format!("目标板卡未验证：{message}"),
+                    Some(format!(
+                        "{code}：runtime 必须同时满足 online=true 且 verified=true 才允许唯一在线自动解析。"
+                    )),
+                ));
+            }
+            ResolveOutcome::Ambiguous { .. } => {}
         }
     }
     let mut body = col()
@@ -4170,6 +4419,7 @@ mod tests {
             ambiguous: false,
             occupied: false,
             verified: true,
+            target_generation: 1,
             channels: vec![ChannelRuntime::online(BindingRole::Probe, "#17001300")],
         });
         snapshot.discovered = vec![
@@ -5789,6 +6039,15 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         assert!(parse_json(&format!("{{\"a\":{}}}", "9".repeat(400))).is_err());
         assert!(parse_json_strict("{\"a\":\"raw\ncontrol\"}").is_err());
         assert!(parse_json_strict("{\"a\":1,\"b\":2}").is_ok());
+        // RFC 8259 空白仅允许 SP/HTAB/LF/CR，必须拒绝 U+000C 与 U+000B。
+        assert!(parse_json("\u{000c}{\"a\":1}").is_err());
+        assert!(parse_json_strict("{\"a\":\u{000c}1}").is_err());
+        assert!(parse_json("\u{000b}{\"a\":1}").is_err());
+        assert!(parse_json_strict("{\"a\":\u{000b}1}").is_err());
+        let ff_record_text = format!("\u{000c}{}", full_record().to_json_text());
+        assert_eq!(bench_record_from_json_text(&ff_record_text).unwrap_err().code, codes::INVALID_BENCH);
+        let vt_record_text = format!("\u{000b}{}", full_record().to_json_text());
+        assert_eq!(bench_record_from_json_text(&vt_record_text).unwrap_err().code, codes::INVALID_BENCH);
         let raw_control_text = format!("{{\"alias\":\"raw\ncontrol\"}}{}", &full_record().to_json_text()[1..]);
         assert_eq!(bench_record_from_json_text(&raw_control_text).unwrap_err().code, codes::INVALID_BENCH);
 
@@ -6230,7 +6489,11 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
 
         // Composite callback failure path: stale draft baseline makes mount fail from the button.
         let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(composite_snapshot())));
-        ui.drafts.insert(BENCH_ID.to_string(), BenchDraft::new(BENCH_ID, 99, 1));
+        ui.drafts.insert(
+            BENCH_ID.to_string(),
+            BenchDraft::new(BENCH_ID, 99, TARGET_U5A5, "stm32u5a5", Some(1), 1),
+        );
+        assert!(ui.pending_write_request().is_none(), "stale draft must not emit write request");
         let mut s = state_with_ui(ui, true);
         s.bench.select_slot(BindingRole::Serial);
         let mut rt = rune::Runtime::new(s, crate::display::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
@@ -6246,5 +6509,167 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         let note = find_key(&elements, "bench-error-note").expect("error note rendered");
         assert_eq!(note.role, "alert");
         assert!(has_text(&elements, "draft-revision-conflict"));
+    }
+
+    #[test]
+    fn resolve_outcome_requires_verified_online_runtime_and_rejects_unverified_online() {
+        // 1) online=true, verified=false 不得返回 UniqueOnline，必须保持不可用（bench/target-unverified）。
+        let mut unverified = full_snapshot();
+        unverified.runtime[0].online = true;
+        unverified.runtime[0].verified = false;
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(unverified.clone())));
+        match ui.resolve_outcome() {
+            ResolveOutcome::Unavailable { code, message } => {
+                assert_eq!(code, codes::TARGET_UNVERIFIED);
+                assert!(message.contains("verified=false"), "{message}");
+            }
+            other => panic!("online=true, verified=false must not resolve as UniqueOnline, got {other:?}"),
+        }
+        let elements = render_view(bench_state(unverified), 1280.0, 900.0);
+        assert!(!has_key(&elements, "bench-auto-resolve"));
+        assert!(has_key(&elements, "presence-banner"));
+        assert!(has_text(&elements, codes::TARGET_UNVERIFIED));
+
+        // 2) runtime.verified=true 但在线通道未核验或处于 Unverified/矛盾状态时同样不得返回 UniqueOnline。
+        for (name, mutate) in [
+            (
+                "channel-online-unverified",
+                (|snapshot: &mut DirectorySnapshot| {
+                    snapshot.runtime[0].channels[0].online = true;
+                    snapshot.runtime[0].channels[0].verified = false;
+                }) as fn(&mut DirectorySnapshot),
+            ),
+            ("channel-presence-unverified", |snapshot| {
+                snapshot.runtime[0].channels[1].presence = Presence::Unverified;
+            }),
+            ("channel-contradictory-presence", |snapshot| {
+                snapshot.runtime[0].channels[1].online = true;
+                snapshot.runtime[0].channels[1].presence = Presence::Offline;
+            }),
+        ] {
+            let mut snapshot = full_snapshot();
+            mutate(&mut snapshot);
+            let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(snapshot)));
+            assert!(
+                matches!(
+                    ui.resolve_outcome(),
+                    ResolveOutcome::Unavailable { code: codes::TARGET_UNVERIFIED, .. }
+                ),
+                "{name}: expected Unavailable(TARGET_UNVERIFIED), got {:?}",
+                ui.resolve_outcome()
+            );
+        }
+
+        // 3) 一块 online+verified 与另一块 online+unverified 同时存在：必须报多在线歧义，不得静默取前者。
+        let mut mixed = snapshot_with_second_bench(vec![Binding::new(
+            BindingRole::Probe,
+            SECOND_PROBE_ID,
+            SERIALIZER,
+        )]);
+        mixed.runtime[1].online = true;
+        mixed.runtime[1].verified = false;
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(mixed)));
+        assert!(matches!(
+            ui.resolve_outcome(),
+            ResolveOutcome::Ambiguous {
+                code: codes::DEVICE_AMBIGUOUS,
+                reason: "multiple-online-benches",
+                ..
+            }
+        ));
+
+        // 4) 缺失 runtime 观测不得返回 UniqueOnline。
+        let mut missing_runtime = full_snapshot();
+        missing_runtime.runtime.clear();
+        let ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(missing_runtime)));
+        assert_eq!(ui.resolve_outcome(), ResolveOutcome::NoOnlineBench);
+    }
+
+    #[test]
+    fn draft_cas_invalidates_on_recreated_target_identity_or_generation_with_same_revision() {
+        // 场景 1：同 benchId + 同 bindingRevision(0) + 不同 targetId（目标身份重建）。
+        let mut recreated_identity = full_snapshot();
+        recreated_identity.benches[0].target_id = SECOND_TARGET.to_string();
+        let provider = SequenceBenchProvider::new(vec![Ok(full_snapshot()), Ok(recreated_identity.clone())]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(provider));
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        let draft = ui.draft().expect("draft created");
+        assert_eq!(draft.base_binding_revision(), 0);
+        assert_eq!(draft.base_target_id(), TARGET_U5A5);
+        assert_eq!(draft.base_profile_ref(), "stm32u5a5");
+        assert_eq!(draft.base_target_generation(), Some(1));
+        let request = ui.pending_write_request().expect("initial write request");
+        assert_eq!(request.expected_binding_revision, 0);
+        assert_eq!(request.expected_target_id, TARGET_U5A5);
+        assert_eq!(request.expected_profile_ref, "stm32u5a5");
+        assert_eq!(request.expected_target_generation, Some(1));
+        assert!(request.validate_cas(&full_snapshot().benches[0], Some(1)).is_ok());
+        let cas_err = request
+            .validate_cas(&recreated_identity.benches[0], Some(1))
+            .unwrap_err();
+        assert_eq!(cas_err.code, codes::IDENTITY_MISMATCH);
+        assert_eq!(cas_err.reason, "draft-target-identity-conflict");
+
+        ui.refresh();
+        assert!(ui.draft().is_none(), "different targetId at same revision must invalidate draft");
+        assert!(ui.pending_write_request().is_none());
+        let failure = ui.last_error().expect("identity conflict recorded");
+        assert_eq!(failure.code, codes::IDENTITY_MISMATCH);
+        assert_eq!(failure.reason, "draft-target-identity-conflict");
+        assert_eq!(
+            ui.effective_binding(BindingRole::Serial).unwrap().stable_device_id,
+            SERIAL_ID,
+            "old draft must not be silently inherited across target identity recreation"
+        );
+
+        // 场景 2：同 benchId + 同 bindingRevision(0) + 同 targetId + 不同 target_generation（同目标重建）。
+        let mut recreated_gen = full_snapshot();
+        recreated_gen.runtime[0].target_generation = 2;
+        let provider = SequenceBenchProvider::new(vec![Ok(full_snapshot()), Ok(recreated_gen.clone())]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(provider));
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        let request = ui.pending_write_request().expect("write request before gen change");
+        let cas_err = request.validate_cas(&recreated_gen.benches[0], Some(2)).unwrap_err();
+        assert_eq!(cas_err.code, codes::REVISION_CONFLICT);
+        assert_eq!(cas_err.reason, "draft-target-generation-conflict");
+
+        ui.refresh();
+        assert!(ui.draft().is_none(), "different target_generation at same revision must invalidate draft");
+        assert!(ui.pending_write_request().is_none());
+        let failure = ui.last_error().expect("generation conflict recorded");
+        assert_eq!(failure.code, codes::REVISION_CONFLICT);
+        assert_eq!(failure.reason, "draft-target-generation-conflict");
+        assert_eq!(
+            ui.effective_binding(BindingRole::Serial).unwrap().stable_device_id,
+            SERIAL_ID
+        );
+
+        // 场景 3：同 benchId + 同 bindingRevision(0) + 同 targetId，但 runtime 消失导致 generation 变为 None。
+        let mut lost_runtime = full_snapshot();
+        lost_runtime.runtime.clear();
+        let provider = SequenceBenchProvider::new(vec![Ok(full_snapshot()), Ok(lost_runtime)]);
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(provider));
+        let ch340 = discovered_device(ui.directory().unwrap(), CH340_ID);
+        ui.set_slot_from_device(BindingRole::Serial, &ch340).unwrap();
+        ui.refresh();
+        assert!(ui.draft().is_none());
+        assert!(ui.pending_write_request().is_none());
+        assert_eq!(ui.last_error().unwrap().code, codes::REVISION_CONFLICT);
+        assert_eq!(ui.last_error().unwrap().reason, "draft-target-generation-conflict");
+
+        // 场景 4：validate_pending_write_request 对残留脏基线草稿 fail-closed 并清理草稿与报错。
+        let mut ui = BenchUi::with_provider(PROJECT, Box::new(FakeBenchProvider::new(full_snapshot())));
+        ui.drafts.insert(
+            BENCH_ID.to_string(),
+            BenchDraft::new(BENCH_ID, 0, TARGET_U5A5, "stm32u5a5", Some(99), 1),
+        );
+        assert!(ui.pending_write_request().is_none());
+        let err = ui.validate_pending_write_request().unwrap_err();
+        assert_eq!(err.code, codes::REVISION_CONFLICT);
+        assert_eq!(err.reason, "draft-target-generation-conflict");
+        assert!(ui.draft().is_none());
+        assert_eq!(ui.last_error().unwrap(), &err);
     }
 }

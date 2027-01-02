@@ -4195,7 +4195,9 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn ws(&mut self) {
-        while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_whitespace() {
+        while self.at < self.bytes.len()
+            && matches!(self.bytes[self.at], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.at += 1;
         }
     }
@@ -4833,6 +4835,39 @@ mod r1_review_fixes {
             r#""\uZZZZ""#,
         ] {
             assert!(parse_json(bad).is_err(), "应当拒绝非法代理/转义：{bad}");
+        }
+    }
+
+    #[test]
+    fn json_whitespace_strictly_follows_rfc8259_and_rejects_form_feed_and_vtab() {
+        // RFC 8259 §2 仅允许 SP (0x20), HTAB (0x09), LF (0x0A), CR (0x0D)。
+        let valid = " \t\r\n{\t\"a\" \r\n:\t[ 1 ,\n2 ]\r}\n ";
+        assert!(parse_json(valid).is_ok());
+        assert!(parse_json_strict(valid).is_ok());
+        // 字符串内的合法转义 \f 仍应接受，但原始 U+000C / U+000B 控制字符严格解析必须拒绝。
+        assert_eq!(parse_json_strict(r#""\f""#).unwrap().as_str(), Some("\u{000c}"));
+        assert!(parse_json_strict("\"\u{000c}\"").is_err());
+        assert!(parse_json_strict("\"\u{000b}\"").is_err());
+
+        for bad in [
+            "\u{000c}{\"a\":1}",
+            "{\"a\":1}\u{000c}",
+            "{\u{000c}\"a\":1}",
+            "{\"a\"\u{000c}:1}",
+            "{\"a\":\u{000c}1}",
+            "{\"a\":1\u{000c},\"b\":2}",
+            "[1,\u{000c}2]",
+            "\u{000b}{\"a\":1}",
+            "{\"a\":1}\u{000b}",
+            "{\u{000b}\"a\":1}",
+            "{\"a\":\u{000b}1}",
+            "[1,\u{000b}2]",
+        ] {
+            assert!(parse_json(bad).is_err(), "parse_json 必须拒绝非 RFC 8259 空白：{bad:?}");
+            assert!(
+                parse_json_strict(bad).is_err(),
+                "parse_json_strict 必须拒绝非 RFC 8259 空白：{bad:?}"
+            );
         }
     }
 
