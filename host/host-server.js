@@ -1448,6 +1448,9 @@ export function createHostServer({
       const result = pathname === '/ui/stop'
         ? await uiSession.stop(token)
         : await uiSession.dispatch(token, body);
+      if (pathname === '/ui/stop' && !result.ok && result.value?.accepted) {
+        return sendJson(response, result.value.captureState === 'stopping' ? 202 : 409, result);
+      }
       return sendJson(response, result.ok ? STATUS_OK : STATUS_UNAUTHORIZED, result);
     }
     if (request.method === 'GET' && pathname === ENDPOINTS.HEALTH) return handleHealth(response);

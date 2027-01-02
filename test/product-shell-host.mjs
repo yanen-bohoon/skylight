@@ -7,7 +7,7 @@ import { createFakeProbeTransport, sampleDevice } from './logic-test-helpers.mjs
 const [, , payload, work, mode] = process.argv;
 {
   const { createMainHost } = await import(new URL('app/main.mjs', payload));
-  const home = join(work, 'home');
+  const home = join(work, 'home-' + mode);
   const dataDir = join(home, 'ssh');
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(dataDir, 'projects.json'), JSON.stringify({ version: 1,
@@ -59,9 +59,13 @@ const [, , payload, work, mode] = process.argv;
     assert.equal(opens, emergencyOnly ? 0 : 1);
     assert.equal(interrupted, !emergencyOnly);
     assert.equal(host.services.logic.sessions().length, 0);
+    assert.equal(await host.services.audit.ensureWritable(), true);
+    const { entries } = JSON.parse(readFileSync(join(dataDir, 'host-audit.json'), 'utf8'));
+    const stops = entries.filter(e => e.action === 'shell-emergency-stop');
+    assert.equal(stops.length, 2);
+    assert.ok(stops.every(e => e.project === (emergencyOnly ? 'global' : 'lab')));
+    assert.deepEqual(stops.map(e => e.details.reason).sort(), ['accepted', 'stopped']);
     if (!emergencyOnly) {
-      assert.equal(await host.services.audit.ensureWritable(), true);
-      const { entries } = JSON.parse(readFileSync(join(dataDir, 'host-audit.json'), 'utf8'));
       const ui = entries.filter(e => e.sessionId.startsWith('shell-'));
       assert.ok(ui.some(e => e.action === 'shell-rejected' && e.outcome === 'blocked'));
       for (const action of ['bench.bind', 'bench.unbind', 'bench.identify']) {

@@ -16,6 +16,15 @@ export function createUiSession(options) {
   const { projects, audit, controlAuthorizer, policy, now } = options;
   const handlers = shellHandlers(options);
   let connection, selected, serial = 0, halted = false, busy = false;
+  let emergency;
+  async function bounded(task, pending = false) {
+    let timer;
+    try {
+      return await Promise.race([task, new Promise(resolve => {
+        timer = setTimeout(() => resolve(pending), 250);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   let cleanup = Promise.resolve(true);
   const allowed = ctx => !ctx.signal.aborted && !controlAuthorizer.isRevoked(scope(ctx.projectKey), record);
   function revoke() {
@@ -24,8 +33,11 @@ export function createUiSession(options) {
     selected = null;
     if (old) {
       old.controller.abort();
-      cleanup = Promise.all([cleanup, Promise.resolve().then(() => handlers.cleanup(old.session)), old.operation])
-        .then(([prior, released]) => prior && released, () => false);
+      // Close owned leases immediately. Check again after an in-flight open
+      // settles, since it may have acquired a transport before cancellation.
+      const release = () => handlers.cleanup(old.session);
+      cleanup = Promise.all([cleanup, Promise.resolve().then(release), old.operation])
+        .then(([prior, released]) => prior && released && (!old.operation || release())).catch(() => false);
     }
     return cleanup;
   }
@@ -68,7 +80,7 @@ export function createUiSession(options) {
   async function select(peer, key) {
     const drained = revoke();
     const generation = serial;
-    if (!await drained) return denied;
+    if (!await bounded(drained)) return denied;
     const rows = Object.freeze((await projects.list()).filter(p => !p.legacy).map(({ key, folders }) =>
       Object.freeze({ key, folders: Object.freeze([...folders]) })));
     const row = rows.find(p => p.key === key);
@@ -135,17 +147,41 @@ export function createUiSession(options) {
   }
   async function stop(token) {
     if (!authenticated(token)) return denied;
-    halted = true;
-    const confirmed = await revoke();
-    return confirmed ? { ok: true, value: { captureState: 'idle', dirty: false, stopped: true } }
-      : { ok: false, error: { code: 'logic/state-unknown' } };
+    if (!emergency) {
+      halted = true;
+      const session = selected?.session;
+      const pid = connection.pid;
+      const drained = revoke();
+      const sessionId = 'ui-stop-' + serial;
+      const log = reason => {
+        const failed = reason === 'unconfirmed';
+        try {
+          Promise.resolve(audit?.recordBestEffort({
+            sessionId, sessionType: 'device', project: session?.projectKey ?? 'global',
+            client: { kind: 'shell', pid }, action: 'shell-emergency-stop',
+            outcome: failed ? 'failed' : 'succeeded', details: { reason },
+            ...(failed ? { code: 'logic/state-unknown' } : {}),
+          })).catch(() => {});
+        } catch { /* Audit failures must not block emergency cleanup. */ }
+      };
+      log('accepted');
+      emergency = drained.then(confirmed => {
+        log(confirmed ? 'stopped' : 'unconfirmed');
+        return confirmed
+          ? { ok: true, value: { accepted: true, captureState: 'idle', dirty: false, stopped: true } }
+          : { ok: false, error: { code: 'logic/state-unknown' },
+            value: { accepted: true, captureState: 'unknown', dirty: true, stopped: false } };
+      });
+    }
+    return bounded(emergency, { ok: false, error: { code: 'logic/state-unknown' },
+      value: { accepted: true, captureState: 'stopping', dirty: true, stopped: false } });
   }
   function dispose() {
     halted = true;
     offChange();
     offRevoke();
     if (connection) detach(connection);
-    return cleanup;
+    return bounded(cleanup);
   }
   return Object.freeze({ attach, dispatch, stop, dispose });
 }

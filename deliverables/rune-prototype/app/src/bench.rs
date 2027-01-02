@@ -7658,3 +7658,6 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         assert!(ui.persisted_binding(BindingRole::Serial).is_none());
     }
 }
+
+#[cfg(all(windows, test))]
+include!("../../../../test/product-shell-client.rs");

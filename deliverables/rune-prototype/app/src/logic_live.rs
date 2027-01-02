@@ -1866,11 +1866,19 @@ pub fn execute_logic_stop(
 ) -> LogicLiveResult {
     if let Some(epoch) = target.ui_generation() {
         let response = crate::ui_session::call(epoch, "stop", "{}", true, timeout);
-        let value = response.as_ref().ok().filter(|reply| reply.get("ok").and_then(Json::as_bool) == Some(true))
-            .and_then(|reply| reply.get("value"));
+        let reply = response.as_ref().ok();
+        let value = reply.and_then(|reply| reply.get("value"));
+        let ok = reply.and_then(|r| optional_bool(r, "ok")) == Some(true);
         return LogicLiveResult::Stopped(match value {
-            Some(value) => Ok(parse_stop_value(&req.session_id, value)),
-            None => {
+            Some(v) if ok && optional_bool(v, "stopped") == Some(true) => {
+                Ok(parse_stop_value(&req.session_id, v))
+            }
+            Some(v) if optional_bool(v, "accepted") == Some(true) => {
+                let mut err = LogicLiveError::new(CODE_TRANSPORT, "stop-accepted", "STOP 已受理，停机未确认");
+                err.outcome = Some("unknown".into());
+                Err(err)
+            }
+            _ => {
                 let mut err = LogicLiveError::new(CODE_TRANSPORT, "stop-unconfirmed", "STOP 未确认");
                 err.outcome = Some("unknown".into());
                 Err(err)

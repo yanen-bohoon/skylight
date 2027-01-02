@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, renameSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import { createHostServices } from '../app/services.mjs';
 import { createHostServer } from '../host/host-server.js';
 import { createFakeProbeTransport, sampleDevice, SERIAL_A } from './logic-test-helpers.mjs';
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ui-session-'));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   const folder = join(dir, 'workspace');
@@ -23,14 +23,18 @@ async function fixture(t) {
     env: { DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__', SKYLIGHT_BENCH_LIST: '1' },
     benchReadDeviceDirectory: async () => { reads++; return []; },
     logicMcpEnabled: true,
+    logicSessionOptions: { closeTimeoutMs: 60 },
     logicEnumerateDevices: async () => {
-      if (opens) { blocked.resolve(); await released.promise; }
+      if (opens && !options.close) { blocked.resolve(); await released.promise; }
       return [sampleDevice()];
     },
     logicTransportFactory: async () => {
       opens++;
+      await options.beforeOpen?.();
       const { transport } = createFakeProbeTransport();
-      return { ...transport, close() { closes++; released.resolve(); return transport.close(); } };
+      return { ...transport, resourceStatus: options.status,
+        close() { closes++; released.resolve(); return options.close ? options.close() : transport.close(); },
+      };
     },
   });
   t.after(() => services.dispose());
@@ -45,7 +49,12 @@ async function fixture(t) {
     t.after(() => child.kill());
     return { child, token: ui.attach(child) };
   };
-  return { ui, services, launch, request, select, key, second, folder, blocked, params,
+  return { ui, services, launch, request, select, key, second, folder, blocked, params, released,
+    async stopAudit() {
+      await services.audit.ensureWritable();
+      return JSON.parse(readFileSync(join(dir, 'data', 'host-audit.json'), 'utf8')).entries
+        .filter(e => e.action === 'shell-emergency-stop').map(e => [e.details.reason, e.outcome]);
+    },
     expire() { now += 600000; }, counts: () => ({ reads, opens, closes }) };
 }
 
@@ -215,4 +224,70 @@ test('ordinary Host endpoints cannot mint or substitute a UI session', async t =
   assert.equal((await send('/ui/stop', token, {})).status, 200);
   assert.equal((await send('/ui/session', token, select)).status, 401);
   assert.equal(counts().opens, 0);
+});
+
+test('ordinary close cannot hide unconfirmed transport release from STOP or free the probe', { timeout: 15000 }, async t => {
+  for (const options of [
+    { close: () => new Promise(() => {}) },
+    { close: () => { throw new Error('close failed'); } },
+    { close: () => ({ transportUnconfirmed: true }) },
+    { close: () => true, status: () => ({ resourceReclaim: 'requires-process-restart' }) },
+    { close: () => true, status: () => ({ nativeHandlesReclaimPending: true }) },
+  ]) {
+    const { ui, services, launch, request, select, key, counts, second, stopAudit } = await fixture(t, options);
+    const { token } = launch();
+    const { generation } = (await select(token)).value;
+    const logic = args => request(token, 'logic.session', generation, { projectKey: key, ...args });
+    const open = () => logic({ action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+    const opened = await open();
+    assert.equal(opened.ok, true);
+    const closed = await logic({ action: 'close', sessionId: opened.value.sessionId });
+    assert.equal(closed.ok, false);
+    assert.equal(closed.error.code, 'logic/state-unknown');
+    assert.equal(services.logic.sessions().length, 1);
+    assert.equal((await open()).ok, false);
+    assert.equal((await select(token, second.key)).ok, false);
+    const stop = await ui.stop(token);
+    assert.equal(stop.ok, false);
+    assert.equal(stop.value.accepted, true);
+    assert.equal(stop.value.stopped, false);
+    assert.deepEqual(await ui.stop(token), stop);
+    assert.equal(services.logic.sessions()[0].quarantined, true);
+    assert.deepEqual((await stopAudit()).sort(), [['accepted', 'succeeded'], ['unconfirmed', 'failed']]);
+    assert.equal(services.logic.sessions().length, 1);
+    assert.deepEqual(counts(), { reads: 0, opens: 1, closes: 1 });
+  }
+});
+
+test('STOP is accepted during a hung open and expiry or switch also fence late transports', { timeout: 10000 }, async t => {
+  for (const reason of ['stop', 'expire', 'switch']) {
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const { ui, services, launch, request, select, key, counts, second, expire, released } = await fixture(t, {
+      beforeOpen() { entered.resolve(); return resume.promise; },
+    });
+    const { token } = launch();
+    const { generation } = (await select(token)).value;
+    const opening = request(token, 'logic.session', generation,
+      { projectKey: key, action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A });
+    await entered.promise;
+    if (reason === 'stop') {
+      const accepted = await ui.stop(token);
+      assert.equal(accepted.value.accepted, true);
+      assert.equal(accepted.value.stopped, false);
+      assert.equal(accepted.value.captureState, 'stopping');
+      assert.equal((await select(token)).ok, false);
+    } else {
+      if (reason === 'expire') expire();
+      assert.equal((await select(token, second.key)).ok, false);
+    }
+    assert.equal(counts().closes, 0);
+    resume.resolve();
+    assert.equal((await opening).ok, false);
+    await released.promise;
+    assert.equal(services.logic.sessions().length, 0);
+    assert.equal(counts().closes, 1);
+    assert.equal((await request(token, 'bench.list', generation)).ok, false);
+    if (reason === 'stop') assert.equal((await ui.stop(token)).value.stopped, true);
+    if (reason === 'switch') assert.equal((await select(token, second.key)).ok, true);
+  }
 });

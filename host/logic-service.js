@@ -19,7 +19,7 @@ import {
   logicError,
   logicOk,
 } from './logic-contract.js';
-import { LogicSession } from './logic-session.js';
+import { LogicSession, releaseUnconfirmed } from './logic-session.js';
 import { SKY_ADAPTER, sideEffectsForWidth } from './logic-sky-adapter.js';
 import { physicalPortResourceKeys } from './physical-port-lock.js';
 import { authorizeHostAction } from './actions.js';
@@ -208,6 +208,14 @@ export class LogicAnalyzerService {
       return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'logic action requires an authorized request context', {
         reason: 'authorization-context-missing',
       }, { executed: false, outcome: 'not-executed' });
+    }
+    if (this.#closed || ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) {
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked',
+        { reason: 'authorization-revoked' }, { executed: false, outcome: 'not-executed' });
+    }
+    if (session && !this.#visible(session, ctx.scope)) {
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Logic session project changed',
+        { reason: 'project-mismatch' }, { executed: false, outcome: 'not-executed' });
     }
     if (ctx.uiOwner && session && this.#owners.get(session) !== ctx.uiOwner) {
       return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Logic session belongs to another client',
@@ -527,6 +535,7 @@ export class LogicAnalyzerService {
       leaseId: session.leaseId,
       revision: session.revision,
       leaseReleased: session.leaseReleased,
+      quarantined: session.closed && !session.leaseReleased,
     };
   }
 
@@ -680,7 +689,9 @@ export class LogicAnalyzerService {
     try {
       transport = await this.#transportFactory({ sessionId, device, profile: this.profile, adapter: this.#adapter });
     } catch (error) {
-      this.#lock.release(lockOwnerId, token);
+      if (releaseUnconfirmed(error)) {
+        if (ctx.signal) this.#unconfirmedOwners.add(ctx.signal);
+      } else this.#lock.release(lockOwnerId, token);
       const failed = logicError(LOGIC_ERROR_CODES.PROTOCOL_ERROR, 'failed to construct logic transport', {
         reason: 'transport-factory-failed',
         detail: error instanceof Error ? error.message : String(error),
@@ -709,36 +720,29 @@ export class LogicAnalyzerService {
       ...this.#sessionOptions,
     });
     session.attachLock({ ownerId: lockOwnerId, token });
-    if (ctx?.signal?.aborted || (ctx?.isCurrent && !ctx.isCurrent())) {
-      this.#lock.release(lockOwnerId, token);
-      await transport.close?.();
-      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
-    }
-    const initialized = await session.initialize({ client });
+    if (ctx?.signal) this.#owners.set(session, ctx.signal);
+    const authorize = () => this.#authorizationProblem(ctx, { impacts: ['control'], deviceId: device.deviceRef, session });
+    const initialized = authorize() ?? await session.initialize({ client, authorize });
     if (initialized.ok !== true) {
-      try { await session.dispose(); } catch { /* best effort */ }
-      this.#lock.release(lockOwnerId, token);
-      try { await transport.close?.(); } catch { /* already failed */ }
+      await this.#release(session);
       const failed = { ...initialized, error: initialized.error ?? { code: LOGIC_ERROR_CODES.PROTOCOL_ERROR, message: 'logic handshake failed' } };
       if (!(await this.#recordAudit({ ctx, client, toolAction, command: 'open', params, device, result: failed }))) {
         return this.#auditUnavailable('open', { executed: failed.executed ?? true, outcome: failed.outcome ?? 'unknown' });
       }
       return failed;
     }
-    if (ctx?.signal?.aborted || (ctx?.isCurrent && !ctx.isCurrent())) {
-      try { await session.dispose(); } finally { this.#lock.release(lockOwnerId, token); }
-      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    const expired = authorize();
+    if (expired) {
+      await this.#release(session);
+      await this.#auditBestEffort({ ctx, client, toolAction, command: 'open', params, device, result: expired });
+      return expired;
     }
-    if (ctx?.signal) this.#owners.set(session, ctx.signal);
     this.#sessions.set(sessionId, session);
     const value = { ...this.#sessionView(session), projectKey: session.projectKey };
     const result = logicOk(value);
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: 'open', params, device, session, result }))) {
       // Do not leave an un-audited open handle/session behind.
-      try { await session.close(); } catch { /* best effort */ }
-      this.#sessions.delete(sessionId);
-      this.#lock.release(lockOwnerId, token);
-      session.markLeaseReleased();
+      await this.#release(session);
       return this.#auditUnavailable('open', { executed: true, outcome: 'unknown', extra: { sessionId, deviceRef: device.deviceRef } });
     }
     return result;
@@ -755,25 +759,7 @@ export class LogicAnalyzerService {
       await this.#auditBestEffort({ ctx, client, toolAction, command: 'close', params, session, result: denied });
       return denied;
     }
-    // Close is fail-safe: always attempt STOP/transport close and lease release.
-    let closed;
-    try {
-      closed = await session.close();
-    } catch (error) {
-      closed = logicError(LOGIC_ERROR_CODES.COMMAND_FAILED, 'logic close failed', {
-        reason: 'close-exception',
-        detail: error instanceof Error ? error.message : String(error),
-      }, { executed: true, outcome: 'unknown' });
-    }
-    const leaseReleased = this.#lock !== null && typeof this.#lock.release === 'function'
-      ? this.#lock.release(`logic:${session.sessionId}`, session.lockToken ?? undefined)
-      : false;
-    session.markLeaseReleased();
-    this.#sessions.delete(session.sessionId);
-    const value = closed?.ok === true
-      ? { ...closed.value, leaseReleased: leaseReleased === true || closed.value?.leaseReleased === true }
-      : null;
-    const result = value !== null ? logicOk(value) : closed;
+    const result = await this.#release(session);
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: 'close', params, session, result }))) {
       const executed = result?.executed ?? (result?.ok === true ? true : true);
       const outcome = result?.ok === true ? 'succeeded' : (result?.outcome ?? 'unknown');
@@ -783,7 +769,7 @@ export class LogicAnalyzerService {
         extra: {
           sessionId: session.sessionId,
           captureState: session.captureState,
-          leaseReleased: leaseReleased === true || session.leaseReleased === true,
+          leaseReleased: session.leaseReleased === true,
         },
       });
     }
@@ -838,16 +824,19 @@ export class LogicAnalyzerService {
       const auditReady = await this.#ensureAuditWritable();
       if (!auditReady) return this.#auditUnavailable(verb);
     }
-    let result;
-    if (ctx?.isCurrent && !ctx.isCurrent()) {
-      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    const authorize = () => this.#authorizationProblem(ctx, { impacts: ['control'], deviceId: session.deviceRef, session });
+    const finalProblem = authorize();
+    if (finalProblem) {
+      await this.#auditBestEffort({ ctx, client, toolAction, command: verb, params, session, result: finalProblem });
+      return finalProblem;
     }
+    let result;
     if (verb === 'config') {
-      result = await session.config(params.config, { client });
+      result = await session.config(params.config, { client, authorize });
     } else if (verb === 'start_burst') {
-      result = await session.startBurst({ config: params.config, client });
+      result = await session.startBurst({ config: params.config, client, authorize });
     } else if (verb === 'start_stream') {
-      result = await session.startStream({ config: params.config, client });
+      result = await session.startStream({ config: params.config, client, authorize });
     } else {
       result = await session.stop({ client });
     }
@@ -961,40 +950,52 @@ export class LogicAnalyzerService {
       sessionId: session.sessionId,
       deviceRef: session.deviceRef,
       projectKey: session.projectKey,
+      quarantined: session.closed && !session.leaseReleased,
       captureState: session.captureState,
       revision: session.revision,
       leaseId: session.leaseId,
     }));
   }
 
+  // Keep both the physical lock and the session as a quarantine until all
+  // shutdown evidence is positive. Concurrent close and STOP share one result.
+  #unconfirmedOwners = new WeakSet();
+  #releases = new WeakMap();
+  #release(session) {
+    if (!this.#releases.has(session)) {
+      this.#releases.set(session, this.#finishRelease(session));
+    }
+    return this.#releases.get(session);
+  }
+
+  async #finishRelease(session) {
+    let closed;
+    try {
+      closed = await session.close();
+      if (closed.ok && closed.value.closed && closed.value.stopped && !closed.value.transportUnconfirmed
+        && this.#lock.release('logic:' + session.sessionId, session.lockToken) === true) {
+        session.markLeaseReleased();
+        this.#sessions.delete(session.sessionId);
+        return logicOk({ ...closed.value, leaseReleased: true });
+      }
+    } catch { /* keep the reservation */ }
+    this.#sessions.set(session.sessionId, session);
+    return closed?.ok === false ? closed : logicError(LOGIC_ERROR_CODES.STATE_UNKNOWN,
+      'Logic release unconfirmed', { reason: 'release-unconfirmed', leaseReleased: false },
+      { executed: true, outcome: 'unknown' });
+  }
+
   async releaseShell(signal) {
     if (!signal?.aborted) return false;
-    let confirmed = true;
-    for (const session of this.#sessions.values()) {
-      if (this.#owners.get(session) !== signal) continue;
-      this.#sessions.delete(session.sessionId);
-      try {
-        const result = await session.close();
-        if (result?.ok !== true || result.value?.stopSucceeded === false
-          || result.value?.dirty || result.value?.transportUnconfirmed) confirmed = false;
-      } catch { confirmed = false; }
-      this.#lock.release('logic:' + session.sessionId, session.lockToken);
-      session.markLeaseReleased();
-    }
-    return confirmed;
+    const owned = [...this.#sessions.values()].filter(session => this.#owners.get(session) === signal);
+    const results = await Promise.all(owned.map(session => this.#release(session)));
+    return !this.#unconfirmedOwners.has(signal) && results.every(result => result.ok);
   }
 
   async dispose() {
     if (this.#closed) return;
     this.#closed = true;
-    for (const session of [...this.#sessions.values()]) {
-      try { await session.close(); } catch { /* best effort */ }
-      try {
-        this.#lock?.release(`logic:${session.sessionId}`, session.lockToken ?? undefined);
-      } catch { /* best effort */ }
-      session.markLeaseReleased();
-      this.#sessions.delete(session.sessionId);
-    }
+    await Promise.all([...this.#sessions.values()].map(session => this.#release(session)));
   }
 }
 

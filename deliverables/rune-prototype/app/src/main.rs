@@ -3029,6 +3029,10 @@ fn settle_ready_host(s: &State) -> bool {
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ui-session"))
         && ui_session::connect().is_none() { return; }
+    #[cfg(all(windows, test))]
+    if ui_session::connected() {
+        return bench::exercise_launch();
+    }
     // R1 F5：Windows 任务栏 / Alt+Tab 窗口图标与旧版 icon.png 一致。
     let _ = rune::set_app_icon(APP_ICON_PNG.to_vec());
     let _ = PROCESS_START.set(std::time::Instant::now());

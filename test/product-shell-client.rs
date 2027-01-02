@@ -1,5 +1,16 @@
-// Included in the disposable Windows acceptance build, inside the real Bench module.
-pub fn exercise() {
+// Only the Windows integration runner launches this test binary as the Host child.
+pub(crate) fn exercise_launch() {
+    let rows = crate::ui_session::projects().unwrap();
+    let report = std::path::Path::new(&rows[0].folders[0]).join("report");
+    let error_report = report.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::write(&error_report, info.to_string());
+    }));
+    exercise();
+    std::fs::write(report, "passed").unwrap();
+}
+
+fn exercise() {
     use crate::bench_live::*;
     use crate::logic_live::*;
     use crate::ui_session;
