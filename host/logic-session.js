@@ -232,6 +232,7 @@ export class LogicSession {
   #closePromise = null;
   #waiters = new Map();
   #pumpTask = null;
+  #drainWaiters = new Set();
   #unsubscribeData = null;
   #unsubscribeClose = null;
   #unsubscribeError = null;
@@ -259,7 +260,7 @@ export class LogicSession {
     ringCapacityBytes = LOGIC_LIMITS.defaultHostRingBytes,
     maxEvents = LOGIC_LIMITS.maxEventsRing,
     calibratedExternalHz = null,
-    readPollMs = 25,
+    readPollMs = LOGIC_LIMITS.readPollMs,
   } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('LogicSession needs sessionId');
     if (device === null || typeof device !== 'object') throw new TypeError('LogicSession needs device');
@@ -408,6 +409,7 @@ export class LogicSession {
   }
 
   #failAllWaiters(result) {
+    for (const check of this.#drainWaiters) check();
     for (const [key, waiter] of this.#waiters) {
       clearTimeout(waiter.timer);
       this.#waiters.delete(key);
@@ -447,12 +449,12 @@ export class LogicSession {
   async #pumpLoop() {
     const pollMs = Number.isFinite(Number(this.#readPollMs))
       ? Math.max(1, Math.trunc(Number(this.#readPollMs)))
-      : 25;
-    const initialIdleMs = Math.max(1, Math.min(5, pollMs));
+      : LOGIC_LIMITS.readPollMs;
+    const initialIdleMs = 1;
     let idleDelayMs = initialIdleMs;
     const waitIdle = async () => {
       await new Promise((resolve) => setTimeout(resolve, idleDelayMs));
-      idleDelayMs = Math.min(pollMs, idleDelayMs * 2);
+      idleDelayMs = Math.min(4, pollMs, idleDelayMs * 2);
     };
     while (!this.#closed && this.#linkState === 'open') {
       let chunk;
@@ -505,6 +507,26 @@ export class LogicSession {
       if (event.type === 'sky1') this.#handleControlFrame(event);
       else if (event.type === 'skyl') this.#handleDataFrame(event);
     }
+    for (const check of this.#drainWaiters) check();
+  }
+
+  // Only the existing pump reads USB IN. Wake on parsed chunks or link loss,
+  // and bound missing data by both the drain budget and the STOP deadline.
+  async #waitForStreamTail(capture, targetBytes, deadline) {
+    const pending = () => this.#linkState === 'open' && !capture.final
+      && (this.#parser.pendingBytes > 0 || capture.receivedBytes < targetBytes);
+    const remaining = deadline - Date.now();
+    if (!pending() || remaining <= 0) return;
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.#drainWaiters.delete(check);
+        resolve();
+      };
+      const check = () => { if (!pending()) finish(); };
+      const timer = setTimeout(finish, remaining);
+      this.#drainWaiters.add(check);
+    });
   }
 
   #handleControlFrame(event) {
@@ -1658,17 +1680,17 @@ export class LogicSession {
         captureState: this.#captureState,
       }), { executed: false, outcome: 'unknown' });
     }
-    // Drain an incomplete parser tail before STOP: otherwise a partial SKYL
-    // header/payload would consume the bytes of the STOP response and stall the
-    // control handshake. The partial tail is counted (short-frame/resync) and
-    // recorded as a tail break on the active capture.
-    const tailCapture = this.#capture;
-    if (tailCapture !== null && tailCapture.final !== true && tailCapture.mode === 'stream' && this.#parser.pendingBytes > 0) {
-      this.#recordTailParserBreak(tailCapture);
-    }
     const stopTimeoutMs = Math.max(1, this.#timeouts.stop);
     const stopDeadlineAt = Date.now() + stopTimeoutMs;
     const stopTask = this.#withWriteLock(async () => {
+      const tail = this.#capture;
+      if (tail?.mode === 'stream' && !tail.final && this.#parser.pendingBytes > 0) {
+        // Let a split frame finish first. A genuinely truncated payload would
+        // otherwise swallow the STOP response, so reserve time to send STOP.
+        const graceMs = Math.min(LOGIC_LIMITS.readPollMs, Math.floor((stopDeadlineAt - Date.now()) / 4));
+        await this.#waitForStreamTail(tail, tail.receivedBytes, Date.now() + graceMs);
+        if (this.#parser.pendingBytes > 0 && !tail.final) this.#recordTailParserBreak(tail);
+      }
       const remainingMs = stopDeadlineAt - Date.now();
       if (remainingMs <= 0) return { kind: 'timeout', expiredBeforeSend: true };
       return this.#sendLocked({
@@ -1744,6 +1766,12 @@ export class LogicSession {
         const expectedBytes = active.mode === 'stream'
           ? (status.stream_bytes_sent > 0 ? status.stream_bytes_sent : null)
           : (status.bytes_captured > 0 ? status.bytes_captured : active.expectedBytes);
+        if (active.mode === 'stream' && (expectedBytes > active.receivedBytes || this.#parser.pendingBytes > 0)) {
+          const deadline = Math.min(stopDeadlineAt, Date.now() + 2 * LOGIC_LIMITS.readPollMs);
+          await this.#waitForStreamTail(active, expectedBytes, deadline);
+          const problem = this.#requireOpen();
+          if (problem !== null) return mapValidity(problem, { executed: true, outcome: 'unknown' });
+        }
         integrity = this.#finalizeCapture(active, {
           status,
           expectedState,

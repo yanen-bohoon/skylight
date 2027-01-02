@@ -42,7 +42,6 @@ test('createWinUsbLogicTransport performs in-process bulk write/read, timeout an
   const transport = createWinUsbLogicTransport({
     device: normalized.device,
     platform: 'win32',
-    readBufferBytes: 512,
     workerFactory: harness.workerFactory,
   });
   transport.onClose((reason) => closedEvents.push(reason));
@@ -57,7 +56,7 @@ test('createWinUsbLogicTransport performs in-process bulk write/read, timeout an
   assert.equal(harness.slot('policyInType'), 3);
   assert.equal(harness.slot('policyOutType'), 3);
   assert.equal(harness.slot('policyValueLength'), 4);
-  assert.ok(harness.slot('policyInTimeout') >= 1 && harness.slot('policyInTimeout') <= 0xfffffffe);
+  assert.equal(harness.slot('policyInTimeout'), 150);
   assert.ok(harness.slot('policyOutTimeout') >= 1 && harness.slot('policyOutTimeout') <= 0xfffffffe);
   const frame = Uint8Array.from([0x53, 0x4b, 0x59, 0x31]);
   assert.equal(await transport.write(frame), 4);
@@ -65,7 +64,8 @@ test('createWinUsbLogicTransport performs in-process bulk write/read, timeout an
   assert.equal(harness.slot('lastWriteLen'), 4);
   assert.equal(harness.slot('lastWritePipe'), 0x06);
   assert.equal(harness.slot('lastWriteOverlappedNull'), 1);
-  assert.deepEqual([...(await transport.read({ timeoutMs: 25 }))], [1, 2, 3]);
+  assert.deepEqual([...(await transport.read())], [1, 2, 3]);
+  assert.equal(harness.slot('lastReadLen'), 4096);
   assert.equal(harness.slot('lastReadPipe'), 0x86);
   assert.equal(harness.slot('lastReadOverlappedNull'), 1);
   const timedOut = await transport.read({ timeoutMs: 40 });
