@@ -7,7 +7,7 @@ import { createFakeProbeTransport, sampleDevice } from './logic-test-helpers.mjs
 const [, , payload, work, mode] = process.argv;
 {
   const { createMainHost } = await import(new URL('app/main.mjs', payload));
-  const home = join(work, 'home-' + mode);
+  const home = join(process.cwd(), '.p7-ui-session-' + process.pid + '-' + mode);
   const dataDir = join(home, 'ssh');
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(dataDir, 'projects.json'), JSON.stringify({ version: 1,
@@ -82,4 +82,5 @@ const [, , payload, work, mode] = process.argv;
     console.log('Host + Rune UI session passed', mode);
   } finally { await host.dispose(); }
 }
+
 
