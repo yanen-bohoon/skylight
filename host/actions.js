@@ -1009,6 +1009,7 @@ const UPDATE_BLOCKED_ACTIONS = new Set([
   // 写控制、烧录、读取/等待采集、SSH 输入/会话与调试接管/五工具在安装与回滚期间统一延后。
   ...ACTION_NAMES.SERIAL,
   ...ACTION_NAMES.SSH,
+  'bench.bind', 'bench.unbind', 'bench.identify',
   ACTION_NAMES.SESSIONS[5],
   SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
   DEBUG_TAKEOVER_ACTION,
@@ -3690,15 +3691,30 @@ export function createActionDispatcher({
 
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
+    let releaseControl;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
-        discoveryEpoch ?? null));
+      if (isUpdateBlockedAction(row.action, request.params) && services.bench?.reserveControl) {
+        releaseControl = services.bench.reserveControl(row.action, request.params);
+      }
+      const ctx = context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
+        discoveryEpoch ?? null);
+      result = releaseControl === null
+        ? failure('device/busy', 'Bench binding change in progress')
+        : await row.run(ctx);
+      if (releaseControl !== undefined && scope.level === 'project') {
+        await services.audit?.recordBestEffort?.({
+          client: auditClient(ctx), project: scope.projectKey, action: 'bench.legacy',
+          sessionType: 'bench', sessionId: row.action, outcome: result?.ok ? 'succeeded' : 'failed',
+          details: { event: row.action },
+        });
+      }
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }
     } catch (error) {
       result = failure(INTERNAL, operationErrorMessage(error));
     } finally {
+      releaseControl?.();
       releaseUpdateGate();
     }
     const finalResult = finalResultOf(operation, result);

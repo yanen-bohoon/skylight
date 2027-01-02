@@ -1,3 +1,5 @@
+import { makeBench, PROJECT_A, PROJECT_B, MAC_B } from './bench-registry-harness.mjs';
+import { acquireUpdateActivityLease, updateActivityPaths } from '../host/update-activity-lease.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -401,7 +403,7 @@ const mcpPost = async (baseUrl, token, message) => {
   return { status: response.status, body: await response.json() };
 };
 
-async function startBenchHost(t, flags) {
+async function startBenchHost(t, flags, debugServiceOptions = null) {
   const root = await mkdtemp(path.join(tmpdir(), 'p3-bench-host-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const host = await createMainHost({
@@ -410,6 +412,7 @@ async function startBenchHost(t, flags) {
     logsDir: path.join(root, 'logs'),
     token: ROOT_TOKEN,
     shellMode: 'never',
+    debugServiceOptions,
     env: {
       ...flags,
       IO_WORKBENCH_SHELL_SPAWN: 'never',
@@ -518,4 +521,138 @@ test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_
   assert.deepEqual(benchRows[1].details, { event: 'rejected', reason: 'scope-mismatch' });
   assert.equal(auditRaw.includes(alphaToken), false);
   assert.equal(auditRaw.includes('project-gamma'), false);
+});
+
+function bindArgs(options) {
+  const { projectKey, targetId, profileRef, alias, bindings } = makeBench(options);
+  return { project: projectKey, targetId, profileRef, alias, bindings, expectedRevision: 0 };
+}
+
+function observation(serial = 'ABC123') {
+  return {
+    role: 'serial', online: true,
+    evidence: { kind: 'usb-serial', serial, identitySource: 'usb-descriptor-serial',
+      containerId: '11111111-2222-3333-4444-555555555555' },
+    debug: { targetRef: makeBench().targetId, targetVerified: true },
+  };
+}
+
+async function benchWriter(t, read) {
+  const { host, root } = await startBenchHost(t, { SKYLIGHT_BENCH_BIND: '1' }, { benchReadDeviceDirectory: read });
+  const tokenFor = projectKey => host.clients.register({ kind: 'mcp', projectKey, agent: 'p6', pid: process.pid }).token;
+  const token = tokenFor(PROJECT_A);
+  async function call(args, name = 'bench_bind', caller = token) {
+    const response = await mcpPost(host.url, caller, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    });
+    return JSON.parse(response.body.result.content[0].text);
+  }
+  return { host, call, root, tokenFor, token, data: path.join(root, 'data') };
+}
+
+test('bind-only production MCP persists CAS, rejects other scopes and aliases, audits and unbinds', async t => {
+  const second = observation('OTHER123');
+  second.debug.targetRef = makeBench({ mac: MAC_B }).targetId;
+  const { call, data, tokenFor } = await benchWriter(t, async () => [observation(), second]);
+  const args = bindArgs();
+  assert.equal((await call(args, 'bench_bind', ROOT_TOKEN)).error.code, 'bench/scope-required');
+  const other = tokenFor(PROJECT_B);
+  assert.equal((await call(args, 'bench_bind', other)).error.code, 'session/scope-required');
+  const created = await call(args);
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const { benchId } = created;
+  const read = async () => JSON.parse(await readFile(path.join(data, 'benches.json'), 'utf8'));
+  assert.deepEqual((await read()).projects[PROJECT_A][benchId], makeBench());
+  const alias = bindArgs({ projectKey: PROJECT_B, serial: 'OTHER123', mac: MAC_B });
+  assert.equal((await call(alias, 'bench_bind', other)).error.code, 'bench/device-already-bound');
+  const update = { ...args, benchId, alias: 'renamed' };
+  const race = await Promise.all([call(update), call(update)]);
+  assert.equal(race.filter(row => row.ok).length, 1, JSON.stringify(race));
+  assert.equal((await call(update)).error.code, 'bench/revision-conflict');
+  const remove = { project: PROJECT_A, benchId, expectedRevision: 1 };
+  assert.equal((await call(remove, 'bench_unbind')).removed, true);
+  assert.deepEqual((await read()).projects, {});
+  const rows = JSON.parse(await readFile(path.join(data, 'host-audit.json'), 'utf8')).entries;
+  assert.deepEqual(rows.filter(row => row.outcome === 'succeeded').map(row => row.action),
+    ['bench.bind', 'bench.bind', 'bench.unbind']);
+  assert.ok(!JSON.stringify(rows).includes('ABC123'));
+});
+
+test('bench writes require fresh Host verification and a free update lease', async t => {
+  const { call, data, host, token } = await benchWriter(t, async () => []);
+  assert.equal((await call(bindArgs())).error.code, 'bench/target-unverified');
+  assert.ok(acquireUpdateActivityLease(updateActivityPaths(data), { state: 'applying' }).ok);
+  assert.equal((await call(bindArgs())).error.code, 'device/busy');
+  const actions = [];
+  host.services.power.control = async (_, params) => {
+    actions.push(params.action);
+    return { ok: true, value: {} };
+  };
+  const power = action => host.dispatcher.dispatchPower({
+    action: 'power.control', client: { kind: 'mcp' }, params: { projectKey: PROJECT_A, action },
+  }, { token });
+  assert.equal((await power('start')).error.code, 'device/busy');
+  assert.equal((await power('stop_output')).ok, true);
+  assert.deepEqual(actions, ['stop_output']);
+});
+
+test('bench commit checks live revocation and excludes competing controls while staged', async t => {
+  let staged;
+  const { host, call, data, token } = await benchWriter(t, async () => {
+    if (staged && ++staged.scans === 2) {
+      staged.enter.resolve();
+      await staged.resume.promise;
+    }
+    return [observation()];
+  });
+  const opened = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let opens = 0;
+  host.services.sessions.open = async () => {
+    opens++;
+    opened.resolve();
+    await finish.promise;
+    return { getInfo: () => ({ id: 'fake-session' }) };
+  };
+  const direct = () => host.dispatcher.dispatch({
+    action: 'serial.open', client: { kind: 'mcp' },
+    params: { projectKey: PROJECT_A, path: 'COM7', baudRate: 115200 },
+  }, { token });
+  const opening = direct();
+  await Promise.race([opened.promise, opening.then(result => assert.fail(JSON.stringify(result)))]);
+  assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
+  finish.resolve();
+  assert.equal((await opening).ok, true);
+  staged = { scans: 0, enter: Promise.withResolvers(), resume: Promise.withResolvers() };
+  const pending = call(bindArgs());
+  await Promise.race([staged.enter.promise, pending.then(result => assert.fail(JSON.stringify(result)))]);
+  assert.equal((await direct()).error.code, 'device/busy');
+  assert.equal(opens, 1);
+  const rows = JSON.parse(await readFile(path.join(data, 'host-audit.json'), 'utf8')).entries;
+  assert.deepEqual(rows.filter(r => r.action === 'bench.legacy').map(r => r.outcome), ['succeeded', 'failed']);
+  assert.equal(acquireUpdateActivityLease(updateActivityPaths(data), { state: 'applying' }).ok, false);
+  host.services.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
+  staged.resume.resolve();
+  assert.equal((await pending).error.code, 'host-unauthorized');
+  await assert.rejects(readFile(path.join(data, 'benches.json')), { code: 'ENOENT' });
+});
+
+test('physical alias occupation and target changes veto commits, identify retains admission until release', async t => {
+  let scans = null;
+  const { host, call, data } = await benchWriter(t, async () => {
+    if (scans === null) return [observation(), { ...observation('OTHER123'), occupied: true }];
+    const record = observation();
+    record.debug.targetVerified = ++scans === 1;
+    return [record];
+  });
+  assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
+  const probe = { physicalId: 'opaque', probeRef: 'probe-ref' };
+  const lease = host.services.bench.reserve(probe);
+  assert.equal((await call(bindArgs())).error.code, 'bench/device-in-use');
+  lease.release();
+  lease.release();
+  scans = 0;
+  assert.equal((await call(bindArgs())).error.code, 'bench/target-unverified');
+  assert.equal(scans, 2);
+  await assert.rejects(readFile(path.join(data, 'benches.json')), { code: 'ENOENT' });
 });

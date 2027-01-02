@@ -108,6 +108,7 @@ export class PowerAnalyzerService {
     this.#defaultAuditClient = defaultAuditClient;
   }
 
+  get hasActiveSessions() { return this.#sessions.size > 0; }
   get adapter() { return this.#adapter; }
   get profile() { return this.#adapter?.profile ?? null; }
 
