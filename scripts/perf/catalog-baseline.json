@@ -45,10 +45,10 @@
     {
       "moduleId": "bench-bind",
       "toolCount": 2,
-      "toolsBytes": 3003,
-      "fullResultBytes": 3048,
-      "standardResponseBytes": 3082,
-      "standardStdioLineBytes": 3083
+      "toolsBytes": 2766,
+      "fullResultBytes": 2811,
+      "standardResponseBytes": 2845,
+      "standardStdioLineBytes": 2846
     },
     {
       "moduleId": "power",

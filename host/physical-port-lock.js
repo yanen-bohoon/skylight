@@ -269,6 +269,10 @@ export class PhysicalPortLock {
     return true;
   }
 
+  get hasQuarantinedOwners() {
+    return this.#quarantined.size > 0;
+  }
+
   isQuarantined(ownerId) {
     return this.#quarantined.has(ownerId);
   }
