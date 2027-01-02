@@ -3,7 +3,7 @@
  *
  * Pure data + pure validation only: no I/O, no registry, no discovery service, no
  * native module. Host and stdio proxy share these definitions through
- * `host/mcp-catalog.js`. Handlers for resolve/identify/bind/unbind land in later
+ * `host/mcp-catalog.js`. Handlers for identify/bind/unbind land in later
  * packages; their schemas are frozen here so budget and contract drift is caught
  * before exposure.
  */
@@ -14,9 +14,9 @@ import {
   TARGET_PROFILES,
   TRUSTED_IDENTITY_SOURCES,
 } from './bench-contract.js';
-import { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION } from './bench-audit-actions.js';
+import { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION } from './bench-audit-actions.js';
 
-export { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION };
+export { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION };
 
 export const BENCH_TOOL_NAMES = Object.freeze([
   'bench_list',
@@ -31,6 +31,8 @@ export const BENCH_MCP_ERROR_CODES = Object.freeze({
   MODULE_DISABLED: 'mcp/module-disabled',
   TOOL_NOT_IMPLEMENTED: 'mcp/tool-not-implemented',
   EXTENSION_UNSUPPORTED: 'mcp/extension-unsupported',
+  NOT_FOUND: 'bench/not-found',
+  OFFLINE: 'bench/offline',
   DISCOVERY_UNAVAILABLE: 'bench/discovery-unavailable',
 });
 
@@ -100,10 +102,9 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_resolve',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned read-only resolve of a bound bench to existing tool references '
-      + '(profileRef/deviceRef/probeRef). Omit benchId to auto-resolve the current project\'s unique online Bench; '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Read-only lookup returns benchId, bindingRevision, role (default target), profileRef, deviceRef '
+      + 'and optional online probeRef. Channel roles require an online binding. Omit benchId to auto-resolve the current project\'s unique online Bench; '
       + 'if two or more benches exist or ambiguity is detected, returns a structured ambiguity error and never '
       + 'blind-picks. ' + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
@@ -230,10 +231,10 @@ function schemaProblem(schema, value, label) {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     if (schema.type !== 'object' && schema.properties === undefined) return null;
     for (const key of schema.required ?? []) {
-      if (value[key] === undefined || value[key] === null) return `argument ${label} missing required field ${key}`;
+      if (!Object.hasOwn(value, key) || value[key] === undefined || value[key] === null) return `argument ${label} missing required field ${key}`;
     }
     for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
-      if (value[key] === undefined) continue;
+      if (!Object.hasOwn(value, key)) continue;
       const problem = schemaProblem(propertySchema, value[key], `${label}.${key}`);
       if (problem !== null) return problem;
     }
@@ -263,18 +264,35 @@ function crossFieldProblem(toolName, args) {
       }
     }
   }
-  if (toolName === 'bench_resolve' && args.benchId === undefined && args.role === undefined) {
-    // valid: auto-resolve honours the unique-online rule.
-    return null;
-  }
   return null;
 }
 
-export function benchToolArgumentProblem(toolOrName, args) {
+// Resolve selectors are scalars. Capture descriptors before validation so neither
+// inherited fields nor later changes during asynchronous discovery can select a bench.
+function resolveSnapshot(args, projectKey) {
+  try {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
+    const prototype = Object.getPrototypeOf(args);
+    if (prototype !== Object.prototype && prototype !== null) return null;
+    const snapshot = Object.create(null);
+    for (const key of Reflect.ownKeys(args)) {
+      const descriptor = Object.getOwnPropertyDescriptor(args, key);
+      if (typeof key !== 'string' || !descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return null;
+      snapshot[key] = descriptor.value;
+    }
+    if (!Object.hasOwn(snapshot, 'project')) snapshot.project = projectKey;
+    if (typeof snapshot.project === 'string') snapshot.project = snapshot.project.trim();
+    return Object.freeze(snapshot);
+  } catch {
+    return null;
+  }
+}
+
+function argumentProblem(toolOrName, args) {
   const tool = typeof toolOrName === 'string' ? BENCH_TOOLS_BY_NAME.get(toolOrName) : toolOrName;
   if (tool === undefined) return `unknown bench tool ${String(toolOrName)}`;
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
-  const project = args.project;
+  const project = Object.hasOwn(args, 'project') ? args.project : undefined;
   if (project === undefined || project === null) return 'missing required argument project';
   if (typeof project !== 'string') return 'project: projectKey must be a non-empty string';
   const projectProblem = mcpProjectKeyProblem(project);
@@ -285,10 +303,28 @@ export function benchToolArgumentProblem(toolOrName, args) {
   return crossFieldProblem(tool.name, args);
 }
 
+export function benchToolArgumentProblem(toolOrName, args) {
+  const name = typeof toolOrName === 'string' ? toolOrName : toolOrName?.name;
+  return argumentProblem(toolOrName, name === 'bench_resolve' ? resolveSnapshot(args) : args);
+}
+
+export function parseBenchResolveArguments(args, projectKey) {
+  const snapshot = resolveSnapshot(args, projectKey);
+  const problem = argumentProblem('bench_resolve', snapshot);
+  if (problem !== null) return argumentFailure('bench_resolve', problem);
+  if (projectKey !== undefined && snapshot.project !== projectKey) {
+    return argumentFailure('bench_resolve', 'project does not match projectKey');
+  }
+  return { ok: true, value: snapshot };
+}
+
 export function benchToolArgumentFailure(toolOrName, args) {
   const problem = benchToolArgumentProblem(toolOrName, args);
   if (problem === null) return null;
-  const tool = typeof toolOrName === 'string' ? toolOrName : toolOrName?.name;
+  return argumentFailure(typeof toolOrName === 'string' ? toolOrName : toolOrName?.name, problem);
+}
+
+function argumentFailure(tool, problem) {
   return {
     ok: false,
     error: {

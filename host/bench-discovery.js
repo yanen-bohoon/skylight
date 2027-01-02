@@ -10,6 +10,10 @@
 
 import { createHmac, randomBytes } from 'node:crypto';
 import {
+  BENCH_ERROR_CODES,
+  BINDABLE_CHANNEL_ROLES,
+  OPAQUE_REF_PATTERN,
+  normalizeTargetId,
   CHANNEL_CARD_STATUSES,
   DISCOVERY_STATUSES,
   deriveRttChannel,
@@ -21,6 +25,8 @@ import { createHostEvidence } from './bench-host-issuer.js';
 import { createStableDeviceId } from './bench-identity.js';
 import {
   BENCH_LIST_AUDIT_ACTION,
+  BENCH_RESOLVE_AUDIT_ACTION,
+  parseBenchResolveArguments,
   BENCH_MCP_ERROR_CODES,
   BENCH_REJECTION_AUDIT_SYMBOL,
 } from './bench-mcp-face.js';
@@ -902,6 +908,56 @@ function benchEntry(bench, groupForStableId) {
   };
 }
 
+/**
+ * @typedef {{benchId:string, bindingRevision:number, role:string,
+ *   profileRef:string, deviceRef:string, probeRef?:string}} BenchResolution
+ * Resolve against one registry read and its corresponding channel cards. A probe
+ * serial is never a target UID. Only the confirmed target supplies deviceRef.
+ */
+function resolveBoundBench(entries, records, { benchId, role = 'target' }) {
+  const reject = (code, reason) => failure(code, 'Cannot resolve bound bench', { details: { reason } });
+  const matches = benchId === undefined ? entries : entries.filter((entry) => entry.benchId === benchId);
+  if (matches.length > 1) return reject(BENCH_ERROR_CODES.DEVICE_AMBIGUOUS, 'multiple-benches');
+  const [entry] = matches;
+  if (!entry) return reject(BENCH_MCP_ERROR_CODES.NOT_FOUND, 'bench-not-found');
+  if (entry.ambiguous) return reject(BENCH_ERROR_CODES.DEVICE_AMBIGUOUS, 'device-ambiguous');
+  const channel = role === 'probe' ? 'debug' : role;
+  if (role !== 'target' && (!BINDABLE_CHANNEL_ROLES.includes(role) || !Object.hasOwn(entry.channels, channel))) {
+    return reject('tool/invalid-arguments', 'invalid-role');
+  }
+  const card = role === 'target' ? null : entry.channels[channel];
+  if (card?.occupied || (!entry.available && entry.occupied)) {
+    return reject(BENCH_ERROR_CODES.DEVICE_IN_USE, 'channel-occupied');
+  }
+  if (!entry.available || (card && card.status !== 'online')) {
+    return reject(BENCH_MCP_ERROR_CODES.OFFLINE, card?.reason ?? 'bound-offline');
+  }
+  const target = normalizeTargetId(entry.targetId);
+  if (!target.ok || target.profileRef !== entry.profileRef) {
+    return reject(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'target-unverified');
+  }
+  const record = records.find((item) => item.benchId === entry.benchId);
+  for (const binding of record.bindings) {
+    if (binding.deviceRef !== undefined && normalizeTargetId(binding.deviceRef).targetId !== target.targetId) {
+      return reject(BENCH_ERROR_CODES.IDENTITY_MISMATCH, 'binding-target-mismatch');
+    }
+  }
+  /** @type {BenchResolution} */
+  const value = {
+    benchId: entry.benchId,
+    bindingRevision: entry.bindingRevision,
+    role,
+    profileRef: target.profileRef,
+    deviceRef: target.targetId,
+  };
+  if ((role === 'target' || role === 'probe') && entry.channels.debug.status === 'online') {
+    const ref = record.bindings.find((binding) => binding.role === 'probe')?.probeRef;
+    if (typeof ref === 'string' && OPAQUE_REF_PATTERN.test(ref)) value.probeRef = ref;
+    else if (role === 'probe') return reject(BENCH_ERROR_CODES.TARGET_UNVERIFIED, 'probe-ref-unavailable');
+  }
+  return { ok: true, value };
+}
+
 function snapshotForService(snapshot) {
   const { groups, unverified } = groupRecords(snapshot.records);
   return { groups, unverified };
@@ -1224,7 +1280,7 @@ function bindingOccupancyFor(bench, ownership) {
 }
 
 /**
- * Read-only bench_list service: project-scoped inventory over the latest observed snapshot
+ * Read-only bench_list and bench_resolve service: project-scoped inventory over the latest observed snapshot
  * and the P2 registry. No session/event/claim/bind/identify side effects.
  */
 export function createBenchListService({
@@ -1279,14 +1335,14 @@ export function createBenchListService({
     }
   }
 
-  async function recordRejectionAudit({ projectKey, auditClient, reason, code }) {
+  async function recordRejectionAudit({ tool = 'bench_list', projectKey, auditClient, reason, code }) {
     if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
     await attemptAudit({
       client: auditClient,
-      sessionId: 'bench_list',
+      sessionId: tool,
       sessionType: 'bench',
       project: projectKey,
-      action: BENCH_LIST_AUDIT_ACTION,
+      action: tool === 'bench_resolve' ? BENCH_RESOLVE_AUDIT_ACTION : BENCH_LIST_AUDIT_ACTION,
       outcome: 'failed',
       ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
       details: { event: 'rejected', reason: safeToken(reason, 64) ?? 'rejected' },
@@ -1294,7 +1350,7 @@ export function createBenchListService({
   }
 
   function abortedFailure() {
-    return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench_list observation was cancelled', {
+    return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench observation was cancelled', {
       details: { reason: 'cancelled' },
     });
   }
@@ -1386,7 +1442,7 @@ export function createBenchListService({
     }
   }
 
-  async function list({
+  async function readInventory(tool, {
     projectKey,
     args = {},
     scope = null,
@@ -1394,28 +1450,31 @@ export function createBenchListService({
     now: clock = null,
     signal = null,
   } = {}) {
-    void args;
+    const resolving = tool === 'bench_resolve';
+    const selectors = resolving ? parseBenchResolveArguments(args, projectKey) : null;
+    if (selectors && !selectors.ok) return selectors;
+    const rejectRead = (fields) => recordRejectionAudit({ tool, ...fields });
     const at = Number.isFinite(clock) ? clock : now();
     const auditClient = auditClientOf(client);
     if (typeof projectKey !== 'string' || mcpProjectKeyProblem(projectKey) !== null) {
-      return failure('bench/scope-required', 'projectKey is required for bench_list', { details: { reason: 'project-key-required' } });
+      return failure('bench/scope-required', `projectKey is required for ${tool}`, { details: { reason: 'project-key-required' } });
     }
     if (scope !== null && scope !== undefined) {
       if (scope.level !== 'project' && scope.level !== 'global') {
-        await recordRejectionAudit({
+        await rejectRead({
           projectKey, auditClient, reason: 'scope-required', code: 'bench/scope-required',
         });
-        return failure('bench/scope-required', 'bench_list requires a project scope', { details: { reason: 'scope-required' } });
+        return failure('bench/scope-required', `${tool} requires a project scope`, { details: { reason: 'scope-required' } });
       }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
-        await recordRejectionAudit({
+        await rejectRead({
           projectKey: scope.projectKey, auditClient, reason: 'scope-mismatch', code: 'session/scope-required',
         });
         return failure('session/scope-required', 'project does not match token scope', { details: { reason: 'scope-mismatch' } });
       }
     }
     if (signal !== null && signal !== undefined && signal.aborted === true) {
-      await recordRejectionAudit({
+      await rejectRead({
         projectKey,
         auditClient,
         reason: 'cancelled',
@@ -1424,7 +1483,7 @@ export function createBenchListService({
       return abortedFailure();
     }
     if (registry === null || typeof registry !== 'object' || typeof registry.list !== 'function') {
-      await recordRejectionAudit({
+      await rejectRead({
         projectKey,
         auditClient,
         reason: 'registry-unavailable',
@@ -1442,7 +1501,7 @@ export function createBenchListService({
       const refreshed = await refreshWithSignal(signal);
       if (refreshed?.ok !== true) {
         const reason = safeToken(refreshed?.error?.details?.reason, 64) ?? 'discovery-unavailable';
-        await recordRejectionAudit({
+        await rejectRead({
           projectKey,
           auditClient,
           reason,
@@ -1452,7 +1511,7 @@ export function createBenchListService({
       }
       snapshot = refreshed.snapshot;
       if (snapshot === null || snapshot === undefined) {
-        await recordRejectionAudit({
+        await rejectRead({
           projectKey,
           auditClient,
           reason: 'discovery-unavailable',
@@ -1472,7 +1531,7 @@ export function createBenchListService({
     }
     if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
       const mapped = registryFailureToMcp(listed);
-      await recordRejectionAudit({
+      await rejectRead({
         projectKey,
         auditClient,
         reason: mapped.error?.details?.reason ?? 'registry-read-failed',
@@ -1502,7 +1561,7 @@ export function createBenchListService({
       }
       if (query === null || typeof query !== 'object' || query.ok !== true) {
         const mapped = registryFailureToMcp(query);
-        await recordRejectionAudit({
+        await rejectRead({
           projectKey,
           auditClient,
           reason: mapped.error?.details?.reason ?? 'registry-read-failed',
@@ -1540,6 +1599,35 @@ export function createBenchListService({
         }
       }
       benchEntries.push(entry);
+    }
+
+    if (resolving) {
+      // Registry and ownership reads can yield while hotplug replaces the snapshot.
+      let result;
+      if (signal?.aborted) {
+        result = abortedFailure();
+      } else if (discovery.isStale?.(at) || discovery.isStale?.() || (typeof discovery.snapshot === 'function'
+        && discovery.snapshot()?.generation !== snapshot.generation)) {
+        result = failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'Observation changed during resolution', {
+          details: { reason: 'stale-observation' },
+        });
+      } else if (!Array.isArray(listed.benches) || benchesRecords.some((record) => record.projectKey !== projectKey)) {
+        result = failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'Invalid registry result', {
+          details: { reason: 'registry-read-failed' },
+        });
+      } else {
+        result = resolveBoundBench(benchEntries, benchesRecords, selectors.value);
+      }
+      if (!result.ok) {
+        await rejectRead({ projectKey, auditClient, reason: result.error.details.reason, code: result.error.code });
+      } else {
+        await attemptAudit({
+          client: auditClient, sessionId: tool, sessionType: 'bench', project: projectKey,
+          action: BENCH_RESOLVE_AUDIT_ACTION, outcome: 'succeeded',
+          details: { event: 'resolved', generation: snapshot.generation },
+        });
+      }
+      return result;
     }
 
     const candidateEntries = [];
@@ -1601,7 +1689,16 @@ export function createBenchListService({
   }
 
   const service = {
-    list,
+    list: (request) => readInventory('bench_list', request),
+    async resolve(request) {
+      try {
+        return await readInventory('bench_resolve', request);
+      } catch {
+        return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'bench resolution failed', {
+          details: { reason: 'discovery-unavailable' },
+        });
+      }
+    },
     start: () => (typeof discovery.start === 'function' ? discovery.start() : discovery.refresh()),
     stop: () => (typeof discovery.stop === 'function' ? discovery.stop() : undefined),
     refresh: (options) => discovery.refresh(options),
@@ -1610,10 +1707,10 @@ export function createBenchListService({
   };
   Object.defineProperty(service, BENCH_REJECTION_AUDIT_SYMBOL, {
     enumerable: false,
-    value: async ({ projectKey, client = null, reason, code }) => {
+    value: async ({ tool, projectKey, client = null, reason, code }) => {
       if (audit === null || typeof audit?.recordBestEffort !== 'function') return false;
       await recordRejectionAudit({
-        projectKey,
+        tool, projectKey,
         auditClient: auditClientOf(client),
         reason,
         code,

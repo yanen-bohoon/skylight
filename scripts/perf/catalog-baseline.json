@@ -37,10 +37,10 @@
     {
       "moduleId": "bench-resolve",
       "toolCount": 2,
-      "toolsBytes": 1829,
-      "fullResultBytes": 1874,
-      "standardResponseBytes": 1908,
-      "standardStdioLineBytes": 1909
+      "toolsBytes": 1785,
+      "fullResultBytes": 1830,
+      "standardResponseBytes": 1864,
+      "standardStdioLineBytes": 1865
     },
     {
       "moduleId": "bench-bind",
