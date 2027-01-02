@@ -1,9 +1,10 @@
-import { benchRpcRequest, benchToolArgumentFailure } from './bench-mcp-face.js';
+import { BENCH_IDENTIFY_AUDIT_ACTION } from './bench-audit-actions.js';
+import { mcpProjectKeyProblem } from './project-scope.js';
+import { benchToolArgumentFailure } from './bench-mcp-face.js';
 import { BENCH_ERROR_CODES, normalizeTargetId } from './bench-contract.js';
-import { cmsisDapV2ProbeRefOf, CMSIS_DAP_V2_PROBE_PROFILE, physicalIdOf } from './probe-registry.js';
+import { cmsisDapV2ProbeRefOf, CMSIS_DAP_V2_PROBE_PROFILE, physicalIdOf, probeProfileAllowsVidPid } from './probe-registry.js';
 import { STM32U5A5_CHIP_IDENTITY, STM32U5A5_DEV_ID, STM32U5A5_UID_REGISTER } from './target-profile-registry.js';
 
-const IDENTIFY_ACTION = benchRpcRequest('bench_identify').action;
 const VERSION = 'v0.12.0';
 const CHIP = `read_memory ${STM32U5A5_CHIP_IDENTITY.register} 32 1`;
 const UID = `read_memory ${STM32U5A5_UID_REGISTER} 32 3`;
@@ -34,6 +35,7 @@ function selectProbe(args, candidate) {
       || candidate.online !== true || candidate.profileRef !== 'stm32u5a5'
       || (args.profileRef !== undefined && args.profileRef !== candidate.profileRef)) return null;
   const { vid, pid, serial } = candidate;
+  if (candidate.ambiguous === true || !probeProfileAllowsVidPid(CMSIS_DAP_V2_PROBE_PROFILE, vid, pid)) return null;
   const probeRef = cmsisDapV2ProbeRefOf({ vid, pid, serial });
   const physicalId = physicalIdOf({ vid, pid, serial, profile: CMSIS_DAP_V2_PROBE_PROFILE });
   if (!physicalId || !probeRef || probeRef !== candidate.probeRef
@@ -64,7 +66,6 @@ async function readIdentity(tree, check) {
 async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
   let tree;
   let stopped = false;
-  let launched = false;
   let timer;
   let poll;
   const interrupted = Promise.withResolvers();
@@ -81,7 +82,7 @@ async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
     const denied = guard();
     if (denied) return denied;
     tree = backend.start(probe);
-    launched = true;
+    if (tree == null) return failure('backend-failed');
     exitConfirmation = Promise.resolve(tree.exited).catch(() => false);
     timer = setTimeout(() => interrupt(failure('timeout')), timeoutMs);
     poll = setInterval(() => {
@@ -98,9 +99,9 @@ async function runProbe(backend, probe, guard, signal, timeoutMs, release) {
     clearInterval(poll);
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancel);
-    if (!launched) await release();
+    if (tree == null) await release();
   }
-  if (!tree) return failure('backend-failed');
+  if (tree == null) return result;
   try { Promise.resolve(tree.killTree()).catch(() => {}); } catch { /* still require independent confirmation */ }
   const exited = Promise.resolve(exitConfirmation).then(async confirmed => {
     if (confirmed !== true) return false;
@@ -125,16 +126,21 @@ export function createBenchIdentifyAdapter({
 }) {
   return async function benchIdentify(args, ctx) {
     const project = ctx?.scope?.projectKey;
-    async function record(outcome, reason) {
+    let auditProject = ctx?.scope?.level === 'project' && mcpProjectKeyProblem(project) === null ? project : null;
+    async function record(outcome, reason, code = null) {
+      if (auditProject === null) return false;
       const saved = await audit.recordBestEffort({
         client: ctx?.client ?? { kind: 'mcp', pid: process.pid },
-        project, action: IDENTIFY_ACTION, sessionType: 'bench', sessionId: 'bench_identify',
-        outcome, details: { reason },
+        project: auditProject, action: BENCH_IDENTIFY_AUDIT_ACTION, sessionType: 'bench', sessionId: 'bench_identify',
+        outcome, code, details: { reason },
       });
       return Boolean(saved);
     }
     async function identify() {
       const input = snapshot(args);
+      // An unscoped rejection may be logged against the requested project only.
+      // Never use this fallback to authorize or resolve a candidate.
+      if (auditProject === null && mcpProjectKeyProblem(input?.project) === null) auditProject = input.project;
       const invalid = benchToolArgumentFailure('bench_identify', input);
       if (invalid) return invalid;
       if (ctx?.scope?.level !== 'project' || input.project !== project) return failure('scope-mismatch', 'bench/scope-required');
@@ -155,6 +161,8 @@ export function createBenchIdentifyAdapter({
       const denied = guard();
       if (denied) return denied;
       if (!await record('succeeded', 'probe-read-authorized')) return failure('audit-unavailable');
+      const revoked = guard();
+      if (revoked) return revoked;
       const lease = await reserve(probe);
       if (!lease || typeof lease.release !== 'function') return failure('probe-busy', 'device/busy');
       return runProbe(backend, probe, guard, ctx.signal, timeoutMs, () => lease.release());
@@ -162,8 +170,9 @@ export function createBenchIdentifyAdapter({
     let result;
     try { result = await identify(); } catch { result = failure('identify-unavailable'); }
     try {
-      if (await record(result.ok ? 'succeeded' : 'failed', result.error?.details.reason ?? 'identified')) return result;
-    } catch { /* fail closed */ }
+      if (await record(result.ok ? 'succeeded' : 'failed', result.error?.details.reason ?? 'identified', result.error?.code)) return result;
+    } catch { /* No identity can be returned without an audit. */ }
+    if (result.error?.code === 'bench/scope-required' || result.error?.code === 'tool/invalid-arguments') return result;
     return failure('audit-unavailable');
   };
 }

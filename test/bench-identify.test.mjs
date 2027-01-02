@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { HostAuditLog } from '../host/host-audit.js';
 import { authorizeHostAction } from '../host/actions.js';
 import { createBenchIdentifyAdapter } from '../host/bench-identify.js';
 
@@ -177,4 +178,74 @@ test('a refused launch releases its lease and redacts the error', async () => {
   assert.equal(result.error.details.reason, 'backend-failed');
   assert.deepEqual(events.slice(-2), ['release', 'backend-failed']);
   assert.doesNotMatch(JSON.stringify({ result, audits }), /secret/u);
+});
+
+test('null and undefined launch handles release the unused reservation exactly once', async () => {
+  for (const handle of [null, undefined]) {
+    const { deps, run, events } = setup();
+    deps.backend.start = () => handle;
+    assert.equal((await run()).error.details.reason, 'backend-failed');
+    assert.deepEqual(events, ['probe-read-authorized', ['reserve', probe], 'release', 'backend-failed']);
+  }
+});
+
+test('successful reads retain the reservation until the entire tree exits', async () => {
+  const { tree, events, run } = setup();
+  const exit = Promise.withResolvers();
+  const killed = Promise.withResolvers();
+  tree.killTree = () => killed.resolve();
+  tree.exited = exit.promise;
+  const result = run();
+  await killed.promise;
+  assert.ok(!events.includes('release'));
+  exit.resolve(true);
+  assert.equal((await result).ok, true);
+  assert.equal(events.filter(event => event === 'release').length, 1);
+});
+
+test('revocation or cancellation during pre-audit prevents even a busy reservation', async () => {
+  for (const cancel of [false, true]) {
+    const { deps, run, controller } = setup();
+    let live = true;
+    let reservations = 0;
+    deps.authorize = () => ({ ok: live });
+    deps.audit.recordBestEffort = async () => {
+      if (cancel) controller.abort();
+      else live = false;
+      return true;
+    };
+    deps.reserve = () => { reservations++; return null; };
+    assert.equal((await run()).error.code, cancel ? 'operation/cancelled' : 'permission_denied');
+    assert.equal(reservations, 0);
+  }
+});
+
+test('HostAuditLog accepts identify and records scope and validation codes without disclosing identity', async () => {
+  const { deps, ctx, run } = setup();
+  let document;
+  deps.audit = new HostAuditLog({ documentStore: {
+    read: () => structuredClone(document),
+    write: value => { document = structuredClone(value); },
+  } });
+  assert.equal((await run()).ok, true);
+  assert.equal((await run({ ...args, project: 'other' })).error.code, 'bench/scope-required');
+  ctx.scope = { level: 'global' };
+  assert.equal((await run()).error.code, 'bench/scope-required');
+  delete ctx.scope;
+  assert.equal((await run({ project: args.project })).error.code, 'tool/invalid-arguments');
+  assert.equal((await run({})).error.code, 'tool/invalid-arguments');
+  assert.deepEqual(document.entries.map(row => row.code), [
+    null, null, 'bench/scope-required', 'bench/scope-required', 'tool/invalid-arguments',
+  ]);
+  assert.ok(document.entries.every(row => row.action === 'bench.identify' && row.project === args.project));
+  assert.doesNotMatch(JSON.stringify(document), /ABC123|12345678|candidate-secret|read_memory/u);
+});
+
+test('ambiguous and non-allowlisted probes cannot reserve', async () => {
+  for (const fields of [{ ambiguous: true }, { vid: 'FFFF', probeRef: 'winusb:FFFF:0001:ABC123' }]) {
+    const { deps, run, events } = setup();
+    deps.resolveCandidate = () => ({ ...candidate, ...fields });
+    assert.equal((await run()).error.details.reason, 'candidate-unverified');
+    assert.deepEqual(events, ['candidate-unverified']);
+  }
 });
