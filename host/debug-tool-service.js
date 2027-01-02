@@ -5004,6 +5004,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
     // Windows 复合设备：同父 MI_00/MI_02 与父节点实例也纳入同一物理资源键集合，
     // 串口会话与调试会话对同一物理设备互斥。
+    const ref = canonicalProbeRefOf(raw.probeRef);
+    if (keys.length && ref?.startsWith('winusb:')) keys.push('probeRef:' + ref);
     for (const value of [raw.parentPnpId, raw.jtagInterfaceId, raw.serialInterfaceId]) {
       const text = textOf(value);
       if (text !== null) keys.push(`id:${text.toUpperCase()}`);

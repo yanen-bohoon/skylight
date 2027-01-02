@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createBenchControl } from '../host/bench-control.js';
+import { createBenchDiscovery } from '../host/bench-discovery.js';
+import { PhysicalPortLock } from '../host/physical-port-lock.js';
+import { BENCH_AUDIT_ACTION_LIST, BENCH_IDENTIFY_AUDIT_ACTION, benchAuditAction } from '../host/bench-audit-actions.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { authorizeHostAction } from '../host/actions.js';
 import { createBenchIdentifyAdapter } from '../host/bench-identify.js';
@@ -248,4 +252,35 @@ test('ambiguous and non-allowlisted probes cannot reserve', async () => {
     assert.equal((await run()).error.details.reason, 'candidate-unverified');
     assert.deepEqual(events, ['candidate-unverified']);
   }
+});
+
+test('identify keeps lowercase USB aliases locked through confirmed tree exit', async () => {
+  const { deps, tree, run } = setup();
+  assert.equal(benchAuditAction('bench_identify'), BENCH_IDENTIFY_AUDIT_ACTION);
+  assert.equal(BENCH_AUDIT_ACTION_LIST.filter(a => a === BENCH_IDENTIFY_AUDIT_ACTION).length, 1);
+  const serial = 'abc123';
+  const lock = new PhysicalPortLock();
+  const inventory = createBenchDiscovery({
+    readDeviceDirectory: async () => [{
+      role: 'serial', online: true, clues: { probeRef: candidate.probeRef, comPort: 'COM7' },
+      evidence: { kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial },
+    }],
+  });
+  await inventory.refresh();
+  assert.equal(inventory.snapshot().records[0].clues.probeRef, candidate.probeRef);
+  deps.resolveCandidate = () => ({ ...candidate, serial });
+  deps.reserve = createBenchControl({ inventory, physicalPortLock: lock, occupied: () => false }).reserve;
+  const exited = Promise.withResolvers();
+  const killed = Promise.withResolvers();
+  tree.exited = exited.promise;
+  tree.killTree = () => killed.resolve();
+  const pending = run();
+  await Promise.race([killed.promise, pending.then(result => assert.fail(JSON.stringify(result)))]);
+  const keys = ['id:abc123', 'path:COM7', 'probeRef:' + candidate.probeRef];
+  for (const key of keys) assert.equal(lock.acquire([key], { ownerId: 'competitor' }), null, key);
+  exited.resolve(true);
+  assert.equal((await pending).ok, true);
+  const token = lock.acquire(keys, { ownerId: 'competitor' });
+  assert.ok(token);
+  lock.release('competitor', token);
 });

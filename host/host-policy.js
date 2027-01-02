@@ -22,6 +22,8 @@ export const ACTION_IMPACTS = Object.freeze({
   experiment: ['experiment'],
   cleanup: ['control'],
   flash: ['write'],
+  'bench.bind': ['write'],
+  'bench.unbind': ['write'],
   probe: ['read'],
   'flash:hard-reset': ['write', 'reset'],
   erase: ['write'],
