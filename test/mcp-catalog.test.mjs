@@ -324,7 +324,7 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
     assert.match(placeholder.description, /mcp\/tool-not-implemented/u, `${placeholderName} fail-closed code`);
   }
   assert.deepEqual(byName.bench_list.inputSchema.required, ['project']);
-  assert.deepEqual(Object.keys(byName.bench_list.inputSchema.properties), ['project']);
+  assert.deepEqual(Object.keys(byName.bench_list.inputSchema.properties), ['project', 'includeBindings']);
 
   const resolve = byName.bench_resolve;
   assert.deepEqual(resolve.inputSchema.required, ['project']);
@@ -376,6 +376,9 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
 
   // Pure validation is static and shared: valid shapes pass, invalid shapes fail deterministically.
   assert.equal(benchToolArgumentProblem('bench_list', { project: PROJECT }), null);
+  assert.equal(benchToolArgumentProblem('bench_list', { project: PROJECT, includeBindings: true }), null);
+  assert.equal(benchToolArgumentProblem('bench_list', { project: PROJECT, includeBindings: false }), null);
+  assert.match(benchToolArgumentProblem('bench_list', { project: PROJECT, includeBindings: 'true' }), /boolean/u);
   assert.equal(benchToolArgumentProblem('bench_resolve', { project: PROJECT }), null);
   assert.equal(benchToolArgumentProblem('bench_resolve', { project: PROJECT, benchId: BENCH_ID, role: 'serial' }), null);
   assert.equal(benchToolArgumentProblem('bench_identify', { project: PROJECT, candidateId: 'candidate-1' }), null);

@@ -3,6 +3,7 @@
 # 被跟踪的文本文件全部在此钉住（没钉的由 test/encoding.test.mjs 变红兜住，所以不需要 * 兜底）。
 *.mjs text eol=lf
 *.js text eol=lf
+test/bench-shell-child.c text eol=lf
 *.md text eol=lf
 *.html text eol=lf
 locale/*.json text eol=lf

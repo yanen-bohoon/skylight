@@ -376,16 +376,17 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
     lastSeq = sleepEvent.seq;
     clock.value += 3000; // 3s 在线窗口
 
+    // 先让端口消失，避免等待 offline 落盘时提前重连。
+    stack.catalog.ports = [];
     current.emitClose();
     await waitUntil(() => session.getState() === 'waiting-device', 3000, 'waiting-device after power loss');
-      const offline = await waitUntil(async () => {
+    const offline = await waitUntil(async () => {
       const events = await stack.timelineEvents('A');
       return events.find((event) => event.kind === 'offline' && event.seq > lastSeq) ?? null;
     }, 3000, `offline event ${wake}`);
     assert.equal(offline.details?.physicalSleep, true, '观测到设备侧进入深睡日志的离线才标 physicalSleep:true');
     lastSeq = offline.seq;
 
-    stack.catalog.ports = [];
     clock.value += 300_000; // 模拟 300s 深睡：虚拟时钟直接推进，不等待真实时间。
     stack.catalog.ports = [pnp('A', 'COM7')];
     await waitUntil(() => session.getState() === 'connected', 5000, `wake ${wake} connected`);
