@@ -27,6 +27,7 @@ test('WinUSB Koffi declarations marshal SetupAPI and interface handles offline',
   const guids = [];
   const enumerated = [];
   const policyHandles = [];
+  const createFlags = [];
   const guidHex = (ptr) => Buffer.from(koffi.view(ptr, 16)).toString('hex');
   const path = Buffer.from(IF5_PATH_A + '\0', 'utf16le');
   const detailSize = koffi.sizeof('void*') === 8 ? 8 : 6;
@@ -52,7 +53,10 @@ test('WinUSB Koffi declarations marshal SetupAPI and interface handles offline',
     },
     GetLastError: () => 122,
     SetupDiDestroyDeviceInfoList: () => true,
-    CreateFileW: () => 3n,
+    CreateFileW(path, access, share, security, disposition, flags) {
+      createFlags.push(flags);
+      return 3n;
+    },
     WinUsb_Initialize(handle, out) {
       koffi.encode(out, 'void*', 4n);
       return handle === 3n;
@@ -79,11 +83,13 @@ test('WinUSB Koffi declarations marshal SetupAPI and interface handles offline',
     const session = createWinUsbIoSession({ api, path: IF5_PATH_A });
     session.open();
     session.close();
+    assert.deepEqual(createFlags.splice(0), [0x40000080]);
     assert.deepEqual(policyHandles, [4n, 4n]);
   });
 
   await t.test('enumeration passes both complete GUIDs and preserves interface data', async () => {
     const devices = await enumerateLogicDevices({ platform: 'win32', api });
+    assert.deepEqual(createFlags, [0x40000080]);
     const if5 = '6af9eb56256d984d9f08b55f47d5ae1c';
     const usb = '10bfdca53065d211901f00c04fb951ed';
     const size = koffi.sizeof(api.SP_DEVICE_INTERFACE_DATA);

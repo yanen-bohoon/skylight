@@ -26,6 +26,11 @@
  * reclaim rather than a fake release.
  */
 
+// WinUsb_Initialize requires an overlapped handle even for synchronous pipe calls.
+const FILE_FLAG_OVERLAPPED = 0x40000000;
+const FILE_ATTRIBUTE_NORMAL = 0x80;
+export const WINUSB_OPEN_FLAGS = FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL;
+
 export const IF5_PIPE_OUT = 0x06;
 export const IF5_PIPE_IN = 0x86;
 export const PIPE_TRANSFER_TIMEOUT = 0x03;
@@ -333,7 +338,7 @@ export function createWinUsbIoSession({
           0x00000001 | 0x00000002,
           null,
           3,
-          0x80,
+          WINUSB_OPEN_FLAGS,
           null,
         );
         if (isInvalidWin32Handle(handle)) {
