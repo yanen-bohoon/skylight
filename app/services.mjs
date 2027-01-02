@@ -18,6 +18,7 @@ import { BENCH_REGISTRY_FILENAME, createBenchRegistry } from '../host/bench-regi
 import { authorizeHostAction } from '../host/actions.js';
 import { createBenchControl } from '../host/bench-control.js';
 import { createBenchDeviceDirectory } from '../host/bench-device-directory.js';
+import { createBenchIdentifyEvidence, createBenchIdentifyService } from '../host/bench-identify.js';
 import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
 import { deploymentPolicyFromEnv } from '../host/mcp-catalog.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
@@ -294,6 +295,7 @@ export function createHostServices({
   benchRegistryPath = null,
   benchRegistry = null,
   benchReadDeviceDirectory = null,
+  benchIdentifyBackend = null,
   benchListSkyInterfaces = null,
   benchScheduler = null,
   updateActivity = null,
@@ -659,12 +661,20 @@ export function createHostServices({
       audit: hostAudit,
       now,
     });
+    const evidence = createBenchIdentifyEvidence(benchDiscovery);
     bench = benchPolicy.benchBind || benchPolicy.benchResolve ? createBenchControl({
+      captureIdentity: evidence.capture,
       physicalPortLock, allowWrites: benchPolicy.benchBind,
       inventory, registry: resolvedBenchRegistry, controlAuthorizer, authorizeHostAction, audit: hostAudit, updateActivity,
       occupied: (conflicts) => serial.listSessions({ scope: GLOBAL_SCOPE }).some(row => conflicts(row.sessionType, row.path))
         || debugTools.stats().reservations > 0 || power.hasActiveSessions || (logic?.sessions().length ?? 0) > 0,
     }) : inventory;
+    if (benchPolicy.benchResolve) {
+      bench = createBenchIdentifyService({
+        control: bench, publishEvidence: evidence.publishEvidence, backend: benchIdentifyBackend,
+        debugEnabled: () => debugOpenOcdEnabled(env), authorizeHostAction, controlAuthorizer, audit: hostAudit,
+      });
+    }
   }
 
   return {

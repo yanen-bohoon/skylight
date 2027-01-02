@@ -821,7 +821,7 @@ export function createHostServer({
             },
           } : {}),
           projectKey,
-          args,
+          args: identifying ? { ...args, project: projectKey } : args,
           scope,
           client,
           now: now(),

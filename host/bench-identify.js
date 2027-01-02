@@ -114,7 +114,7 @@ async function runProbe(backend, probe, guard, signal, timeoutMs, release, commi
     return failure('tree-exit-unconfirmed');
   }
   try {
-    if (result.ok && commit) return guard() ?? await commit(result, guard);
+    if (result.ok) return guard() ?? await commit(result, guard);
   } finally {
     await release();
   }
@@ -132,6 +132,7 @@ export function createBenchIdentifyAdapter({
 }) {
   return async function benchIdentify(args, ctx) {
     const project = ctx?.scope?.projectKey;
+    let finalAuditStarted = false;
     let auditProject = ctx?.scope?.level === 'project' && mcpProjectKeyProblem(project) === null ? project : null;
     async function record(outcome, reason, code = null) {
       if (auditProject === null) return false;
@@ -141,6 +142,23 @@ export function createBenchIdentifyAdapter({
         outcome, code, details: { reason },
       });
       return Boolean(saved);
+    }
+    async function finalRecord(...fields) {
+      const stop = Promise.withResolvers();
+      const cancel = () => stop.resolve(false);
+      const timer = setTimeout(cancel, timeoutMs);
+      const poll = ctx?.cancelRequested && setInterval(() => {
+        try { if (ctx.cancelRequested()) cancel(); } catch { cancel(); }
+      }, 25);
+      ctx?.signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        if (ctx?.signal?.aborted) cancel();
+        return await Promise.race([record(...fields), stop.promise]);
+      } finally {
+        clearTimeout(timer);
+        clearInterval(poll);
+        ctx?.signal?.removeEventListener('abort', cancel);
+      }
     }
     async function identify() {
       const input = snapshot(args);
@@ -172,23 +190,62 @@ export function createBenchIdentifyAdapter({
       const lease = await reserve(probe);
       if (!lease || typeof lease.release !== 'function') return failure('probe-busy', 'device/busy');
       async function commit(result, recheck) {
-        if (!await record('succeeded', 'identified')) return failure('audit-unavailable');
+        finalAuditStarted = true;
+        const saved = await finalRecord('succeeded', 'identified');
         const denied = recheck();
         if (denied) return denied;
+        if (!saved) return failure('audit-unavailable');
+        if (!publishEvidence) return result;
         return publishEvidence({ ...result.value, probeRef: probe.probeRef }) === true
           ? result : failure('evidence-rejected');
       }
-      return runProbe(backend, probe, guard, ctx.signal, timeoutMs, () => lease.release(), publishEvidence && commit);
+      return runProbe(backend, probe, guard, ctx.signal, timeoutMs, () => lease.release(), commit);
     }
     let result;
     try { result = await identify(); } catch { result = failure('identify-unavailable'); }
-    if (result.ok && publishEvidence) return result;
+    if (finalAuditStarted) return result;
     try {
-      if (await record(result.ok ? 'succeeded' : 'failed', result.error?.details.reason ?? 'identified', result.error?.code)) return result;
+      if (await finalRecord('failed', result.error?.details.reason, result.error?.code)) return result;
     } catch { /* No identity can be returned without an audit. */ }
-    if (result.error?.code === 'bench/scope-required' || result.error?.code === 'tool/invalid-arguments') return result;
+    if (['bench/scope-required', 'tool/invalid-arguments', 'operation/cancelled'].includes(result.error?.code)) return result;
     return failure('audit-unavailable');
   };
+}
+
+function uniqueProbe(records, observation) {
+  const ref = observation.clues.probeRef;
+  return records.includes(observation) && !records.some(other => {
+    if (other === observation || other.role !== 'probe') return false;
+    const evidence = observationEvidence(other);
+    const [vid, pid] = (evidence?.vidPid ?? '').split(':');
+    return other.stableDeviceId === observation.stableDeviceId || other.clues.probeRef === ref
+      || cmsisDapV2ProbeRefOf({ vid, pid, serial: evidence?.canonical }) === ref;
+  });
+}
+
+// Evidence belongs to one immutable observation. A bind that starts from
+// that snapshot must still match the same probe on both fresh scans.
+export function createBenchIdentifyEvidence(discovery) {
+  const targets = new WeakMap();
+  function publishEvidence({ observation, projectKey, targetId }) {
+    if (discovery.isStale() || !uniqueProbe(discovery.snapshot().records, observation)) return false;
+    targets.set(observation, { projectKey, targetId });
+    return true;
+  }
+  function capture(projectKey) {
+    if (discovery.isStale()) return null;
+    const source = discovery.snapshot();
+    return (record, records) => {
+      const previous = source.records.find(row => row.stableDeviceId === record.stableDeviceId);
+      const identity = targets.get(previous);
+      if (identity?.projectKey !== projectKey || record.role !== 'probe' || !uniqueProbe(records, record)
+          || record.clues.probeRef !== previous.clues.probeRef || record.clues.pnpId !== previous.clues.pnpId
+          || record.clues.containerId !== previous.clues.containerId
+          || JSON.stringify(observationEvidence(record)) !== JSON.stringify(observationEvidence(previous))) return null;
+      return identity.targetId;
+    };
+  }
+  return { publishEvidence, capture };
 }
 
 // Only the inventory can reproduce its project-specific candidate IDs. Join
@@ -202,10 +259,7 @@ export function createBenchIdentifyService({
     let selector;
     function current() {
       const records = control.snapshot()?.records;
-      return control.discovery.isStale() === false && records?.includes(observation)
-        && !records.some(other => other !== observation && other.role === 'probe'
-          && (other.stableDeviceId === observation.stableDeviceId
-            || other.clues.probeRef === observation.clues.probeRef));
+      return control.discovery.isStale() === false && records && uniqueProbe(records, observation);
     }
     const run = createBenchIdentifyAdapter({
       debugEnabled, audit, backend, timeoutMs,

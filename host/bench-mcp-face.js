@@ -124,9 +124,8 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_identify',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned read-only candidate identification evidence for one observed '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Project-scoped read-only identification evidence for one observed '
       + 'candidate; never opens a debug session, resets/halts the target, writes claims or bindings. Returns '
       + 'bench/target-unverified when no verified zero-side-effect backend exists. '
       + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,

@@ -61,7 +61,7 @@ test('only reads chip and UID on the reserved probe and redacts audits', async (
   });
   assert.deepEqual(events, [
     'probe-read-authorized', ['reserve', probe], ['start', probe],
-    'read_memory 0xe0044000 32 1', 'read_memory 0x0bfa0700 32 3', 'kill', 'release', 'identified',
+    'read_memory 0xe0044000 32 1', 'read_memory 0x0bfa0700 32 3', 'kill', 'identified', 'release',
   ]);
   assert.ok(grants.length >= 5);
   for (const request of grants) assert.deepEqual(request, { action: 'probe', impacts: ['read'], deviceId: probe.probeRef });
@@ -288,7 +288,7 @@ test('identify keeps lowercase USB aliases locked through confirmed tree exit', 
   lock.release('competitor', token);
 });
 
-async function connected({ backend, change, publish, occupied = false } = {}) {
+async function connected({ backend, change, publish, extra = [], occupied = false } = {}) {
   const fixture = setup();
   const { deps, ctx } = fixture;
   const lock = new PhysicalPortLock();
@@ -300,7 +300,7 @@ async function connected({ backend, change, publish, occupied = false } = {}) {
       serial: candidate.serial, vid: candidate.vid, pid: candidate.pid },
   };
   change?.(raw);
-  const discovery = createBenchDiscovery({ readDeviceDirectory: async () => [raw] });
+  const discovery = createBenchDiscovery({ readDeviceDirectory: async () => [raw, ...extra] });
   const registry = {
     list: () => ({ ok: true, benches: [] }),
     ownershipQuery: (_, { stableDeviceIds }) => ({ ok: true,
@@ -388,7 +388,7 @@ test('MCP identify requires project scope and returns evidence under the shared 
   }
   assert.equal((await call(token, { ...input, project: 'project-b' })).error.code, 'session/scope-required');
   assert.equal((await call(rootToken, input)).error.code, 'bench/scope-required');
-  const result = await call(token, input);
+  const result = await call(token, { ...input, project: '  ' + input.project + '  ' });
   assert.deepEqual(result, { ok: true, verified: true, profileRef: candidate.profileRef,
     targetId: 'stm32u5a5:12345678000000019abcdef0' });
   assert.deepEqual(published, [{
@@ -397,4 +397,59 @@ test('MCP identify requires project scope and returns evidence under the shared 
   }]);
   assert.equal(published[0].observation.clues.probeRef, candidate.probeRef);
   assert.doesNotMatch(JSON.stringify(result), /ABC123|candidate-/u);
+});
+
+test('a second container with the same USB selector and no probeRef vetoes launch and publication', async () => {
+  for (const reverse of [false, true]) {
+    const usb = { kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'abc123',
+      vid: '1209', pid: '0001', containerId: '11111111-1111-4111-8111-111111111111' };
+    const pnp = { ...usb, kind: 'pnp-serial', identitySource: 'pnp-serial-verified', serial: 'ABC123',
+      containerId: '22222222-2222-4222-8222-222222222222' };
+    const { identify, bench, events, published } = await connected({
+      change: raw => { raw.evidence = reverse ? pnp : usb; },
+      extra: [{ role: 'probe', online: true, evidence: reverse ? usb : pnp }],
+    });
+    const rows = (await bench.list({ projectKey: args.project })).value.candidates;
+    const chosen = rows.find(r => r.stableDeviceId === bench.snapshot().records[0].stableDeviceId);
+    assert.ok(chosen.available);
+    const result = await identify({ ...args, candidateId: chosen.candidateId });
+    assert.equal(result.error.details.reason, 'candidate-unverified');
+    assert.equal(events.some(e => e[0] === 'start'), false);
+    assert.deepEqual(published, []);
+  }
+});
+
+test('standalone adapter rechecks live grants after final audit', async () => {
+  const { deps, ctx, run } = setup();
+  deps.authorize = authorizeHostAction;
+  ctx.controlAuthorizer = { authorize: () => ({ ok: true }) };
+  deps.audit.recordBestEffort = entry => {
+    if (entry.details.reason === 'identified') ctx.liveAuthorize = () => null;
+    return true;
+  };
+  assert.equal((await run()).error.details.reason, 'probe-read-denied');
+});
+
+test('confirmed exit bounds final audit and releases once without late publication', { timeout: 3000 }, async () => {
+  for (const abort of [true, false]) {
+    const { deps, run, events, controller } = setup();
+    const stalled = Promise.withResolvers();
+    const reached = Promise.withResolvers();
+    deps.timeoutMs = abort ? 1000 : 30;
+    deps.publishEvidence = () => events.push('published');
+    deps.audit.recordBestEffort = entry => {
+      if (entry.details.reason !== 'identified') return true;
+      reached.resolve();
+      return stalled.promise;
+    };
+    const pending = run();
+    await reached.promise;
+    assert.ok(events.includes('kill') && !events.includes('release'));
+    if (abort) controller.abort();
+    assert.equal((await pending).error.details.reason, abort ? 'cancelled' : 'audit-unavailable');
+    stalled.resolve(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(events.filter(e => e === 'release').length, 1);
+    assert.ok(!events.includes('published'));
+  }
 });
