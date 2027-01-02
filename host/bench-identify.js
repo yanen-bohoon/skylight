@@ -132,7 +132,7 @@ export function createBenchIdentifyAdapter({
 }) {
   return async function benchIdentify(args, ctx) {
     const project = ctx?.scope?.projectKey;
-    let finalAuditStarted = false;
+    let auditInterrupted = false;
     let auditProject = ctx?.scope?.level === 'project' && mcpProjectKeyProblem(project) === null ? project : null;
     async function record(outcome, reason, code = null) {
       if (auditProject === null) return false;
@@ -143,16 +143,21 @@ export function createBenchIdentifyAdapter({
       });
       return Boolean(saved);
     }
-    async function finalRecord(...fields) {
+    async function boundedRecord(...fields) {
       const stop = Promise.withResolvers();
-      const cancel = () => stop.resolve(false);
+      const cancel = () => {
+        auditInterrupted = true;
+        stop.resolve(false);
+      };
       const timer = setTimeout(cancel, timeoutMs);
       const poll = ctx?.cancelRequested && setInterval(() => {
         try { if (ctx.cancelRequested()) cancel(); } catch { cancel(); }
       }, 25);
       ctx?.signal?.addEventListener('abort', cancel, { once: true });
       try {
-        if (ctx?.signal?.aborted) cancel();
+        // Still enqueue a terminal failure behind a stalled write, without
+        // waiting a second full deadline or holding the physical reservation.
+        if (auditInterrupted || ctx?.signal?.aborted) cancel();
         return await Promise.race([record(...fields), stop.promise]);
       } finally {
         clearTimeout(timer);
@@ -184,14 +189,14 @@ export function createBenchIdentifyAdapter({
       }
       const denied = guard();
       if (denied) return denied;
-      if (!await record('succeeded', 'probe-read-authorized')) return failure('audit-unavailable');
+      const authorized = await boundedRecord('succeeded', 'probe-read-authorized');
       const revoked = guard();
       if (revoked) return revoked;
+      if (!authorized) return failure('audit-unavailable');
       const lease = await reserve(probe);
       if (!lease || typeof lease.release !== 'function') return failure('probe-busy', 'device/busy');
       async function commit(result, recheck) {
-        finalAuditStarted = true;
-        const saved = await finalRecord('succeeded', 'identified');
+        const saved = await boundedRecord('succeeded', 'identified');
         const denied = recheck();
         if (denied) return denied;
         if (!saved) return failure('audit-unavailable');
@@ -203,9 +208,9 @@ export function createBenchIdentifyAdapter({
     }
     let result;
     try { result = await identify(); } catch { result = failure('identify-unavailable'); }
-    if (finalAuditStarted) return result;
+    if (result.ok) return result;
     try {
-      if (await finalRecord('failed', result.error?.details.reason, result.error?.code)) return result;
+      if (await boundedRecord('failed', result.error?.details.reason, result.error?.code)) return result;
     } catch { /* No identity can be returned without an audit. */ }
     if (['bench/scope-required', 'tool/invalid-arguments', 'operation/cancelled'].includes(result.error?.code)) return result;
     return failure('audit-unavailable');

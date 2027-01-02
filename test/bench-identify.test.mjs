@@ -453,3 +453,60 @@ test('confirmed exit bounds final audit and releases once without late publicati
     assert.ok(!events.includes('published'));
   }
 });
+
+test('stalled pre-audit is bounded and cancellation never reserves, starts or publishes', { timeout: 3000 }, async () => {
+  for (const mode of ['deadline', 'abort', 'poll']) {
+    const { deps, controller, ctx, run, events, audits } = setup();
+    const stalled = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    deps.timeoutMs = mode === 'deadline' ? 40 : 2000;
+    let cancelled = false;
+    ctx.cancelRequested = () => cancelled;
+    deps.publishEvidence = () => events.push('published');
+    deps.audit.recordBestEffort = entry => {
+      audits.push(entry);
+      entered.resolve();
+      return stalled.promise;
+    };
+    const pending = run();
+    await entered.promise;
+    if (mode === 'abort') controller.abort();
+    if (mode === 'poll') cancelled = true;
+    const result = await Promise.race([pending, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('pre-audit did not stop')), 700);
+      pending.finally(() => clearTimeout(timer));
+    })]);
+    assert.equal(result.error.details.reason, mode === 'deadline' ? 'audit-unavailable' : 'cancelled');
+    assert.equal(audits.at(-1).outcome, 'failed');
+    assert.equal(audits.at(-1).code, result.error.code);
+    stalled.resolve(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, []);
+  }
+});
+
+test('failed post-audit decisions append the actual terminal outcome after releasing the probe', async () => {
+  for (const reason of ['probe-read-denied', 'cancelled', 'evidence-rejected']) {
+    const { deps, controller, run, events, audits } = setup();
+    let live = true;
+    deps.authorize = () => ({ ok: live });
+    deps.audit.recordBestEffort = entry => {
+      audits.push(entry);
+      events.push(entry.details.reason);
+      if (entry.details.reason === 'identified') {
+        if (reason === 'probe-read-denied') live = false;
+        if (reason === 'cancelled') controller.abort();
+      }
+      return true;
+    };
+    deps.publishEvidence = () => { events.push('publish-attempt'); return false; };
+    const result = await run();
+    assert.equal(result.error.details.reason, reason);
+    assert.equal(events.includes('publish-attempt'), reason === 'evidence-rejected');
+    assert.deepEqual(events.slice(-2), ['release', reason]);
+    assert.equal(audits.at(-1).outcome, 'failed');
+    assert.equal(audits.at(-1).code, result.error.code);
+    assert.equal(audits.at(-1).details.reason, reason);
+    assert.doesNotMatch(JSON.stringify(audits), /ABC123|12345678|candidate-secret/u);
+  }
+});
