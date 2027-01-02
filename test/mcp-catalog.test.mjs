@@ -334,6 +334,10 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
   assert.match(resolve.description, /never blind-picks/u);
 
   const identify = byName.bench_identify;
+  assert.match(identify.description, /Project-scoped read-only/u);
+  assert.match(identify.description, /never opens a debug session, resets\/halts the target, writes claims or bindings/u);
+  assert.match(identify.description, /no verified zero-side-effect backend exists/u);
+  assert.doesNotMatch(identify.description, /placeholder|handler not implemented/u);
   assert.deepEqual(identify.inputSchema.required, ['project', 'candidateId']);
   assert.deepEqual(identify.inputSchema.properties.profileRef.enum, TARGET_PROFILES);
   assert.match(identify.description, /never opens a debug session/u);
