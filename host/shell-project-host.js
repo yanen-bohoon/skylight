@@ -1,5 +1,7 @@
+import { createBenchShellPipe as privatePipe } from './bench-shell-pipe.js';
+import { createShellProjectGrants as localGrants } from './shell-project-grants.js';
 import { addAbortListener } from 'node:events';
-import { createShellProjectBinding } from './shell-project-binding.js';
+import { auditRejectedSelector, createShellProjectBinding } from './shell-project-binding.js';
 import { BENCH_LIST_AUDIT_ACTION } from './bench-audit-actions.js';
 import { LOGIC_TOOL_ACTIONS } from './logic-contract.js';
 
@@ -14,12 +16,12 @@ function bestEffort(run) {
   try { Promise.resolve(run()).catch(() => {}); } catch { /* Never change the grant decision. */ }
 }
 
-// Internal only. All registry writers must use the returned facade. No launcher,
-// device handler or installation trust is supplied by default.
+// ProjectRegistry signals changes at enqueue time. Other stores must route
+// all mutations through the facade. Only Host code supplies installation trust.
 export function createShellProjectHost({
-  createBenchShellPipe, createShellProjectGrants, projects, audit, currentProject,
+  createBenchShellPipe = privatePipe, createShellProjectGrants = localGrants, projects, audit, currentProject,
   installRoot, sha256, trustedInstall, withExclusiveLaunch,
-  prepare, authorizeDevice, commit, cleanup,
+  prepare, authorizeDevice, commit, cleanup, publish, allowWrites = false,
 } = {}) {
   if ([createBenchShellPipe, createShellProjectGrants, projects?.list, audit?.recordBestEffort,
     currentProject, prepare, authorizeDevice, commit, cleanup].some(fn => typeof fn !== 'function')) {
@@ -47,6 +49,7 @@ export function createShellProjectHost({
     previous?.handle?.close();
   }
 
+  const unsubscribe = projects.onChanging?.(invalidate);
   const mutate = method => async input => {
     writing++;
     try {
@@ -61,17 +64,18 @@ export function createShellProjectHost({
   });
 
   async function open(...args) {
-    if (args.length || halted || active || writing || cleaning) throw new Error('shell launch denied');
+    if (args.length || halted || active || writing || projects.changing || cleaning) throw new Error('shell launch denied');
     const owner = {};
     active = owner;
     try {
       const project = currentProject();
       const rows = snapshot(await projects.list());
-      const live = () => active === owner && !halted && !writing;
+      const live = () => active === owner && !halted && !writing && !projects.changing;
       if (currentProject() !== project || !live()) throw new Error('registration changed');
       const registeredProjects = () => live() ? rows : null;
       const pipe = createBenchShellPipe({
-        installRoot, sha256, trustedInstall, withExclusiveLaunch,
+        installRoot, sha256, trustedInstall, withExclusiveLaunch, bindWrites: true, publish,
+        onInvalidAction: session => auditRejectedSelector(audit, session),
         currentProject: () => currentProject() === project && live() ? project : null,
         createGrants({ connection, selector, authenticatedPipe }) {
           const session = authenticatedPipe(connection)?.session;
@@ -107,12 +111,18 @@ export function createShellProjectHost({
               admitted ||= allowed;
               return allowed;
             },
-            hasWriteAccess: blocked,
+            hasWriteAccess(candidate, context) {
+              if (allowWrites !== true) return blocked();
+              const allowed = gate.hasWriteAccess(candidate, context) === true;
+              if (!allowed && !admitted) return blocked();
+              admitted ||= allowed;
+              return allowed;
+            },
             commit: gate.commit,
           });
         },
         createBinding: ({ authenticatedShell, hasAccess }) => createShellProjectBinding({
-          authenticatedShell, hasAccess, projects: { list: registeredProjects }, audit,
+          authenticatedShell, hasAccess, projects: { list: registeredProjects }, audit, bindWrites: true,
         }),
         prepare({ start, ...ctx }) { return prepare(Object.freeze(ctx)); },
         authorizeDevice,
@@ -120,8 +130,13 @@ export function createShellProjectHost({
           const list = ctx.action === BENCH_LIST_AUDIT_ACTION
             || (ctx.action === LOGIC_TOOL_ACTIONS.logic_session && ctx.operation === 'list');
           // Keep the pipe's one-use claim inside downstream ownership/CAS guards.
-          const start = effect => (list || authorizeDevice(ctx, prepared) === true) && ctx.start(effect);
-          return commit(Object.freeze({ ...ctx, start }), prepared);
+          let revoked = false;
+          const start = effect => {
+            if (!list && authorizeDevice(ctx, prepared) !== true) revoked = true;
+            return !revoked && ctx.start(effect);
+          };
+          return Promise.resolve(commit(Object.freeze({ ...ctx, start }), prepared))
+            .then(result => revoked ? false : result);
         },
       });
       owner.pipe = pipe;
@@ -142,8 +157,11 @@ export function createShellProjectHost({
 
   function emergencyStop() {
     halted = true;
-    active?.pipe?.emergencyStop();
-    invalidate();
+    try { active?.pipe?.emergencyStop(); }
+    finally {
+      unsubscribe?.();
+      invalidate();
+    }
   }
   return Object.freeze({ open, emergencyStop, registry, invalidate });
 }

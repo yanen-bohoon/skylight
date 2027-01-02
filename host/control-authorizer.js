@@ -20,6 +20,7 @@ export const DEFAULT_ACTION_TTL_MS = 3_600_000;
 export function createControlAuthorizer({ now = Date.now, ttlMs = DEFAULT_ACTION_TTL_MS } = {}) {
   const entries = new Map();
   const revoked = new Set();
+  const listeners = new Set();
   const ownedHalts = new Map();
   const clock = () => (typeof now === 'function' ? now() : Date.now());
   const projectOf = (scope) => scope?.level === 'project' && typeof scope.projectKey === 'string'
@@ -61,6 +62,9 @@ export function createControlAuthorizer({ now = Date.now, ttlMs = DEFAULT_ACTION
     }
     revoked.add(`${projectKey}|${subjectOf(record, clientId)}|*`);
     if (record === null && clientId === null) revoked.add(`${projectKey}|*`);
+    for (const listener of [...listeners]) {
+      try { listener(scope); } catch { /* Revocation is already effective. */ }
+    }
     return removed;
   }
 
@@ -156,6 +160,7 @@ export function createControlAuthorizer({ now = Date.now, ttlMs = DEFAULT_ACTION
 
 
   return {
+    onRevoke(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     authorize, revoke, isRevoked, isExpired, stats,
     canRegisterOwnedHalt, registerOwnedHalt, hasOwnedHalt, releaseOwnedHalt,
   };

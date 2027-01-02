@@ -143,6 +143,7 @@ export class LogicAnalyzerService {
   #sessionOptions;
   #defaultAuditClient;
   #sessions = new Map();
+  #owners = new WeakMap();
   #sequence = 0;
   #closed = false;
 
@@ -704,6 +705,11 @@ export class LogicAnalyzerService {
       ...this.#sessionOptions,
     });
     session.attachLock({ ownerId: lockOwnerId, token });
+    if (ctx?.signal?.aborted || (ctx?.isCurrent && !ctx.isCurrent())) {
+      this.#lock.release(lockOwnerId, token);
+      await transport.close?.();
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    }
     const initialized = await session.initialize({ client });
     if (initialized.ok !== true) {
       try { await session.dispose(); } catch { /* best effort */ }
@@ -715,6 +721,11 @@ export class LogicAnalyzerService {
       }
       return failed;
     }
+    if (ctx?.signal?.aborted || (ctx?.isCurrent && !ctx.isCurrent())) {
+      try { await session.dispose(); } finally { this.#lock.release(lockOwnerId, token); }
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    }
+    if (ctx?.signal) this.#owners.set(session, ctx.signal);
     this.#sessions.set(sessionId, session);
     const value = { ...this.#sessionView(session), projectKey: session.projectKey };
     const result = logicOk(value);
@@ -786,6 +797,9 @@ export class LogicAnalyzerService {
     }
     const auditReady = await this.#ensureAuditWritable();
     if (!auditReady) return this.#auditUnavailable('status');
+    if (ctx?.isCurrent && !ctx.isCurrent()) {
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    }
     const result = await session.queryStatus({ refresh: params.refresh !== false, client });
     if (!(await this.#recordAudit({ ctx, client, toolAction, command: 'status', params, session, result }))) {
       return this.#auditUnavailable('status', {
@@ -821,6 +835,9 @@ export class LogicAnalyzerService {
       if (!auditReady) return this.#auditUnavailable(verb);
     }
     let result;
+    if (ctx?.isCurrent && !ctx.isCurrent()) {
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Shell access revoked');
+    }
     if (verb === 'config') {
       result = await session.config(params.config, { client });
     } else if (verb === 'start_burst') {
@@ -944,6 +961,21 @@ export class LogicAnalyzerService {
       revision: session.revision,
       leaseId: session.leaseId,
     }));
+  }
+
+  async releaseShell(signal) {
+    if (!signal?.aborted) return false;
+    let confirmed = true;
+    for (const session of this.#sessions.values()) {
+      if (this.#owners.get(session) !== signal) continue;
+      this.#sessions.delete(session.sessionId);
+      try {
+        if ((await session.close())?.ok !== true) confirmed = false;
+      } catch { confirmed = false; }
+      this.#lock.release('logic:' + session.sessionId, session.lockToken);
+      session.markLeaseReleased();
+    }
+    return confirmed;
   }
 
   async dispose() {

@@ -997,32 +997,14 @@ fn run_commands(
     {
         let events = tx.clone();
         thread::spawn(move || while let Ok((ep, request_id, op)) = bench_rx.recv() {
-            let project_key = match &op {
-                crate::bench_live::LiveBenchOp::List { project_key }
-                | crate::bench_live::LiveBenchOp::Resolve { project_key, .. }
-                | crate::bench_live::LiveBenchOp::Identify { project_key, .. } => project_key.clone(),
-                crate::bench_live::LiveBenchOp::Bind(req) => req.project_key.clone(),
-                crate::bench_live::LiveBenchOp::Unbind(req) => req.project_key.clone(),
-            };
             let target = crate::bench_live::HostTarget {
                 host: ep.host,
                 port: ep.port,
                 token: ep.token,
             };
-            let result = crate::bench_live::execute_bench_op(
-                &target,
-                request_id,
-                &op,
-                crate::bench_live::BENCH_MCP_TIMEOUT,
-            );
-            send_main(
-                &events,
-                HostEvent::BenchLive(crate::bench_live::LiveBenchEvent {
-                    request_id,
-                    project_key,
-                    result,
-                }),
-            );
+            crate::bench_live::dispatch_bench_op(&target, request_id, op, |event| {
+                send_main(&events, HostEvent::BenchLive(event));
+            });
         });
     }
     // item 346 P7：Logic 普通命令线程与独立 STOP 线程物理隔离。

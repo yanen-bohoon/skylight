@@ -312,6 +312,15 @@ export class ProjectRegistry {
   #legacyKeys;
   #warn;
   #queue = Promise.resolve();
+  #pending = 0;
+  #listeners = new Set();
+
+  onChanging(listener) {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  get changing() { return this.#pending !== 0; }
 
   constructor({ documentStore, now = Date.now, legacyKeys = async () => [], warn = () => {} } = {}) {
     if (documentStore === null || typeof documentStore !== 'object'
@@ -344,8 +353,12 @@ export class ProjectRegistry {
   }
 
   #enqueue(operation) {
-    const next = this.#queue.then(operation, operation);
+    this.#pending++;
+    const next = this.#queue.then(operation, operation).finally(() => { this.#pending--; });
     this.#queue = next.catch(() => {});
+    for (const listener of [...this.#listeners]) {
+      try { listener(); } catch { /* Keep other subscribers and queued writes live. */ }
+    }
     return next;
   }
 

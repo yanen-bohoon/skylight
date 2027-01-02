@@ -1,11 +1,6 @@
 //! 目标板卡（Bench）真实 Host 数据源客户端（item 346 P7，仅 Rune 端）。
 //!
 //! 职责边界：
-//! - 通过 Host 已有的 `POST /mcp` (`tools/call`) 接入只读 `bench_list` 与 `bench_resolve`；
-//! - `bench_bind` / `bench_unbind` / `bench_identify` 在最新 `main` 上仍为占位（返回
-//!   `mcp/tool-not-implemented`）：显式透传为不可用状态，绝不本地伪造写入或回退 Mock；
-//! - `bench_list` 返回的 `benches[]` 不含持久 `bindings[]` 原文，因此实时视图保存为独立
-//!   `LiveBenchInventory`，绝不伪造 `BenchRecord.bindings` 或把运行时状态写回持久记录；
 //! - 每次请求先做严格项目身份校验（拒绝空值、空白、控制字符、`uncategorized`），并校验
 //!   Host 返回的 `projectKey` 与当前项目完全一致（跨项目响应一律 fail-closed）。
 //! - 本模块不修改 Host、不访问真实硬件、不包含任何 Mock 数据源。
@@ -144,9 +139,9 @@ impl LiveChannelCard {
     }
 }
 
-/// 一块已绑定目标板卡的实时盘点条目（只读；不含持久 `bindings[]` 原文）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveBenchEntry {
+    pub bindings: Vec<crate::bench::Binding>,
     pub bench_id: String,
     pub alias: String,
     pub target_id: String,
@@ -439,7 +434,16 @@ pub fn parse_bench_list_payload(
     })?;
     let mut benches = Vec::with_capacity(bench_rows.len());
     for row in bench_rows {
+        let bindings = match row.get("bindings") {
+            None => Vec::new(),
+            Some(value) => crate::bench::validate_bindings_json(value)
+                .ok().filter(|rows| rows.iter().all(|b| b.role != BindingRole::Ssh))
+                .ok_or_else(|| LiveBenchUnavailable::new(
+                    CODE_INVALID_RESPONSE, "invalid-bindings", "Invalid persisted slots",
+                ))?,
+        };
         benches.push(LiveBenchEntry {
+            bindings,
             bench_id: require_string(row, "benchId")?,
             alias: optional_string(row, "alias").unwrap_or_default(),
             target_id: require_string(row, "targetId")?,
@@ -683,7 +687,7 @@ pub fn execute_bench_op(
                 Ok(p) => p,
                 Err(err) => return LiveBenchResult::Listed(Err(err)),
             };
-            let args = format!("{{\"project\":\"{}\"}}", json_escape(&project));
+            let args = format!("{{\"project\":\"{}\",\"includeBindings\":true}}", json_escape(&project));
             let res = call_mcp_tool(target, request_id, "bench_list", &args, timeout)
                 .and_then(|payload| parse_bench_list_payload(&project, &payload));
             LiveBenchResult::Listed(res)
@@ -774,6 +778,27 @@ pub struct LiveBenchClient {
     tx: SyncSender<(HostTarget, u64, LiveBenchOp)>,
 }
 
+pub(crate) fn dispatch_bench_op(
+    target: &HostTarget, request_id: u64, op: LiveBenchOp, on_event: impl Fn(LiveBenchEvent),
+) {
+    let project_key = match &op {
+        LiveBenchOp::List { project_key }
+        | LiveBenchOp::Resolve { project_key, .. }
+        | LiveBenchOp::Identify { project_key, .. } => project_key.clone(),
+        LiveBenchOp::Bind(req) => req.project_key.clone(),
+        LiveBenchOp::Unbind(req) => req.project_key.clone(),
+    };
+    let result = execute_bench_op(target, request_id, &op, BENCH_MCP_TIMEOUT);
+    let refresh = matches!(&result,
+        LiveBenchResult::Bound(Ok(_)) | LiveBenchResult::Unbound(Ok(_)));
+    on_event(LiveBenchEvent { request_id, project_key: project_key.clone(), result });
+    if refresh {
+        let list = LiveBenchOp::List { project_key: project_key.clone() };
+        let result = execute_bench_op(target, request_id, &list, BENCH_MCP_TIMEOUT);
+        on_event(LiveBenchEvent { request_id, project_key, result });
+    }
+}
+
 impl LiveBenchClient {
     pub fn spawn<F>(on_event: F) -> Self
     where
@@ -782,19 +807,7 @@ impl LiveBenchClient {
         let (tx, rx) = mpsc::sync_channel::<(HostTarget, u64, LiveBenchOp)>(8);
         thread::spawn(move || {
             while let Ok((target, request_id, op)) = rx.recv() {
-                let project_key = match &op {
-                    LiveBenchOp::List { project_key }
-                    | LiveBenchOp::Resolve { project_key, .. }
-                    | LiveBenchOp::Identify { project_key, .. } => project_key.clone(),
-                    LiveBenchOp::Bind(req) => req.project_key.clone(),
-                    LiveBenchOp::Unbind(req) => req.project_key.clone(),
-                };
-                let result = execute_bench_op(&target, request_id, &op, BENCH_MCP_TIMEOUT);
-                on_event(LiveBenchEvent {
-                    request_id,
-                    project_key,
-                    result,
-                });
+                dispatch_bench_op(&target, request_id, op, &on_event);
             }
         });
         Self { tx }
@@ -872,6 +885,12 @@ mod tests {
     "targetId": "stm32u5a5:00112233445566778899aabb",
     "profileRef": "stm32u5a5",
     "bindingRevision": 3,
+    "bindings": [
+      {{"role":"probe","stableDeviceId":"bench-v1:probe:usb-serial:PROBE1","identitySource":"usb-descriptor-serial"}},
+      {{"role":"serial","stableDeviceId":"bench-v1:serial:usb-serial:SERIAL1","identitySource":"usb-descriptor-serial"}},
+      {{"role":"power","stableDeviceId":"bench-v1:power:usb-serial:POWER1","identitySource":"usb-descriptor-serial"}},
+      {{"role":"logic","stableDeviceId":"bench-v1:logic:usb-serial:LOGIC1","identitySource":"usb-descriptor-serial"}}
+    ],
     "status": "bound-online",
     "online": true,
     "occupied": false,
@@ -931,6 +950,8 @@ mod tests {
         assert_eq!(inv.project_key, "proj-a");
         assert_eq!(inv.benches.len(), 1);
         let bench = &inv.benches[0];
+        assert!(req.contains("\"includeBindings\":true"));
+        assert_eq!(bench.bindings.len(), 4);
         assert!(bench.verified_online(false));
         assert!(!bench.verified_online(true), "stale observation must never claim online");
         assert_eq!(bench.slot_card(BindingRole::Probe).unwrap().badge(false), ChannelBadge::Online);

@@ -37,7 +37,7 @@ let isolationFailed = false;
 // scoped handler synchronously. Each later effect must check isCurrent again.
 export function createBenchShellPipe({
   installRoot, sha256, trustedInstall, withExclusiveLaunch, currentProject,
-  createGrants, createBinding, prepare, authorizeDevice, commit,
+  createGrants, createBinding, prepare, authorizeDevice, commit, bindWrites = false, onInvalidAction, publish,
 }) {
   let active;
   let halted = false;
@@ -58,7 +58,7 @@ export function createBenchShellPipe({
       clearInterval(timer);
       subscription?.[Symbol.dispose]();
       controller.abort(reason);
-      transport?.dispose();
+      try { transport?.dispose(); } catch { isolationFailed = true; }
       if (isolationFailed) {
         closed.resolve('cleanup-unconfirmed');
         return;
@@ -145,7 +145,7 @@ export function createBenchShellPipe({
         }
         function context() {
           return Object.freeze({
-            ...bound, connection, selector, isCurrent: authorized,
+            ...bound, connection, selector, pid: session.pid, isCurrent: authorized,
             // Invoke once at the final synchronous effect inside device/CAS guards.
             start: effect => committing && authorized() && gate.commit(connection, bound, effect),
           });
@@ -158,7 +158,7 @@ export function createBenchShellPipe({
             return authorized() && result;
           } finally { committing = false; }
         }
-        if (write) {
+        if (write && !bindWrites) {
           bound = Object.freeze({ ...selector, projectKey, generation: session.generation, signal: session.signal });
           if (!authorized()) return;
           const ctx = context();
@@ -177,11 +177,12 @@ export function createBenchShellPipe({
           const ticket = binding.capture(connection, selector);
           if (!ticket || !authorized()) return stop('revoked');
           const ctx = context();
-          await binding.run(connection, ticket, {
+          const result = await binding.run(connection, ticket, {
             prepare: () => authorized() && prepare(ctx),
             authorizeDevice,
             commit: (_, prepared) => finish(ctx, prepared),
           });
+          if (publish && authorized()) publish(ctx, result);
         }
         if (authorized()) activeCheck = undefined;
       }
@@ -202,7 +203,10 @@ export function createBenchShellPipe({
           // supplies the request identity used by the Host grant registry.
           const match = /^([1-9][0-9]{0,14}) (.+)$/.exec(pending.slice(0, end));
           const selector = match && selectors.get(match[2]);
-          if (!selector) return stop('protocol');
+          if (!selector) {
+            try { onInvalidAction?.(session); } finally { stop('protocol'); }
+            return;
+          }
           const next = Number(match[1]);
           if (activeCheck || next !== sequence + 1) return stop('protocol');
           lastFrame = pending.slice(0, end + 1);

@@ -94,7 +94,7 @@ function observe(records, projectKey, previous, candidate, identifiedTarget) {
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, captureIdentity }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, shellCommits, captureIdentity }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -263,7 +263,11 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     let gate;
     try {
       let commit;
-      if (shellGrant !== undefined) {
+      if (shellCommits && request.client?.kind === 'shell') {
+        commit = shellCommits.get(request);
+        shellCommits.delete(request);
+        if (!commit) return reject('host/unauthorized', 'shell-write-denied');
+      } else if (shellGrant !== undefined) {
         try { commit = capture(request, action); } catch { /* deny below */ }
         if (!commit) return reject('host/unauthorized', 'shell-write-denied');
       }
@@ -288,7 +292,7 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
     const result = await run(request, action);
     await audit.recordBestEffort({
       client, sessionId: tool, sessionType: 'bench', project: projectKey, action,
-      outcome: result.ok ? 'succeeded' : 'failed',
+      outcome: result.ok ? 'succeeded' : result.error.code === 'host/unauthorized' ? 'blocked' : 'failed',
       ...(result.ok ? {} : { code: result.error.code, details: { reason: result.error.details.reason } }),
     });
     return result;

@@ -105,7 +105,8 @@ for (const action of ['bench.bind', 'bench.unbind']) {
     assert.equal(grant.attempts, 1);
     assert.equal(fs.renames.length, count);
     assert.deepEqual([...fs.files], saved);
-    assert.equal(rows.at(-1).outcome, 'failed');
+    assert.equal(rows.at(-1).outcome, 'blocked');
+    assert.equal(rows.at(-1).code, 'host/unauthorized');
     frame(action);
     assert.equal((await change()).value.revision, count + 1);
   });

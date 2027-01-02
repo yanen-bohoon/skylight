@@ -231,3 +231,29 @@ test('BenchRegistry final CAS veto after revocation leaves no committed file or 
   assert.equal(accepted.revision, 1);
   assert.equal(fs.renames.length, 1);
 });
+
+test('eight registered roots require one workspace and eight directory checks per grant pass', async t => {
+  const { state, request, dir } = fixture(t);
+  const roots = [dir];
+  while (roots.length < 8) {
+    const folder = join(dir, 'sibling-' + roots.length);
+    mkdirSync(folder);
+    roots.push(folder);
+  }
+  state.projects = Object.freeze([{ key: 'alpha', folders: roots }]);
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const stats = t.mock.method(fs, 'statSync');
+  const paths = t.mock.method(fs.realpathSync, 'native');
+  syncBuiltinESMExports();
+  try {
+    const grant = request();
+    assert.equal(grant.check(), true);
+    assert.deepEqual([stats.mock.callCount(), paths.mock.callCount()], [18, 18]);
+    assert.equal(grant.commit(() => true), true);
+    assert.deepEqual([stats.mock.callCount(), paths.mock.callCount()], [27, 27]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});

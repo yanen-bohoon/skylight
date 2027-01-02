@@ -16,6 +16,7 @@ import { ChannelArchiveWriter, resolveLogArchiveDirectory, resolveLogArchiveSett
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { BENCH_REGISTRY_FILENAME, createBenchRegistry } from '../host/bench-registry.js';
 import { authorizeHostAction } from '../host/actions.js';
+import { createPrivateShell } from '../host/private-shell.js';
 import { createBenchControl } from '../host/bench-control.js';
 import { createBenchDeviceDirectory } from '../host/bench-device-directory.js';
 import { createBenchIdentifyEvidence, createBenchIdentifyService } from '../host/bench-identify.js';
@@ -290,6 +291,7 @@ export function createHostServices({
   powerTransportFactory = null,
   powerStableInstanceIds = null,
   powerMcpEnabled = undefined,
+  privateShell = null,
   // Override the list flag. Resolve independently enables the shared read-only inventory.
   benchListEnabled = undefined,
   benchRegistryPath = null,
@@ -627,6 +629,7 @@ export function createHostServices({
   const resolvedBenchListEnabled = benchListEnabled !== undefined && benchListEnabled !== null
     ? benchListEnabled === true
     : benchPolicy.benchList === true;
+  const shellCommits = new WeakMap();
   let bench = null;
   if (resolvedBenchListEnabled || benchPolicy.benchResolve || benchPolicy.benchBind) {
     const benchStorageRoot = basename(dataDir).toLowerCase() === 'ssh' ? dirname(dataDir) : dataDir;
@@ -663,7 +666,7 @@ export function createHostServices({
     });
     const evidence = createBenchIdentifyEvidence(benchDiscovery);
     bench = benchPolicy.benchBind || benchPolicy.benchResolve ? createBenchControl({
-      captureIdentity: evidence.capture,
+      captureIdentity: evidence.capture, shellCommits,
       physicalPortLock, allowWrites: benchPolicy.benchBind,
       inventory, registry: resolvedBenchRegistry, controlAuthorizer, authorizeHostAction, audit: hostAudit, updateActivity,
       occupied: (conflicts) => serial.listSessions({ scope: GLOBAL_SCOPE }).some(row => conflicts(row.sessionType, row.path))
@@ -677,7 +680,13 @@ export function createHostServices({
     }
   }
 
+  const shell = privateShell && createPrivateShell({
+    source: privateShell, projects, audit: hostAudit, controlAuthorizer, bench, logic, shellCommits, updateActivity,
+    policy: { ...benchPolicy, benchList: resolvedBenchListEnabled, logic: logicEnabled },
+  });
+
   return {
+    ...(shell ? { privateShell: shell } : {}),
     controlAuthorizer,
     sessions: serial,
     persistentSessions,
@@ -703,6 +712,7 @@ export function createHostServices({
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
+      try { shell?.emergencyStop(); } catch { /* continue shutting down services */ }
       archive.stopPruneTimer?.();
       bench?.stop?.();
       await logic?.dispose?.();

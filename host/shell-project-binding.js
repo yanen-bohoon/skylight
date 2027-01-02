@@ -1,3 +1,5 @@
+import { SHELL_REJECTION_AUDIT } from './host-audit.js';
+import { BENCH_ERROR_CODES } from './bench-contract.js';
 import { addAbortListener } from 'node:events';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
@@ -5,11 +7,17 @@ import {
   BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION, BENCH_IDENTIFY_AUDIT_ACTION,
 } from './bench-audit-actions.js';
 import {
-  LOGIC_TOOL_ACTIONS, LOGIC_SESSION_ACTIONS, LOGIC_CAPTURE_ACTIONS,
+  LOGIC_ERROR_CODES, LOGIC_TOOL_ACTIONS, LOGIC_SESSION_ACTIONS, LOGIC_CAPTURE_ACTIONS,
   LOGIC_READ_ACTIONS, LOGIC_EDGES_ACTIONS,
 } from './logic-contract.js';
 import { failure } from './operation-result.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
+
+const standardCodes = new Set([
+  ...Object.values(LOGIC_ERROR_CODES), 'host/internal', 'host/unauthorized', 'device/busy',
+  ...Object.values(BENCH_ERROR_CODES), 'bench/not-found', 'bench/offline', 'bench/discovery-unavailable',
+  'tool/invalid-arguments', 'mcp/module-disabled', 'session/scope-required',
+]);
 
 const benchActions = new Set([BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION, BENCH_IDENTIFY_AUDIT_ACTION]);
 const operations = new Map([
@@ -49,6 +57,17 @@ async function resolveFolder(projects, folder, signal) {
   return matches.size === 1 ? { workspace, key: [...matches][0] } : null;
 }
 
+export function auditRejectedSelector(audit, session) {
+  try {
+    Promise.resolve(audit?.recordBestEffort({
+      client: { kind: 'shell', pid: session.pid }, project: session.projectKey,
+      sessionId: 'shell-' + session.generation, sessionType: 'device',
+      action: SHELL_REJECTION_AUDIT, outcome: 'blocked', code: 'session/scope-required',
+      details: { reason: 'invalid-action' },
+    })).catch(() => {});
+  } catch { /* Never echo untrusted input or affect denial. */ }
+}
+
 /**
  * Host-only dependency. authenticatedShell must look up the actual connection
  * by object identity, independently of root, /events hints and RPC fields.
@@ -60,7 +79,7 @@ async function resolveFolder(projects, folder, signal) {
  * commit must start the guarded operation synchronously. Downstream async
  * stages must observe signal and recheck before their own side effects.
  */
-export function createShellProjectBinding({ authenticatedShell, projects, hasAccess, audit } = {}) {
+export function createShellProjectBinding({ authenticatedShell, projects, hasAccess, audit, bindWrites = false } = {}) {
   const tickets = new WeakMap();
 
   function capture(connection, selector) {
@@ -74,8 +93,12 @@ export function createShellProjectBinding({ authenticatedShell, projects, hasAcc
         || mcpProjectKeyProblem(session.projectKey) !== null
         || session.projectKey.trim() !== session.projectKey) return null;
       const { action, operation } = selector ?? {};
-      const bench = benchActions.has(action);
-      if (!(bench ? operation === undefined : operations.get(action)?.includes(operation))) return null;
+      const bench = benchActions.has(action)
+        || (bindWrites && (action === 'bench.bind' || action === 'bench.unbind'));
+      if (!(bench ? operation === undefined : operations.get(action)?.includes(operation))) {
+        auditRejectedSelector(audit, session);
+        return null;
+      }
       const ticket = Object.freeze({});
       const { projectKey, generation, signal } = session;
       const context = Object.freeze({ projectKey, action, operation, generation, signal });
@@ -101,11 +124,13 @@ export function createShellProjectBinding({ authenticatedShell, projects, hasAcc
     }
     function finish(result, authorized = false) {
       try {
+        const code = result?.error?.code;
         const pending = audit?.recordBestEffort({
           client: { kind: 'shell', pid: session.pid }, project: projectKey,
           sessionId: 'shell-' + generation, sessionType: bench ? 'bench' : 'logic',
           action, outcome: authorized ? (result?.ok === true ? 'succeeded' : 'failed') : 'blocked',
-          code: authorized ? null : 'session/scope-required',
+          code: !authorized ? 'session/scope-required' : result?.ok === true ? null
+            : standardCodes.has(code) ? code : 'host/internal',
           details: { reason: authorized ? 'authorized' : result.error.details.reason, action: operation },
         });
         Promise.resolve(pending).catch(() => {});
@@ -140,6 +165,8 @@ export function createShellProjectBinding({ authenticatedShell, projects, hasAcc
       if (final?.key !== projectKey || final.workspace !== match.workspace || !current()) {
         return finish(denied('project-mismatch'));
       }
+      if (result === false || ['host/unauthorized', 'logic/authorization-denied', 'session/scope-required']
+        .includes(result?.error?.code)) return finish(denied('device-denied'));
       return finish(result, true);
     } catch {
       return finish(denied(signal.aborted ? 'cancelled' : 'binding-unavailable'));

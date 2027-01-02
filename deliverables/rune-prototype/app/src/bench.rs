@@ -1601,7 +1601,7 @@ fn write_json(value: &Json, out: &mut String) {
     }
 }
 
-fn validate_bindings_json(value: &Json) -> Result<Vec<Binding>, BenchFailure> {
+pub(crate) fn validate_bindings_json(value: &Json) -> Result<Vec<Binding>, BenchFailure> {
     let Some(items) = value.as_array() else {
         return Err(invalid_binding("bindings-not-array", "bindings must be an array"));
     };
@@ -2585,6 +2585,10 @@ impl BenchUi {
         if !matches_pending {
             return false;
         }
+        if matches!(&ev.result, LiveBenchResult::Bound(Ok(_)) | LiveBenchResult::Unbound(Ok(_))) {
+            self.live_inventory = None;
+            self.pending_list_request_id = Some(self.pending_list_request_id.unwrap_or(0).max(ev.request_id));
+        }
         match ev.result {
             LiveBenchResult::Listed(Ok(inventory)) => {
                 if inventory.project_key != self.active_project_key {
@@ -2907,10 +2911,15 @@ impl BenchUi {
                 return Some(binding);
             }
         }
-        self.selected_bench()?.binding(role)
+        self.persisted_binding(role)
     }
 
     pub fn persisted_binding(&self, role: BindingRole) -> Option<&Binding> {
+        if let Some(live) = &self.live_inventory {
+            let id = self.selected_bench_id.as_deref()?;
+            return live.benches.iter().find(|b| b.bench_id == id)?
+                .bindings.iter().find(|binding| binding.role == role);
+        }
         self.selected_bench()?.binding(role)
     }
 
@@ -7514,6 +7523,7 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
             project_key: "proj-a".into(),
             observation: LiveBenchObservation { generation: 2, observed_at: 2.0, stale: false },
             benches: vec![LiveBenchEntry {
+                bindings: vec![Binding::new(BindingRole::Serial, CH340_ID, SERIALIZER)],
                 bench_id: "b1".into(),
                 alias: "dev-board".into(),
                 target_id: "t1".into(),
@@ -7552,7 +7562,7 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
         assert!(ui.apply_live_event(LiveBenchEvent {
             request_id: req2,
             project_key: "proj-a".into(),
-            result: LiveBenchResult::Listed(Ok(inv_ok)),
+            result: LiveBenchResult::Listed(Ok(inv_ok.clone())),
         }));
         assert!(ui.has_live_inventory());
         assert!(!ui.is_unavailable());
@@ -7573,5 +7583,24 @@ process.stdout.write(JSON.stringify({ constants, constantsHash: hash.toString(16
             ui.live_unavailable().map(|e| e.code.as_str()),
             Some(crate::bench_live::CODE_TOOL_NOT_IMPLEMENTED)
         );
+        assert_eq!(ui.persisted_binding(BindingRole::Serial).unwrap().stable_device_id, CH340_ID);
+        let old = ui.next_live_list_request("proj-a");
+        let write = ui.next_live_write_request("proj-a");
+        assert!(ui.apply_live_event(LiveBenchEvent {
+            request_id: write, project_key: "proj-a".into(),
+            result: LiveBenchResult::Unbound(Ok(Json::Null)),
+        }));
+        assert!(!ui.apply_live_event(LiveBenchEvent {
+            request_id: old, project_key: "proj-a".into(),
+            result: LiveBenchResult::Listed(Ok(inv_ok.clone())),
+        }));
+        let mut empty = inv_ok;
+        empty.benches.clear();
+        empty.bench_count = 0;
+        assert!(ui.apply_live_event(LiveBenchEvent {
+            request_id: write, project_key: "proj-a".into(),
+            result: LiveBenchResult::Listed(Ok(empty)),
+        }));
+        assert!(ui.persisted_binding(BindingRole::Serial).is_none());
     }
 }

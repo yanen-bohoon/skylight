@@ -146,7 +146,7 @@ test('private Windows child through local grants and binding to isolated handler
     if (behavior === 'wait') {
       const ctx = await entered.promise;
       assert.equal(ctx.start, undefined);
-      const change = host.registry.rename({ key: project.projectKey, name: 'Changed' });
+      const change = options.projects.rename({ key: project.projectKey, name: 'Changed' });
       assert.ok(ctx.signal.aborted);
       await change;
     }
@@ -163,7 +163,7 @@ test('private Windows child through local grants and binding to isolated handler
     assert.equal(await frame(action), 'succeeded');
     assert.equal(checks, 2);
     assert.equal(await frame(action, 'deny'), 'blocked');
-    assert.equal(await frame(action, 'revoke'), 'failed');
+    assert.equal(await frame(action, 'revoke'), 'blocked');
   }
   assert.equal(await frame('bench.bind'), 'blocked');
   assert.equal(await frame('bench.unbind'), 'blocked');
@@ -171,4 +171,102 @@ test('private Windows child through local grants and binding to isolated handler
   assert.deepEqual(effects, [['bench.identify', undefined, project.projectKey],
     ['logic.session', 'open', project.projectKey]]);
   assert.equal(events.length, 9);
+});
+
+test('a throwing emergency stop still aborts the session and closes once', async t => {
+  const { options, cleaned } = await fixture(t);
+  const controller = new AbortController();
+  const closed = Promise.withResolvers();
+  const session = { signal: controller.signal };
+  const host = createShellProjectHost({
+    ...options, createShellProjectGrants: () => ({}),
+    createBenchShellPipe({ createGrants }) {
+      return {
+        open() {
+          createGrants({ authenticatedPipe: () => ({ session }) });
+          return { closed: closed.promise, close() { controller.abort(); closed.resolve(); } };
+        },
+        emergencyStop() { throw new Error('stop failed'); },
+      };
+    },
+  });
+  await host.open();
+  assert.throws(() => host.emergencyStop(), /stop failed/);
+  assert.equal(session.signal.aborted, true);
+  assert.deepEqual(cleaned, [session]);
+  await assert.rejects(host.open(), /denied/);
+});
+
+test('final device revocation independently blocks all effects and records one denial', { skip: !available }, async t => {
+  const { options, project, events, effects } = await fixture(t);
+  const installRoot = project.folder;
+  const image = join(installRoot, 'SkylightShell.exe');
+  execFileSync('gcc', [join(import.meta.dirname, 'bench-shell-child.c'), '-o', image]);
+  writeFileSync(join(installRoot, 'fixture.txt'), 's1 bench.identify\n');
+  const done = Promise.withResolvers();
+  let checks = 0;
+  const host = createShellProjectHost({
+    ...options, createBenchShellPipe: undefined, createShellProjectGrants: undefined,
+    installRoot, sha256: createHash('sha256').update(readFileSync(image)).digest('hex'),
+    trustedInstall: file => file === image, withExclusiveLaunch(run) { run(); return true; },
+    authorizeDevice: () => ++checks === 1,
+    audit: { recordBestEffort(event) { events.push(event); done.resolve(); } },
+  });
+  t.after(() => host.emergencyStop());
+  const handle = await host.open();
+  await Promise.race([handle.closed, done.promise]);
+  handle.close();
+  await handle.closed;
+  assert.equal(checks, 2);
+  assert.deepEqual(effects, []);
+  assert.deepEqual(events.map(e => [e.outcome, e.code]), [['blocked', 'session/scope-required']]);
+});
+
+test('unconfirmed Windows cleanup aborts the signal and poisons all factories in that process', {
+  skip: !available, timeout: 20000,
+}, async t => {
+  const { project } = await fixture(t);
+  const image = join(project.folder, 'SkylightShell.exe');
+  execFileSync('gcc', [join(import.meta.dirname, 'bench-shell-child.c'), '-o', image]);
+  writeFileSync(join(project.folder, 'fixture.txt'), 's1 bench.list\n');
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire } from 'node:module';
+    import assert from 'node:assert/strict';
+    import { createShellProjectHost } from './host/shell-project-host.js';
+    const require = createRequire(import.meta.url);
+    const koffi = require('koffi');
+    const load = koffi.load;
+    koffi.load = (...args) => {
+      const lib = load(...args);
+      return { func(signature) {
+        const fn = lib.func(signature);
+        if (!signature.includes('WaitForSingleObject')) return fn;
+        return (handle, ms) => {
+          const actual = fn(handle, ms);
+          return ms === 1000 ? 258 : actual;
+        };
+      } };
+    };
+    const folder = process.argv[1];
+    const project = Object.freeze({ projectKey: 'lab', folder, signal: new AbortController().signal });
+    let signal, launches = 0;
+    const ready = Promise.withResolvers();
+    const options = {
+      installRoot: folder, sha256: process.argv[2], trustedInstall: () => true,
+      withExclusiveLaunch(run) { launches++; run(); return true; },
+      projects: { list: () => [{ key: 'lab', folders: [folder] }] },
+      currentProject: () => project, cleanup() {}, audit: { recordBestEffort() {} },
+      prepare(ctx) { signal = ctx.signal; ready.resolve(); }, authorizeDevice: () => true,
+      commit(ctx) { return ctx.start(() => ({ ok: true })); },
+    };
+    const host = createShellProjectHost(options);
+    const handle = await host.open();
+    await Promise.race([ready.promise, handle.closed]);
+    handle.close();
+    assert.equal(await handle.closed, 'cleanup-unconfirmed');
+    assert.equal(signal.aborted, true);
+    await assert.rejects(createShellProjectHost(options).open(), /denied/);
+    assert.equal(launches, 1);
+  `, project.folder, createHash('sha256').update(readFileSync(image)).digest('hex')],
+  { cwd: join(import.meta.dirname, '..'), timeout: 15000 });
 });

@@ -181,3 +181,21 @@ for (const [family, list, control] of [
     });
   }
 }
+
+test('invalid selector is redacted and failed actions retain only recognized codes', async t => {
+  const { run, log } = await fixture(t);
+  refused(await run({ action: 'private-secret' }));
+  for (const code of ['logic/timeout', 'logic/private-secret']) {
+    await run({ action: 'logic.session', operation: 'list' }, {
+      commit: () => ({ ok: false, error: { code, message: 'private-secret' } }),
+    });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const { entries } = await log.read();
+  assert.deepEqual(entries.map(row => [row.action, row.outcome, row.code]), [
+    ['shell-rejected', 'blocked', 'session/scope-required'],
+    ['logic.session', 'failed', 'logic/timeout'],
+    ['logic.session', 'failed', 'host/internal'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(entries), /private-secret/);
+});
