@@ -36,7 +36,7 @@ import {
 } from '../host/mcp-catalog.js';
 import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
 import { createBenchRegistry } from '../host/bench-registry.js';
-import { createFakeFileSystem, makeDocument } from './bench-registry-harness.mjs';
+import { createFakeFileSystem, makeBench, makeDocument } from './bench-registry-harness.mjs';
 import { createHostLink, createMcpServer, createStdioServer } from '../mcp/proxy.mjs';
 import { importSpecifiers } from './architecture-guards.mjs';
 
@@ -1127,4 +1127,27 @@ test('bench_resolve shares Host scope gates and leaves legacy debug params on th
   assert.equal(host.dispatches[0].body.params.deviceRef, refs.deviceRef);
   assert.equal(host.dispatches[0].body.client.kind, 'mcp');
   assert.equal(calls.length, 2);
+});
+
+test('Host bench_resolve accepts the same padded project as bench_list', async (t) => {
+  const record = makeBench({ projectKey: PROJECT_A });
+  const registry = { async list(projectKey) {
+    assert.equal(projectKey, PROJECT_A);
+    return { ok: true, benches: [record] };
+  } };
+  const discovery = createBenchDiscovery({
+    now: () => FIXED_NOW,
+    readDeviceDirectory: async () => ({ interfaces: [{
+      channel: 'serial', online: true, capabilities: ['serial'],
+      evidence: { role: 'serial', kind: 'usb-serial', identitySource: 'usb-descriptor-serial', serial: 'ABC123' },
+    }] }),
+  });
+  const bench = createBenchListService({ registry, discovery, now: () => FIXED_NOW });
+  const host = await startHost(t, { bench });
+  const args = { project: `  ${PROJECT_A}  ` };
+  const list = resultPayload(await mcpCall(host.baseUrl, host.token, 'bench_list', args));
+  const resolved = resultPayload(await mcpCall(host.baseUrl, host.token, 'bench_resolve', args));
+  assert.equal(list.projectKey, PROJECT_A);
+  assert.equal(resolved.ok, true, JSON.stringify(resolved));
+  assert.equal(resolved.benchId, list.benches[0].benchId);
 });

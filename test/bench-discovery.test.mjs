@@ -7,6 +7,7 @@ import {
   deriveBenchId,
 } from '../host/bench-contract.js';
 import { parseTargetDeviceRef, STM32U5A5_TARGET_PROFILE } from '../host/target-profile-registry.js';
+import { parseBenchResolveArguments } from '../host/bench-mcp-face.js';
 import { createHostEvidence } from '../host/bench-host-issuer.js';
 import { createStableDeviceId } from '../host/bench-identity.js';
 import { createBenchRegistry } from '../host/bench-registry.js';
@@ -1065,4 +1066,60 @@ test('bench_resolve rejects a replaced snapshot and inconsistent target referenc
   assert.equal((await resolve()).error.details.reason, 'stale-observation');
   const cancelled = await service.resolve({ projectKey: PROJECT_A, signal: AbortSignal.abort() });
   assert.equal(cancelled.error.details.reason, 'cancelled');
+});
+
+test('bench_resolve rejects hidden, inherited and accessor selectors before discovery', async () => {
+  const s = setup();
+  let reads = 0;
+  for (const args of [
+    Object.create({ role: 'rtt' }), Object.create({ role: 'debug' }),
+    Object.create({ benchId: s.benchA.benchId }),
+    Object.defineProperty({}, 'role', { value: 'rtt' }),
+    Object.defineProperty({}, 'benchId', { value: s.benchA.benchId }),
+    { get role() { return ++reads === 1 ? 'target' : 'rtt'; } },
+    { get benchId() { reads += 1; return s.benchA.benchId; } },
+    { set role(value) { reads += 1; } },
+    { [Symbol('selector')]: true },
+  ]) {
+    const result = await s.service.resolve({ projectKey: PROJECT_A, args });
+    assert.equal(result.error.code, 'tool/invalid-arguments');
+  }
+  assert.equal(reads, 0);
+  assert.equal(s.enumerationCalls, 0);
+});
+
+test('bench_resolve retains the validated selectors across async inventory reads', async () => {
+  const a = makeBench();
+  const b = makeBench({ mac: MAC_B, serial: 'OFFLINE', alias: 'other' });
+  const s = setup({ projects: { [PROJECT_A]: { [a.benchId]: a, [b.benchId]: b } } });
+  const args = Object.create(null);
+  args.project = ` ${PROJECT_A} `;
+  const pending = s.service.resolve({ projectKey: PROJECT_A, args });
+  args.benchId = a.benchId;
+  args.role = 'debug';
+  assert.equal((await pending).error.details.reason, 'multiple-benches');
+  let polluted;
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, 'benchId');
+  try {
+    Object.defineProperty(Object.prototype, 'benchId', { configurable: true, value: a.benchId });
+    polluted = parseBenchResolveArguments({}, PROJECT_A);
+  } finally {
+    if (previous) Object.defineProperty(Object.prototype, 'benchId', previous);
+    else delete Object.prototype.benchId;
+  }
+  assert.equal(polluted.ok, true);
+  assert.equal(Object.getPrototypeOf(polluted.value), null);
+  assert.equal(polluted.value.benchId, undefined);
+  delete args.role;
+  assert.equal((await s.service.resolve({ projectKey: PROJECT_A, args })).value.benchId, a.benchId);
+});
+
+test('bench_resolve rechecks refreshed observations against the caller clock', async () => {
+  const s = setup();
+  const now = s.clock.now() + s.discovery.staleAfterMs + 1;
+  const result = await s.service.resolve({ projectKey: PROJECT_A, now });
+  assert.equal(s.discovery.isStale(), false);
+  assert.equal(s.discovery.isStale(now), true);
+  assert.equal(result.error.code, 'bench/discovery-unavailable');
+  assert.equal(result.error.details.reason, 'stale-observation');
 });

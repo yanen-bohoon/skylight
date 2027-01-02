@@ -45,6 +45,7 @@ import {
   BENCH_MCP_ERROR_CODES,
   BENCH_REJECTION_AUDIT_SYMBOL,
   benchToolArgumentFailure,
+  parseBenchResolveArguments,
 } from './bench-mcp-face.js';
 import {
   INVALID_TOOL_NAME_MESSAGE,
@@ -759,9 +760,15 @@ export function createHostServer({
         }), entry.name));
     }
     if (entry.family === 'bench') {
-      const argFailure = benchToolArgumentFailure(entry.tool, args);
-      if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
       const resolving = entry.name === 'bench_resolve';
+      if (resolving) {
+        const parsed = parseBenchResolveArguments(args);
+        if (!parsed.ok) return mcpReply(id, mcpResult(parsed, entry.name));
+        args = parsed.value;
+      } else {
+        const argFailure = benchToolArgumentFailure(entry.tool, args);
+        if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
+      }
       if (!resolving && entry.name !== 'bench_list') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
           `${entry.name} is not implemented in this package yet`, {

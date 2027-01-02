@@ -231,10 +231,10 @@ function schemaProblem(schema, value, label) {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     if (schema.type !== 'object' && schema.properties === undefined) return null;
     for (const key of schema.required ?? []) {
-      if (value[key] === undefined || value[key] === null) return `argument ${label} missing required field ${key}`;
+      if (!Object.hasOwn(value, key) || value[key] === undefined || value[key] === null) return `argument ${label} missing required field ${key}`;
     }
     for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
-      if (value[key] === undefined) continue;
+      if (!Object.hasOwn(value, key)) continue;
       const problem = schemaProblem(propertySchema, value[key], `${label}.${key}`);
       if (problem !== null) return problem;
     }
@@ -267,11 +267,32 @@ function crossFieldProblem(toolName, args) {
   return null;
 }
 
-export function benchToolArgumentProblem(toolOrName, args) {
+// Resolve selectors are scalars. Capture descriptors before validation so neither
+// inherited fields nor later changes during asynchronous discovery can select a bench.
+function resolveSnapshot(args, projectKey) {
+  try {
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
+    const prototype = Object.getPrototypeOf(args);
+    if (prototype !== Object.prototype && prototype !== null) return null;
+    const snapshot = Object.create(null);
+    for (const key of Reflect.ownKeys(args)) {
+      const descriptor = Object.getOwnPropertyDescriptor(args, key);
+      if (typeof key !== 'string' || !descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return null;
+      snapshot[key] = descriptor.value;
+    }
+    if (!Object.hasOwn(snapshot, 'project')) snapshot.project = projectKey;
+    if (typeof snapshot.project === 'string') snapshot.project = snapshot.project.trim();
+    return Object.freeze(snapshot);
+  } catch {
+    return null;
+  }
+}
+
+function argumentProblem(toolOrName, args) {
   const tool = typeof toolOrName === 'string' ? BENCH_TOOLS_BY_NAME.get(toolOrName) : toolOrName;
   if (tool === undefined) return `unknown bench tool ${String(toolOrName)}`;
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
-  const project = args.project;
+  const project = Object.hasOwn(args, 'project') ? args.project : undefined;
   if (project === undefined || project === null) return 'missing required argument project';
   if (typeof project !== 'string') return 'project: projectKey must be a non-empty string';
   const projectProblem = mcpProjectKeyProblem(project);
@@ -282,10 +303,28 @@ export function benchToolArgumentProblem(toolOrName, args) {
   return crossFieldProblem(tool.name, args);
 }
 
+export function benchToolArgumentProblem(toolOrName, args) {
+  const name = typeof toolOrName === 'string' ? toolOrName : toolOrName?.name;
+  return argumentProblem(toolOrName, name === 'bench_resolve' ? resolveSnapshot(args) : args);
+}
+
+export function parseBenchResolveArguments(args, projectKey) {
+  const snapshot = resolveSnapshot(args, projectKey);
+  const problem = argumentProblem('bench_resolve', snapshot);
+  if (problem !== null) return argumentFailure('bench_resolve', problem);
+  if (projectKey !== undefined && snapshot.project !== projectKey) {
+    return argumentFailure('bench_resolve', 'project does not match projectKey');
+  }
+  return { ok: true, value: snapshot };
+}
+
 export function benchToolArgumentFailure(toolOrName, args) {
   const problem = benchToolArgumentProblem(toolOrName, args);
   if (problem === null) return null;
-  const tool = typeof toolOrName === 'string' ? toolOrName : toolOrName?.name;
+  return argumentFailure(typeof toolOrName === 'string' ? toolOrName : toolOrName?.name, problem);
+}
+
+function argumentFailure(tool, problem) {
   return {
     ok: false,
     error: {

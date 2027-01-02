@@ -11,6 +11,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   BENCH_ERROR_CODES,
+  BINDABLE_CHANNEL_ROLES,
   OPAQUE_REF_PATTERN,
   normalizeTargetId,
   CHANNEL_CARD_STATUSES,
@@ -25,7 +26,7 @@ import { createStableDeviceId } from './bench-identity.js';
 import {
   BENCH_LIST_AUDIT_ACTION,
   BENCH_RESOLVE_AUDIT_ACTION,
-  benchToolArgumentFailure,
+  parseBenchResolveArguments,
   BENCH_MCP_ERROR_CODES,
   BENCH_REJECTION_AUDIT_SYMBOL,
 } from './bench-mcp-face.js';
@@ -920,7 +921,11 @@ function resolveBoundBench(entries, records, { benchId, role = 'target' }) {
   const [entry] = matches;
   if (!entry) return reject(BENCH_MCP_ERROR_CODES.NOT_FOUND, 'bench-not-found');
   if (entry.ambiguous) return reject(BENCH_ERROR_CODES.DEVICE_AMBIGUOUS, 'device-ambiguous');
-  const card = role === 'target' ? null : entry.channels[role === 'probe' ? 'debug' : role];
+  const channel = role === 'probe' ? 'debug' : role;
+  if (role !== 'target' && (!BINDABLE_CHANNEL_ROLES.includes(role) || !Object.hasOwn(entry.channels, channel))) {
+    return reject('tool/invalid-arguments', 'invalid-role');
+  }
+  const card = role === 'target' ? null : entry.channels[channel];
   if (card?.occupied || (!entry.available && entry.occupied)) {
     return reject(BENCH_ERROR_CODES.DEVICE_IN_USE, 'channel-occupied');
   }
@@ -1446,15 +1451,8 @@ export function createBenchListService({
     signal = null,
   } = {}) {
     const resolving = tool === 'bench_resolve';
-    if (resolving) {
-      if (!isPlainObject(args) || (args.project !== undefined && args.project !== projectKey)) {
-        return failure('tool/invalid-arguments', 'Invalid bench resolution arguments', {
-          details: { reason: 'invalid-arguments', tool },
-        });
-      }
-      const invalid = benchToolArgumentFailure(tool, { project: projectKey, ...args });
-      if (invalid) return invalid;
-    }
+    const selectors = resolving ? parseBenchResolveArguments(args, projectKey) : null;
+    if (selectors && !selectors.ok) return selectors;
     const rejectRead = (fields) => recordRejectionAudit({ tool, ...fields });
     const at = Number.isFinite(clock) ? clock : now();
     const auditClient = auditClientOf(client);
@@ -1608,7 +1606,7 @@ export function createBenchListService({
       let result;
       if (signal?.aborted) {
         result = abortedFailure();
-      } else if (discovery.isStale?.() || (typeof discovery.snapshot === 'function'
+      } else if (discovery.isStale?.(at) || discovery.isStale?.() || (typeof discovery.snapshot === 'function'
         && discovery.snapshot()?.generation !== snapshot.generation)) {
         result = failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'Observation changed during resolution', {
           details: { reason: 'stale-observation' },
@@ -1618,7 +1616,7 @@ export function createBenchListService({
           details: { reason: 'registry-read-failed' },
         });
       } else {
-        result = resolveBoundBench(benchEntries, benchesRecords, args);
+        result = resolveBoundBench(benchEntries, benchesRecords, selectors.value);
       }
       if (!result.ok) {
         await rejectRead({ projectKey, auditClient, reason: result.error.details.reason, code: result.error.code });
