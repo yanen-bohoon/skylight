@@ -114,7 +114,7 @@ const MAX_CSV_LABEL_LEN: usize = 128;
 /// Pixel threshold for grabbing T1/T2 cursor handles.
 const CURSOR_GRAB_PX: f32 = 10.0;
 
-const DEFAULT_CHANNEL_NAMES: [&str; 16] = [
+pub(crate) const DEFAULT_CHANNEL_NAMES: [&str; 16] = [
     "D0 · SPI_SCK",
     "D1 · SPI_CS#",
     "D2 · SPI_MOSI",
@@ -1425,7 +1425,8 @@ pub trait LogicDataSource {
     fn capture(&mut self, req: &LogicCaptureRequest) -> Result<LogicCapture, String>;
 }
 
-/// Deterministic mock data source for pure Rune UI preview and unit/offscreen testing.
+/// Deterministic mock data source for unit/offscreen testing only (excluded from production builds).
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct MockLogicDataSource {
     pub overflow: bool,
@@ -1442,6 +1443,7 @@ pub struct MockLogicDataSource {
     pub seed_offset: u64,
 }
 
+#[cfg(test)]
 impl Default for MockLogicDataSource {
     fn default() -> Self {
         Self {
@@ -1459,6 +1461,7 @@ impl Default for MockLogicDataSource {
     }
 }
 
+#[cfg(test)]
 impl MockLogicDataSource {
     pub fn with_overflow(mut self, counters: HardwareCounters) -> Self {
         self.overflow = counters.has_anomaly();
@@ -1609,6 +1612,7 @@ impl MockLogicDataSource {
     }
 }
 
+#[cfg(test)]
 impl LogicDataSource for MockLogicDataSource {
     fn source_label(&self) -> &str {
         "Mock 本地预览夹具（非真实设备）"
@@ -2994,8 +2998,57 @@ impl LogicAnalyzerState {
         state
     }
 
+    #[cfg(test)]
     pub fn mock(width: LogicWidth) -> Self {
         Self::from_source(Box::new(MockLogicDataSource::default()), width)
+    }
+
+    /// Build a live (non-mock) state from a real Host `logic.read samples` capture.
+    /// Does not attach any mock generator; subsequent captures are driven asynchronously
+    /// through `logic_live`.
+    pub fn from_live_capture(capture: LogicCapture) -> Self {
+        struct LiveReadonlySource;
+        impl LogicDataSource for LiveReadonlySource {
+            fn source_label(&self) -> &str {
+                "Host Logic"
+            }
+            fn capture(&mut self, _req: &LogicCaptureRequest) -> Result<LogicCapture, String> {
+                Err("请通过真实 Host 异步会话发起抓取（生产模式禁止 Mock）".to_string())
+            }
+        }
+        let width = capture.width;
+        let len = capture.samples.len();
+        let (cursor_a_idx, cursor_b_idx) = (0, len);
+        let mut state = Self {
+            requested_width: width,
+            mode: capture.mode,
+            clock: capture.clk_src,
+            show_decode: true,
+            obs_open: false,
+            view_start_idx: 0,
+            view_end_idx: len,
+            cursor_a_idx,
+            cursor_b_idx,
+            measure_channel: 0,
+            hover_idx: None,
+            drag_mode: DragMode::None,
+            capture,
+            capture_count: 1,
+            capturing: false,
+            op_logs: Vec::new(),
+            next_op_seq: 1,
+            last_status: None,
+            last_csv: None,
+            source_label: "Host Logic".to_string(),
+            source_is_mock: false,
+            trace_truncated: false,
+            meas_cache: std::cell::RefCell::new(None),
+            meas_recompute_count: std::cell::Cell::new(0),
+            last_geom: std::cell::Cell::new(compute_waveform_geometry(640.0, 320.0, width)),
+            source: Box::new(LiveReadonlySource),
+        };
+        state.record_capture_fact();
+        state
     }
 
     fn trim_op_logs(&mut self) {
@@ -5234,11 +5287,11 @@ mod tests {
         s.host_running = true;
         s.host_sessions_loaded = true;
         s.host_sessions = vec![
-            crate::r1_scene_session("la-1", "Mock 逻辑预览", "MOCK", 0, "preview", "logic", "open", "online", "human", "", 1730000000000.0),
+            crate::r1_scene_session("logic-test-1", "Logic Test Session", "TEST", 0, "preview", "logic", "open", "online", "human", "", 1730000000000.0),
             crate::r1_scene_session("s2", "串口日志镜像", "SIM_UART", 115200, "preview", "serial", "open", "online", "human", "", 1730000000000.0),
         ];
-        s.host_tabs = vec!["la-1".into(), "s2".into()];
-        s.host_selected = Some("la-1".into());
+        s.host_tabs = vec!["logic-test-1".into(), "s2".into()];
+        s.host_selected = Some("logic-test-1".into());
         let mut buf = crate::SessionBuffer::default();
         buf.lines.push_back(crate::log_model::LogLine::new(
             1,

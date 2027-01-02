@@ -89,15 +89,19 @@ const BENCH_DEFINITIONS = [
   {
     name: 'bench_list',
     phase: BENCH_TOOL_PHASE.IMPLEMENTED,
-    description: 'Read-only project bench inventory: bound benches and observed candidates with per-channel '
-      + 'liveState, verified/unverified capabilities, executable actions, preconditions and reasons. Redacted; '
-      + 'never opens devices, creates sessions, writes bindings or identifies targets. '
+    description: 'Read-only project inventory of bound benches, candidates and current channel capabilities. '
       + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['project'],
-      properties: { project: projectSchema },
+      properties: {
+        project: projectSchema,
+        includeBindings: {
+          type: 'boolean',
+          description: 'Include persisted benches[].bindings (role, stableDeviceId, identitySource) for probe, serial, power and logic, even offline.',
+        },
+      },
     },
   },
   {

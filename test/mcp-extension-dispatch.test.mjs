@@ -1238,6 +1238,9 @@ test('Host bench_resolve accepts the same padded project as bench_list', async (
   const host = await startHost(t, { bench });
   const args = { project: `  ${PROJECT_A}  ` };
   const list = resultPayload(await mcpCall(host.baseUrl, host.token, 'bench_list', args));
+  assert.equal(Object.hasOwn(list.benches[0], 'bindings'), false);
+  const readback = resultPayload(await mcpCall(host.baseUrl, host.token, 'bench_list', { ...args, includeBindings: true }));
+  assert.deepEqual(readback.benches[0].bindings, record.bindings);
   const resolved = resultPayload(await mcpCall(host.baseUrl, host.token, 'bench_resolve', args));
   assert.equal(list.projectKey, PROJECT_A);
   assert.equal(resolved.ok, true, JSON.stringify(resolved));
