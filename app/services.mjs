@@ -671,7 +671,7 @@ export function createHostServices({
     }) : inventory;
     if (benchPolicy.benchResolve) {
       bench = createBenchIdentifyService({
-        control: bench, publishEvidence: evidence.publishEvidence, backend: benchIdentifyBackend,
+        control: bench, publishEvidence: evidence.publishEvidence, backend: benchIdentifyBackend, now,
         debugEnabled: () => debugOpenOcdEnabled(env), authorizeHostAction, controlAuthorizer, audit: hostAudit,
       });
     }

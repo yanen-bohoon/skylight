@@ -61,7 +61,7 @@ test('only reads chip and UID on the reserved probe and redacts audits', async (
   });
   assert.deepEqual(events, [
     'probe-read-authorized', ['reserve', probe], ['start', probe],
-    'read_memory 0xe0044000 32 1', 'read_memory 0x0bfa0700 32 3', 'kill', 'identified', 'release',
+    'read_memory 0xe0044000 32 1', 'read_memory 0x0bfa0700 32 3', 'kill', 'identified', 'release', 'tree-exit-confirmed', 'identity-returned',
   ]);
   assert.ok(grants.length >= 5);
   for (const request of grants) assert.deepEqual(request, { action: 'probe', impacts: ['read'], deviceId: probe.probeRef });
@@ -141,11 +141,12 @@ test('unconfirmed exit holds reservation even when kill fails', async () => {
   tree.killTree = () => { throw new Error('sensitive'); };
   const exit = Promise.withResolvers();
   tree.exited = exit.promise;
-  assert.equal((await run()).error.details.reason, 'tree-exit-unconfirmed');
+  assert.equal((await run()).error.details.reason, 'timeout');
+  assert.ok(events.includes('tree-exit-unconfirmed'));
   assert.ok(!events.includes('release'));
   exit.resolve(true);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(events.at(-1), 'release');
+  assert.deepEqual(events.slice(-2), ['release', 'tree-exit-confirmed']);
 });
 
 test('runtime version, chip and exact word count are required', async () => {
@@ -161,7 +162,7 @@ test('runtime version, chip and exact word count are required', async () => {
     tree.read = () => ++reads === 1 ? chip : raw;
     assert.equal((await run()).error.code, 'bench/target-unverified');
     assert.equal(reads, expectedReads);
-    assert.deepEqual(events.slice(-3, -1), ['kill', 'release']);
+    assert.deepEqual(events.slice(-4, -1), ['kill', 'release', 'tree-exit-confirmed']);
   }
 });
 
@@ -175,7 +176,7 @@ test('Host token revocation between chip and UID prevents the second read', asyn
     return '0x481';
   };
   assert.equal((await run()).error.details.reason, 'probe-read-denied');
-  assert.deepEqual(events.slice(-4), ['read_memory 0xe0044000 32 1', 'kill', 'release', 'probe-read-denied']);
+  assert.deepEqual(events.slice(-5), ['read_memory 0xe0044000 32 1', 'kill', 'release', 'tree-exit-confirmed', 'probe-read-denied']);
 });
 
 test('a refused launch releases its lease and redacts the error', async () => {
@@ -242,7 +243,7 @@ test('HostAuditLog accepts identify and records scope and validation codes witho
   assert.equal((await run({ project: args.project })).error.code, 'tool/invalid-arguments');
   assert.equal((await run({})).error.code, 'tool/invalid-arguments');
   assert.deepEqual(document.entries.map(row => row.code), [
-    null, null, 'bench/scope-required', 'bench/scope-required', 'tool/invalid-arguments',
+    null, null, null, null, 'bench/scope-required', 'bench/scope-required', 'tool/invalid-arguments',
   ]);
   assert.ok(document.entries.every(row => row.action === 'bench.identify' && row.project === args.project));
   assert.doesNotMatch(JSON.stringify(document), /ABC123|12345678|candidate-secret|read_memory/u);
@@ -288,7 +289,7 @@ test('identify keeps lowercase USB aliases locked through confirmed tree exit', 
   lock.release('competitor', token);
 });
 
-async function connected({ backend, change, publish, extra = [], occupied = false } = {}) {
+async function connected({ backend, change, publish, extra = [], occupied = false, now, timeoutMs } = {}) {
   const fixture = setup();
   const { deps, ctx } = fixture;
   const lock = new PhysicalPortLock();
@@ -309,7 +310,7 @@ async function connected({ backend, change, publish, extra = [], occupied = fals
   const inventory = createBenchListService({ discovery, registry, audit: deps.audit });
   const control = createBenchControl({ inventory, physicalPortLock: lock, occupied: () => false });
   const bench = createBenchIdentifyService({
-    control, debugEnabled: deps.debugEnabled, audit: deps.audit,
+    control, now, timeoutMs, debugEnabled: deps.debugEnabled, audit: deps.audit,
     authorizeHostAction, controlAuthorizer: { authorize: deps.authorize },
     backend: backend === undefined ? deps.backend : backend,
     publishEvidence(entry) {
@@ -364,7 +365,9 @@ test('stale snapshot, revoked access, failed audit or refused evidence cannot re
 });
 
 test('MCP identify requires project scope and returns evidence under the shared reservation', async t => {
-  const { bench, published, input, deps } = await connected({ change(raw) {
+  let clock = 10000;
+  const now = () => clock;
+  const { bench, published, input, deps, events } = await connected({ now, change(raw) {
     delete raw.clues.profileRef;
     raw.evidence.kind = 'pnp-serial';
     raw.evidence.identitySource = 'pnp-serial-verified';
@@ -373,12 +376,13 @@ test('MCP identify requires project scope and returns evidence under the shared 
   const rootToken = Buffer.alloc(32, 7).toString('base64url');
   const clientRegistry = new ClientRegistry({ rootToken });
   const { token } = clientRegistry.register({ kind: 'mcp', projectKey: args.project, pid: 777, agent: 'test' });
-  const server = createHostServer({ bench, clientRegistry, deploymentPolicy: { benchResolve: true } });
+  const server = createHostServer({ bench, clientRegistry, now, deploymentPolicy: { benchResolve: true } });
   const port = await server.listen();
   t.after(() => server.close());
-  async function call(auth, params) {
+  async function call(auth, params, deadline) {
     const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
-      method: 'POST', headers: { 'content-type': 'application/json', [TOKEN_HEADER]: auth },
+      method: 'POST', headers: { 'content-type': 'application/json', [TOKEN_HEADER]: auth,
+        ...(deadline === undefined ? {} : { 'x-skylight-deadline-at': deadline }) },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
         params: { name: 'bench_identify', arguments: params } }),
     });
@@ -388,6 +392,22 @@ test('MCP identify requires project scope and returns evidence under the shared 
   }
   assert.equal((await call(token, { ...input, project: 'project-b' })).error.code, 'session/scope-required');
   assert.equal((await call(rootToken, input)).error.code, 'bench/scope-required');
+  for (const invalid of ['', 'never', '-5', '1.5', '9007199254740992']) {
+    assert.equal((await call(token, input, invalid)).error.details.reason, 'invalid-deadline');
+  }
+  assert.equal((await call(token, input, '1')).error.details.reason, 'timeout');
+  const record = deps.audit.recordBestEffort;
+  for (const [offset, deadline] of [[1000, '11000'], [3000, undefined], [3000, '99999']]) {
+    clock = 10000;
+    deps.audit.recordBestEffort = entry => {
+      if (entry.details.reason === 'probe-read-authorized') clock += offset;
+      return record(entry);
+    };
+    assert.equal((await call(token, input, deadline)).error.details.reason, 'timeout');
+  }
+  deps.audit.recordBestEffort = record;
+  assert.equal(events.some(e => e[0] === 'start'), false);
+  assert.deepEqual(published, []);
   const result = await call(token, { ...input, project: '  ' + input.project + '  ' });
   assert.deepEqual(result, { ok: true, verified: true, profileRef: candidate.profileRef,
     targetId: 'stm32u5a5:12345678000000019abcdef0' });
@@ -446,7 +466,7 @@ test('confirmed exit bounds final audit and releases once without late publicati
     await reached.promise;
     assert.ok(events.includes('kill') && !events.includes('release'));
     if (abort) controller.abort();
-    assert.equal((await pending).error.details.reason, abort ? 'cancelled' : 'audit-unavailable');
+    assert.equal((await pending).error.details.reason, abort ? 'cancelled' : 'timeout');
     stalled.resolve(true);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(events.filter(e => e === 'release').length, 1);
@@ -476,7 +496,7 @@ test('stalled pre-audit is bounded and cancellation never reserves, starts or pu
       const timer = setTimeout(() => reject(new Error('pre-audit did not stop')), 700);
       pending.finally(() => clearTimeout(timer));
     })]);
-    assert.equal(result.error.details.reason, mode === 'deadline' ? 'audit-unavailable' : 'cancelled');
+    assert.equal(result.error.details.reason, mode === 'deadline' ? 'timeout' : 'cancelled');
     assert.equal(audits.at(-1).outcome, 'failed');
     assert.equal(audits.at(-1).code, result.error.code);
     stalled.resolve(true);
@@ -503,10 +523,164 @@ test('failed post-audit decisions append the actual terminal outcome after relea
     const result = await run();
     assert.equal(result.error.details.reason, reason);
     assert.equal(events.includes('publish-attempt'), reason === 'evidence-rejected');
-    assert.deepEqual(events.slice(-2), ['release', reason]);
+    assert.deepEqual(events.slice(-3), ['release', 'tree-exit-confirmed', reason]);
     assert.equal(audits.at(-1).outcome, 'failed');
     assert.equal(audits.at(-1).code, result.error.code);
     assert.equal(audits.at(-1).details.reason, reason);
     assert.doesNotMatch(JSON.stringify(audits), /ABC123|12345678|candidate-secret/u);
   }
+});
+
+test('one absolute deadline covers queue, lookup, reservation, launch and publication', async () => {
+  for (const stage of ['header', 'queue', 'local', 'lookup', 'pre-audit', 'reserve', 'start', 'publish']) {
+    const { deps, ctx, run, events, audits } = setup();
+    let time = 10000;
+    deps.now = () => time;
+    deps.timeoutMs = 500;
+    ctx.startedAt = stage === 'queue' ? 9500 : 9800;
+    ctx.deadlineAt = stage === 'header' ? time : stage === 'local' ? 12000 : 10200;
+    let lookups = 0;
+    deps.resolveCandidate = () => {
+      lookups++;
+      if (stage === 'lookup') time = 10200;
+      if (stage === 'local') time = 10300;
+      return candidate;
+    };
+    const record = deps.audit.recordBestEffort;
+    deps.audit.recordBestEffort = entry => {
+      if (stage === 'pre-audit' && entry.details.reason === 'probe-read-authorized') time = 10200;
+      if (stage === 'publish' && entry.details.reason === 'identified') time = 10200;
+      return record(entry);
+    };
+    const reserve = deps.reserve;
+    let reserved = false;
+    deps.reserve = plan => {
+      reserved = true;
+      if (stage === 'reserve') time = 10200;
+      return reserve(plan);
+    };
+    deps.authorize = () => {
+      if (stage === 'start' && reserved) time = 10200;
+      return { ok: true };
+    };
+    deps.publishEvidence = () => assert.fail('expired publication');
+    const result = await run();
+    assert.equal(result.error.details.reason, 'timeout', stage);
+    assert.equal(lookups, ['queue', 'header'].includes(stage) ? 0 : 1);
+    assert.equal(reserved, ['start', 'reserve', 'publish'].includes(stage));
+    assert.equal(events.some(e => e[0] === 'start'), stage === 'publish');
+    assert.equal(events.includes('release'), reserved);
+    assert.equal(audits.at(-1).details.reason, 'timeout');
+  }
+});
+
+test('lookup cancellation and timeout detach from a shared list audit without rolling back the newer generation',
+  { timeout: 4000 }, async () => {
+    for (const abort of [true, false]) {
+      const { bench, deps, ctx, controller, events, published, identify } = await connected();
+      const entered = Promise.withResolvers();
+      const pending = Promise.withResolvers();
+      await bench.refresh();
+      const generations = [];
+      deps.audit.recordBestEffort = entry => {
+        if (entry.sessionId !== 'bench_list') return true;
+        generations.push(entry.details.generation);
+        if (generations.length === 1) {
+          entered.resolve();
+          return pending.promise;
+        }
+        return true;
+      };
+      ctx.deadlineAt = Date.now() + (abort ? 3000 : 100);
+      const result = identify();
+      await entered.promise;
+      if (abort) controller.abort();
+      assert.equal((await result).error.details.reason, abort ? 'cancelled' : 'timeout');
+      await bench.refresh();
+      const list = () => bench.list({ projectKey: args.project, scope: ctx.scope });
+      assert.ok((await list()).ok);
+      pending.resolve(true);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok((await list()).ok);
+      assert.equal(generations.length, 2);
+      assert.ok(generations[1] > generations[0]);
+      assert.ok(!events.some(e => e[0] === 'start'));
+      assert.deepEqual(published, []);
+    }
+  });
+
+test('interrupted read returns before cleanup and audit, retaining the physical lock through late exit',
+  { timeout: 4000 }, async () => {
+    for (const abort of [true, false]) {
+      const { ctx, deps, controller, tree, lock, identify, published } = await connected();
+      const entered = Promise.withResolvers();
+      const read = Promise.withResolvers();
+      const exit = Promise.withResolvers();
+      const audit = Promise.withResolvers();
+      const reasons = [];
+      let kills = 0;
+      let reads = 0;
+      tree.read = () => { reads++; entered.resolve(); return read.promise; };
+      tree.killTree = () => { kills++; };
+      tree.exited = exit.promise;
+      deps.audit.recordBestEffort = entry => {
+        reasons.push(entry.details.reason);
+        return entry.details.reason === 'probe-read-authorized' ? true : audit.promise;
+      };
+      ctx.deadlineAt = Date.now() + (abort ? 3000 : 100);
+      const pending = identify();
+      await entered.promise;
+      if (abort) controller.abort();
+      const result = await pending;
+      assert.equal(result.error.details.reason, abort ? 'cancelled' : 'timeout');
+      assert.equal(kills, 1);
+      assert.ok(reasons.includes(result.error.details.reason));
+      assert.ok(reasons.includes('tree-exit-unconfirmed'));
+      const acquire = () => lock.acquire(['probeRef:' + candidate.probeRef], { ownerId: 'other' });
+      assert.equal(acquire(), null);
+      read.resolve('0x481');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(reads, 1);
+      assert.equal(acquire(), null);
+      exit.resolve(true);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(acquire());
+      assert.equal(reasons.at(-1), 'tree-exit-confirmed');
+      audit.resolve(true);
+      assert.deepEqual(published, []);
+    }
+  });
+
+test('a reservation resolved after cancellation is released without starting a tree', async () => {
+  const { controller, deps, run, events } = setup();
+  const entered = Promise.withResolvers();
+  const lease = Promise.withResolvers();
+  deps.reserve = () => { entered.resolve(); return lease.promise; };
+  const pending = run();
+  await entered.promise;
+  controller.abort();
+  assert.equal((await pending).error.details.reason, 'cancelled');
+  lease.resolve({ release: () => events.push('late-release') });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['probe-read-authorized', 'cancelled', 'late-release']);
+});
+
+test('negative tree exit confirmation keeps the probe quarantined and never publishes', async () => {
+  const { tree, lock, identify, published, audits } = await connected();
+  tree.exited = Promise.resolve(false);
+  assert.equal((await identify()).error.details.reason, 'tree-exit-unconfirmed');
+  assert.equal(lock.acquire(['probeRef:' + candidate.probeRef], { ownerId: 'other' }), null);
+  assert.ok(audits.every(row => row.details.reason !== 'tree-exit-confirmed'));
+  assert.deepEqual(published, []);
+});
+
+test('a new generation during pre-audit vetoes launch even if the probe ID is unchanged', async () => {
+  const { bench, deps, events, identify, published } = await connected();
+  deps.audit.recordBestEffort = async entry => {
+    if (entry.details.reason === 'probe-read-authorized') await bench.refresh();
+    return true;
+  };
+  assert.equal((await identify()).ok, false);
+  assert.equal(events.some(e => e[0] === 'start'), false);
+  assert.deepEqual(published, []);
 });
