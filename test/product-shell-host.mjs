@@ -60,11 +60,12 @@ const [, , payload, work, mode] = process.argv;
     assert.equal(interrupted, !emergencyOnly);
     assert.equal(host.services.logic.sessions().length, 0);
     if (!emergencyOnly) {
+      assert.equal(await host.services.audit.ensureWritable(), true);
       const { entries } = JSON.parse(readFileSync(join(dataDir, 'host-audit.json'), 'utf8'));
       const ui = entries.filter(e => e.sessionId.startsWith('shell-'));
       assert.ok(ui.some(e => e.action === 'shell-rejected' && e.outcome === 'blocked'));
       for (const action of ['bench.bind', 'bench.unbind', 'bench.identify']) {
-        assert.equal(ui.filter(e => e.action === action && e.outcome === 'succeeded').length, 5);
+        assert.equal(ui.filter(e => e.action === action && e.outcome === 'succeeded').length, 5, action + JSON.stringify(ui.map(e => [e.action, e.outcome])));
       }
       assert.ok(ui.every(e => e.project === 'lab' && e.actor === 'human' && e.clientKind === 'shell'));
       assert.ok(ui.some(e => e.action === 'logic.capture' && e.details.action === 'start_stream'));

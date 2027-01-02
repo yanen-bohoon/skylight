@@ -209,6 +209,10 @@ export class LogicAnalyzerService {
         reason: 'authorization-context-missing',
       }, { executed: false, outcome: 'not-executed' });
     }
+    if (ctx.uiOwner && session && this.#owners.get(session) !== ctx.uiOwner) {
+      return logicError(LOGIC_ERROR_CODES.AUTHORIZATION_DENIED, 'Logic session belongs to another client',
+        { reason: 'session-owner-mismatch' }, { executed: false, outcome: 'not-executed' });
+    }
     const auth = authorizeHostAction(ctx, {
       action: 'logic',
       impacts: [...impacts],

@@ -37,7 +37,7 @@ export function shellHandlers({ controlAuthorizer, bench, logic, policy, shellCo
             if (release === null) return failure('device/busy', 'Bench binding change in progress');
           }
           return await ctx.start(() => logic.command({
-            ctx: { scope, liveAuthorize, controlAuthorizer, signal, isCurrent: live },
+            ctx: { scope, liveAuthorize, controlAuthorizer, signal, uiOwner: signal, isCurrent: live },
             action, params, client,
           }));
         } finally {

@@ -177,6 +177,26 @@ test('project revocation cancels a blocked request and releases the owned Logic 
   assert.equal((await select(token, second.key)).ok, false);
 });
 
+test('UI cannot take over or stop another client’s Logic session in the same project', async t => {
+  const { services, launch, request, select, key, counts, ui } = await fixture(t);
+  const scope = { level: 'project', projectKey: key };
+  const client = { kind: 'mcp', pid: process.pid };
+  const opened = await services.logic.command({
+    action: 'logic.session', client,
+    ctx: { scope, controlAuthorizer: services.controlAuthorizer, liveAuthorize: () => ({ scope, record: client }) },
+    params: { projectKey: key, action: 'open', deviceRef: 'skylight-probe:' + SERIAL_A },
+  });
+  assert.equal(opened.ok, true);
+  const { token } = launch();
+  const { generation } = (await select(token)).value;
+  const denied = await request(token, 'logic.session', generation,
+    { action: 'close', projectKey: key, sessionId: opened.value.sessionId });
+  assert.equal(denied.ok, false);
+  assert.equal((await ui.stop(token)).ok, true);
+  assert.equal(counts().closes, 0);
+  assert.equal(services.logic.sessions().length, 1);
+});
+
 test('ordinary Host endpoints cannot mint or substitute a UI session', async t => {
   const { ui, launch, key, counts } = await fixture(t);
   const server = createHostServer({ uiSession: ui });

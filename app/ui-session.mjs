@@ -122,9 +122,13 @@ export function createUiSession(options) {
         commit(context, input) {
           const isCurrent = () => hasAccess(session, context);
           const start = effect => isCurrent() && gate.commit(peer, context, effect);
-          state.operation = handlers.commit(Object.freeze({ ...context, pid: peer.pid, isCurrent, start,
+          const operation = handlers.commit(Object.freeze({ ...context, pid: peer.pid, isCurrent, start,
             grant: { gate, connection: peer, context } }), input);
-          return state.operation;
+          // Enumeration can stall independently of closing the owned device.
+          if (action !== 'bench.list' && !(action === 'logic.session' && selector.operation === 'list')) {
+            state.operation = operation;
+          }
+          return operation;
         },
       });
     } finally { active = false; busy = false; }
