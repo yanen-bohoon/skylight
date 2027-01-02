@@ -4,6 +4,8 @@ import { mkdtempSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createShellProjectGrants } from '../host/shell-project-grants.js';
+import { createBenchRegistry } from '../host/bench-registry.js';
+import { createFakeFileSystem, makeBench, hostEvidenceFor } from './bench-registry-harness.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'shell-grants-'));
@@ -20,15 +22,20 @@ function fixture(t) {
     isCurrent: () => state.live,
   });
   const options = {
-    connection, authenticatedPipe: peer => peer === connection ? state.pipe : null,
+    connection,
     registeredProjects: () => state.projects,
   };
   function request(action = 'bench.list', operation, extra = {}) {
-    const selector = { action, operation };
-    const gate = createShellProjectGrants({ ...options, selector, ...extra });
+    const selector = Object.freeze({ action, operation });
+    const launch = state.pipe;
+    const proof = Object.freeze({ connection, session: launch.session, selector });
+    const pipe = Object.freeze({ ...launch, request: proof });
+    const authenticatedPipe = peer => peer === connection && state.pipe === launch ? pipe : null;
+    const replay = overrides => createShellProjectGrants({ ...options, selector, authenticatedPipe, ...extra, ...overrides });
+    const gate = replay();
     const context = Object.freeze({ ...scope, ...selector });
     return {
-      gate, context,
+      gate, context, replay, pipe,
       check: () => gate.hasAccess(session, context),
       write: () => gate.hasWriteAccess(session, context),
       commit: start => gate.commit(connection, context, start),
@@ -142,5 +149,85 @@ for (const [reason, invalidate] of [
     f.state.live = true;
     assert.equal(read.check(), false);
     assert.equal(write.write(), false);
+    assert.equal(write.replay().hasWriteAccess(f.session, write.context), false);
   });
 }
+
+test('one Host frame permits a single commit across competing gates, including reentry', async t => {
+  const { request, session, connection } = fixture(t);
+  const r = request('bench.bind');
+  const gates = [r.gate, r.replay(), r.replay()];
+  for (const gate of gates) assert.equal(gate.hasWriteAccess(session, r.context), true);
+  let effects = 0;
+  const results = await Promise.all(gates.map(async gate => {
+    await Promise.resolve();
+    return gate.commit(connection, r.context, () => {
+      effects++;
+      for (const other of gates) assert.equal(other.commit(connection, r.context, assert.fail), false);
+      return true;
+    });
+  }));
+  assert.equal(effects, 1);
+  assert.equal(results.filter(Boolean).length, 1);
+  assert.equal(r.replay().hasWriteAccess(session, r.context), false);
+  const next = request('bench.bind');
+  assert.equal(next.write(), true);
+  assert.equal(next.commit(() => true), true);
+});
+
+test('a new gate cannot rebase an admitted request onto a replacement registry snapshot', t => {
+  const { request, state, session } = fixture(t);
+  const r = request('bench.bind');
+  assert.equal(r.write(), true);
+  state.projects = Object.freeze([...state.projects]);
+  assert.equal(r.replay().hasWriteAccess(session, r.context), false);
+  assert.equal(r.commit(assert.fail), false);
+});
+
+test('the authenticated frame pins selector, connection and session before the first check', t => {
+  const { session, request } = fixture(t);
+  const r = request('bench.list');
+  const bind = Object.freeze({ action: 'bench.bind' });
+  const altered = r.replay({ selector: bind });
+  assert.equal(altered.hasWriteAccess(session, Object.freeze({ ...r.context, ...bind })), false);
+  const proof = r.pipe.request;
+  for (const bad of [undefined, { ...proof }, Object.freeze({ ...proof, connection: {} }),
+    Object.freeze({ ...proof, session: Object.freeze({ ...session }) }), Object.freeze({ ...proof, selector: bind })]) {
+    const pipe = Object.freeze({ ...r.pipe, request: bad });
+    assert.equal(r.replay({ authenticatedPipe: () => pipe }).hasAccess(session, r.context), false);
+  }
+  assert.equal(r.check(), true);
+});
+
+test('BenchRegistry final CAS veto after revocation leaves no committed file or revision', async t => {
+  const { session, request, state } = fixture(t);
+  const fs = createFakeFileSystem();
+  const registry = createBenchRegistry({ path: '/virtual/benches.json', fs, platform: 'linux' });
+  const projectKey = session.projectKey;
+  const bench = makeBench({ projectKey });
+  const args = { projectKey, expectedRevision: 0, bench, hostEvidence: hostEvidenceFor(bench) };
+  const r = request('bench.bind');
+  assert.equal(r.write(), true);
+  let attempts = 0;
+  const denied = await registry.put(args, async revision => {
+    assert.equal(revision, 0);
+    assert.equal(r.write(), true);
+    state.live = false;
+    return () => {
+      attempts++;
+      return r.commit(assert.fail);
+    };
+  });
+  assert.equal(attempts, 1);
+  assert.equal(denied.ok, false);
+  assert.equal(fs.renames.length, 0);
+  assert.equal(fs.files.size, 0);
+
+  state.live = true;
+  const next = request('bench.bind');
+  assert.equal(next.write(), true);
+  const accepted = await registry.put(args, async () => () => next.commit(() => true));
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.revision, 1);
+  assert.equal(fs.renames.length, 1);
+});

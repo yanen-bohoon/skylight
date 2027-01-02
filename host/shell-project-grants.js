@@ -49,28 +49,30 @@ function resolveProject(projects, session) {
   return matched ? JSON.stringify([workspace.identity, roots]) : null;
 }
 
-// Construct once per private-pipe request, before queueing. Only Host maps the
-// request number to a selector. authenticatedPipe looks up the connection by
-// identity and returns a stable OS-verified launch record for this generation.
+// The Host creates one frozen request { connection, session, selector } per
+// accepted frame, before queueing. Reuse that identity across all gate instances
+// and retries. Only authenticatedPipe may supply it, never the caller. Session
+// identity pins the project, generation and abort signal. The selector is frozen.
+const frames = new WeakMap();
+
 // registeredProjects returns a stable immutable ProjectRegistry.list() snapshot
 // per revision, invalidated synchronously before mutation. Abort the session on
 // switch, disconnect, revocation or emergency stop. No RPC or token fallback.
 export function createShellProjectGrants({ connection, selector, authenticatedPipe, registeredProjects } = {}) {
-  let pipe, session, projects, identity, action, operation, write;
-  let active = false;
+  let pipe, request, session, frame, action, operation, write;
   let bound;
-  let consumed = false;
+  const owner = Symbol();
 
   function current() {
-    if (!active) return false;
+    if (!frame || frame.revoked || (frame.owner && frame.owner !== owner)) return false;
     try {
-      active = authenticatedPipe(connection) === pipe && pipe.session === session
-        && registeredProjects() === projects && resolveProject(projects, session) === identity
-        && pipe.isCurrent() === true && !session.signal.aborted;
+      if (authenticatedPipe(connection) !== pipe || pipe.session !== session || pipe.request !== request
+        || registeredProjects() !== frame.projects || resolveProject(frame.projects, session) !== frame.identity
+        || pipe.isCurrent() !== true || session.signal.aborted) frame.revoked = true;
     } catch {
-      active = false;
+      frame.revoked = true;
     }
-    return active;
+    return !frame.revoked && (!frame.owner || frame.owner === owner);
   }
 
   function initialize() {
@@ -84,6 +86,10 @@ export function createShellProjectGrants({ connection, selector, authenticatedPi
     if (!Object.isFrozen(pipe) || pipe.hostCreated !== true || pipe.privatePipe !== true
       || pipe.sameUser !== true || pipe.sameLoginSession !== true) return;
     session = pipe.session;
+    request = pipe.request;
+    if (!request || typeof request !== 'object' || !Object.isFrozen(request)
+      || request.connection !== connection || request.session !== session
+      || request.selector !== selector || !Object.isFrozen(selector)) return;
     if (!Object.isFrozen(session) || session.kind !== 'shell' || session.actor !== 'human'
       || session.agent != null || session.root === true || session.token != null || session.rootToken != null
       || !Number.isSafeInteger(session.pid) || session.pid <= 0
@@ -91,15 +97,18 @@ export function createShellProjectGrants({ connection, selector, authenticatedPi
       || !(session.signal instanceof AbortSignal) || session.signal.aborted
       || mcpProjectKeyProblem(session.projectKey) !== null || session.projectKey.trim() !== session.projectKey
       || pipe.isCurrent() !== true) return;
-    projects = registeredProjects();
+    const projects = registeredProjects();
     if (!Array.isArray(projects) || !Object.isFrozen(projects)) return;
-    identity = resolveProject(projects, session);
-    active = identity !== null;
+    const identity = resolveProject(projects, session);
+    if (identity === null) return;
+    // A retry must not recapture a replacement project or clear revocation.
+    if (!frames.has(request)) frames.set(request, { projects, identity, revoked: false, owner: null });
+    frame = frames.get(request);
   }
-  try { initialize(); } catch { active = false; }
+  try { initialize(); } catch { frame = undefined; }
 
   function check(candidate, context, writing) {
-    if (!active || candidate !== session || writing !== write || !context || !Object.isFrozen(context)
+    if (!frame || candidate !== session || writing !== write || !context || !Object.isFrozen(context)
       || (bound && bound !== context) || context.generation !== session.generation
       || context.signal !== session.signal || context.projectKey !== session.projectKey
       || context.action !== action || context.operation !== operation || !current()) return false;
@@ -115,9 +124,10 @@ export function createShellProjectGrants({ connection, selector, authenticatedPi
     // ownership, lease, takeover, audit and CAS guards. Keep live checks usable
     // for post-commit verification by the project binding.
     commit(peer, context, start) {
-      if (consumed || peer !== connection || !bound || bound !== context || typeof start !== 'function') return false;
-      consumed = true;
-      if (!current()) return false;
+      if (peer !== connection || !bound || bound !== context || typeof start !== 'function') return false;
+      // Live checks can re-enter. No callbacks or awaits between test and claim.
+      if (!current() || frame.owner) return false;
+      frame.owner = owner;
       return start();
     },
   });
