@@ -9,6 +9,13 @@ int main(int argc, char **argv) {
     if (!GetHandleInformation(out, &flags) || !(flags & HANDLE_FLAG_INHERIT)) return 2;
     if (GetStdHandle(STD_INPUT_HANDLE) || GetStdHandle(STD_ERROR_HANDLE)) return 3;
     if (GetEnvironmentVariableW(L"BENCH_TEST_SECRET", NULL, 0)) return 4;
+    FILE *sentinel = fopen("sentinel.txt", "rb");
+    if (sentinel) {
+        unsigned long long handle;
+        if (fscanf(sentinel, "%llu", &handle) != 1) return 11;
+        fclose(sentinel);
+        if (SetEvent((HANDLE)(ULONG_PTR)handle)) return 12;
+    }
     wchar_t image[MAX_PATH], command[] = L"fixture grandchild";
     if (!GetModuleFileNameW(NULL, image, MAX_PATH)) return 9;
     if (CreateProcessW(image, command, NULL, NULL, TRUE,

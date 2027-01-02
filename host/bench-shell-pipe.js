@@ -1,42 +1,65 @@
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { mcpProjectKeyProblem } from './project-scope.js';
+import {
+  BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION, BENCH_IDENTIFY_AUDIT_ACTION,
+} from './bench-audit-actions.js';
+import {
+  LOGIC_TOOL_ACTIONS, LOGIC_SESSION_ACTIONS, LOGIC_CAPTURE_ACTIONS,
+  LOGIC_READ_ACTIONS, LOGIC_EDGES_ACTIONS,
+} from './logic-contract.js';
+
+const writes = new Set(['bench.bind', 'bench.unbind']);
+const selectors = new Map();
+for (const action of [BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION, BENCH_IDENTIFY_AUDIT_ACTION, ...writes]) {
+  selectors.set(action, Object.freeze({ action }));
+}
+for (const [action, operations] of [
+  [LOGIC_TOOL_ACTIONS.logic_session, LOGIC_SESSION_ACTIONS],
+  [LOGIC_TOOL_ACTIONS.logic_capture, LOGIC_CAPTURE_ACTIONS],
+  [LOGIC_TOOL_ACTIONS.logic_read, LOGIC_READ_ACTIONS],
+  [LOGIC_TOOL_ACTIONS.logic_edges, LOGIC_EDGES_ACTIONS],
+]) {
+  for (const operation of operations) selectors.set(action + ' ' + operation, Object.freeze({ action, operation }));
+}
 
 let owner;
+let generation = 0;
 let isolationFailed = false;
 
-// Host composition only. withExclusiveLaunch must exclude all concurrent
-// inheriting spawns in this process. The installed tree (including DLLs) must
-// remain immutable to untrusted writers for its lifetime. No default trust.
-// currentGrant returns the same Host object until scope/authority changes.
-// Abort its signal synchronously on switch, revoke or emergency stop.
+// Host-only. Require an immutable installation including DLLs and a synchronous
+// process-wide exclusion window for all inheriting launches. currentProject()
+// is a stable local snapshot, invalidated synchronously even on switch-back.
+// prepare is read-only. commit starts the
+// scoped handler synchronously. Each later effect must check isCurrent again.
 export function createBenchShellPipe({
-  installRoot, sha256, trustedInstall, withExclusiveLaunch, currentGrant, onRequest,
+  installRoot, sha256, trustedInstall, withExclusiveLaunch, currentProject,
+  createGrants, createBinding, prepare, authorizeDevice, commit,
 }) {
   let active;
   let halted = false;
   function open(...args) {
-    if (isolationFailed || halted || args.length || owner || typeof onRequest !== 'function') throw new Error('shell launch denied');
-    const key = {};
-    owner = key;
+    if (isolationFailed || halted || args.length || owner || !Number.isSafeInteger(generation + 1)
+        || [prepare, createGrants, createBinding, commit].some(fn => typeof fn !== 'function')) {
+      throw new Error('shell launch denied');
+    }
+    const connection = Object.freeze({});
+    owner = connection;
     let transport;
-    let grant;
     let subscription;
     let timer;
     const controller = new AbortController();
     const closed = Promise.withResolvers();
-    const revoked = () => stop('revoked');
     function stop(reason) {
-      if (owner !== key || controller.signal.aborted) return;
+      if (owner !== connection || controller.signal.aborted) return;
       clearInterval(timer);
       subscription?.[Symbol.dispose]();
       controller.abort(reason);
       transport?.dispose();
       if (isolationFailed) {
-        // Never admit another session after unconfirmed process teardown.
         closed.resolve('cleanup-unconfirmed');
         return;
       }
@@ -44,65 +67,139 @@ export function createBenchShellPipe({
       closed.resolve(reason);
     }
     try {
-      grant = currentGrant();
-      const { project, expiresAt, signal } = grant;
-      if (mcpProjectKeyProblem(project) || !(signal instanceof AbortSignal)
-          || !Number.isSafeInteger(expiresAt)) throw new Error('invalid grant');
-      const deadline = performance.now() + (expiresAt - Date.now());
+      const snapshot = currentProject();
+      const { projectKey, folder, signal, expiresAt } = snapshot;
+      if (!Object.isFrozen(snapshot) || Object.getPrototypeOf(snapshot) !== Object.prototype
+          || Reflect.ownKeys(snapshot).some(k => !['projectKey', 'folder', 'signal', 'expiresAt'].includes(k)
+            || !Object.hasOwn(Object.getOwnPropertyDescriptor(snapshot, k), 'value'))
+          || mcpProjectKeyProblem(projectKey) || projectKey !== projectKey.trim()
+          || !(signal instanceof AbortSignal) || !path.isAbsolute(folder)
+          || (expiresAt !== undefined && !Number.isSafeInteger(expiresAt))) throw new Error('invalid project');
+      const deadline = expiresAt === undefined ? Infinity : performance.now() + (expiresAt - Date.now());
+      const initial = statSync(folder, { bigint: true });
+      if (!initial.ino || !initial.isDirectory()) throw new Error('invalid folder');
       function denied() {
-        if (halted || owner !== key || controller.signal.aborted) return 'closed';
+        if (halted || owner !== connection || controller.signal.aborted) return 'closed';
+        if (signal.aborted || currentProject() !== snapshot || snapshot.projectKey !== projectKey
+            || snapshot.folder !== folder || snapshot.signal !== signal || snapshot.expiresAt !== expiresAt
+            || realpathSync.native(folder) !== folder) return 'revoked';
+        const live = statSync(folder, { bigint: true });
+        if (live.dev !== initial.dev || live.ino !== initial.ino || live.birthtimeNs !== initial.birthtimeNs
+            || !live.isDirectory()) return 'revoked';
         if (Date.now() >= expiresAt || performance.now() >= deadline) return 'expired';
-        if (signal.aborted || currentGrant() !== grant || grant.project !== project
-            || grant.signal !== signal || grant.expiresAt !== expiresAt) return 'revoked';
+        if (signal.aborted || halted || owner !== connection || controller.signal.aborted) return 'closed';
         return transport?.status();
       }
       const image = path.join(installRoot, 'SkylightShell.exe');
-      if (!/^[A-Za-z]:\\/.test(installRoot) || realpathSync.native(installRoot) !== installRoot
-          || realpathSync.native(image) !== image || trustedInstall(image) !== true
-          || createHash('sha256').update(readFileSync(image)).digest('hex') !== sha256
-          || denied()) throw new Error('unverified launch');
       let launching = true;
       try {
-        withExclusiveLaunch(() => {
-          if (!launching || transport || denied()) throw new Error('launch denied');
-          transport = launchShellPipe(image, installRoot);
+        const exclusive = withExclusiveLaunch(() => {
+          if (!launching || transport || denied() || !/^[A-Za-z]:\\/.test(installRoot)
+              || realpathSync.native(installRoot) !== installRoot || realpathSync.native(image) !== image
+              || trustedInstall(image) !== true || denied()) throw new Error('launch denied');
+          transport = launchShellPipe(image, installRoot, sha256);
         });
+        if (exclusive !== true || !transport || denied()) throw new Error('unverified launch');
       } finally {
         launching = false;
       }
-      if (!transport) throw new Error('missing transport');
-      const context = Object.freeze({
-        project, signal: controller.signal,
-        isCurrent() {
-          try { return !denied(); } catch { return false; }
-        },
+      const session = Object.freeze({
+        kind: 'shell', actor: 'human', projectKey, folder, pid: transport.pid,
+        generation: ++generation, signal: controller.signal,
       });
       let pending = '';
-      let busy = false;
-      function poll() {
+      let request;
+      function current() {
         try {
           const reason = denied();
-          if (reason) return stop(reason);
+          if (reason) stop(reason);
+          return !reason;
+        } catch {
+          stop('unavailable');
+          return false;
+        }
+      }
+      // One gate per frame. Never reuse a captured connection lookup for a
+      // later request, even within the same process and project generation.
+      async function dispatch(selector) {
+        const write = writes.has(selector.action);
+        let bound;
+        let committing = false;
+        const isCurrent = () => request === authorized && current();
+        const pipe = Object.freeze({
+          hostCreated: true, privatePipe: true, sameUser: true, sameLoginSession: true,
+          session, isCurrent,
+        });
+        const authenticatedPipe = peer => peer === connection && isCurrent() ? pipe : null;
+        request = authorized;
+        const gate = createGrants({ connection, selector, authenticatedPipe });
+        function authorized() {
+          if (!isCurrent()) return false;
+          const check = write ? gate.hasWriteAccess : gate.hasAccess;
+          if (bound && check(session, bound) === true && isCurrent()) return true;
+          stop('revoked');
+          return false;
+        }
+        function context() {
+          return Object.freeze({
+            ...bound, connection, selector, isCurrent: authorized,
+            // Invoke once at the final synchronous effect inside device/CAS guards.
+            start: effect => committing && authorized() && gate.commit(connection, bound, effect),
+          });
+        }
+        async function finish(ctx, prepared) {
+          if (!authorized()) return false;
+          committing = true;
+          try {
+            const result = await commit(ctx, prepared);
+            return authorized() && result;
+          } finally { committing = false; }
+        }
+        if (write) {
+          bound = Object.freeze({ ...selector, projectKey, generation: session.generation, signal: session.signal });
+          if (!authorized()) return;
+          const ctx = context();
+          const prepared = await prepare(ctx);
+          await finish(ctx, prepared);
+        } else {
+          // The binding owns the context identity used by the one-use grant.
+          const binding = createBinding({
+            authenticatedShell: gate.authenticatedShell,
+            hasAccess(candidate, candidateContext) {
+              if (candidate !== session || (bound && bound !== candidateContext)) return false;
+              bound = candidateContext;
+              return authorized();
+            },
+          });
+          const ticket = binding.capture(connection, selector);
+          if (!ticket || !authorized()) return stop('revoked');
+          const ctx = context();
+          await binding.run(connection, ticket, {
+            prepare: () => authorized() && prepare(ctx),
+            authorizeDevice,
+            commit: (_, prepared) => finish(ctx, prepared),
+          });
+        }
+        if (authorized()) request = undefined;
+      }
+      function poll() {
+        try {
+          if (request ? !request() : !current()) return;
           const chunk = transport.readAvailable();
-          if (chunk === null) return stop('protocol');
+          if (chunk === null || (request && chunk)) return stop('protocol');
           pending += chunk;
           if (pending.length > 1024) return stop('protocol');
           const end = pending.indexOf('\n');
-          if (busy || end < 0) return;
-          // Host-defined numbered choices only. No generic action, credentials,
-          // caller identity, project, event envelope or external dispatch entry.
-          const match = /^request ([1-9][0-9]{0,5})$/.exec(pending.slice(0, end));
-          if (!match) return stop('protocol');
-          pending = pending.slice(end + 1);
-          if (!context.isCurrent()) return stop('invalidated');
-          busy = true;
-          Promise.resolve(onRequest(Number(match[1]), context)).then(
-            () => { busy = false; }, () => stop('handler-failed'),
-          );
+          if (end < 0) return;
+          const selector = selectors.get(pending.slice(0, end));
+          if (!selector || end !== pending.length - 1) return stop('protocol');
+          pending = '';
+          dispatch(selector).catch(() => stop('handler-failed'));
         } catch { stop('unavailable'); }
       }
       active = stop;
-      subscription = addAbortListener(signal, revoked);
+      subscription = addAbortListener(signal, () => stop('revoked'));
+      transport.resume();
       timer = setInterval(poll, 10);
       poll();
       return Object.freeze({ closed: closed.promise, close: () => stop('closed') });
@@ -120,7 +217,7 @@ export function createBenchShellPipe({
 
 // Windows x64 only. Keep the anonymous pipe and process handle together.
 // No PID lookup, shell, inherited environment, named listener or spawn fallback.
-function launchShellPipe(image, directory) {
+function launchShellPipe(image, directory, sha256) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('unsupported shell isolation');
   const koffi = createRequire(import.meta.url)('koffi');
   const kernel = koffi.load('kernel32.dll');
@@ -133,11 +230,20 @@ function launchShellPipe(image, directory) {
   const createJob = fn('uint64 CreateJobObjectW(void*, void*)');
   const limit = fn('int SetInformationJobObject(uint64, int, void*, uint32)');
   const start = fn('int CreateProcessW(str16, void*, void*, void*, int, uint32, void*, str16, void*, void*)');
+  const resume = fn('uint32 ResumeThread(uint64)');
+  const openFile = fn('uint64 CreateFileW(str16, uint32, uint32, void*, uint32, uint32, void*)');
+  const queryImage = fn('int QueryFullProcessImageNameW(uint64, uint32, void*, void*)');
+  const self = fn('uint64 GetCurrentProcess()');
+  const security = koffi.load('advapi32.dll');
+  const openToken = security.func('int OpenProcessToken(uint64, uint32, void*)');
+  const tokenInfo = security.func('int GetTokenInformation(uint64, int, void*, uint32, void*)');
+  const equalSid = security.func('int EqualSid(uint64, uint64)');
   const close = fn('int CloseHandle(uint64)');
   const wait = fn('uint32 WaitForSingleObject(uint64, uint32)');
   const peek = fn('int PeekNamedPipe(uint64, void*, uint32, void*, void*, void*)');
   const read = fn('int ReadFile(uint64, void*, uint32, void*, void*)');
   const reader = Buffer.alloc(8);
+  const pinned = Buffer.alloc(8);
   const writer = Buffer.alloc(8);
   const job = Buffer.alloc(8);
   const info = Buffer.alloc(24);
@@ -151,16 +257,40 @@ function launchShellPipe(image, directory) {
       slot.writeBigUInt64LE(0n, offset);
     }
   }
+  function identity(processHandle) {
+    const token = Buffer.alloc(8);
+    check(openToken(processHandle, 8, token)); // TOKEN_QUERY
+    try {
+      const query = type => {
+        const result = Buffer.alloc(256);
+        check(tokenInfo(token.readBigUInt64LE(), type, result, result.length, size));
+        return result;
+      };
+      return {
+        user: query(1), // TOKEN_USER contains a pointer into this buffer
+        logon: query(10).readBigUInt64LE(8), // TOKEN_STATISTICS.AuthenticationId
+        desktopSession: query(12).readUInt32LE(), // TokenSessionId
+      };
+    } finally { release(token); }
+  }
   function dispose() {
     release(job); // KILL_ON_JOB_CLOSE, including unexpected Host exit
+    release(info, 8);
     release(reader);
     const child = info.readBigUInt64LE();
     const exited = !child || wait(child, 1000) === 0;
     release(info);
+    release(pinned);
     if (!exited) isolationFailed = true;
   }
 
   try {
+    // Deny replacement or writing through another handle from hash to exit.
+    const file = BigInt(openFile(image, 0x80000000, 1, null, 3, 0, null));
+    check(file !== 0xffffffffffffffffn && file !== 0n);
+    pinned.writeBigUInt64LE(file);
+    check(createHash('sha256').update(readFileSync(image)).digest('hex') === sha256);
+    const host = identity(self());
     check(pipe(reader, writer, null, 4096));
     job.writeBigUInt64LE(BigInt(createJob(null, null)));
     check(job.readBigUInt64LE());
@@ -184,15 +314,27 @@ function launchShellPipe(image, directory) {
       startup.writeBigUInt64LE(writer.readBigUInt64LE(), 88);
       startup.writeBigUInt64LE(koffi.address(attributes), 104);
       check(inherit(writer.readBigUInt64LE(), 1, 1));
-      // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-      check(start(image, null, null, null, 1, 0x00080400, Buffer.alloc(4), directory, startup, info));
+      // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+      check(start(image, null, null, null, 1, 0x00080404, Buffer.alloc(4), directory, startup, info));
     } finally {
       release(writer);
       free(attributes);
-      release(info, 8);
     }
+    const child = identity(info.readBigUInt64LE());
+    check(equalSid(host.user.readBigUInt64LE(), child.user.readBigUInt64LE()));
+    check(host.logon === child.logon && host.desktopSession === child.desktopSession);
+    const actual = Buffer.alloc(65536);
+    size.writeUInt32LE(actual.length / 2);
+    check(queryImage(info.readBigUInt64LE(), 0, actual, size));
+    check(actual.toString('utf16le', 0, size.readUInt32LE() * 2) === image);
     check(!isolationFailed);
     return {
+      pid: info.readUInt32LE(16),
+      resume() {
+        check(resume(info.readBigUInt64LE(8)) === 1);
+        release(info, 8);
+        check(!isolationFailed);
+      },
       dispose,
       status() {
         if (wait(info.readBigUInt64LE(), 0) !== 258) return 'exit';

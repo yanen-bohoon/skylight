@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -38,24 +39,68 @@ test('private shell with a real, device-free Windows child', {
     else process.env.BENCH_TEST_SECRET = previous;
   });
 
-  let grant, controller, received, checks = 0;
-  function renew(ms = 8000) {
+  let project, controller, received, checks = 0;
+  let allowed = true;
+  let writable = false;
+  function renew(ms) {
     controller = new AbortController();
-    grant = { project: 'lab', expiresAt: Date.now() + ms, signal: controller.signal };
+    project = Object.freeze({
+      projectKey: 'lab', folder: installRoot, signal: controller.signal,
+      expiresAt: ms === undefined ? undefined : Date.now() + ms,
+    });
     received = Promise.withResolvers();
   }
-  function fixture(data = 'srequest 12\n') {
+  function fixture(data = 'sbench.list\n') {
     writeFileSync(path.join(installRoot, 'fixture.txt'), data);
   }
+  const lookups = new WeakMap();
   const options = {
     installRoot, sha256,
     trustedInstall(file) { checks++; return file === image; },
-    withExclusiveLaunch: launch => launch(),
-    currentGrant: () => grant,
-    onRequest(choice, context) {
-      received.resolve({ choice, context });
+    withExclusiveLaunch(launch) { launch(); return true; },
+    currentProject: () => project,
+    createGrants({ connection, authenticatedPipe, selector }) {
+      lookups.set(connection, authenticatedPipe);
+      const pipe = authenticatedPipe(connection);
+      assert.ok(Object.isFrozen(pipe) && pipe.hostCreated && pipe.privatePipe && pipe.sameUser && pipe.sameLoginSession);
+      let consumed = false;
+      return {
+        authenticatedShell: peer => authenticatedPipe(peer)?.session,
+        hasAccess: (session, context) => pipe.isCurrent() && context.action === selector.action
+          && session === pipe.session && options.hasAccess(session, context),
+        hasWriteAccess: (session, context) => writable && pipe.isCurrent() && session === pipe.session
+          && context.action === selector.action,
+        commit(peer, context, start) {
+          if (consumed || peer !== connection || !pipe.isCurrent()) return false;
+          consumed = true;
+          return start();
+        },
+      };
+    },
+    createBinding({ authenticatedShell, hasAccess }) {
+      return {
+        capture(peer, selector) {
+          const session = authenticatedShell(peer);
+          const { projectKey, generation, signal } = session;
+          const context = Object.freeze({ projectKey, generation, signal, ...selector });
+          return hasAccess(session, context) ? context : null;
+        },
+        async run(peer, ticket, handlers) {
+          const prepared = await handlers.prepare(ticket);
+          if (hasAccess(authenticatedShell(peer), ticket)) await handlers.commit(ticket, prepared);
+        },
+      };
+    },
+    hasAccess(session, context) {
+      return allowed && session.generation === context.generation && session.signal === context.signal
+        && session.projectKey === context.projectKey && session.actor === 'human' && session.kind === 'shell';
+    },
+
+    prepare(context) {
+      received.resolve(context);
       return new Promise(resolve => context.signal.addEventListener('abort', resolve, { once: true }));
     },
+    commit() { assert.fail('invalidated request reached commit'); },
   };
   const host = createBenchShellPipe(options);
   t.after(host.emergencyStop);
@@ -63,22 +108,83 @@ test('private shell with a real, device-free Windows child', {
   fixture();
   for (const change of [
     { installRoot: '.' }, { sha256: 'fake' }, { trustedInstall: () => false },
-    { withExclusiveLaunch: () => {} }, { currentGrant: () => ({ ...grant }) },
-    { currentGrant: () => ({ rootToken: 'fake' }) },
+    { withExclusiveLaunch: () => true }, { withExclusiveLaunch: launch => { launch(); return false; } },
+    { currentProject: () => ({ ...project }) }, { currentProject: () => ({ rootToken: 'fake' }) },
+    ...[{ actor: 'agent' }, { agent: true }, { projectKey: ' lab' }, { folder: image }, { expiresAt: 0 }]
+      .map(fields => {
+        const invalid = Object.freeze({ ...project, ...fields });
+        return { currentProject: () => invalid };
+      }),
   ]) assert.throws(() => createBenchShellPipe({ ...options, ...change }).open(), /denied/);
 
-  async function start(mode = 's', ms) {
+  // Keep real process creation, corrupt only the child comparison evidence.
+  const koffi = createRequire(import.meta.url)('koffi');
+  const load = koffi.load;
+  for (const mismatch of ['sid', 'logon', 'session']) {
+    let injected = false;
+    let queries = 0;
+    const mock = t.mock.method(koffi, 'load', name => {
+      const library = load(name);
+      if (name !== 'advapi32.dll') return library;
+      return { func(signature) {
+        const native = library.func(signature);
+        if (signature.includes('EqualSid') && mismatch === 'sid') return () => {
+          injected = true;
+          return 0;
+        };
+        if (!signature.includes('GetTokenInformation')) return native;
+        return (...args) => {
+          const ok = native(...args);
+          if (++queries > 3 && args[1] === (mismatch === 'logon' ? 10 : 12) && mismatch !== 'sid') {
+            injected = true;
+            args[2][mismatch === 'logon' ? 8 : 0] ^= 1;
+          }
+          return ok;
+        };
+      } };
+    });
+    try {
+      assert.throws(() => host.open(), /denied/);
+      assert.ok(injected, mismatch);
+    } finally { mock.mock.restore(); }
+  }
+
+  async function start(mode = 's', ms, frame = 'bench.list') {
     renew(ms);
-    fixture(mode + 'request 12\n');
+    fixture(mode + frame + '\n');
     const before = checks;
     const session = host.open();
     assert.equal(checks, before + 1);
     assert.throws(() => host.open(), /denied/);
-    const request = await Promise.race([received.promise, session.closed]);
-    assert.equal(request.choice, 12, String(request));
-    assert.equal(request.context.project, 'lab');
-    assert.equal(request.context.isCurrent(), true);
-    return { ...session, ...request };
+    const context = await Promise.race([received.promise, session.closed]);
+    assert.equal(context.action, frame.split(' ')[0], String(context));
+    assert.equal(context.operation, frame.split(' ')[1]);
+    assert.equal(context.projectKey, 'lab');
+    assert.equal(context.isCurrent(), true);
+    const lookup = lookups.get(context.connection);
+    const shell = lookup(context.connection).session;
+    assert.ok(Object.isFrozen(shell) && shell.pid > 0 && shell.pid !== process.pid);
+    assert.equal(shell.folder, installRoot);
+    assert.equal(shell.generation, context.generation);
+    assert.equal(lookup({ ...context.connection }), null);
+    assert.equal(lookup({ ...shell, rootToken: 'fake' }), null);
+    return { ...session, context };
+  }
+  // A second inheritable Host handle must not pass the launch allowlist.
+  const kernel = koffi.load('kernel32.dll');
+  const event = kernel.func('uint64 CreateEventW(void*, int, int, void*)')(null, 1, 0, null);
+  assert.ok(event);
+  const sentinel = path.join(installRoot, 'sentinel.txt');
+  try {
+    writeFileSync(sentinel, String(event));
+    assert.ok(kernel.func('int SetHandleInformation(uint64, uint32, uint32)')(event, 1, 1));
+    const isolated = await start();
+    isolated.close();
+    assert.equal(await isolated.closed, 'closed');
+    assert.equal(kernel.func('uint32 WaitForSingleObject(uint64, uint32)')(event, 0), 258);
+  } finally {
+    kernel.func('int CloseHandle(uint64)')(event);
+    rmSync(sentinel, { force: true });
   }
   for (const [mode, reason] of [['d', 'disconnect'], ['x', 'exit'], ['s', 'expired']]) {
     const session = await start(mode, reason === 'expired' ? 700 : undefined);
@@ -90,19 +196,68 @@ test('private shell with a real, device-free Windows child', {
   controller.abort();
   assert.equal(old.context.signal.aborted, true);
   assert.equal(await old.closed, 'revoked');
-  const next = await start();
+  const next = await start('s', undefined, 'logic.session list');
   old.close();
   assert.equal(old.context.isCurrent(), false);
+  assert.equal(lookups.get(old.context.connection)(old.context.connection), null);
+  assert.ok(next.context.generation > old.context.generation);
   assert.equal(next.context.isCurrent(), true);
-  grant = { ...grant, project: 'other' };
+  project = Object.freeze({ ...project, projectKey: 'other' });
   assert.equal(next.context.isCurrent(), false);
   assert.equal(await next.closed, 'revoked');
 
-  for (const data of ['{"rootToken":"fake"}', '{"kind":"shell","pid":1}', '{"event":"click","trusted":true}', 'request 1 extra', 'x'.repeat(1500)]) {
+  for (const data of ['{"rootToken":"fake"}', '{"kind":"shell","pid":1}', '{"event":"click","trusted":true}',
+    'request 12', 'bench.list agent', 'logic.session', 'logic.capture fake', 'bench.list\nbench.bind', 'x'.repeat(1500)]) {
     renew();
     fixture('s' + data + '\n');
     const session = host.open();
     assert.equal(await Promise.race([received.promise, session.closed]), 'protocol');
+  }
+  renew();
+  fixture('sbench.bind\n');
+  assert.equal(await Promise.race([received.promise, host.open().closed]), 'revoked');
+  writable = true;
+  const write = await start('s', undefined, 'bench.bind');
+  writable = false;
+  assert.equal(await write.closed, 'revoked');
+  const invalid = await start();
+  project = null;
+  assert.equal(await invalid.closed, 'revoked');
+
+  for (const race of ['none', 'prepare', 'commit', 'abort']) {
+    renew();
+    fixture();
+    const gate = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    let commits = 0;
+    const local = createBenchShellPipe({
+      ...options,
+      prepare(context) { received.resolve(context); return gate.promise; },
+      commit(context, value) {
+        assert.equal(context.start(() => ++commits), 1);
+        assert.equal(context.start(() => ++commits), false);
+        assert.equal(value, 123);
+        assert.equal(context.isCurrent(), true);
+        if (race === 'commit') allowed = false;
+        finished.resolve();
+      },
+    });
+    const run = local.open();
+    const context = await received.promise;
+    assert.equal(context.start(() => ++commits), false);
+    if (race === 'prepare') allowed = false;
+    if (race === 'abort') controller.abort();
+    gate.resolve(123);
+    if (race === 'none') {
+      await finished.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(context.isCurrent(), false);
+      assert.equal(lookups.get(context.connection)(context.connection), null);
+      run.close();
+    }
+    assert.equal(await run.closed, race === 'none' ? 'closed' : 'revoked');
+    assert.equal(commits, ['none', 'commit'].includes(race) ? 1 : 0);
+    allowed = true;
   }
   const last = await start();
   host.emergencyStop();
