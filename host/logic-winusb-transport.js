@@ -35,6 +35,7 @@ import {
   DEFAULT_WRITE_TIMEOUT_MS,
   IF5_PIPE_IN,
   IF5_PIPE_OUT,
+  WINUSB_OPEN_FLAGS,
   deserializeWinUsbError,
   isInvalidWin32Handle,
   normalizePipeTimeoutMs,
@@ -49,7 +50,6 @@ const GENERIC_WRITE = 0x40000000;
 const FILE_SHARE_READ = 0x00000001;
 const FILE_SHARE_WRITE = 0x00000002;
 const OPEN_EXISTING = 3;
-const FILE_ATTRIBUTE_NORMAL = 0x80;
 const ERROR_INSUFFICIENT_BUFFER = 122;
 const USB_STRING_DESCRIPTOR_TYPE = 3;
 const BULK_PIPE_TYPE = 2;
@@ -303,7 +303,7 @@ export async function enumerateLogicDevices({ koffiModule = null, api = null, pl
       devices.push({ interfacePath: path, serialNumber: null });
       continue;
     }
-    const deviceHandle = resolved.CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    const deviceHandle = resolved.CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, WINUSB_OPEN_FLAGS, null);
     if (isInvalidWin32Handle(deviceHandle)) {
       devices.push({ interfacePath: path, serialNumber: null });
       continue;

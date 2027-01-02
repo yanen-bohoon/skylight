@@ -50,7 +50,7 @@ test('createWinUsbLogicTransport performs in-process bulk write/read, timeout an
   await transport.open();
   assert.equal(harness.slot('createFileCalls'), 1);
   assert.equal(harness.slot('createPathMatch'), 1);
-  assert.equal(harness.slot('lastCreateFlags') & 0x40000000, 0);
+  assert.equal(harness.slot('lastCreateFlags'), 0x40000080);
   assert.equal(harness.slot('initCalls'), 1);
   assert.equal(harness.slot('policyInCalls'), 1);
   assert.equal(harness.slot('policyOutCalls'), 1);
