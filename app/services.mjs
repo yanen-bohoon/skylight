@@ -286,8 +286,8 @@ export function createHostServices({
   powerTransportFactory = null,
   powerStableInstanceIds = null,
   powerMcpEnabled = undefined,
-  // item 346 P3 optional read-only bench inventory service (enabled when SKYLIGHT_BENCH_LIST=1
-  // or explicit benchListEnabled=true). Defaults to a read-only empty directory enumerator
+  // Override the list flag. Resolve independently enables the shared read-only inventory.
+  // Defaults to a read-only empty directory enumerator
   // without probing physical hardware when no explicit enumerator is injected.
   benchListEnabled = undefined,
   benchRegistryPath = null,
@@ -616,15 +616,16 @@ export function createHostServices({
     ? powerMcpEnabled === true
     : env?.SKYLIGHT_POWER_MCP === '1';
 
-  // ⑩ item 346 P3：可选只读 Bench 目录服务。默认关闭（SKYLIGHT_BENCH_LIST=1 开启）；
+  // ⑩ list 或 resolve 任一开启即装配共享只读盘点服务，目录仍按各自开关曝光。
   //    启用时装配真实 BenchRegistry（<storageRoot>/benches.json）+ 只读 discovery + HostAuditLog。
   //    未注入硬件枚举器时使用只读空目录枚举器（不触碰物理串口/USB/WinUSB），
-  //    使真实 Host composition 下的 bench_list 返回明确只读盘点语义，而非缺少服务注入。
+  //    空注册表下 bench_list 返回空盘点，bench_resolve 返回 bench/not-found。
+  const benchPolicy = deploymentPolicyFromEnv(env);
   const resolvedBenchListEnabled = benchListEnabled !== undefined && benchListEnabled !== null
     ? benchListEnabled === true
-    : deploymentPolicyFromEnv(env).benchList === true;
+    : benchPolicy.benchList === true;
   let bench = null;
-  if (resolvedBenchListEnabled) {
+  if (resolvedBenchListEnabled || benchPolicy.benchResolve) {
     const benchStorageRoot = basename(dataDir).toLowerCase() === 'ssh' ? dirname(dataDir) : dataDir;
     const resolvedBenchPath = typeof benchRegistryPath === 'string' && benchRegistryPath.trim() !== ''
       ? benchRegistryPath.trim()
