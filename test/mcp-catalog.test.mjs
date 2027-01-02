@@ -205,7 +205,7 @@ test('module pages have fixed order, independent byte pins (tools, full result, 
   const expected = {
     core: { toolCount: 17, toolsBytes: 18418, fullResultBytes: 18463, standardResponseBytes: 18497, standardStdioLineBytes: 18498 },
     'bench-list': { toolCount: 1, toolsBytes: 623, fullResultBytes: 668, standardResponseBytes: 702, standardStdioLineBytes: 703 },
-    'bench-resolve': { toolCount: 2, toolsBytes: 1829, fullResultBytes: 1874, standardResponseBytes: 1908, standardStdioLineBytes: 1909 },
+    'bench-resolve': { toolCount: 2, toolsBytes: 1785, fullResultBytes: 1830, standardResponseBytes: 1864, standardStdioLineBytes: 1865 },
     'bench-bind': { toolCount: 2, toolsBytes: 3003, fullResultBytes: 3048, standardResponseBytes: 3082, standardStdioLineBytes: 3083 },
     power: { toolCount: 4, toolsBytes: 4812, fullResultBytes: 4857, standardResponseBytes: 4891, standardStdioLineBytes: 4892 },
     logic: { toolCount: 4, toolsBytes: 4436, fullResultBytes: 4446, standardResponseBytes: 4480, standardStdioLineBytes: 4481 },
@@ -313,7 +313,8 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
     assert.ok(tool.description.includes(BENCH_LEGACY_PASS_THROUGH_DESCRIPTION), `${tool.name} legacy contract text`);
   }
   assert.equal(byName.bench_list.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
-  for (const placeholderName of ['bench_resolve', 'bench_identify', 'bench_bind', 'bench_unbind']) {
+  assert.equal(byName.bench_resolve.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
+  for (const placeholderName of ['bench_identify', 'bench_bind', 'bench_unbind']) {
     const placeholder = byName[placeholderName];
     assert.equal(placeholder.phase, BENCH_TOOL_PHASE.PLACEHOLDER, `${placeholderName} must be marked P3 placeholder`);
     assert.match(placeholder.description, /P3 placeholder/u, `${placeholderName} description placeholder marker`);
@@ -554,7 +555,7 @@ test('cursor paging walks every page in fixed order without duplicates or omissi
     ...LOGIC_TOOL_NAMES,
   ]);
   assert.equal(new Set(collected).size, collected.length);
-  assert.deepEqual(pageToolsBytes, [18418, 623, 1829, 3003, 4812, 4436]);
+  assert.deepEqual(pageToolsBytes, [18418, 623, 1785, 3003, 4812, 4436]);
   assert.ok(lastResult !== null);
   assert.equal(Object.hasOwn(lastResult, 'nextCursor'), false);
   assert.deepEqual(lastResult.tools, LOGIC_TOOLS);

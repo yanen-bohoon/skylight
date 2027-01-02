@@ -4,7 +4,10 @@ import {
   CHANNEL_CARD_STATUSES,
   DISCOVERY_STATUSES,
   channelCardProblem,
+  deriveBenchId,
 } from '../host/bench-contract.js';
+import { parseTargetDeviceRef, STM32U5A5_TARGET_PROFILE } from '../host/target-profile-registry.js';
+import { parseBenchResolveArguments } from '../host/bench-mcp-face.js';
 import { createHostEvidence } from '../host/bench-host-issuer.js';
 import { createStableDeviceId } from '../host/bench-identity.js';
 import { createBenchRegistry } from '../host/bench-registry.js';
@@ -330,7 +333,7 @@ test('bench discovery: project-scoped inventory, cards, isolation, occupancy, re
     assert.equal(JSON.stringify(row).includes('COM42'), false);
   }
   // No session/event/claim mutation helpers exist on the service surface.
-  assert.deepEqual(Object.keys(s.service).sort(), ['discovery', 'list', 'refresh', 'snapshot', 'start', 'stop']);
+  assert.deepEqual(Object.keys(s.service).sort(), ['discovery', 'list', 'refresh', 'resolve', 'snapshot', 'start', 'stop']);
 });
 
 test('bench discovery: other-project occupancy error path does not leak project keys or benchIds', async () => {
@@ -982,4 +985,141 @@ test('bench discovery: audit merge is actor-scoped, retries failed writes and re
   }
   assert.equal(JSON.stringify(failingAudit.records).includes('SECRET_'), false);
   assert.equal(JSON.stringify(enumFailed).includes('SECRET_'), false);
+});
+
+test('bench_resolve uses only current-project bindings and emits reusable target references', async () => {
+  const s = setup();
+  const resolve = (args) => s.service.resolve({ projectKey: PROJECT_A, args });
+  const result = await resolve({});
+  assert.deepEqual(result, { ok: true, value: {
+    benchId: s.benchA.benchId, bindingRevision: 0, role: 'target',
+    profileRef: 'esp32s3', deviceRef: s.benchA.targetId, probeRef: `probe-ref-${MAC_A}`,
+  } });
+  assert.equal(parseTargetDeviceRef(result.value.deviceRef).mac, MAC_A);
+  assert.equal((await resolve({ role: 'probe' })).value.probeRef, result.value.probeRef);
+  assert.equal((await resolve({ role: 'serial' })).value.probeRef, undefined);
+  assert.equal((await resolve({ role: 'logic' })).error.code, 'bench/offline');
+  assert.equal((await resolve({ benchId: s.benchB.benchId })).error.code, 'bench/not-found');
+  assert.equal(s.enumerationCalls, 1);
+  assert.equal(s.audit.records.length, 5);
+  for (const row of s.audit.records) {
+    assert.equal(row.action, 'bench.resolve');
+    assert.equal(JSON.stringify(row).includes(MAC_A), false);
+  }
+});
+
+test('bench_resolve passes a confirmed STM32 UID to the existing debug parser', async () => {
+  const record = makeBench();
+  record.profileRef = 'stm32u5a5';
+  record.targetId = 'stm32u5a5:aa11223344556677889900ff';
+  record.benchId = deriveBenchId({ ...record, roles: ['serial'], verified: true }).benchId;
+  const s = setup({ projects: { [PROJECT_A]: { [record.benchId]: record } } });
+  const result = await s.service.resolve({ projectKey: PROJECT_A });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.deviceRef, record.targetId);
+  assert.equal(parseTargetDeviceRef(result.value.deviceRef, STM32U5A5_TARGET_PROFILE).serial, 'AA11223344556677889900FF');
+});
+
+test('bench_resolve never picks among multiple records even when only one is online', async () => {
+  const a = makeBench();
+  const b = makeBench({ mac: MAC_B, serial: 'OFFLINE', alias: 'other' });
+  const s = setup({ projects: { [PROJECT_A]: { [a.benchId]: a, [b.benchId]: b } } });
+  const resolve = (args) => s.service.resolve({ projectKey: PROJECT_A, args });
+  assert.equal((await resolve({})).error.code, 'bench/device-ambiguous');
+  assert.equal((await resolve({ benchId: a.benchId })).value.deviceRef, a.targetId);
+  assert.equal((await resolve({ benchId: b.benchId })).error.code, 'bench/offline');
+});
+
+test('bench_resolve fails closed on ambiguous observations, offline, empty and invalid requests', async () => {
+  const directory = baseDirectory();
+  directory.interfaces[0].ambiguous = true;
+  for (const [options, code] of [
+    [{ directory }, 'bench/device-ambiguous'],
+    [{ directory: { interfaces: [] } }, 'bench/offline'],
+    [{ projects: {} }, 'bench/not-found'],
+  ]) {
+    const s = setup(options);
+    assert.equal((await s.service.resolve({ projectKey: PROJECT_A })).error.code, code);
+  }
+  const s = setup();
+  for (const args of [null, [], { project: PROJECT_B }, { role: 'rtt' }, { benchId: null }, { deviceRef: 'forged' }, { role: [] }]) {
+    assert.equal((await s.service.resolve({ projectKey: PROJECT_A, args })).error.code, 'tool/invalid-arguments');
+  }
+  assert.equal(s.enumerationCalls, 0);
+});
+
+test('bench_resolve rejects a replaced snapshot and inconsistent target references', async () => {
+  const s = setup();
+  const record = structuredClone(s.benchA);
+  const registry = {
+    async list() { return { ok: true, benches: [record] }; },
+  };
+  const service = createBenchListService({ discovery: s.discovery, registry, now: s.clock.now });
+  const resolve = () => service.resolve({ projectKey: PROJECT_A });
+  record.bindings[0].deviceRef = `esp32s3:${MAC_B}`;
+  assert.equal((await resolve()).error.code, 'bench/identity-mismatch');
+  delete record.bindings[0].deviceRef;
+  registry.list = async () => {
+    await s.discovery.refresh();
+    return { ok: true, benches: [record] };
+  };
+  assert.equal((await resolve()).error.details.reason, 'stale-observation');
+  const cancelled = await service.resolve({ projectKey: PROJECT_A, signal: AbortSignal.abort() });
+  assert.equal(cancelled.error.details.reason, 'cancelled');
+});
+
+test('bench_resolve rejects hidden, inherited and accessor selectors before discovery', async () => {
+  const s = setup();
+  let reads = 0;
+  for (const args of [
+    Object.create({ role: 'rtt' }), Object.create({ role: 'debug' }),
+    Object.create({ benchId: s.benchA.benchId }),
+    Object.defineProperty({}, 'role', { value: 'rtt' }),
+    Object.defineProperty({}, 'benchId', { value: s.benchA.benchId }),
+    { get role() { return ++reads === 1 ? 'target' : 'rtt'; } },
+    { get benchId() { reads += 1; return s.benchA.benchId; } },
+    { set role(value) { reads += 1; } },
+    { [Symbol('selector')]: true },
+  ]) {
+    const result = await s.service.resolve({ projectKey: PROJECT_A, args });
+    assert.equal(result.error.code, 'tool/invalid-arguments');
+  }
+  assert.equal(reads, 0);
+  assert.equal(s.enumerationCalls, 0);
+});
+
+test('bench_resolve retains the validated selectors across async inventory reads', async () => {
+  const a = makeBench();
+  const b = makeBench({ mac: MAC_B, serial: 'OFFLINE', alias: 'other' });
+  const s = setup({ projects: { [PROJECT_A]: { [a.benchId]: a, [b.benchId]: b } } });
+  const args = Object.create(null);
+  args.project = ` ${PROJECT_A} `;
+  const pending = s.service.resolve({ projectKey: PROJECT_A, args });
+  args.benchId = a.benchId;
+  args.role = 'debug';
+  assert.equal((await pending).error.details.reason, 'multiple-benches');
+  let polluted;
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, 'benchId');
+  try {
+    Object.defineProperty(Object.prototype, 'benchId', { configurable: true, value: a.benchId });
+    polluted = parseBenchResolveArguments({}, PROJECT_A);
+  } finally {
+    if (previous) Object.defineProperty(Object.prototype, 'benchId', previous);
+    else delete Object.prototype.benchId;
+  }
+  assert.equal(polluted.ok, true);
+  assert.equal(Object.getPrototypeOf(polluted.value), null);
+  assert.equal(polluted.value.benchId, undefined);
+  delete args.role;
+  assert.equal((await s.service.resolve({ projectKey: PROJECT_A, args })).value.benchId, a.benchId);
+});
+
+test('bench_resolve rechecks refreshed observations against the caller clock', async () => {
+  const s = setup();
+  const now = s.clock.now() + s.discovery.staleAfterMs + 1;
+  const result = await s.service.resolve({ projectKey: PROJECT_A, now });
+  assert.equal(s.discovery.isStale(), false);
+  assert.equal(s.discovery.isStale(now), true);
+  assert.equal(result.error.code, 'bench/discovery-unavailable');
+  assert.equal(result.error.details.reason, 'stale-observation');
 });

@@ -115,6 +115,9 @@ export function createEmk850Decoder({
   function noteDirty(count) {
     if (count <= 0) return;
     stats.discardedBytes += count;
+    // One run can span many pushes until the next ED FD or end of stream.
+    if (dirtyRunOpen) return;
+    dirtyRunOpen = true;
     stats.dirtyPackets += 1;
     reject('dirty-packet');
   }
@@ -289,6 +292,7 @@ export function createEmk850Decoder({
         noteDirty(buffer.length);
         buffer = [];
       }
+      dirtyRunOpen = false;
       return [];
     },
     get stats() {
