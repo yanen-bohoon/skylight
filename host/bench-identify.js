@@ -1,8 +1,9 @@
-import { benchToolArgumentFailure } from './bench-mcp-face.js';
+import { benchRpcRequest, benchToolArgumentFailure } from './bench-mcp-face.js';
 import { BENCH_ERROR_CODES, normalizeTargetId } from './bench-contract.js';
 import { cmsisDapV2ProbeRefOf, CMSIS_DAP_V2_PROBE_PROFILE, physicalIdOf } from './probe-registry.js';
 import { STM32U5A5_CHIP_IDENTITY, STM32U5A5_DEV_ID, STM32U5A5_UID_REGISTER } from './target-profile-registry.js';
 
+const IDENTIFY_ACTION = benchRpcRequest('bench_identify').action;
 const VERSION = 'v0.12.0';
 const CHIP = `read_memory ${STM32U5A5_CHIP_IDENTITY.register} 32 1`;
 const UID = `read_memory ${STM32U5A5_UID_REGISTER} 32 3`;
@@ -127,7 +128,7 @@ export function createBenchIdentifyAdapter({
     async function record(outcome, reason) {
       const saved = await audit.recordBestEffort({
         client: ctx?.client ?? { kind: 'mcp', pid: process.pid },
-        project, action: 'bench.identify', sessionType: 'bench', sessionId: 'bench_identify',
+        project, action: IDENTIFY_ACTION, sessionType: 'bench', sessionId: 'bench_identify',
         outcome, details: { reason },
       });
       return Boolean(saved);
