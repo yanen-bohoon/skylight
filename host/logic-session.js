@@ -510,11 +510,14 @@ export class LogicSession {
     for (const check of this.#drainWaiters) check();
   }
 
+  #isCurrentCapture(capture) {
+    return !capture.final && this.#capture === capture && this.#generation === capture.generation;
+  }
+
   // Only the existing pump reads USB IN. Wake on parsed chunks or link loss,
   // and bound missing data by both the drain budget and the STOP deadline.
-  async #waitForStreamTail(capture, targetBytes, deadline) {
-    const pending = () => this.#linkState === 'open' && !capture.final
-      && (this.#parser.pendingBytes > 0 || capture.receivedBytes < targetBytes);
+  async #waitForStreamTail(capture, needsData, deadline) {
+    const pending = () => this.#linkState === 'open' && this.#isCurrentCapture(capture) && needsData();
     const remaining = deadline - Date.now();
     if (!pending() || remaining <= 0) return;
     await new Promise((resolve) => {
@@ -1685,11 +1688,13 @@ export class LogicSession {
     const stopTask = this.#withWriteLock(async () => {
       const tail = this.#capture;
       if (tail?.mode === 'stream' && !tail.final && this.#parser.pendingBytes > 0) {
-        // Let a split frame finish first. A genuinely truncated payload would
-        // otherwise swallow the STOP response, so reserve time to send STOP.
+        // A read can finish one frame and start another. Only flush a stalled
+        // fragment that could otherwise swallow the STOP response.
+        const received = tail.receivedBytes;
+        const stalled = () => this.#parser.pendingBytes > 0 && tail.receivedBytes === received;
         const graceMs = Math.min(LOGIC_LIMITS.readPollMs, Math.floor((stopDeadlineAt - Date.now()) / 4));
-        await this.#waitForStreamTail(tail, tail.receivedBytes, Date.now() + graceMs);
-        if (this.#parser.pendingBytes > 0 && !tail.final) this.#recordTailParserBreak(tail);
+        await this.#waitForStreamTail(tail, stalled, Date.now() + graceMs);
+        if (this.#isCurrentCapture(tail) && stalled()) this.#recordTailParserBreak(tail);
       }
       const remainingMs = stopDeadlineAt - Date.now();
       if (remainingMs <= 0) return { kind: 'timeout', expiredBeforeSend: true };
@@ -1766,11 +1771,20 @@ export class LogicSession {
         const expectedBytes = active.mode === 'stream'
           ? (status.stream_bytes_sent > 0 ? status.stream_bytes_sent : null)
           : (status.bytes_captured > 0 ? status.bytes_captured : active.expectedBytes);
-        if (active.mode === 'stream' && (expectedBytes > active.receivedBytes || this.#parser.pendingBytes > 0)) {
+        const needsData = () => this.#parser.pendingBytes > 0
+          || (expectedBytes !== null && active.receivedBytes < expectedBytes);
+        if (active.mode === 'stream' && needsData()) {
           const deadline = Math.min(stopDeadlineAt, Date.now() + 2 * LOGIC_LIMITS.readPollMs);
-          await this.#waitForStreamTail(active, expectedBytes, deadline);
+          await this.#waitForStreamTail(active, needsData, deadline);
           const problem = this.#requireOpen();
           if (problem !== null) return mapValidity(problem, { executed: true, outcome: 'unknown' });
+          // Another STOP or STATUS reconciliation can finalize while unlocked.
+          // Never flush the shared parser or publish state for a stale capture.
+          if (!this.#isCurrentCapture(active)) {
+            return mapValidity(logicError(LOGIC_ERROR_CODES.COMMAND_FAILED, 'STOP superseded during stream drain', {
+              reason: 'stop-superseded', captureId: active.captureId, generation: active.generation,
+            }), { executed: true, outcome: 'failed' });
+          }
         }
         integrity = this.#finalizeCapture(active, {
           status,

@@ -379,6 +379,84 @@ test('STOP lets an already split SKYL payload finish before sending the command'
   }
 });
 
+test('STOP preserves a new partial frame when each pre-STOP read completes the previous one', async () => {
+  const first = encodeSkylFrame(0, fixtureBytes(500));
+  const second = encodeSkylFrame(1, fixtureBytes(500, 7));
+  const { fake, session } = await makeSession({
+    onRequest({ opcode, seq, fake }) {
+      if (opcode !== SKY_OPCODES.LA_STOP) return false;
+      fake.transport.pushRaw(second.slice(20));
+      fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+        ...fake.status, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE,
+        samples_captured: 1000, bytes_captured: 1000, stream_bytes_sent: 1000, stream_chunks: 2,
+      }));
+      return true;
+    },
+  });
+  try {
+    await session.startStream({ config: CONFIG_8 });
+    fake.transport.pushRaw(first.slice(0, 20));
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping = session.stop();
+    setTimeout(() => fake.transport.pushRaw(Buffer.concat([first.slice(20), second.slice(0, 20)])), 10);
+    const stopped = await stopping;
+    assert.equal(stopped.value.complete, true);
+    assert.equal(stopped.value.integrity.shortFrames, 0);
+    assert.deepEqual(session.readSamples({ limit: 1000 }).value.samples, [...fixtureBytes(500), ...fixtureBytes(500, 7)]);
+  } finally {
+    await session.close();
+  }
+});
+
+for (const winner of ['STOP', 'dirty STATUS reconciliation']) {
+  test(`a draining STOP cannot finalize again after ${winner} and a new START`, async () => {
+    let rejectFirst = winner !== 'STOP';
+    let draining = false;
+    const { fake, session } = await makeSession({
+      onRequest({ opcode, seq, fake }) {
+        if (opcode === SKY_OPCODES.LA_STOP && rejectFirst) {
+          rejectFirst = false;
+          fake.emitControlRaw(opcode, seq, SKY_STATUS.OK);
+          return true;
+        }
+        if (opcode !== SKY_OPCODES.LA_STOP && opcode !== SKY_OPCODES.LA_STATUS) return false;
+        const bytes = draining ? 0 : 500;
+        draining = true;
+        fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+          ...fake.status, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE,
+          samples_captured: bytes, bytes_captured: bytes, stream_bytes_sent: bytes, stream_chunks: bytes ? 1 : 0,
+        }));
+        return true;
+      },
+    });
+    try {
+      await session.startStream({ config: CONFIG_8 });
+      if (rejectFirst) {
+        assert.equal((await session.stop()).ok, false);
+        assert.equal(session.dirty, true);
+      }
+      const oldStop = session.stop();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(draining, true);
+      const settled = winner === 'STOP' ? await session.stop() : await session.queryStatus();
+      assert.equal(settled.value.capture.final, true);
+      const next = await session.startStream({ config: CONFIG_8 });
+      assert.equal(next.ok, true);
+      const frame = encodeSkylFrame(0, fixtureBytes(500));
+      fake.transport.pushRaw(frame.slice(0, 20));
+      const stale = await oldStop;
+      assert.equal(session.captureState, 'streaming');
+      assert.equal(session.snapshot().capture.captureId, next.value.captureId);
+      fake.transport.pushRaw(frame.slice(20));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(session.readSamples({ limit: 500 }).value.samples, Array.from(fixtureBytes(500)));
+      assert.equal(stale.error?.details.reason, 'stop-superseded');
+    } finally {
+      await session.close();
+    }
+  });
+}
+
 test('STOP bounds a missing tail and retains truncation and short-frame evidence', async () => {
   const { session } = await makeSession({
     onRequest({ opcode, seq, fake }) {
