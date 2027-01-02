@@ -41,6 +41,7 @@ import {
 } from './mcp-face.js';
 import {
   BENCH_LIST_AUDIT_ACTION,
+  BENCH_RESOLVE_AUDIT_ACTION,
   BENCH_MCP_ERROR_CODES,
   BENCH_REJECTION_AUDIT_SYMBOL,
   benchToolArgumentFailure,
@@ -710,13 +711,14 @@ export function createHostServer({
       : { kind: 'mcp', pid: process.pid };
   }
 
-  async function recordBenchScopeRejection({ projectKey, client, reason, code }) {
+  async function recordBenchScopeRejection({ tool, projectKey, client, reason, code }) {
     const safeReason = typeof reason === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(reason) ? reason : 'rejected';
     if (bench !== null && typeof bench === 'object' && typeof bench[BENCH_REJECTION_AUDIT_SYMBOL] === 'function') {
       try {
         const handled = await bench[BENCH_REJECTION_AUDIT_SYMBOL]({
           projectKey,
           client,
+          tool,
           reason: safeReason,
           code,
         });
@@ -729,10 +731,10 @@ export function createHostServer({
       try {
         await audit.recordBestEffort({
           client,
-          sessionId: 'bench_list',
+          sessionId: tool,
           sessionType: 'bench',
           ...(typeof projectKey === 'string' && projectKey !== '' ? { project: projectKey } : {}),
-          action: BENCH_LIST_AUDIT_ACTION,
+          action: tool === 'bench_resolve' ? BENCH_RESOLVE_AUDIT_ACTION : BENCH_LIST_AUDIT_ACTION,
           outcome: 'failed',
           ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
           details: { event: 'rejected', reason: safeReason },
@@ -759,7 +761,8 @@ export function createHostServer({
     if (entry.family === 'bench') {
       const argFailure = benchToolArgumentFailure(entry.tool, args);
       if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
-      if (entry.name !== 'bench_list') {
+      const resolving = entry.name === 'bench_resolve';
+      if (!resolving && entry.name !== 'bench_list') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
           `${entry.name} is not implemented in this package yet`, {
             details: { reason: 'tool-not-implemented', module: entry.moduleId, tool: entry.name },
@@ -771,17 +774,19 @@ export function createHostServer({
       const client = benchClientOf(token);
       if (scope.level !== 'project' && scope.level !== 'global') {
         await recordBenchScopeRejection({
+          tool: entry.name,
           projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
           client,
           reason: 'scope-required',
           code: 'bench/scope-required',
         });
-        return mcpReply(id, mcpResult(failure('bench/scope-required', 'bench_list requires a project scope', {
+        return mcpReply(id, mcpResult(failure('bench/scope-required', `${entry.name} requires a project scope`, {
           details: { reason: 'scope-required' },
         }), entry.name));
       }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
         await recordBenchScopeRejection({
+          tool: entry.name,
           projectKey: scope.projectKey,
           client,
           reason: 'scope-mismatch',
@@ -791,14 +796,15 @@ export function createHostServer({
           details: { reason: 'scope-mismatch' },
         }), entry.name));
       }
-      if (bench === null || typeof bench?.list !== 'function') {
+      const method = resolving ? 'resolve' : 'list';
+      if (typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
           'bench discovery service is unavailable', {
             details: { reason: 'discovery-unavailable' },
           }), entry.name));
       }
       try {
-        const result = await bench.list({
+        const result = await bench[method]({
           projectKey,
           args,
           scope,
@@ -808,6 +814,10 @@ export function createHostServer({
         });
         return mcpReply(id, mcpResult(result, entry.name));
       } catch (error) {
+        if (resolving) {
+          return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+            'bench resolution failed', { details: { reason: 'discovery-unavailable' } }), entry.name));
+        }
         return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
       }
     }

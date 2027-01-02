@@ -3,7 +3,7 @@
  *
  * Pure data + pure validation only: no I/O, no registry, no discovery service, no
  * native module. Host and stdio proxy share these definitions through
- * `host/mcp-catalog.js`. Handlers for resolve/identify/bind/unbind land in later
+ * `host/mcp-catalog.js`. Handlers for identify/bind/unbind land in later
  * packages; their schemas are frozen here so budget and contract drift is caught
  * before exposure.
  */
@@ -14,9 +14,9 @@ import {
   TARGET_PROFILES,
   TRUSTED_IDENTITY_SOURCES,
 } from './bench-contract.js';
-import { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION } from './bench-audit-actions.js';
+import { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION } from './bench-audit-actions.js';
 
-export { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION };
+export { BENCH_AUDIT_ACTION_LIST, BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION };
 
 export const BENCH_TOOL_NAMES = Object.freeze([
   'bench_list',
@@ -31,6 +31,8 @@ export const BENCH_MCP_ERROR_CODES = Object.freeze({
   MODULE_DISABLED: 'mcp/module-disabled',
   TOOL_NOT_IMPLEMENTED: 'mcp/tool-not-implemented',
   EXTENSION_UNSUPPORTED: 'mcp/extension-unsupported',
+  NOT_FOUND: 'bench/not-found',
+  OFFLINE: 'bench/offline',
   DISCOVERY_UNAVAILABLE: 'bench/discovery-unavailable',
 });
 
@@ -100,10 +102,9 @@ const BENCH_DEFINITIONS = [
   },
   {
     name: 'bench_resolve',
-    phase: BENCH_TOOL_PHASE.PLACEHOLDER,
-    description: 'P3 placeholder (handler not implemented in this package; calls fail closed with '
-      + 'mcp/tool-not-implemented). Planned read-only resolve of a bound bench to existing tool references '
-      + '(profileRef/deviceRef/probeRef). Omit benchId to auto-resolve the current project\'s unique online Bench; '
+    phase: BENCH_TOOL_PHASE.IMPLEMENTED,
+    description: 'Read-only lookup returns benchId, bindingRevision, role (default target), profileRef, deviceRef '
+      + 'and optional online probeRef. Channel roles require an online binding. Omit benchId to auto-resolve the current project\'s unique online Bench; '
       + 'if two or more benches exist or ambiguity is detected, returns a structured ambiguity error and never '
       + 'blind-picks. ' + BENCH_LEGACY_PASS_THROUGH_DESCRIPTION,
     inputSchema: {
@@ -262,10 +263,6 @@ function crossFieldProblem(toolName, args) {
         }
       }
     }
-  }
-  if (toolName === 'bench_resolve' && args.benchId === undefined && args.role === undefined) {
-    // valid: auto-resolve honours the unique-online rule.
-    return null;
   }
   return null;
 }

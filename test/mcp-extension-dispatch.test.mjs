@@ -238,8 +238,6 @@ test('Host extension dispatch: extension calls work without prior tools/list and
 
   // Enabled but unimplemented bench tools return a stable structured error and never call services.
   const unimplemented = [
-    ['bench_resolve', { project: PROJECT_A }],
-    ['bench_resolve', { project: PROJECT_A, benchId: BENCH_ID, role: 'target' }],
     ['bench_identify', { project: PROJECT_A, candidateId: 'candidate-1' }],
     ['bench_bind', validBindArguments()],
     ['bench_unbind', { project: PROJECT_A, benchId: BENCH_ID, expectedRevision: 1 }],
@@ -490,14 +488,14 @@ test('proxy and Host extension dispatch agree on tools/list and calls (HTTP/stdi
   assert.equal(proxyPages, 5);
   assert.equal(httpPages, 5);
 
-  // Parity for structured errors: not-implemented, disabled, bad cursor.
-  const notImplemented = await server({
+  // Parity for structured errors: missing service, disabled, bad cursor.
+  const unavailableResolve = await server({
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'bench_resolve', arguments: { project: PROJECT_A } },
   });
-  const notImplementedHttp = await mcpCall(host.baseUrl, host.token, 'bench_resolve', { project: PROJECT_A });
-  assert.deepEqual(notImplemented.result, notImplementedHttp.body.result);
-  assert.equal(JSON.parse(notImplemented.result.content[0].text).error.code, 'mcp/tool-not-implemented');
+  const unavailableResolveHttp = await mcpCall(host.baseUrl, host.token, 'bench_resolve', { project: PROJECT_A });
+  assert.deepEqual(unavailableResolve.result, unavailableResolveHttp.body.result);
+  assert.equal(JSON.parse(unavailableResolve.result.content[0].text).error.code, 'bench/discovery-unavailable');
 
   const badCursor = await server({
     jsonrpc: '2.0', id: 4, method: 'tools/list', params: { cursor: 'bad' },
@@ -1101,4 +1099,32 @@ test('P2-1 Host authoritative scope mismatch rejection writes redacted failed au
   }
   assert.equal(JSON.stringify(payload).includes('project-gamma'), false);
   assert.equal(JSON.stringify(payload).includes(alphaGranted.token), false);
+});
+
+test('bench_resolve shares Host scope gates and leaves legacy debug params on the audited dispatcher', async (t) => {
+  const calls = [];
+  const refs = { profileRef: 'esp32s3', deviceRef: 'esp32s3:AA:BB:CC:DD:EE:01', probeRef: 'probe-1' };
+  const host = await startHost(t, { bench: {
+    async resolve(request) {
+      calls.push(request);
+      if (request.args.role === 'probe') throw new Error('private-path');
+      return { ok: true, value: { ...refs, benchId: BENCH_ID, bindingRevision: 1, role: 'target' } };
+    },
+  } });
+  const resolve = (args) => mcpCall(host.baseUrl, host.token, 'bench_resolve', args);
+  assert.equal(resultPayload(await resolve({ project: PROJECT_B })).error.code, 'session/scope-required');
+  assert.equal(calls.length, 0);
+  assert.equal(resultPayload(await resolve({ project: PROJECT_A })).deviceRef, refs.deviceRef);
+  assert.equal(calls[0].scope.projectKey, PROJECT_A);
+  const failed = resultPayload(await resolve({ project: PROJECT_A, role: 'probe' }));
+  assert.equal(failed.error.code, 'bench/discovery-unavailable');
+  assert.equal(JSON.stringify(failed).includes('private-path'), false);
+  assert.equal(host.dispatches.length, 0);
+  const legacy = await mcpCall(host.baseUrl, host.token, 'debug_session', {
+    project: PROJECT_A, action: 'open', requestId: 'legacy-open', ...refs,
+  });
+  assert.equal(resultPayload(legacy).ok, true, JSON.stringify(legacy.body));
+  assert.equal(host.dispatches[0].body.params.deviceRef, refs.deviceRef);
+  assert.equal(host.dispatches[0].body.client.kind, 'mcp');
+  assert.equal(calls.length, 2);
 });
