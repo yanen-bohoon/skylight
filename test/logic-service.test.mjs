@@ -144,7 +144,9 @@ test('end-to-end service lifecycle: list/open/burst/read/edges/measure/stream/st
     const opened = await h.open();
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const sessionId = opened.value.sessionId;
+    assert.equal(opened.value.projectKey, PROJECT);
     assert.equal(opened.value.revision, 0);
+    assert.equal(opened.value.generation, 0);
     assert.equal(opened.value.captureState, 'idle');
     assert.equal(typeof opened.value.leaseId, 'string');
     assert.equal(opened.value.sideEffects, undefined);
@@ -190,7 +192,7 @@ test('end-to-end service lifecycle: list/open/burst/read/edges/measure/stream/st
     assert.equal(stream.ok, true, JSON.stringify(stream));
     h.fake.emitStream(fixtureBytes(40));
     await new Promise((resolve) => setTimeout(resolve, 15));
-    const stopped = await h.captureAction('stop', sessionId);
+    const stopped = await h.captureAction('stop', sessionId, { projectKey: opened.value.projectKey });
     assert.equal(stopped.ok, true, JSON.stringify(stopped));
     assert.equal(stopped.value.captureState, 'stream_stopped');
     assert.equal(stopped.value.complete, true);
@@ -531,6 +533,8 @@ test('session visibility is project-scoped and close/audit binding cannot leak a
     const opened = await h.open();
     assert.equal(opened.ok, true);
     const sessionId = opened.value.sessionId;
+    const ownList = await h.sessionAction('list');
+    assert.equal(Object.hasOwn(ownList.value.sessions[0], 'projectKey'), false);
     const otherScope = { level: 'project', projectKey: 'other' };
     const otherRecord = Object.freeze({ kind: 'mcp', agent: 'agent-2', projectKey: 'other', pid: 99, createdAt: 1 });
     const otherCtx = {
@@ -546,6 +550,8 @@ test('session visibility is project-scoped and close/audit binding cannot leak a
     const otherStatus = await h.run(LOGIC_TOOL_ACTIONS.logic_session, { projectKey: 'other', action: 'status', sessionId }, { ctx: otherCtx });
     assert.equal(otherStatus.ok, false);
     assert.equal(otherStatus.error.code, LOGIC_ERROR_CODES.SESSION_UNKNOWN);
+    assert.equal(otherStatus.value, undefined);
+    assert.equal(JSON.stringify(otherStatus).includes(PROJECT), false);
     const closed = await h.sessionAction('close', { sessionId });
     assert.equal(closed.ok, true);
     const closedAudit = h.audit.records.find((entry) => entry.details.logicCommand === 'close');
