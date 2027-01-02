@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 int main(int argc, char **argv) {
     if (argc != 1) return 1;
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -29,6 +30,22 @@ int main(int argc, char **argv) {
     size_t length = fread(line, 1, sizeof(line), input);
     fclose(input);
     if (length < 2) return 10;
+    if (mode == 'r') {
+        // Release each frame separately to exercise retries after dispatch.
+        size_t offset = 0;
+        for (int i = 0; offset < length; i++) {
+            char marker[32];
+            snprintf(marker, sizeof(marker), "frame-%d", i);
+            while (GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES) Sleep(5);
+            char *end = memchr(line + offset, '\n', length - offset);
+            if (!end) return 13;
+            DWORD count = (DWORD)(end + 1 - (line + offset));
+            if (!WriteFile(out, line + offset, count, &n, NULL) || n != count) return 14;
+            offset += count;
+        }
+        Sleep(5000);
+        return 0;
+    }
     WriteFile(out, line, 2, &n, NULL);
     Sleep(30);
     WriteFile(out, line + 2, length - 2, &n, NULL);

@@ -108,7 +108,9 @@ export function createBenchShellPipe({
         generation: ++generation, signal: controller.signal,
       });
       let pending = '';
-      let request;
+      let activeCheck;
+      let sequence = 0;
+      let lastFrame;
       function current() {
         try {
           const reason = denied();
@@ -125,13 +127,14 @@ export function createBenchShellPipe({
         const write = writes.has(selector.action);
         let bound;
         let committing = false;
-        const isCurrent = () => request === authorized && current();
+        const isCurrent = () => activeCheck === authorized && current();
+        const request = Object.freeze({ connection, session, selector });
         const pipe = Object.freeze({
           hostCreated: true, privatePipe: true, sameUser: true, sameLoginSession: true,
-          session, isCurrent,
+          session, request, isCurrent,
         });
         const authenticatedPipe = peer => peer === connection && isCurrent() ? pipe : null;
-        request = authorized;
+        activeCheck = authorized;
         const gate = createGrants({ connection, selector, authenticatedPipe });
         function authorized() {
           if (!isCurrent()) return false;
@@ -180,20 +183,32 @@ export function createBenchShellPipe({
             commit: (_, prepared) => finish(ctx, prepared),
           });
         }
-        if (authorized()) request = undefined;
+        if (authorized()) activeCheck = undefined;
       }
       function poll() {
         try {
-          if (request ? !request() : !current()) return;
+          if (activeCheck ? !activeCheck() : !current()) return;
           const chunk = transport.readAvailable();
-          if (chunk === null || (request && chunk)) return stop('protocol');
+          if (chunk === null) return stop('protocol');
           pending += chunk;
           if (pending.length > 1024) return stop('protocol');
+          // A pipe read may coalesce retries with the next frame. Consume
+          // only byte-identical retries, never mint a replacement grant.
+          while (lastFrame && pending.startsWith(lastFrame)) pending = pending.slice(lastFrame.length);
+          if (activeCheck && !lastFrame.startsWith(pending)) return stop('protocol');
           const end = pending.indexOf('\n');
           if (end < 0) return;
-          const selector = selectors.get(pending.slice(0, end));
-          if (!selector || end !== pending.length - 1) return stop('protocol');
-          pending = '';
+          // The wire counter only orders frames within this pipe. It never
+          // supplies the request identity used by the Host grant registry.
+          const match = /^([1-9][0-9]{0,14}) (.+)$/.exec(pending.slice(0, end));
+          const selector = match && selectors.get(match[2]);
+          if (!selector) return stop('protocol');
+          const next = Number(match[1]);
+          if (activeCheck || next !== sequence + 1) return stop('protocol');
+          lastFrame = pending.slice(0, end + 1);
+          while (pending.startsWith(lastFrame)) pending = pending.slice(lastFrame.length);
+          if (!lastFrame.startsWith(pending)) return stop('protocol');
+          sequence = next;
           dispatch(selector).catch(() => stop('handler-failed'));
         } catch { stop('unavailable'); }
       }

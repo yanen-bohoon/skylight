@@ -50,7 +50,7 @@ test('private shell with a real, device-free Windows child', {
     });
     received = Promise.withResolvers();
   }
-  function fixture(data = 'sbench.list\n') {
+  function fixture(data = 's1 bench.list\n') {
     writeFileSync(path.join(installRoot, 'fixture.txt'), data);
   }
   const lookups = new WeakMap();
@@ -63,6 +63,11 @@ test('private shell with a real, device-free Windows child', {
       lookups.set(connection, authenticatedPipe);
       const pipe = authenticatedPipe(connection);
       assert.ok(Object.isFrozen(pipe) && pipe.hostCreated && pipe.privatePipe && pipe.sameUser && pipe.sameLoginSession);
+      assert.ok(Object.isFrozen(pipe.request) && Object.isFrozen(selector));
+      assert.equal(pipe.request.connection, connection);
+      assert.equal(pipe.request.session, pipe.session);
+      assert.equal(pipe.request.selector, selector);
+      assert.equal(authenticatedPipe(connection).request, pipe.request);
       let consumed = false;
       return {
         authenticatedShell: peer => authenticatedPipe(peer)?.session,
@@ -151,7 +156,7 @@ test('private shell with a real, device-free Windows child', {
 
   async function start(mode = 's', ms, frame = 'bench.list') {
     renew(ms);
-    fixture(mode + frame + '\n');
+    fixture(mode + '1 ' + frame + '\n');
     const before = checks;
     const session = host.open();
     assert.equal(checks, before + 1);
@@ -209,12 +214,12 @@ test('private shell with a real, device-free Windows child', {
   for (const data of ['{"rootToken":"fake"}', '{"kind":"shell","pid":1}', '{"event":"click","trusted":true}',
     'request 12', 'bench.list agent', 'logic.session', 'logic.capture fake', 'bench.list\nbench.bind', 'x'.repeat(1500)]) {
     renew();
-    fixture('s' + data + '\n');
+    fixture('s1 ' + data + '\n');
     const session = host.open();
     assert.equal(await Promise.race([received.promise, session.closed]), 'protocol');
   }
   renew();
-  fixture('sbench.bind\n');
+  fixture('s1 bench.bind\n');
   assert.equal(await Promise.race([received.promise, host.open().closed]), 'revoked');
   writable = true;
   const write = await start('s', undefined, 'bench.bind');
@@ -259,6 +264,53 @@ test('private shell with a real, device-free Windows child', {
     assert.equal(commits, ['none', 'commit'].includes(race) ? 1 : 0);
     allowed = true;
   }
+  for (const frame of ['bench.list', '0 bench.list', '01 bench.list', '2 bench.list',
+    '1 bench.list {"request":{}}', '1 bench.list {"selector":"bench.bind"}']) {
+    renew();
+    fixture('s' + frame + '\n');
+    assert.equal(await Promise.race([received.promise, host.open().closed]), 'protocol');
+  }
+
+  // Repeat the same frame after commit, then send a genuine second request
+  // for the same action. Reusing its number with another action must fail.
+  renew();
+  fixture('r1 bench.list\n1 bench.list\n2 bench.list\n2 bench.bind\n');
+  const requests = [];
+  const effects = [];
+  const committed = [Promise.withResolvers(), Promise.withResolvers()];
+  const replay = createBenchShellPipe({
+    ...options,
+    createGrants(deps) {
+      requests.push(deps.authenticatedPipe(deps.connection).request);
+      return options.createGrants(deps);
+    },
+    prepare: ctx => ctx.action,
+    commit(ctx, action) {
+      ctx.start(() => effects.push(action));
+      ctx.start(() => effects.push('duplicate'));
+      committed[effects.length - 1]?.resolve();
+    },
+  });
+  const run = replay.open();
+  const release = index => writeFileSync(path.join(installRoot, 'frame-' + index), '');
+  try {
+    release(0);
+    await Promise.race([committed[0].promise, run.closed]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(effects, ['bench.list']);
+    assert.equal(requests.length, 1);
+    release(1);
+    release(2);
+    await Promise.race([committed[1].promise, run.closed]);
+    await new Promise(resolve => setImmediate(resolve));
+    release(3);
+    assert.equal(await run.closed, 'protocol');
+    assert.deepEqual(effects, ['bench.list', 'bench.list']);
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[0], requests[1]);
+    assert.equal(requests[0].connection, requests[1].connection);
+    assert.equal(requests[0].session, requests[1].session);
+  } finally { run.close(); }
   const last = await start();
   host.emergencyStop();
   assert.equal(last.context.signal.aborted, true);
