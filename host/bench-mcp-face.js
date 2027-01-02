@@ -42,6 +42,13 @@ export const BENCH_TOOL_PHASE = Object.freeze({
   PLACEHOLDER: 'p3-placeholder',
 });
 
+/**
+ * Private symbol used by Host's authoritative bench_list gate to emit whitelisted
+ * redacted rejection audits through an injected bench service without adding
+ * enumerable properties to the read-only service surface.
+ */
+export const BENCH_REJECTION_AUDIT_SYMBOL = Symbol('skylight.bench.recordRejectionAudit');
+
 const projectSchema = Object.freeze({
   type: 'string',
   description: 'Required literal project key.',

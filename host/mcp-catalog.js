@@ -5,12 +5,20 @@
  * - no I/O, no Host requests, no hardware enumeration, no native/WinUSB/serialport imports;
  * - `tools/list` pages depend only on the static deployment policy, never on project,
  *   binding or instantaneous hardware state;
- * - page 0 carries the frozen core 17 tool schemas (inputSchema byte-identical to mcp-face);
- *   legacy mcp-face TOOLS remains byte-exact 18418 B; catalog descriptions are compacted so
- *   the complete result and JSON-RPC response stay <= 18432 B UTF-8 JSON on every transport;
- * - module pages are fixed order, each independently bounded at 18432 B (full result/response);
- * - opaque server-side random cursors bind catalog version, enabled module set, page position
- *   and expiry; unissued/malformed/expired/corrupt/oversized/cross-policy cursors are rejected
+ * - page 0 carries the frozen core 17 tool objects byte-identical to legacy mcp-face TOOLS
+ *   (JSON.stringify(tools) === 18418 B <= 18432 B);
+ * - per-page budget is decomposed explicitly and pinned in scripts/perf/catalog-baseline.json:
+ *   1) tools array <= 18432 B (core = 18418 B; all extension pages <= 4812 B),
+ *   2) result object (tools + optional nextCursor, excluding caller-echoed JSON-RPC id):
+ *      default core page = 18428 B <= 18432 B; multi-page core = 18463 B <= 18477 B
+ *      (18432 + 45 B fixed result/cursor wrapper); all extension pages <= 4857 B <= 18432 B,
+ *   3) full JSON-RPC wire response = fullResultBytes + 33 B envelope (+ 1 B stdio LF)
+ *      + Buffer.byteLength(JSON.stringify(id), 'utf8'); standard short id (id=1):
+ *      default core = 18462 B HTTP / 18463 B stdio, all-policy core = 18497 B HTTP / 18498 B stdio,
+ *      all extension pages <= 4891 B HTTP / 4892 B stdio (<= 18432 B even with 128-CJK or 512-ASCII id);
+ * - opaque server-side random cursors are stored in an instance-owned cursor store (never a
+ *   module-global Map) binding catalog version, enabled module set, page position and expiry;
+ *   unissued/cross-instance/malformed/expired/corrupt/oversized/cross-policy cursors are rejected
  *   with -32602.
  */
 
@@ -20,47 +28,49 @@ import { createPowerTools, POWER_TOOL_NAMES } from './power-mcp-face.js';
 import { LOGIC_TOOLS, LOGIC_TOOL_NAMES } from './logic-mcp-face.js';
 
 export const CATALOG_VERSION = 1;
-/** Legacy mcp-face TOOLS serialization size; the legacy gate stays byte-exact at this value. */
+/** Legacy mcp-face TOOLS serialization size; core page 0 stays byte-exact at this value. */
 export const LEGACY_CORE_TOOLS_BYTES = 18418;
+/** Hard 18 KiB cap on JSON.stringify(page.tools) for every catalog page. */
 export const MAX_PAGE_TOOLS_BYTES = 18432;
-export const MAX_FULL_RESPONSE_BYTES = 18432;
+/** Opaque cursor token length (`c1.` + 16 base64url chars from 12 random bytes). */
+export const CURSOR_TOKEN_LENGTH = 19;
+/** Exact JSON wrapper overhead for `{"tools":...}` without nextCursor. */
+export const RESULT_METADATA_NO_CURSOR_BYTES = 10;
+/** Exact JSON wrapper overhead for `{"tools":...,"nextCursor":"c1.<16>"}`. */
+export const RESULT_METADATA_WITH_CURSOR_BYTES = 45;
+/** Hard cap on `JSON.stringify(result)` (tools + optional nextCursor, excluding caller-echoed id). */
+export const MAX_PAGE_RESULT_BYTES = MAX_PAGE_TOOLS_BYTES + RESULT_METADATA_WITH_CURSOR_BYTES;
+/** Fixed UTF-8 bytes of `{"jsonrpc":"2.0","id":,"result":}` excluding the serialized caller id. */
+export const JSONRPC_ENVELOPE_BASE_BYTES = 33;
+/** Trailing newline byte added by stdio line framing. */
+export const STDIO_LINE_DELIMITER_BYTES = 1;
+/** Standard short numeric id (`id: 1`) serialized byte length. */
+export const STANDARD_ID_JSON_BYTES = 1;
+/** Hard cap on full HTTP JSON-RPC response for standard short id (`id: 1`). */
+export const MAX_STANDARD_RESPONSE_BYTES = MAX_PAGE_RESULT_BYTES + JSONRPC_ENVELOPE_BASE_BYTES + STANDARD_ID_JSON_BYTES;
 export const CURSOR_MAX_LENGTH = 512;
 export const CURSOR_TTL_MS = 5 * 60 * 1000;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const INVALID_TOOL_NAME_MESSAGE = 'invalid tool name: expected a string';
 
+export const CORE_PAGE_TOOLS_BYTES = Buffer.byteLength(JSON.stringify(CORE_TOOLS), 'utf8');
+
+/** Serialized UTF-8 byte length of a JSON-RPC request/response `id` (defaults to null if undefined). */
+export function jsonRpcIdBytes(id) {
+  const serialized = JSON.stringify(id === undefined ? null : id);
+  return Buffer.byteLength(serialized ?? 'null', 'utf8');
+}
+
 /**
- * Compact descriptions for the catalog copy of the core 17 tools. Input schemas stay
- * byte-identical to mcp-face; only free-text descriptions are shortened so the first
- * page plus nextCursor and JSON-RPC envelope fits the 18432 B hard budget. Legacy
- * mcp-face TOOLS is untouched (18418 B).
+ * Deterministic wire response byte ceiling for a `tools/list` response given the caller's
+ * echoed JSON-RPC `id` and transport framing (HTTP vs stdio LF).
  */
-const COMPACT_CORE_DESCRIPTIONS = Object.freeze({
-  serial_status: 'Host status; read-only; cycles/flashes/firmware; no transport.',
-  serial_list: 'List sessions; groupByWorkspace groups channels.',
-  serial_open: 'Open/reuse persistent session; name/stableId optional; warnings []; offline recovers.',
-  serial_write: 'Write text; CR/LF caller; project,devSessionId,text.',
-  serial_read: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef.',
-  serial_close: 'Close serial session; devSessionId.',
-  ssh_open: 'Open SSH; name optional; profileId managed credentials; project,host,username.',
-  ssh_exec: 'Run command; stdout/stderr/exitCode; project,devSessionId,command.',
-  ssh_close: 'Close SSH; devSessionId.',
-  serial_flash: 'BIN/ELF flash; devSessionId; ELF layout/config (no offset); BIN sourceElf; executed/exitCode/sessionRecovery; no auto-retry.',
-  serial_wait: 'Wait existing session; never creates; afterCursor=event.cursor; event line+match.contains; no serial_read cursor.',
-  serial_raw_read: 'Read raw RX (base64) by offset; nextOffset until eof; no host paths.',
-  debug_session: 'Debug gate:SKYLIGHT_DEBUG_OPENOCD=1; token-auto; profileRef:esp32s3|stm32u5a5; elfRef.',
-  debug_inspect: 'Read snapshotId or devSessionId+generation.',
-  debug_control: 'Debug control; plan pure; token-auto.',
-  debug_trace: 'Trace: source serial_event, streamRef, filter.contains; read nextCursor+gaps; stop idempotent.',
-  debug_experiment: 'Experiment plan/start; gaps invalid; project,action,devSessionId,generation,trigger.',
-});
-
-const CORE_CATALOG_TOOLS = Object.freeze(CORE_TOOLS.map((tool) => Object.freeze({
-  ...tool,
-  description: COMPACT_CORE_DESCRIPTIONS[tool.name] ?? tool.description,
-})));
-
-export const CORE_PAGE_TOOLS_BYTES = Buffer.byteLength(JSON.stringify(CORE_CATALOG_TOOLS), 'utf8');
+export function maxResponseBytesForId(id, { stdio = false } = {}) {
+  return MAX_PAGE_RESULT_BYTES
+    + JSONRPC_ENVELOPE_BASE_BYTES
+    + (stdio ? STDIO_LINE_DELIMITER_BYTES : 0)
+    + jsonRpcIdBytes(id);
+}
 
 /** Legacy independent module endpoints remain compatible and expose this version marker. */
 export const LEGACY_MCP_COMPATIBILITY_VERSION = 1;
@@ -221,9 +231,9 @@ export function enabledModuleIds(policy = DEFAULT_DEPLOYMENT_POLICY) {
   return MODULE_ORDER.filter((moduleId) => resolved[MODULES[moduleId].policyKey] === true);
 }
 
-/** Fixed page list for a policy: core first, then enabled module pages in MODULE_ORDER. */
+/** Fixed page list for a policy: core first (byte-identical to legacy TOOLS), then enabled module pages in MODULE_ORDER. */
 export function catalogPages(policy = DEFAULT_DEPLOYMENT_POLICY) {
-  const pages = [{ moduleId: 'core', family: 'core', tools: CORE_CATALOG_TOOLS }];
+  const pages = [{ moduleId: 'core', family: 'core', tools: CORE_TOOLS }];
   for (const moduleId of enabledModuleIds(policy)) {
     const module = MODULES[moduleId];
     pages.push({ moduleId, family: module.family, tools: module.tools });
@@ -266,7 +276,28 @@ export function isExtensionToolName(name) {
 const CURSOR_TOKEN_PATTERN = /^c1\.[A-Za-z0-9_-]{16}$/u;
 const CURSOR_TOKEN_BYTES = 12;
 const CURSOR_MAX_RECORDS = 2048;
-const cursorRecords = new Map();
+
+/**
+ * Instance-scoped cursor store owned by one Host server or MCP proxy instance.
+ * Cursors issued by one store are never valid in another store, and `clear()` invalidates
+ * all outstanding cursors when the owning instance closes.
+ */
+export function createCatalogCursorStore({ maxRecords = CURSOR_MAX_RECORDS } = {}) {
+  const records = new Map();
+  const cap = Number.isSafeInteger(maxRecords) && maxRecords > 0 ? maxRecords : CURSOR_MAX_RECORDS;
+  return Object.freeze({
+    records,
+    cap,
+    clear() { records.clear(); },
+    size() { return records.size; },
+  });
+}
+
+function isCursorStore(value) {
+  return value !== null && typeof value === 'object'
+    && value.records instanceof Map
+    && Number.isSafeInteger(value.cap) && value.cap > 0;
+}
 
 function moduleSetToken(policy) {
   return `core+${enabledModuleIds(policy).join(',')}`;
@@ -283,13 +314,14 @@ function cursorError(reason, message) {
   });
 }
 
-function pruneCursorRecords(at) {
-  for (const [token, record] of cursorRecords) {
-    if (Number.isFinite(at) && at > record.expiresAt) cursorRecords.delete(token);
+function pruneCursorRecords(store, at) {
+  const { records, cap } = store;
+  for (const [token, record] of records) {
+    if (Number.isFinite(at) && at > record.expiresAt) records.delete(token);
   }
-  while (cursorRecords.size >= CURSOR_MAX_RECORDS) {
-    const oldest = cursorRecords.keys().next().value;
-    cursorRecords.delete(oldest);
+  while (records.size >= cap) {
+    const oldest = records.keys().next().value;
+    records.delete(oldest);
   }
 }
 
@@ -299,42 +331,46 @@ function randomCursorToken() {
   return `c1.${Buffer.from(bytes).toString('base64url')}`;
 }
 
-function decodeCursor(cursor, policy, now) {
+function decodeCursor(cursor, policy, now, store) {
   if (typeof cursor !== 'string') return cursorError('invalid-cursor', 'invalid cursor');
   if (cursor.length === 0 || cursor.length > CURSOR_MAX_LENGTH) {
     return cursorError('cursor-length', 'invalid cursor: length out of bounds');
   }
   if (!CURSOR_TOKEN_PATTERN.test(cursor)) return cursorError('corrupt-cursor', 'invalid cursor');
-  const record = cursorRecords.get(cursor);
+  if (!isCursorStore(store)) return cursorError('corrupt-cursor', 'invalid cursor');
+  const record = store.records.get(cursor);
   if (record === undefined) return cursorError('corrupt-cursor', 'invalid cursor');
   if (record.version !== CATALOG_VERSION) {
-    cursorRecords.delete(cursor);
+    store.records.delete(cursor);
     return cursorError('cursor-version', 'invalid cursor: catalog version mismatch');
   }
   if (record.moduleSet !== moduleSetToken(policy)) {
     return cursorError('cursor-module-set', 'invalid cursor: catalog module set changed');
   }
   if (!Number.isFinite(now) || now > record.expiresAt) {
-    cursorRecords.delete(cursor);
+    store.records.delete(cursor);
     return cursorError('cursor-expired', 'invalid cursor: expired');
   }
   return { ok: true, pageIndex: record.pageIndex };
 }
 
-function issueCursor(policy, pageIndex, now) {
+function issueCursor(policy, pageIndex, now, store) {
+  const targetStore = isCursorStore(store) ? store : createCatalogCursorStore();
   const at = Number.isFinite(now) ? now : Date.now();
-  pruneCursorRecords(at);
+  pruneCursorRecords(targetStore, at);
   let token;
   do {
     token = randomCursorToken();
-  } while (cursorRecords.has(token));
-  cursorRecords.set(token, Object.freeze({
+  } while (targetStore.records.has(token));
+  targetStore.records.set(token, Object.freeze({
     version: CATALOG_VERSION,
     moduleSet: moduleSetToken(policy),
     pageIndex,
     expiresAt: Math.trunc(at) + CURSOR_TTL_MS,
   }));
-  if (token.length > CURSOR_MAX_LENGTH) throw new RangeError('cursor exceeds maximum length');
+  if (token.length !== CURSOR_TOKEN_LENGTH || token.length > CURSOR_MAX_LENGTH) {
+    throw new RangeError('cursor length mismatch');
+  }
   return token;
 }
 
@@ -351,19 +387,22 @@ export function toolNameOf(params) {
 
 /**
  * One `tools/list` page.
+ * Callers that support multi-page cursor continuity MUST pass an instance-owned `cursorStore`
+ * created by `createCatalogCursorStore()`; omitting it rejects any supplied cursor.
  * @returns {{ ok: true, result: { tools: readonly object[], nextCursor?: string } } | { ok: false, error: object }}
  */
 export function toolsListPage({
   cursor = undefined,
   policy = DEFAULT_DEPLOYMENT_POLICY,
   now = Date.now(),
+  cursorStore = null,
 } = {}) {
   const resolvedPolicy = normalizeDeploymentPolicy(policy);
   const pages = catalogPages(resolvedPolicy);
   const clock = Number.isFinite(now) ? now : Date.now();
   let pageIndex = 0;
   if (cursor !== undefined) {
-    const decoded = decodeCursor(cursor, resolvedPolicy, clock);
+    const decoded = decodeCursor(cursor, resolvedPolicy, clock, cursorStore);
     if (!decoded.ok) return decoded;
     pageIndex = decoded.pageIndex;
     if (!Number.isSafeInteger(pageIndex) || pageIndex < 1 || pageIndex >= pages.length) {
@@ -373,39 +412,43 @@ export function toolsListPage({
   const page = pages[pageIndex];
   const result = { tools: page.tools };
   if (pageIndex + 1 < pages.length) {
-    result.nextCursor = issueCursor(resolvedPolicy, pageIndex + 1, clock);
+    result.nextCursor = issueCursor(resolvedPolicy, pageIndex + 1, clock, cursorStore);
   }
   return Object.freeze({ ok: true, result: Object.freeze(result) });
 }
 
-/** Measure every page: tools array bytes and full result bytes including nextCursor. */
+/** Measure every page: tools array bytes, full result bytes (including nextCursor), and standard id=1 response bytes. */
 export function measureCatalogPages({
   policy = { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true, benchResolve: true, benchBind: true, power: true, logic: true },
   now = 1_760_000_000_000,
 } = {}) {
   const resolvedPolicy = normalizeDeploymentPolicy(policy);
   const pages = catalogPages(resolvedPolicy);
+  const localStore = createCatalogCursorStore();
   const rows = [];
   for (let index = 0; index < pages.length; index += 1) {
     const page = pages[index];
     const toolsBytes = Buffer.byteLength(JSON.stringify(page.tools), 'utf8');
     const result = { tools: page.tools };
-    if (index + 1 < pages.length) result.nextCursor = issueCursor(resolvedPolicy, index + 1, now);
+    if (index + 1 < pages.length) result.nextCursor = issueCursor(resolvedPolicy, index + 1, now, localStore);
     const fullResultBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
-    const fullResponseBytes = Buffer.byteLength(JSON.stringify({
+    const standardResponseBytes = Buffer.byteLength(JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       result,
     }), 'utf8');
+    const standardStdioLineBytes = standardResponseBytes + STDIO_LINE_DELIMITER_BYTES;
     rows.push(Object.freeze({
       moduleId: page.moduleId,
       toolCount: page.tools.length,
       toolsBytes,
       fullResultBytes,
-      fullResponseBytes,
+      standardResponseBytes,
+      standardStdioLineBytes,
       hasNextCursor: index + 1 < pages.length,
     }));
   }
+  localStore.clear();
   return Object.freeze(rows);
 }
 

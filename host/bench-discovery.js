@@ -19,7 +19,11 @@ import {
 } from './bench-contract.js';
 import { createHostEvidence } from './bench-host-issuer.js';
 import { createStableDeviceId } from './bench-identity.js';
-import { BENCH_LIST_AUDIT_ACTION, BENCH_MCP_ERROR_CODES } from './bench-mcp-face.js';
+import {
+  BENCH_LIST_AUDIT_ACTION,
+  BENCH_MCP_ERROR_CODES,
+  BENCH_REJECTION_AUDIT_SYMBOL,
+} from './bench-mcp-face.js';
 import { failure } from './operation-result.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
 
@@ -942,9 +946,12 @@ export function createBenchDiscovery({
   let current = null;
   let generation = 0;
   let running = false;
+  let stopped = false;
+  let lifecycleEpoch = 0;
   let intervalHandle = null;
   let hotplugHandle = null;
   let inFlight = null;
+  let activeController = null;
   let lastError = null;
   let rescanCount = 0;
 
@@ -963,13 +970,14 @@ export function createBenchDiscovery({
     });
   }
 
-  async function doRefresh(signal = null) {
-    if (signal !== null && signal.aborted === true) {
+  async function doRefresh(signal = null, epoch = lifecycleEpoch) {
+    if (stopped || epoch !== lifecycleEpoch || (signal !== null && signal.aborted === true)) {
       lastError = 'cancelled';
       invalidateSnapshot();
       return observationFailure('cancelled', 'read-only device observation was cancelled');
     }
     const controller = new AbortController();
+    activeController = controller;
     let raw;
     try {
       const enumeration = Promise.resolve().then(() => enumerate({ now: now(), signal: controller.signal }));
@@ -978,6 +986,7 @@ export function createBenchDiscovery({
         let settled = false;
         let timer = null;
         let onAbort = null;
+        let onControllerAbort = null;
         const settle = (fn, value) => {
           if (settled) return;
           settled = true;
@@ -988,20 +997,29 @@ export function createBenchDiscovery({
           if (signal !== null && onAbort !== null && typeof signal.removeEventListener === 'function') {
             signal.removeEventListener('abort', onAbort);
           }
+          if (onControllerAbort !== null) {
+            controller.signal.removeEventListener('abort', onControllerAbort);
+          }
           fn(value);
         };
         timer = globalThis.setTimeout(() => {
           const error = new Error('enumeration timed out');
           error.code = 'enumeration-timeout';
-          controller.abort();
           settle(reject, error);
+          controller.abort();
         }, resolvedTimeoutMs);
         unref(timer);
-        onAbort = () => {
-          controller.abort();
+        onControllerAbort = () => {
           const error = new Error('enumeration cancelled');
           error.code = 'enumeration-cancelled';
           settle(reject, error);
+        };
+        controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+        onAbort = () => {
+          const error = new Error('enumeration cancelled');
+          error.code = 'enumeration-cancelled';
+          settle(reject, error);
+          controller.abort();
         };
         if (signal !== null && typeof signal.addEventListener === 'function') {
           if (signal.aborted === true) onAbort();
@@ -1010,12 +1028,13 @@ export function createBenchDiscovery({
         enumeration.then((value) => settle(resolve, value), (error) => settle(reject, error));
       });
     } catch (error) {
+      if (activeController === controller) activeController = null;
       invalidateSnapshot();
       if (error?.code === 'enumeration-timeout') {
         lastError = 'enumeration-timeout';
         return observationFailure('enumeration-timeout', 'read-only device observation timed out');
       }
-      if (error?.code === 'enumeration-cancelled' || error?.name === 'AbortError') {
+      if (stopped || epoch !== lifecycleEpoch || error?.code === 'enumeration-cancelled' || error?.name === 'AbortError') {
         lastError = 'cancelled';
         return observationFailure('cancelled', 'read-only device observation was cancelled');
       }
@@ -1024,6 +1043,12 @@ export function createBenchDiscovery({
       return failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE, 'read-only device observation failed', {
         details: { reason: 'enumeration-failed', ...(cause === null ? {} : { cause }) },
       });
+    }
+    if (activeController === controller) activeController = null;
+    if (stopped || epoch !== lifecycleEpoch || controller.signal.aborted === true) {
+      invalidateSnapshot();
+      lastError = 'cancelled';
+      return observationFailure('cancelled', 'read-only device observation was cancelled');
     }
     if (raw === null || typeof raw !== 'object') {
       invalidateSnapshot();
@@ -1065,6 +1090,11 @@ export function createBenchDiscovery({
       const normalized = normalizeObservation(rawRecord);
       if (normalized !== null) records.push(normalized);
     }
+    if (stopped || epoch !== lifecycleEpoch || controller.signal.aborted === true) {
+      invalidateSnapshot();
+      lastError = 'cancelled';
+      return observationFailure('cancelled', 'read-only device observation was cancelled');
+    }
     generation += 1;
     rescanCount += 1;
     lastError = null;
@@ -1078,6 +1108,11 @@ export function createBenchDiscovery({
   }
 
   function refresh(options = {}) {
+    if (stopped) {
+      lastError = 'cancelled';
+      invalidateSnapshot();
+      return Promise.resolve(observationFailure('cancelled', 'read-only device observation was cancelled'));
+    }
     const signal = options !== null && typeof options === 'object' ? (options.signal ?? null) : null;
     if (signal !== null && signal.aborted === true) {
       lastError = 'cancelled';
@@ -1085,8 +1120,13 @@ export function createBenchDiscovery({
       return Promise.resolve(observationFailure('cancelled', 'read-only device observation was cancelled'));
     }
     if (inFlight !== null) return inFlight;
-    inFlight = doRefresh(signal).finally(() => { inFlight = null; });
-    return inFlight;
+    const epoch = lifecycleEpoch;
+    let wrapped;
+    wrapped = doRefresh(signal, epoch).finally(() => {
+      if (inFlight === wrapped) inFlight = null;
+    });
+    inFlight = wrapped;
+    return wrapped;
   }
 
   function clearHotplug() {
@@ -1098,9 +1138,11 @@ export function createBenchDiscovery({
 
   async function start() {
     if (running) return { ok: true, alreadyRunning: true };
+    stopped = false;
     running = true;
+    const startEpoch = lifecycleEpoch;
     const initial = await refresh();
-    if (running && intervalHandle === null && Number.isFinite(rescanIntervalMs) && rescanIntervalMs > 0) {
+    if (running && !stopped && startEpoch === lifecycleEpoch && intervalHandle === null && Number.isFinite(rescanIntervalMs) && rescanIntervalMs > 0) {
       intervalHandle = unref(timerSetInterval(() => { void refresh(); }, rescanIntervalMs));
     }
     return initial;
@@ -1108,11 +1150,20 @@ export function createBenchDiscovery({
 
   function stop() {
     running = false;
+    stopped = true;
+    lifecycleEpoch += 1;
     if (intervalHandle !== null) {
       timerClearInterval(intervalHandle);
       intervalHandle = null;
     }
     clearHotplug();
+    const controller = activeController;
+    activeController = null;
+    inFlight = null;
+    invalidateSnapshot();
+    if (controller !== null && controller.signal.aborted !== true) {
+      controller.abort();
+    }
   }
 
   function noteHotplug() {
@@ -1358,7 +1409,7 @@ export function createBenchListService({
       }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
         await recordRejectionAudit({
-          projectKey, auditClient, reason: 'scope-mismatch', code: 'session/scope-required',
+          projectKey: scope.projectKey, auditClient, reason: 'scope-mismatch', code: 'session/scope-required',
         });
         return failure('session/scope-required', 'project does not match token scope', { details: { reason: 'scope-mismatch' } });
       }
@@ -1549,14 +1600,28 @@ export function createBenchListService({
     return { ok: true, value };
   }
 
-  return Object.freeze({
+  const service = {
     list,
     start: () => (typeof discovery.start === 'function' ? discovery.start() : discovery.refresh()),
     stop: () => (typeof discovery.stop === 'function' ? discovery.stop() : undefined),
     refresh: (options) => discovery.refresh(options),
     snapshot: () => discovery.snapshot(),
     discovery,
+  };
+  Object.defineProperty(service, BENCH_REJECTION_AUDIT_SYMBOL, {
+    enumerable: false,
+    value: async ({ projectKey, client = null, reason, code }) => {
+      if (audit === null || typeof audit?.recordBestEffort !== 'function') return false;
+      await recordRejectionAudit({
+        projectKey,
+        auditClient: auditClientOf(client),
+        reason,
+        code,
+      });
+      return true;
+    },
   });
+  return Object.freeze(service);
 }
 
 /** Consistency helper (tests): a bench/card model value is valid when channelCardProblem is null. */

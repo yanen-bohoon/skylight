@@ -13,10 +13,15 @@
 import { TOOLS, TOOL_NAMES } from '../../host/mcp-face.js';
 import {
   DEFAULT_DEPLOYMENT_POLICY,
+  JSONRPC_ENVELOPE_BASE_BYTES,
+  MAX_PAGE_RESULT_BYTES,
+  MAX_PAGE_TOOLS_BYTES,
+  MAX_STANDARD_RESPONSE_BYTES,
+  STDIO_LINE_DELIMITER_BYTES,
   measureCatalogPages,
 } from '../../host/mcp-catalog.js';
 
-const LIMIT = 18 * 1024;
+const LIMIT = MAX_PAGE_TOOLS_BYTES;
 const FIXED_NOW = 1_760_000_000_000;
 const ALL_POLICY = Object.freeze({
   benchList: true,
@@ -42,21 +47,35 @@ const longest = rows.reduce((max, row) => (row.descriptionChars > max.descriptio
 const allPolicyPages = measureCatalogPages({ policy: ALL_POLICY, now: FIXED_NOW });
 const defaultPolicyPages = measureCatalogPages({ policy: DEFAULT_DEPLOYMENT_POLICY, now: FIXED_NOW });
 const catalogPages = [...allPolicyPages, ...defaultPolicyPages];
-const maxResultBytes = Math.max(...catalogPages.map((page) => page.fullResultBytes));
-const maxResponseBytes = Math.max(...catalogPages.map((page) => page.fullResponseBytes));
+const extensionPages = allPolicyPages.filter((page) => page.moduleId !== 'core');
 const maxPageToolsBytes = Math.max(...catalogPages.map((page) => page.toolsBytes));
+const maxResultBytes = Math.max(...catalogPages.map((page) => page.fullResultBytes));
+const maxStandardResponseBytes = Math.max(...catalogPages.map((page) => page.standardResponseBytes));
+const maxExtensionResponseBytes = Math.max(...extensionPages.map((page) => page.standardResponseBytes));
+const defaultCoreResultBytes = defaultPolicyPages[0].fullResultBytes;
 const report = {
   tools: TOOLS.length,
   names: [...TOOL_NAMES],
   limitBytes: LIMIT,
+  resultLimitBytes: MAX_PAGE_RESULT_BYTES,
+  standardResponseLimitBytes: MAX_STANDARD_RESPONSE_BYTES,
+  jsonRpcEnvelopeBaseBytes: JSONRPC_ENVELOPE_BASE_BYTES,
+  stdioDelimiterBytes: STDIO_LINE_DELIMITER_BYTES,
   baselineBytes: baseline,
   totalBytes: total,
   marginBytes: LIMIT - total,
   deltaFromBaseline: total - baseline,
-  maxResultBytes,
-  maxResponseBytes,
   maxPageToolsBytes,
-  fullResultWithinLimit: maxResultBytes <= LIMIT && maxResponseBytes <= LIMIT && maxPageToolsBytes <= LIMIT,
+  defaultCoreResultBytes,
+  maxResultBytes,
+  maxStandardResponseBytes,
+  maxExtensionResponseBytes,
+  withinBudget: total <= LIMIT
+    && maxPageToolsBytes <= LIMIT
+    && defaultCoreResultBytes <= LIMIT
+    && maxResultBytes <= MAX_PAGE_RESULT_BYTES
+    && maxStandardResponseBytes <= MAX_STANDARD_RESPONSE_BYTES
+    && maxExtensionResponseBytes <= LIMIT,
   catalogPages: allPolicyPages,
   defaultCatalogPages: defaultPolicyPages,
   longestDescription: longest,
@@ -67,7 +86,7 @@ if (process.argv.includes('--json')) {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 } else {
   console.log(`tools=${report.tools} bytes=${report.totalBytes} limit=${LIMIT} margin=${report.marginBytes} baseline=${baseline} delta=${report.deltaFromBaseline >= 0 ? '+' : ''}${report.deltaFromBaseline}`);
-  console.log(`catalogFullResult=${report.maxResultBytes <= LIMIT} maxResultBytes=${report.maxResultBytes} maxResponseBytes=${report.maxResponseBytes} maxPageToolsBytes=${report.maxPageToolsBytes} limit=${LIMIT}`);
+  console.log(`catalogWithinBudget=${report.withinBudget} maxPageToolsBytes=${report.maxPageToolsBytes}/${LIMIT} defaultCoreResultBytes=${report.defaultCoreResultBytes}/${LIMIT} maxResultBytes=${report.maxResultBytes}/${MAX_PAGE_RESULT_BYTES} maxStandardResponseBytes=${report.maxStandardResponseBytes}/${MAX_STANDARD_RESPONSE_BYTES} maxExtensionResponseBytes=${report.maxExtensionResponseBytes}/${LIMIT}`);
   console.log(`longest=${longest.name}:${longest.descriptionChars} chars`);
   for (const row of rows) {
     console.log(`${row.name}\tdesc=${row.descriptionChars}\tschema=${row.schemaBytes}\ttotal=${row.totalBytes}`);

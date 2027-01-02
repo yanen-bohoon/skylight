@@ -22,13 +22,21 @@ import {
   CORE_PAGE_TOOLS_BYTES,
   DEFAULT_DEPLOYMENT_POLICY,
   INVALID_TOOL_NAME_MESSAGE,
+  JSONRPC_ENVELOPE_BASE_BYTES,
   LEGACY_CORE_TOOLS_BYTES,
   LEGACY_MCP_COMPATIBILITY_VERSION,
-  MAX_FULL_RESPONSE_BYTES,
+  MAX_PAGE_RESULT_BYTES,
   MAX_PAGE_TOOLS_BYTES,
+  MAX_STANDARD_RESPONSE_BYTES,
+  STDIO_LINE_DELIMITER_BYTES,
   catalogPages,
+  jsonRpcIdBytes,
+  maxResponseBytesForId,
   toolsListPage,
 } from '../host/mcp-catalog.js';
+import { createBenchDiscovery, createBenchListService } from '../host/bench-discovery.js';
+import { createBenchRegistry } from '../host/bench-registry.js';
+import { createFakeFileSystem, makeDocument } from './bench-registry-harness.mjs';
 import { createHostLink, createMcpServer, createStdioServer } from '../mcp/proxy.mjs';
 import { importSpecifiers } from './architecture-guards.mjs';
 
@@ -309,10 +317,12 @@ test('Host extension dispatch: disabled modules fail closed before touching benc
   // Default policy exposes only the core 17 tools: no bench_list and no second page.
   const listedDefault = await mcpList(host.baseUrl, host.token);
   assert.equal(listedDefault.status, 200);
-  assert.deepEqual(listedDefault.body.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.deepEqual(listedDefault.body.result.tools, TOOLS);
+  assert.equal(JSON.stringify(listedDefault.body.result.tools), JSON.stringify(TOOLS));
   assert.equal(Object.hasOwn(listedDefault.body.result, 'nextCursor'), false);
   assert.equal(JSON.stringify(listedDefault.body.result.tools).includes('bench_list'), false);
-  assert.ok(Buffer.byteLength(listedDefault.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+  assert.ok(Buffer.byteLength(JSON.stringify(listedDefault.body.result), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
+  assert.ok(Buffer.byteLength(listedDefault.rawText, 'utf8') <= MAX_STANDARD_RESPONSE_BYTES);
 
   // Explicitly enabling benchList exposes only the bench_list module page and reaches the bench service.
   const enabled = await startHost(t, { policy: { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true }, bench });
@@ -447,20 +457,18 @@ test('proxy and Host extension dispatch agree on tools/list and calls (HTTP/stdi
     });
     const viaHttp = await mcpList(host.baseUrl, host.token, httpCursor, 200 + pageIndex);
     if (pageIndex === 0) {
-      assert.deepEqual(viaProxy.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
-      assert.deepEqual(viaHttp.body.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
-      for (let index = 0; index < TOOLS.length; index += 1) {
-        assert.deepEqual(viaProxy.result.tools[index].inputSchema, TOOLS[index].inputSchema);
-        assert.deepEqual(viaHttp.body.result.tools[index].inputSchema, TOOLS[index].inputSchema);
-      }
-      assert.equal(Buffer.byteLength(JSON.stringify(viaProxy.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
-      assert.equal(Buffer.byteLength(JSON.stringify(viaHttp.body.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+      assert.deepEqual(viaProxy.result.tools, TOOLS);
+      assert.deepEqual(viaHttp.body.result.tools, TOOLS);
+      assert.equal(JSON.stringify(viaProxy.result.tools), JSON.stringify(TOOLS));
+      assert.equal(JSON.stringify(viaHttp.body.result.tools), JSON.stringify(TOOLS));
+      assert.equal(Buffer.byteLength(JSON.stringify(viaProxy.result.tools), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
+      assert.equal(Buffer.byteLength(JSON.stringify(viaHttp.body.result.tools), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
       assert.ok(CORE_PAGE_TOOLS_BYTES <= MAX_PAGE_TOOLS_BYTES);
-      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy), 'utf8') <= MAX_FULL_RESPONSE_BYTES,
-        'stdio full JSON-RPC response must stay <= 18432 B');
-      assert.ok(Buffer.byteLength(viaHttp.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES,
-        'HTTP full JSON-RPC response must stay <= 18432 B');
-      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy.result), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
+      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy), 'utf8') <= maxResponseBytesForId(100 + pageIndex),
+        'stdio full JSON-RPC response must stay within deterministic id-parameterized budget');
+      assert.ok(Buffer.byteLength(viaHttp.rawText, 'utf8') <= maxResponseBytesForId(200 + pageIndex),
+        'HTTP full JSON-RPC response must stay within deterministic id-parameterized budget');
+      assert.ok(Buffer.byteLength(JSON.stringify(viaProxy.result), 'utf8') <= MAX_PAGE_RESULT_BYTES);
     }
     assert.deepEqual(viaProxy.result.tools, viaHttp.body.result.tools, `page ${pageIndex} tools`);
     assert.equal(Object.hasOwn(viaProxy.result, 'nextCursor'), Object.hasOwn(viaHttp.body.result, 'nextCursor'));
@@ -689,15 +697,13 @@ test('legacy /mcp/power and /mcp/logic stay compatible, mark compatibility versi
   assert.deepEqual(resultPayload(legacyInvalid), resultPayload(unifiedInvalid));
   assert.equal(resultPayload(legacyInvalid).error.code, 'tool/invalid-arguments');
 
-  // Core /mcp page stays the unchanged 17-tool schema catalog even with modules enabled.
+  // Core /mcp page stays the byte-identical 17-tool catalog even with modules enabled.
   const core = await mcpList(host.baseUrl, host.token);
-  assert.deepEqual(core.body.result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
-  for (let index = 0; index < TOOLS.length; index += 1) {
-    assert.deepEqual(core.body.result.tools[index].inputSchema, TOOLS[index].inputSchema);
-  }
+  assert.deepEqual(core.body.result.tools, TOOLS);
+  assert.equal(JSON.stringify(core.body.result.tools), JSON.stringify(TOOLS));
   assert.equal(Buffer.byteLength(JSON.stringify(core.body.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
   assert.equal(Buffer.byteLength(JSON.stringify(TOOLS), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
-  assert.ok(Buffer.byteLength(core.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+  assert.ok(Buffer.byteLength(core.rawText, 'utf8') <= MAX_STANDARD_RESPONSE_BYTES);
   assert.equal(core.body.result.nextCursor === undefined, false);
 
   // Legacy endpoints remain absent when their module is disabled, and still expose the compat marker.
@@ -715,15 +721,16 @@ test('Host and proxy share one deployment policy source; default never advertise
   const defaultHost = await startHost(t, { policy: null, bench: null, env: {} });
   const defaultList = await mcpList(defaultHost.baseUrl, defaultHost.token);
   assert.equal(defaultList.status, 200);
-  assert.deepEqual(defaultList.body.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.deepEqual(defaultList.body.result.tools, TOOLS);
   assert.equal(Object.hasOwn(defaultList.body.result, 'nextCursor'), false);
   assert.equal(JSON.stringify(defaultList.body).includes('bench_list'), false);
-  assert.ok(Buffer.byteLength(defaultList.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+  assert.ok(Buffer.byteLength(JSON.stringify(defaultList.body.result), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
+  assert.ok(Buffer.byteLength(defaultList.rawText, 'utf8') <= MAX_STANDARD_RESPONSE_BYTES);
 
   const stubHost = { async callTool() { throw new Error('tools/list must not call host'); } };
   const defaultProxy = createMcpServer({ host: stubHost, env: {}, now: () => FIXED_NOW });
   const defaultProxyList = await defaultProxy({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  assert.deepEqual(defaultProxyList.result.tools.map((tool) => tool.name), [...TOOL_NAMES]);
+  assert.deepEqual(defaultProxyList.result.tools, TOOLS);
   assert.equal(Object.hasOwn(defaultProxyList.result, 'nextCursor'), false);
 
   // Explicit SKYLIGHT_BENCH_LIST=1 enables the same bench-list page on Host and proxy.
@@ -734,7 +741,7 @@ test('Host and proxy share one deployment policy source; default never advertise
   for (let page = 0; page < 8; page += 1) {
     const response = await mcpList(benchHost.baseUrl, benchHost.token, hostCursor, 1);
     assert.equal(response.status, 200);
-    assert.ok(Buffer.byteLength(response.rawText, 'utf8') <= MAX_FULL_RESPONSE_BYTES);
+    assert.ok(Buffer.byteLength(response.rawText, 'utf8') <= MAX_STANDARD_RESPONSE_BYTES);
     hostPages.push(response.body.result.tools.map((tool) => tool.name));
     hostCursor = response.body.result.nextCursor;
     if (hostCursor === undefined) break;
@@ -869,4 +876,229 @@ test('non-string tool names fail with fixed -32602 on Host /mcp, /mcp/logic, /mc
   assert.equal(stdioResponse.error?.message, INVALID_TOOL_NAME_MESSAGE);
   assert.equal(host.dispatches.length, 0);
   assert.equal(host.bench.calls.length, 0);
+});
+
+test('P1-1 transport budget: HTTP and stdio pin exact wire bytes across short, 128-CJK, 512-ASCII and escaped ids while keeping legacy 17 tools byte-identical', async (t) => {
+  const probedIds = [
+    ['short-numeric', 1],
+    ['cjk-128', '汉'.repeat(128)],
+    ['ascii-512', 'a'.repeat(512)],
+    ['escaped-64', '"\\'.repeat(64)],
+  ];
+  for (const [policyName, policy] of [
+    ['default', DEFAULT_DEPLOYMENT_POLICY],
+    ['all', ALL_POLICY],
+  ]) {
+    const host = await startHost(t, { policy, bench: makeBenchService() });
+    for (const [idLabel, id] of probedIds) {
+      const idBytes = jsonRpcIdBytes(id);
+      const httpCeiling = maxResponseBytesForId(id, { stdio: false });
+      const stdioCeiling = maxResponseBytesForId(id, { stdio: true });
+
+      // Real HTTP walk across all pages under this policy and id.
+      let httpCursor;
+      let pageIndex = 0;
+      for (;;) {
+        const res = await mcpList(host.baseUrl, host.token, httpCursor, id);
+        assert.equal(res.status, 200, `${policyName}/${idLabel}/page${pageIndex}`);
+        assert.equal(res.body.id, id);
+        const toolsBytes = Buffer.byteLength(JSON.stringify(res.body.result.tools), 'utf8');
+        const resultBytes = Buffer.byteLength(JSON.stringify(res.body.result), 'utf8');
+        const wireBytes = Buffer.byteLength(res.rawText, 'utf8');
+        assert.equal(Number(res.headers.get('content-length')), wireBytes);
+        assert.ok(toolsBytes <= MAX_PAGE_TOOLS_BYTES, `${policyName}/${idLabel}/page${pageIndex} tools`);
+        assert.ok(resultBytes <= MAX_PAGE_RESULT_BYTES, `${policyName}/${idLabel}/page${pageIndex} result`);
+        assert.equal(wireBytes, resultBytes + JSONRPC_ENVELOPE_BASE_BYTES + idBytes);
+        assert.ok(wireBytes <= httpCeiling, `${policyName}/${idLabel}/page${pageIndex} HTTP ${wireBytes} > ${httpCeiling}`);
+        if (pageIndex === 0) {
+          assert.deepEqual(res.body.result.tools, TOOLS);
+          assert.equal(JSON.stringify(res.body.result.tools), JSON.stringify(TOOLS));
+          assert.equal(toolsBytes, LEGACY_CORE_TOOLS_BYTES);
+          if (policyName === 'default') assert.equal(resultBytes, 18428);
+          else assert.equal(resultBytes, 18463);
+        } else {
+          // Every extension page stays <= 18432 B even with 128-CJK / 512-ASCII / escaped ids.
+          assert.ok(wireBytes <= MAX_PAGE_TOOLS_BYTES, `${policyName}/${idLabel}/page${pageIndex} ext HTTP ${wireBytes} > 18432`);
+        }
+        httpCursor = res.body.result.nextCursor;
+        if (httpCursor === undefined) break;
+        pageIndex += 1;
+      }
+
+      // Real stdio framing walk across all pages under this policy and id.
+      const input = new PassThrough();
+      const output = new PassThrough();
+      output.setEncoding('utf8');
+      const lines = [];
+      let remainder = '';
+      const lineWaiters = [];
+      output.on('data', (chunk) => {
+        remainder += chunk;
+        for (let nl = remainder.indexOf('\n'); nl >= 0; nl = remainder.indexOf('\n')) {
+          const rawLine = remainder.slice(0, nl + 1);
+          remainder = remainder.slice(nl + 1);
+          const waiter = lineWaiters.shift();
+          if (waiter !== undefined) waiter(rawLine);
+          else lines.push(rawLine);
+        }
+      });
+      const nextRawLine = () => (lines.length > 0
+        ? Promise.resolve(lines.shift())
+        : new Promise((resolve) => lineWaiters.push(resolve)));
+      const stdio = createStdioServer({
+        host: { async callTool() { throw new Error('tools/list must not call host'); } },
+        input,
+        output,
+        stderr: new PassThrough(),
+        policy,
+        now: () => FIXED_NOW,
+      });
+      let stdioCursor;
+      let stdioPageIndex = 0;
+      for (;;) {
+        input.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/list',
+          ...(stdioCursor === undefined ? {} : { params: { cursor: stdioCursor } }),
+        })}\n`);
+        const rawLine = await nextRawLine();
+        assert.ok(rawLine.endsWith('\n'));
+        const parsed = JSON.parse(rawLine);
+        assert.equal(parsed.id, id);
+        const resultBytes = Buffer.byteLength(JSON.stringify(parsed.result), 'utf8');
+        const lineBytes = Buffer.byteLength(rawLine, 'utf8');
+        assert.equal(lineBytes, resultBytes + JSONRPC_ENVELOPE_BASE_BYTES + STDIO_LINE_DELIMITER_BYTES + idBytes);
+        assert.ok(lineBytes <= stdioCeiling, `${policyName}/${idLabel}/stdio${stdioPageIndex} ${lineBytes} > ${stdioCeiling}`);
+        if (stdioPageIndex === 0) {
+          assert.deepEqual(parsed.result.tools, TOOLS);
+          assert.equal(JSON.stringify(parsed.result.tools), JSON.stringify(TOOLS));
+        } else {
+          assert.ok(lineBytes <= MAX_PAGE_TOOLS_BYTES, `${policyName}/${idLabel}/stdio${stdioPageIndex} ext ${lineBytes} > 18432`);
+        }
+        stdioCursor = parsed.result.nextCursor;
+        if (stdioCursor === undefined) break;
+        stdioPageIndex += 1;
+      }
+      input.end();
+      await stdio.done;
+    }
+  }
+});
+
+test('P1-3 instance isolation: cursor issued by Host A is rejected by Host B after close (and concurrently), and across MCP proxy instances', async (t) => {
+  const env = { SKYLIGHT_BENCH_LIST: '1' };
+  const hostA = await startHost(t, { policy: null, bench: makeBenchService(), env });
+  const page0A = await mcpList(hostA.baseUrl, hostA.token);
+  assert.equal(page0A.status, 200);
+  const cursorFromA = page0A.body.result.nextCursor;
+  assert.equal(typeof cursorFromA, 'string');
+
+  // While Host A is still running, another Host instance in the same process rejects Host A's cursor.
+  const hostConcurrent = await startHost(t, { policy: null, bench: makeBenchService(), env });
+  const concurrentReplay = await mcpList(hostConcurrent.baseUrl, hostConcurrent.token, cursorFromA);
+  assert.equal(concurrentReplay.status, 200);
+  assert.equal(concurrentReplay.body.error?.code, -32602);
+  assert.equal(concurrentReplay.body.result, undefined);
+
+  // Close Host A, then start a new Host B in the same process with identical policy and clock: must reject cursorFromA.
+  await hostA.server.close();
+  const hostB = await startHost(t, { policy: null, bench: makeBenchService(), env });
+  const replayAfterClose = await mcpList(hostB.baseUrl, hostB.token, cursorFromA);
+  assert.equal(replayAfterClose.status, 200);
+  assert.equal(replayAfterClose.body.error?.code, -32602);
+  assert.equal(replayAfterClose.body.result, undefined);
+
+  // Host B's own cursors still work normally.
+  const page0B = await mcpList(hostB.baseUrl, hostB.token);
+  const page1B = await mcpList(hostB.baseUrl, hostB.token, page0B.body.result.nextCursor);
+  assert.equal(page1B.status, 200);
+  assert.deepEqual(page1B.body.result.tools.map((tool) => tool.name), ['bench_list']);
+
+  // Separate stdio proxy instances in the same process do not share cursor state either.
+  const stubHost = { async callTool() { throw new Error('unused'); } };
+  const proxyA = createMcpServer({ host: stubHost, env, now: () => FIXED_NOW });
+  const proxyB = createMcpServer({ host: stubHost, env, now: () => FIXED_NOW });
+  const proxyPage0A = await proxyA({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const proxyReplay = await proxyB({
+    jsonrpc: '2.0', id: 2, method: 'tools/list', params: { cursor: proxyPage0A.result.nextCursor },
+  });
+  assert.equal(proxyReplay.error?.code, -32602);
+  assert.equal(proxyReplay.result, undefined);
+});
+
+test('P2-1 Host authoritative scope mismatch rejection writes redacted failed audit before returning session/scope-required', async (t) => {
+  const fs = createFakeFileSystem();
+  const registryPath = '/virtual/skylight/benches.json';
+  fs.setFile(registryPath, `${JSON.stringify(makeDocument({}, 1))}\n`);
+  const registry = createBenchRegistry({
+    path: registryPath,
+    fs,
+    platform: 'linux',
+    now: () => FIXED_NOW,
+    tmpIdFactory: () => 'tmp-audit',
+  });
+  let enumerateCalls = 0;
+  const discovery = createBenchDiscovery({
+    readDeviceDirectory: async () => {
+      enumerateCalls += 1;
+      return { interfaces: [], candidates: [] };
+    },
+    registry,
+    now: () => FIXED_NOW,
+  });
+  const auditRecords = [];
+  const audit = {
+    async recordBestEffort(entry) {
+      auditRecords.push(entry);
+      return entry;
+    },
+  };
+  const bench = createBenchListService({ discovery, registry, audit, now: () => FIXED_NOW });
+
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const alphaGranted = clients.register({
+    kind: 'mcp',
+    projectKey: 'project-alpha',
+    agent: 'alpha-agent',
+    pid: 888,
+  });
+  const server = createHostServer({
+    dispatcher: makeDispatcher().dispatcher,
+    clientRegistry: clients,
+    deploymentPolicy: { ...DEFAULT_DEPLOYMENT_POLICY, benchList: true },
+    bench,
+    now: () => FIXED_NOW,
+  });
+  const port = await server.listen();
+  t.after(async () => { await server.close(); });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const enumBefore = enumerateCalls;
+
+  const response = await mcpCall(baseUrl, alphaGranted.token, 'bench_list', { project: 'project-gamma' });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.result.isError, true);
+  const payload = resultPayload(response);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, 'session/scope-required');
+  assert.equal(payload.error.details?.reason, 'scope-mismatch');
+  assert.equal(enumerateCalls, enumBefore, 'scope mismatch rejected before bench discovery');
+
+  // Redacted failed audit MUST be written by the Host gate before returning.
+  assert.equal(auditRecords.length, 1);
+  const row = auditRecords[0];
+  assert.equal(row.action, 'bench.list');
+  assert.equal(row.sessionId, 'bench_list');
+  assert.equal(row.sessionType, 'bench');
+  assert.equal(row.project, 'project-alpha');
+  assert.equal(row.outcome, 'failed');
+  assert.equal(row.code, 'session/scope-required');
+  assert.deepEqual(row.details, { event: 'rejected', reason: 'scope-mismatch' });
+  assert.deepEqual(row.client, { kind: 'mcp', pid: 888, name: 'alpha-agent' });
+  const serializedAudit = JSON.stringify(auditRecords);
+  for (const sensitive of [alphaGranted.token, ROOT_TOKEN, 'project-gamma', 'COM', 'USB']) {
+    assert.equal(serializedAudit.includes(sensitive), false, `audit leaked ${sensitive}`);
+  }
+  assert.equal(JSON.stringify(payload).includes('project-gamma'), false);
+  assert.equal(JSON.stringify(payload).includes(alphaGranted.token), false);
 });

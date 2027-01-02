@@ -25,23 +25,32 @@ import {
   ALL_EXTENSION_TOOL_NAMES,
   CORE_PAGE_TOOLS_BYTES,
   CURSOR_MAX_LENGTH,
+  CURSOR_TOKEN_LENGTH,
   CURSOR_TTL_MS,
   DEFAULT_DEPLOYMENT_POLICY,
+  JSONRPC_ENVELOPE_BASE_BYTES,
   JSONRPC_INVALID_PARAMS,
   LEGACY_CORE_TOOLS_BYTES,
-  MAX_FULL_RESPONSE_BYTES,
+  MAX_PAGE_RESULT_BYTES,
   MAX_PAGE_TOOLS_BYTES,
+  MAX_STANDARD_RESPONSE_BYTES,
   MODULES,
   MODULE_ORDER,
   POWER_MAX_PROFILE,
+  RESULT_METADATA_NO_CURSOR_BYTES,
+  RESULT_METADATA_WITH_CURSOR_BYTES,
+  STDIO_LINE_DELIMITER_BYTES,
   catalogPages,
   catalogSummary,
   catalogTool,
+  createCatalogCursorStore,
   deploymentPolicyFromEnv,
   enabledModuleIds,
   extensionToolEntry,
   isCoreToolName,
   isExtensionToolName,
+  jsonRpcIdBytes,
+  maxResponseBytesForId,
   measureCatalogPages,
   normalizeDeploymentPolicy,
   toolNameOf,
@@ -111,6 +120,9 @@ test('catalog module is pure static data: no I/O, Host requests, hardware enumer
   ]) {
     assert.equal(stripped.includes(forbidden), false, `catalog must not reference ${forbidden}`);
   }
+  // No module-global mutable cursorRecords Map: cursors belong to per-instance stores.
+  assert.equal(/\bconst\s+cursorRecords\s*=\s*new\s+Map\b/u.test(stripped), false,
+    'catalog must not keep a module-global cursorRecords Map');
   // Hardware independence: identical static pages regardless of calls/time (tools never vary).
   const first = catalogPages(ALL_POLICY);
   const second = catalogPages(ALL_POLICY);
@@ -118,80 +130,122 @@ test('catalog module is pure static data: no I/O, Host requests, hardware enumer
   assert.deepEqual(first.map((page) => JSON.stringify(page.tools)), second.map((page) => JSON.stringify(page.tools)));
 });
 
-test('core 17 legacy tools stay 18418 B byte-exact; catalog page schemas are byte-identical and full result/response stay <= 18432 B', () => {
+test('core 17 legacy tools stay byte-identical (18418 B) and multi-tier result/response budgets are explicitly pinned', () => {
   assert.equal(TOOL_NAMES.length, 17);
   assert.equal(TOOLS.length, 17);
   const serialized = JSON.stringify(TOOLS);
   assert.equal(Buffer.byteLength(serialized, 'utf8'), LEGACY_CORE_TOOLS_BYTES);
   assert.equal(LEGACY_CORE_TOOLS_BYTES, 18418);
+  assert.equal(CORE_PAGE_TOOLS_BYTES, LEGACY_CORE_TOOLS_BYTES);
   assert.equal(MAX_PAGE_TOOLS_BYTES, 18432);
-  assert.equal(MAX_FULL_RESPONSE_BYTES, 18432);
+  assert.equal(CURSOR_TOKEN_LENGTH, 19);
+  assert.equal(RESULT_METADATA_NO_CURSOR_BYTES, 10);
+  assert.equal(RESULT_METADATA_WITH_CURSOR_BYTES, 45);
+  assert.equal(MAX_PAGE_RESULT_BYTES, 18477);
+  assert.equal(JSONRPC_ENVELOPE_BASE_BYTES, 33);
+  assert.equal(STDIO_LINE_DELIMITER_BYTES, 1);
+  assert.equal(MAX_STANDARD_RESPONSE_BYTES, 18511);
+
   const page = catalogPages(DEFAULT_DEPLOYMENT_POLICY)[0];
   assert.equal(page.moduleId, 'core');
   assert.equal(page.family, 'core');
   assert.equal(page.tools.length, 17);
-  assert.deepEqual(page.tools.map((tool) => tool.name), TOOL_NAMES);
+  // Full core 17 tool objects (names, descriptions, inputSchemas) must remain byte-identical to legacy TOOLS.
+  assert.deepEqual(page.tools, TOOLS);
+  assert.equal(JSON.stringify(page.tools), serialized);
   for (let index = 0; index < page.tools.length; index += 1) {
-    const catalogToolView = page.tools[index];
-    const legacyTool = TOOLS[index];
-    assert.deepEqual(Object.keys(catalogToolView), ['name', 'description', 'inputSchema']);
-    assert.equal(catalogToolView.name, legacyTool.name);
-    assert.equal(typeof catalogToolView.description, 'string');
-    assert.ok(catalogToolView.description.length > 0);
-    assert.equal(JSON.stringify(catalogToolView.inputSchema), JSON.stringify(legacyTool.inputSchema),
-      `${catalogToolView.name} inputSchema must stay byte-identical to mcp-face`);
+    assert.deepEqual(page.tools[index], TOOLS[index], `${TOOLS[index].name} must be byte-identical to legacy TOOLS`);
+    assert.equal(page.tools[index].description, TOOLS[index].description, `${TOOLS[index].name} description must not change`);
+    assert.equal(JSON.stringify(page.tools[index]), JSON.stringify(TOOLS[index]));
   }
   assert.equal(CORE_PAGE_TOOLS_BYTES, Buffer.byteLength(JSON.stringify(page.tools), 'utf8'));
-  const first = toolsListPage({ now: FIXED_NOW, policy: { ...ALL_POLICY } });
+
+  const cursorStore = createCatalogCursorStore();
+  const first = toolsListPage({ now: FIXED_NOW, policy: { ...ALL_POLICY }, cursorStore });
   assert.equal(first.ok, true);
-  assert.equal(JSON.stringify(first.result.tools), JSON.stringify(page.tools));
-  assert.equal(Buffer.byteLength(JSON.stringify(first.result.tools), 'utf8'), CORE_PAGE_TOOLS_BYTES);
+  assert.deepEqual(first.result.tools, TOOLS);
+  assert.equal(JSON.stringify(first.result.tools), serialized);
+  assert.equal(Buffer.byteLength(JSON.stringify(first.result.tools), 'utf8'), LEGACY_CORE_TOOLS_BYTES);
   assert.ok(CORE_PAGE_TOOLS_BYTES <= MAX_PAGE_TOOLS_BYTES);
   const fullResultBytes = Buffer.byteLength(JSON.stringify(first.result), 'utf8');
-  const fullResponseBytes = Buffer.byteLength(JSON.stringify({
+  assert.equal(fullResultBytes, 18463);
+  assert.ok(fullResultBytes <= MAX_PAGE_RESULT_BYTES, `full result ${fullResultBytes} > ${MAX_PAGE_RESULT_BYTES}`);
+  const standardResponseBytes = Buffer.byteLength(JSON.stringify({
     jsonrpc: '2.0', id: 1, result: first.result,
   }), 'utf8');
-  assert.ok(fullResultBytes <= MAX_PAGE_TOOLS_BYTES, `full result ${fullResultBytes} > ${MAX_PAGE_TOOLS_BYTES}`);
-  assert.ok(fullResponseBytes <= MAX_FULL_RESPONSE_BYTES, `full response ${fullResponseBytes} > ${MAX_FULL_RESPONSE_BYTES}`);
+  assert.equal(standardResponseBytes, 18497);
+  assert.ok(standardResponseBytes <= MAX_STANDARD_RESPONSE_BYTES);
+  // Deterministic wire byte check across standard, 128-CJK, 512-ASCII and escaped caller ids.
+  for (const id of [1, '汉'.repeat(128), 'a'.repeat(512), '"\\'.repeat(64)]) {
+    const httpBytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result: first.result }), 'utf8');
+    const stdioBytes = httpBytes + STDIO_LINE_DELIMITER_BYTES;
+    assert.equal(httpBytes, fullResultBytes + JSONRPC_ENVELOPE_BASE_BYTES + jsonRpcIdBytes(id));
+    assert.ok(httpBytes <= maxResponseBytesForId(id), `HTTP response ${httpBytes} > ceiling for id`);
+    assert.ok(stdioBytes <= maxResponseBytesForId(id, { stdio: true }), `stdio response ${stdioBytes} > ceiling for id`);
+  }
   for (const tool of first.result.tools) {
     assert.equal(isCoreToolName(tool.name), true);
     assert.equal(isExtensionToolName(tool.name), false);
   }
-  // Default policy has no modules, so its first page has no cursor and is also bounded.
-  const defaultFirst = toolsListPage({ now: FIXED_NOW, policy: DEFAULT_DEPLOYMENT_POLICY });
+  // Default policy has no modules, so its first page has no nextCursor and full result stays <= 18432 B.
+  const defaultFirst = toolsListPage({ now: FIXED_NOW, policy: DEFAULT_DEPLOYMENT_POLICY, cursorStore });
   assert.equal(defaultFirst.ok, true);
+  assert.deepEqual(defaultFirst.result.tools, TOOLS);
   assert.equal(Object.hasOwn(defaultFirst.result, 'nextCursor'), false);
+  assert.equal(Buffer.byteLength(JSON.stringify(defaultFirst.result), 'utf8'), 18428);
   assert.ok(Buffer.byteLength(JSON.stringify(defaultFirst.result), 'utf8') <= MAX_PAGE_TOOLS_BYTES);
 });
 
-test('module pages have fixed order, independent byte pins (tools bytes and full result bytes including nextCursor) and complete static schemas', () => {
+test('module pages have fixed order, independent byte pins (tools, full result, standard response) and complete static schemas', () => {
   assert.deepEqual(MODULE_ORDER, ['bench-list', 'bench-resolve', 'bench-bind', 'power', 'logic']);
   const rows = measureCatalogPages();
+  const defaultRows = measureCatalogPages({ policy: DEFAULT_DEPLOYMENT_POLICY });
   const byModule = Object.fromEntries(rows.map((row) => [row.moduleId, row]));
   assert.deepEqual(rows.map((row) => row.moduleId), ['core', ...MODULE_ORDER]);
   const expected = {
-    core: { toolCount: 17, toolsBytes: 18038, fullResultBytes: 18083, fullResponseBytes: 18117 },
-    'bench-list': { toolCount: 1, toolsBytes: 623, fullResultBytes: 668, fullResponseBytes: 702 },
-    'bench-resolve': { toolCount: 2, toolsBytes: 1829, fullResultBytes: 1874, fullResponseBytes: 1908 },
-    'bench-bind': { toolCount: 2, toolsBytes: 3003, fullResultBytes: 3048, fullResponseBytes: 3082 },
-    power: { toolCount: 4, toolsBytes: 4812, fullResultBytes: 4857, fullResponseBytes: 4891 },
-    logic: { toolCount: 4, toolsBytes: 4436, fullResultBytes: 4446, fullResponseBytes: 4480 },
+    core: { toolCount: 17, toolsBytes: 18418, fullResultBytes: 18463, standardResponseBytes: 18497, standardStdioLineBytes: 18498 },
+    'bench-list': { toolCount: 1, toolsBytes: 623, fullResultBytes: 668, standardResponseBytes: 702, standardStdioLineBytes: 703 },
+    'bench-resolve': { toolCount: 2, toolsBytes: 1829, fullResultBytes: 1874, standardResponseBytes: 1908, standardStdioLineBytes: 1909 },
+    'bench-bind': { toolCount: 2, toolsBytes: 3003, fullResultBytes: 3048, standardResponseBytes: 3082, standardStdioLineBytes: 3083 },
+    power: { toolCount: 4, toolsBytes: 4812, fullResultBytes: 4857, standardResponseBytes: 4891, standardStdioLineBytes: 4892 },
+    logic: { toolCount: 4, toolsBytes: 4436, fullResultBytes: 4446, standardResponseBytes: 4480, standardStdioLineBytes: 4481 },
   };
   for (const moduleId of ['core', ...MODULE_ORDER]) {
     assert.equal(byModule[moduleId].toolCount, expected[moduleId].toolCount, moduleId);
     assert.equal(byModule[moduleId].toolsBytes, expected[moduleId].toolsBytes, `${moduleId} tools bytes`);
     assert.equal(byModule[moduleId].fullResultBytes, expected[moduleId].fullResultBytes, `${moduleId} full bytes`);
-    assert.equal(byModule[moduleId].fullResponseBytes, expected[moduleId].fullResponseBytes, `${moduleId} response bytes`);
+    assert.equal(byModule[moduleId].standardResponseBytes, expected[moduleId].standardResponseBytes, `${moduleId} standard response bytes`);
+    assert.equal(byModule[moduleId].standardStdioLineBytes, expected[moduleId].standardStdioLineBytes, `${moduleId} standard stdio bytes`);
     assert.ok(byModule[moduleId].toolsBytes <= MAX_PAGE_TOOLS_BYTES, `${moduleId} within 18432 B`);
-    assert.ok(byModule[moduleId].fullResultBytes <= MAX_PAGE_TOOLS_BYTES, `${moduleId} full result within 18432 B`);
-    assert.ok(byModule[moduleId].fullResponseBytes <= MAX_FULL_RESPONSE_BYTES, `${moduleId} full response within 18432 B`);
+    assert.ok(byModule[moduleId].fullResultBytes <= MAX_PAGE_RESULT_BYTES, `${moduleId} full result within cap`);
+    assert.ok(byModule[moduleId].standardResponseBytes <= MAX_STANDARD_RESPONSE_BYTES, `${moduleId} standard response within cap`);
+    if (moduleId !== 'core') {
+      assert.ok(byModule[moduleId].standardResponseBytes <= MAX_PAGE_TOOLS_BYTES, `${moduleId} extension full response <= 18432 B`);
+    }
   }
+  assert.equal(defaultRows.length, 1);
+  assert.equal(defaultRows[0].toolsBytes, 18418);
+  assert.equal(defaultRows[0].fullResultBytes, 18428);
+  assert.equal(defaultRows[0].standardResponseBytes, 18462);
+  assert.equal(defaultRows[0].standardStdioLineBytes, 18463);
+
   // Per-module page maxima are recorded independently in a data baseline and pinned exactly.
   const recorded = JSON.parse(readFileSync(path.join(ROOT, 'scripts/perf/catalog-baseline.json'), 'utf8'));
   assert.equal(recorded.schema, 1);
   assert.equal(recorded.maxPageToolsBytes, MAX_PAGE_TOOLS_BYTES);
-  assert.equal(recorded.maxResponseBytes, MAX_FULL_RESPONSE_BYTES);
+  assert.equal(recorded.maxPageResultBytes, MAX_PAGE_RESULT_BYTES);
+  assert.equal(recorded.maxStandardResponseBytes, MAX_STANDARD_RESPONSE_BYTES);
+  assert.equal(recorded.jsonRpcEnvelopeBaseBytes, JSONRPC_ENVELOPE_BASE_BYTES);
+  assert.equal(recorded.stdioDelimiterBytes, STDIO_LINE_DELIMITER_BYTES);
   assert.equal(recorded.toleranceBytes, 0);
+  assert.deepEqual(recorded.defaultPolicyCore, {
+    moduleId: 'core',
+    toolCount: 17,
+    toolsBytes: 18418,
+    fullResultBytes: 18428,
+    standardResponseBytes: 18462,
+    standardStdioLineBytes: 18463,
+  });
   assert.equal(recorded.pages.length, rows.length);
   for (let index = 0; index < rows.length; index += 1) {
     const pin = recorded.pages[index];
@@ -199,13 +253,15 @@ test('module pages have fixed order, independent byte pins (tools bytes and full
     assert.equal(pin.toolCount, rows[index].toolCount, `${pin.moduleId} recorded toolCount`);
     assert.equal(pin.toolsBytes, rows[index].toolsBytes, `${pin.moduleId} recorded toolsBytes`);
     assert.equal(pin.fullResultBytes, rows[index].fullResultBytes, `${pin.moduleId} recorded fullResultBytes`);
-    assert.equal(pin.fullResponseBytes, rows[index].fullResponseBytes, `${pin.moduleId} recorded fullResponseBytes`);
+    assert.equal(pin.standardResponseBytes, rows[index].standardResponseBytes, `${pin.moduleId} recorded standardResponseBytes`);
+    assert.equal(pin.standardStdioLineBytes, rows[index].standardStdioLineBytes, `${pin.moduleId} recorded standardStdioLineBytes`);
     assert.equal(pin.toolsBytes, expected[pin.moduleId].toolsBytes);
     assert.equal(pin.fullResultBytes, expected[pin.moduleId].fullResultBytes);
-    assert.equal(pin.fullResponseBytes, expected[pin.moduleId].fullResponseBytes);
+    assert.equal(pin.standardResponseBytes, expected[pin.moduleId].standardResponseBytes);
+    assert.equal(pin.standardStdioLineBytes, expected[pin.moduleId].standardStdioLineBytes);
     assert.ok(pin.toolsBytes <= recorded.maxPageToolsBytes, `${pin.moduleId} recorded cap`);
-    assert.ok(pin.fullResultBytes <= recorded.maxPageToolsBytes, `${pin.moduleId} full result cap`);
-    assert.ok(pin.fullResponseBytes <= recorded.maxResponseBytes, `${pin.moduleId} full response cap`);
+    assert.ok(pin.fullResultBytes <= recorded.maxPageResultBytes, `${pin.moduleId} full result cap`);
+    assert.ok(pin.standardResponseBytes <= recorded.maxStandardResponseBytes, `${pin.moduleId} standard response cap`);
   }
   assert.equal(byModule.logic.hasNextCursor, false);
   for (const moduleId of ['core', 'bench-list', 'bench-resolve', 'bench-bind', 'power']) {
@@ -403,7 +459,7 @@ test('deployment policy is static: default exposes only core 17, flags/env enabl
   const defaultSummary = catalogSummary();
   assert.equal(defaultSummary.coreToolCount, 17);
   assert.equal(defaultSummary.coreBytes, CORE_PAGE_TOOLS_BYTES);
-  assert.equal(CORE_PAGE_TOOLS_BYTES, 18038);
+  assert.equal(CORE_PAGE_TOOLS_BYTES, 18418);
   assert.deepEqual(defaultSummary.modules, []);
   assert.equal(defaultSummary.extensionToolCount, 13);
   // Default catalog never advertises bench_list without an explicitly configured bench service.
@@ -460,13 +516,19 @@ test('deployment policy is static: default exposes only core 17, flags/env enabl
 });
 
 test('cursor paging walks every page in fixed order without duplicates or omissions', () => {
+  const cursorStore = createCatalogCursorStore();
   let cursor;
   let lastResult = null;
   const collected = [];
   const pageToolsBytes = [];
   const seenCursors = new Set();
   for (let guard = 0; guard < 16; guard += 1) {
-    const page = toolsListPage({ ...(cursor === undefined ? {} : { cursor }), policy: ALL_POLICY, now: FIXED_NOW });
+    const page = toolsListPage({
+      ...(cursor === undefined ? {} : { cursor }),
+      policy: ALL_POLICY,
+      now: FIXED_NOW,
+      cursorStore,
+    });
     assert.equal(page.ok, true, JSON.stringify(page));
     lastResult = page.result;
     const toolsBytes = Buffer.byteLength(JSON.stringify(page.result.tools), 'utf8');
@@ -492,17 +554,19 @@ test('cursor paging walks every page in fixed order without duplicates or omissi
     ...LOGIC_TOOL_NAMES,
   ]);
   assert.equal(new Set(collected).size, collected.length);
-  assert.deepEqual(pageToolsBytes, [18038, 623, 1829, 3003, 4812, 4436]);
+  assert.deepEqual(pageToolsBytes, [18418, 623, 1829, 3003, 4812, 4436]);
   assert.ok(lastResult !== null);
   assert.equal(Object.hasOwn(lastResult, 'nextCursor'), false);
   assert.deepEqual(lastResult.tools, LOGIC_TOOLS);
-  // Every collected cursor was short enough for the full response budget.
+  // Every collected cursor has exact fixed 19-byte opaque token length.
   for (const value of seenCursors) {
-    assert.ok(value.length <= 64, `cursor ${value.length} too long`);
+    assert.equal(value.length, CURSOR_TOKEN_LENGTH, `cursor ${value.length} != ${CURSOR_TOKEN_LENGTH}`);
   }
 });
 
-test('cursors reject invalid, oversized, corrupt, unissued, tampered, cross-policy and expired tokens with -32602', () => {
+test('cursors are instance-isolated and reject invalid, oversized, corrupt, unissued, tampered, cross-instance, cross-policy and expired tokens with -32602', () => {
+  const storeA = createCatalogCursorStore();
+  const storeB = createCatalogCursorStore();
   const invalidCases = [
     [null, 'invalid-cursor'],
     [123, 'invalid-cursor'],
@@ -518,7 +582,7 @@ test('cursors reject invalid, oversized, corrupt, unissued, tampered, cross-poli
     [`c1.${'0'.repeat(17)}`, 'corrupt-cursor'],
   ];
   for (const [cursor, reason] of invalidCases) {
-    const result = toolsListPage({ cursor, policy: ALL_POLICY, now: FIXED_NOW });
+    const result = toolsListPage({ cursor, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
     assert.equal(result.ok, false, `cursor ${String(cursor).slice(0, 24)} should fail`);
     assert.equal(result.error.code, JSONRPC_INVALID_PARAMS);
     assert.equal(result.error.details.reason, reason);
@@ -526,20 +590,20 @@ test('cursors reject invalid, oversized, corrupt, unissued, tampered, cross-poli
 
   // Correct-format tokens that the server never issued are rejected (no forgeable payload).
   for (const token of ['c1.AAAAAAAAAAAAAAAA', 'c1.0123456789abcdef', 'c1.________________']) {
-    const forged = toolsListPage({ cursor: token, policy: ALL_POLICY, now: FIXED_NOW });
+    const forged = toolsListPage({ cursor: token, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
     assert.equal(forged.ok, false, `${token} must be rejected`);
     assert.equal(forged.error.code, -32602);
     assert.equal(forged.error.details.reason, 'corrupt-cursor');
   }
 
   // Issued cursor is opaque random; tampering any character is rejected.
-  const issuedFirst = toolsListPage({ policy: ALL_POLICY, now: FIXED_NOW });
+  const issuedFirst = toolsListPage({ policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
   assert.equal(issuedFirst.ok, true);
   const issued = issuedFirst.result.nextCursor;
   assert.equal(typeof issued, 'string');
   assert.ok(issued.length <= CURSOR_MAX_LENGTH);
   assert.match(issued, /^c1\.[A-Za-z0-9_-]{16}$/u);
-  assert.ok(issued.length <= 64);
+  assert.equal(issued.length, CURSOR_TOKEN_LENGTH);
   const tamperedTail = `${issued.slice(0, -1)}${issued.endsWith('A') ? 'B' : 'A'}`;
   for (const bad of [
     tamperedTail,
@@ -547,50 +611,71 @@ test('cursors reject invalid, oversized, corrupt, unissued, tampered, cross-poli
     `${issued}0`,
     `${issued.slice(0, -1)}`,
   ]) {
-    const result = toolsListPage({ cursor: bad, policy: ALL_POLICY, now: FIXED_NOW });
+    const result = toolsListPage({ cursor: bad, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, -32602);
     assert.equal(result.error.details.reason, 'corrupt-cursor');
   }
 
-  // Issued cursor still works within TTL and the page position is server-bound.
-  const second = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW });
+  // Cross-instance isolation: store B rejects store A's valid cursor, and omitted store rejects too.
+  const crossInstance = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeB });
+  assert.equal(crossInstance.ok, false);
+  assert.equal(crossInstance.error.code, -32602);
+  assert.equal(crossInstance.error.details.reason, 'corrupt-cursor');
+  const withoutStore = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW });
+  assert.equal(withoutStore.ok, false);
+  assert.equal(withoutStore.error.code, -32602);
+  assert.equal(withoutStore.error.details.reason, 'corrupt-cursor');
+
+  // Issued cursor still works within TTL on its owning store, and the page position is server-bound.
+  const second = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
   assert.equal(second.ok, true);
   assert.deepEqual(second.result.tools.map((tool) => tool.name), [
     ...BENCH_TOOL_NAMES.slice(0, 1),
   ]);
 
   // A cursor from a wider policy is not accepted under the default deployment policy.
-  const crossPolicy = toolsListPage({ cursor: issued, policy: DEFAULT_DEPLOYMENT_POLICY, now: FIXED_NOW });
+  const crossPolicy = toolsListPage({ cursor: issued, policy: DEFAULT_DEPLOYMENT_POLICY, now: FIXED_NOW, cursorStore: storeA });
   assert.equal(crossPolicy.ok, false);
   assert.equal(crossPolicy.error.code, -32602);
   assert.equal(crossPolicy.error.details.reason, 'cursor-module-set');
 
   // Expiry boundary: still valid at TTL, expired one millisecond later.
-  const boundary = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW + CURSOR_TTL_MS });
+  const boundary = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW + CURSOR_TTL_MS, cursorStore: storeA });
   assert.equal(boundary.ok, true);
-  const expired = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW + CURSOR_TTL_MS + 1 });
+  const expired = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW + CURSOR_TTL_MS + 1, cursorStore: storeA });
   assert.equal(expired.ok, false);
   assert.equal(expired.error.code, -32602);
   assert.equal(expired.error.details.reason, 'cursor-expired');
   // Expired token stays rejected even if an earlier clock is presented later.
-  const expiredReplay = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW });
+  const expiredReplay = toolsListPage({ cursor: issued, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
   assert.equal(expiredReplay.ok, false);
   assert.equal(expiredReplay.error.details.reason, 'corrupt-cursor');
 
-  // Cursor is bounded by construction; module pages with nextCursor stay short.
+  // Clearing a store invalidates all previously issued cursors from that store.
+  const fresh = toolsListPage({ policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
+  assert.equal(fresh.ok, true);
+  assert.ok(storeA.size() > 0);
+  storeA.clear();
+  assert.equal(storeA.size(), 0);
+  const afterClear = toolsListPage({ cursor: fresh.result.nextCursor, policy: ALL_POLICY, now: FIXED_NOW, cursorStore: storeA });
+  assert.equal(afterClear.ok, false);
+  assert.equal(afterClear.error.code, -32602);
+  assert.equal(afterClear.error.details.reason, 'corrupt-cursor');
+
+  // Cursor is bounded by construction; module pages with nextCursor stay fixed length.
   for (const [label, policy] of [
     ['default', DEFAULT_DEPLOYMENT_POLICY],
     ['bench-list', { benchList: true }],
     ['all', ALL_POLICY],
   ]) {
-    const result = toolsListPage({ policy, now: FIXED_NOW });
+    const result = toolsListPage({ policy, now: FIXED_NOW, cursorStore: storeA });
     assert.equal(result.ok, true, label);
     assert.ok((result.result.nextCursor ?? '').length <= CURSOR_MAX_LENGTH, label);
     if (policy === DEFAULT_DEPLOYMENT_POLICY) {
       assert.equal(result.result.nextCursor, undefined, 'default core-only page has no next cursor');
     } else {
-      assert.ok(result.result.nextCursor.length <= 64, label);
+      assert.equal(result.result.nextCursor.length, CURSOR_TOKEN_LENGTH, label);
     }
   }
 

@@ -38,6 +38,7 @@ import {
   EXTENSION_UNSUPPORTED_CODE,
   INVALID_TOOL_NAME_MESSAGE,
   JSONRPC_INVALID_PARAMS,
+  createCatalogCursorStore,
   extensionToolEntry,
   normalizeDeploymentPolicy,
   deploymentPolicyFromEnv,
@@ -1282,6 +1283,8 @@ export function createMcpServer({ host, policy = undefined, env = undefined, now
   const resolvedPolicy = policy !== null && policy !== undefined
     ? normalizeDeploymentPolicy(policy)
     : deploymentPolicyFromEnv(env ?? process.env);
+  /** Instance-owned cursor store: cursors are isolated per MCP proxy instance. */
+  const catalogCursors = createCatalogCursorStore();
   /** JSON-RPC 请求号 → 这次工具调用的 AbortController（F2：notifications/cancelled 传播）。 */
   const inflight = new Map();
 
@@ -1380,7 +1383,12 @@ export function createMcpServer({ host, policy = undefined, env = undefined, now
       case 'ping':
         return isRequest ? reply(id, {}) : null;
       case 'tools/list': {
-        const page = toolsListPage({ cursor: params?.cursor, policy: resolvedPolicy, now: now() });
+        const page = toolsListPage({
+          cursor: params?.cursor,
+          policy: resolvedPolicy,
+          now: now(),
+          cursorStore: catalogCursors,
+        });
         if (!page.ok) return rpcError(id, JSONRPC_INVALID_PARAMS, page.error.message);
         return reply(id, page.result);
       }

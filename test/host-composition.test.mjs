@@ -11,6 +11,7 @@ import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
 import { ACTION_LIST, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostServices } from '../app/services.mjs';
+import { createMainHost } from '../app/main.mjs';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 
@@ -389,4 +390,120 @@ test('composition: /health answers on the loopback temp port without any device'
     request.end();
   });
   assert.match(raw, /"ok":true/u);
+});
+
+test('P1-2 & P2-1 composition: production app wires bench service when SKYLIGHT_BENCH_LIST=1 and keeps bench disabled by default', async (t) => {
+  const mcpPost = async (baseUrl, token, message) => {
+    const response = await fetch(`${baseUrl}/mcp?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+      body: JSON.stringify(message),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  // ① Default production createMainHost (SKYLIGHT_BENCH_LIST unset): bench_list absent & fails closed with mcp/module-disabled.
+  const defaultRoot = await mkdtemp(path.join(tmpdir(), 'p3-bench-default-'));
+  t.after(() => rm(defaultRoot, { recursive: true, force: true }));
+  const defaultHost = await createMainHost({
+    directory: path.join(defaultRoot, 'run'),
+    dataDir: path.join(defaultRoot, 'data'),
+    logsDir: path.join(defaultRoot, 'logs'),
+    token: ROOT_TOKEN,
+    shellMode: 'never',
+    env: { IO_WORKBENCH_SHELL_SPAWN: 'never', DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__' },
+    acquire: async () => ({ ok: true, mode: 'spawn' }),
+    listen: async ({ url }) => ({ url, close: async () => {} }),
+    migrate: null,
+    storageMigration: null,
+    launcherMigration: null,
+    warn: () => {},
+  });
+  t.after(async () => { await defaultHost.dispose(); });
+  assert.equal(defaultHost.services.bench, null);
+  const defaultToken = defaultHost.clients.register({
+    kind: 'mcp', projectKey: 'project-alpha', agent: 'comp-agent', pid: process.pid,
+  }).token;
+  const defaultList = await mcpPost(defaultHost.url, defaultToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(defaultList.status, 200);
+  assert.equal(Object.hasOwn(defaultList.body.result, 'nextCursor'), false);
+  const defaultDirect = await mcpPost(defaultHost.url, defaultToken, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'bench_list', arguments: { project: 'project-alpha' } },
+  });
+  assert.equal(defaultDirect.body.result.isError, true);
+  assert.equal(JSON.parse(defaultDirect.body.result.content[0].text).error.code, 'mcp/module-disabled');
+
+  // ② Production createMainHost with SKYLIGHT_BENCH_LIST=1: injects real bench discovery/registry/audit service.
+  const enabledRoot = await mkdtemp(path.join(tmpdir(), 'p3-bench-enabled-'));
+  t.after(() => rm(enabledRoot, { recursive: true, force: true }));
+  const enabledHost = await createMainHost({
+    directory: path.join(enabledRoot, 'run'),
+    dataDir: path.join(enabledRoot, 'data'),
+    logsDir: path.join(enabledRoot, 'logs'),
+    token: ROOT_TOKEN,
+    shellMode: 'never',
+    env: {
+      SKYLIGHT_BENCH_LIST: '1',
+      IO_WORKBENCH_SHELL_SPAWN: 'never',
+      DSH_REAL_SERIAL_PORT: '__SKYLIGHT_CI_NO_DEVICE__',
+    },
+    acquire: async () => ({ ok: true, mode: 'spawn' }),
+    listen: async ({ url }) => ({ url, close: async () => {} }),
+    migrate: null,
+    storageMigration: null,
+    launcherMigration: null,
+    warn: () => {},
+  });
+  t.after(async () => { await enabledHost.dispose(); });
+  assert.ok(enabledHost.services.bench !== null, 'production services must wire bench when SKYLIGHT_BENCH_LIST=1');
+  assert.equal(enabledHost.services.benchListEnabled, true);
+
+  const alphaToken = enabledHost.clients.register({
+    kind: 'mcp', projectKey: 'project-alpha', agent: 'comp-alpha', pid: process.pid,
+  }).token;
+  // Page 0 + page 1 advertises bench_list.
+  const page0 = await mcpPost(enabledHost.url, alphaToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(typeof page0.body.result.nextCursor, 'string');
+  const page1 = await mcpPost(enabledHost.url, alphaToken, {
+    jsonrpc: '2.0', id: 2, method: 'tools/list', params: { cursor: page0.body.result.nextCursor },
+  });
+  assert.deepEqual(page1.body.result.tools.map((tool) => tool.name), ['bench_list']);
+
+  // Direct call succeeds with read-only empty inventory (never bench/discovery-unavailable from missing wiring).
+  const direct = await mcpPost(enabledHost.url, alphaToken, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'bench_list', arguments: { project: 'project-alpha' } },
+  });
+  assert.equal(direct.status, 200);
+  assert.equal(direct.body.result.isError, undefined, JSON.stringify(direct.body));
+  const payload = JSON.parse(direct.body.result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.projectKey, 'project-alpha');
+  assert.deepEqual(payload.benches, []);
+  assert.deepEqual(payload.candidates, []);
+  assert.deepEqual(payload.counts, { benches: 0, candidates: 0, availableCandidates: 0, unavailableCandidates: 0 });
+  assert.equal(payload.observation.stale, false);
+
+  // Scope mismatch on real production Host writes redacted failed audit to host-audit.json.
+  const mismatch = await mcpPost(enabledHost.url, alphaToken, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'bench_list', arguments: { project: 'project-gamma' } },
+  });
+  assert.equal(mismatch.body.result.isError, true);
+  const mismatchPayload = JSON.parse(mismatch.body.result.content[0].text);
+  assert.equal(mismatchPayload.ok, false);
+  assert.equal(mismatchPayload.error.code, 'session/scope-required');
+
+  const auditRaw = await readFile(path.join(enabledRoot, 'data', 'host-audit.json'), 'utf8');
+  const auditDoc = JSON.parse(auditRaw);
+  const benchRows = auditDoc.entries.filter((entry) => entry.action === 'bench.list');
+  assert.equal(benchRows.length, 2, JSON.stringify(benchRows));
+  assert.equal(benchRows[0].outcome, 'succeeded');
+  assert.equal(benchRows[1].outcome, 'failed');
+  assert.equal(benchRows[1].code, 'session/scope-required');
+  assert.equal(benchRows[1].project, 'project-alpha');
+  assert.deepEqual(benchRows[1].details, { event: 'rejected', reason: 'scope-mismatch' });
+  assert.equal(auditRaw.includes(alphaToken), false);
+  assert.equal(auditRaw.includes('project-gamma'), false);
 });

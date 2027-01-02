@@ -551,6 +551,57 @@ test('host lifecycle starts injected bench discovery on listen and stops it on c
   assert.deepEqual(events, ['start', 'stop']);
 });
 
+test('P1-5 host close aborts active discovery enumeration and late resolve never pollutes closed snapshot', async () => {
+  const { createHostServer } = await import('../host/host-server.js');
+  const { registry } = createRegistryWith({});
+  let capturedSignal = null;
+  let resolveEnumeration = null;
+  const enumeratorStarted = new Promise((resolve) => {
+    resolveEnumeration = resolve;
+  });
+  let finishPending = null;
+  const enumerator = ({ signal }) => {
+    capturedSignal = signal;
+    resolveEnumeration();
+    return new Promise((resolve) => {
+      finishPending = resolve;
+    });
+  };
+  const scheduler = createFakeScheduler();
+  const discovery = createBenchDiscovery({
+    readDeviceDirectory: enumerator,
+    registry,
+    scheduler,
+    rescanIntervalMs: 60_000,
+    enumerateTimeoutMs: 10_000,
+  });
+  const bench = createBenchListService({ discovery, registry });
+  const server = createHostServer({ dispatcher: null, clientRegistry: null, bench });
+  await server.listen();
+  await enumeratorStarted;
+  assert.ok(capturedSignal !== null, 'active enumeration must receive an AbortSignal');
+  assert.equal(capturedSignal.aborted, false, 'signal is active before host.close()');
+  assert.equal(discovery.snapshot(), null);
+
+  await server.close();
+  assert.equal(capturedSignal.aborted, true, 'host.close() must abort active enumeration signal');
+  assert.equal(discovery.snapshot(), null, 'closed discovery snapshot stays null');
+  assert.equal(discovery.stats().running, false);
+
+  // Late resolution of the aborted enumerator promise must NOT populate a healthy snapshot.
+  finishPending(baseDirectory());
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(discovery.snapshot(), null, 'late enumerator resolve must not write snapshot after close');
+  assert.equal(discovery.stats().generation, 0, 'closed discovery generation must remain 0');
+  assert.equal(scheduler.intervals.length, 0, 'aborted startup must not schedule rescan interval after close');
+
+  // Refresh after stop stays fail-closed and never writes a snapshot.
+  const afterStop = await discovery.refresh();
+  assert.equal(afterStop.ok, false);
+  assert.equal(afterStop.error.details.reason, 'cancelled');
+  assert.equal(discovery.snapshot(), null);
+});
+
 test('bench discovery: duplicate trusted observations with the same stableDeviceId are ambiguous', async () => {
   const directory = baseDirectory();
   directory.interfaces.push({ ...directory.interfaces[0], clues: { comPort: 'COM43' } });

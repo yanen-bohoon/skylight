@@ -40,12 +40,15 @@ import {
   toolArgumentFailure,
 } from './mcp-face.js';
 import {
+  BENCH_LIST_AUDIT_ACTION,
   BENCH_MCP_ERROR_CODES,
+  BENCH_REJECTION_AUDIT_SYMBOL,
   benchToolArgumentFailure,
 } from './bench-mcp-face.js';
 import {
   INVALID_TOOL_NAME_MESSAGE,
   LEGACY_MCP_COMPATIBILITY_VERSION,
+  createCatalogCursorStore,
   deploymentPolicyFromEnv,
   extensionToolEntry,
   normalizeDeploymentPolicy,
@@ -339,6 +342,8 @@ export function createHostServer({
   env = null,
   // Optional read-only bench inventory service (discovery + bench_list).
   bench = null,
+  // Optional HostAuditLog for authoritative Host-gate rejection auditing.
+  audit = null,
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
@@ -353,6 +358,8 @@ export function createHostServer({
         ...(powerMcp === true ? { powerMcp: true } : {}),
         ...(logicMcp === true ? { logicMcp: true } : {}),
       });
+  // Instance-owned catalog cursor store: cursors never cross Host instances and are wiped on close().
+  const catalogCursors = createCatalogCursorStore();
   const sockets = new Set();
   // 挂上来的 upgrade 路由：`/events` 是本文件的，两条流是传输层自己的。
   const upgradeRoutes = new Map();
@@ -626,7 +633,12 @@ export function createHostServer({
       case 'ping':
         return mcpReply(id, {});
       case 'tools/list': {
-        const page = toolsListPage({ cursor: params?.cursor, policy: resolvedDeploymentPolicy, now: now() });
+        const page = toolsListPage({
+          cursor: params?.cursor,
+          policy: resolvedDeploymentPolicy,
+          now: now(),
+          cursorStore: catalogCursors,
+        });
         if (!page.ok) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, page.error.message);
         return mcpReply(id, page.result);
       }
@@ -686,6 +698,51 @@ export function createHostServer({
     }
   }
 
+  function benchClientOf(token) {
+    const identity = authorizedIdentityOf(token);
+    const record = identity.record;
+    return record !== null && typeof record === 'object'
+      ? {
+        kind: ['mcp', 'cli', 'shell'].includes(record.kind) ? record.kind : 'mcp',
+        pid: Number.isInteger(record.pid) && record.pid >= 1 ? record.pid : process.pid,
+        ...(typeof record.agent === 'string' && record.agent.trim() !== '' ? { name: record.agent.trim() } : {}),
+      }
+      : { kind: 'mcp', pid: process.pid };
+  }
+
+  async function recordBenchScopeRejection({ projectKey, client, reason, code }) {
+    const safeReason = typeof reason === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(reason) ? reason : 'rejected';
+    if (bench !== null && typeof bench === 'object' && typeof bench[BENCH_REJECTION_AUDIT_SYMBOL] === 'function') {
+      try {
+        const handled = await bench[BENCH_REJECTION_AUDIT_SYMBOL]({
+          projectKey,
+          client,
+          reason: safeReason,
+          code,
+        });
+        if (handled === true) return;
+      } catch {
+        // Best-effort audit must not break deterministic scope rejection.
+      }
+    }
+    if (audit !== null && typeof audit?.recordBestEffort === 'function') {
+      try {
+        await audit.recordBestEffort({
+          client,
+          sessionId: 'bench_list',
+          sessionType: 'bench',
+          ...(typeof projectKey === 'string' && projectKey !== '' ? { project: projectKey } : {}),
+          action: BENCH_LIST_AUDIT_ACTION,
+          outcome: 'failed',
+          ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
+          details: { event: 'rejected', reason: safeReason },
+        });
+      } catch {
+        // Best-effort audit must not break deterministic scope rejection.
+      }
+    }
+  }
+
   /**
    * Extension-family dispatch on the unified `/mcp` face: one authoritative path for
    * bench/power/logic tools. Unknown names are -32602; a disabled module fails closed
@@ -711,8 +768,28 @@ export function createHostServer({
       const scope = scopeOfToken(token);
       if (scope === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, 'unknown token scope');
       const projectKey = args.project.trim();
+      const client = benchClientOf(token);
+      if (scope.level !== 'project' && scope.level !== 'global') {
+        await recordBenchScopeRejection({
+          projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
+          client,
+          reason: 'scope-required',
+          code: 'bench/scope-required',
+        });
+        return mcpReply(id, mcpResult(failure('bench/scope-required', 'bench_list requires a project scope', {
+          details: { reason: 'scope-required' },
+        }), entry.name));
+      }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
-        return mcpReply(id, mcpResult(failure('session/scope-required', 'project does not match token scope'), entry.name));
+        await recordBenchScopeRejection({
+          projectKey: scope.projectKey,
+          client,
+          reason: 'scope-mismatch',
+          code: 'session/scope-required',
+        });
+        return mcpReply(id, mcpResult(failure('session/scope-required', 'project does not match token scope', {
+          details: { reason: 'scope-mismatch' },
+        }), entry.name));
       }
       if (bench === null || typeof bench?.list !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
@@ -721,15 +798,6 @@ export function createHostServer({
           }), entry.name));
       }
       try {
-        const identity = authorizedIdentityOf(token);
-        const record = identity.record;
-        const client = record !== null && typeof record === 'object'
-          ? {
-            kind: ['mcp', 'cli', 'shell'].includes(record.kind) ? record.kind : 'mcp',
-            pid: Number.isInteger(record.pid) ? record.pid : process.pid,
-            ...(typeof record.agent === 'string' && record.agent !== '' ? { name: record.agent } : {}),
-          }
-          : { kind: 'mcp', pid: process.pid };
         const result = await bench.list({
           projectKey,
           args,
@@ -1388,7 +1456,7 @@ export function createHostServer({
     });
     listening = created.address().port;
     // Host startup observation: start injected read-only discovery/rescan once listening.
-    try { bench?.start?.(); } catch { /* best-effort observation start */ }
+    try { Promise.resolve(bench?.start?.()).catch(() => {}); } catch { /* best-effort observation start */ }
     // 监听器不拖住进程：进程什么时候退由 S4 决定，不是"还有一条连接"。
     created.unref?.();
     return listening;
@@ -1396,6 +1464,7 @@ export function createHostServer({
 
   /** 关服务器：先撤传输路由，再断连接，最后 close。幂等。 */
   async function close() {
+    catalogCursors.clear();
     try { await bench?.stop?.(); } catch { /* best-effort observation stop */ }
     if (stopClientRevocationObserver !== null) {
       stopClientRevocationObserver();
