@@ -47,7 +47,8 @@ export const WINUSB_TIMEOUT_ERROR_CODES = Object.freeze([
   ERROR_TIMEOUT,
 ]);
 
-export const DEFAULT_READ_TIMEOUT_MS = 25;
+export const DEFAULT_READ_BUFFER_BYTES = 4096;
+export const DEFAULT_READ_TIMEOUT_MS = 150;
 export const DEFAULT_WRITE_TIMEOUT_MS = 1000;
 /** Largest finite ULONG timeout; 0 and 0xffffffff mean "wait forever" to WinUSB. */
 export const MAX_PIPE_TIMEOUT_MS = 0xfffffffe;
@@ -272,7 +273,7 @@ export function createWinUsbIoSession({
   api,
   path,
   maxPacketSize = 512,
-  readBufferBytes = 16384,
+  readBufferBytes = DEFAULT_READ_BUFFER_BYTES,
   readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
   writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
 } = {}) {

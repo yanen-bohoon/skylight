@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LogicSession } from '../host/logic-session.js';
 import { normalizeLogicDevice } from '../host/logic-sky-adapter.js';
-import { encodeSkylFrame, encodeSky1Response } from '../host/logic-codec.js';
+import { encodeLaStatus, encodeSkylFrame, encodeSky1Response } from '../host/logic-codec.js';
 import {
   LA_STATE,
   LA_STAT_FLAGS,
@@ -20,6 +20,7 @@ import {
   BREAK_TABLE_OVERFLOW_REASON,
   MAX_STORE_BREAKS,
   createBreakTracker,
+  createStreamRing,
 } from '../host/logic-stream.js';
 import { build16BitPhaseRuns } from '../host/logic-analysis.js';
 
@@ -339,6 +340,182 @@ test('stream STOP keeps pumping SKYL frames that are drained before the STOP res
     assert.deepEqual(samples.value.samples, Array.from(fixtureBytes(100)));
   } finally {
     await session.close();
+  }
+});
+
+test('stream defaults use a 1 MiB ring and 150 ms pump reads', async () => {
+  assert.equal(createStreamRing().stats().capacityBytes, 1_048_576);
+  const { transport } = createFakeProbeTransport();
+  const read = transport.read;
+  const polls = [];
+  transport.read = (options) => {
+    polls.push(options.timeoutMs);
+    return read(options);
+  };
+  const session = new LogicSession({ sessionId: 'defaults', device: normalizeLogicDevice(sampleDevice()).device, transport });
+  try {
+    assert.equal((await session.initialize()).ok, true);
+    assert.equal(polls[0], 150);
+  } finally {
+    await session.close();
+  }
+});
+
+test('STOP lets an already split SKYL payload finish before sending the command', async () => {
+  const { fake, session } = await makeSession();
+  try {
+    await session.startStream({ config: CONFIG_8 });
+    const frame = encodeSkylFrame(0, fixtureBytes(500));
+    fake.transport.pushRaw(frame.slice(0, 20));
+    await new Promise((resolve) => setImmediate(resolve));
+    setTimeout(() => fake.transport.pushRaw(frame.slice(20)), 10);
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true);
+    assert.equal(stopped.value.capture.bytesReceived, 500);
+    assert.equal(stopped.value.integrity.shortFrames, 0);
+    assert.deepEqual(session.readSamples({ limit: 500 }).value.samples, Array.from(fixtureBytes(500)));
+  } finally {
+    await session.close();
+  }
+});
+
+test('STOP preserves a new partial frame when each pre-STOP read completes the previous one', async () => {
+  const first = encodeSkylFrame(0, fixtureBytes(500));
+  const second = encodeSkylFrame(1, fixtureBytes(500, 7));
+  const { fake, session } = await makeSession({
+    onRequest({ opcode, seq, fake }) {
+      if (opcode !== SKY_OPCODES.LA_STOP) return false;
+      fake.transport.pushRaw(second.slice(20));
+      fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+        ...fake.status, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE,
+        samples_captured: 1000, bytes_captured: 1000, stream_bytes_sent: 1000, stream_chunks: 2,
+      }));
+      return true;
+    },
+  });
+  try {
+    await session.startStream({ config: CONFIG_8 });
+    fake.transport.pushRaw(first.slice(0, 20));
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping = session.stop();
+    setTimeout(() => fake.transport.pushRaw(Buffer.concat([first.slice(20), second.slice(0, 20)])), 10);
+    const stopped = await stopping;
+    assert.equal(stopped.value.complete, true);
+    assert.equal(stopped.value.integrity.shortFrames, 0);
+    assert.deepEqual(session.readSamples({ limit: 1000 }).value.samples, [...fixtureBytes(500), ...fixtureBytes(500, 7)]);
+  } finally {
+    await session.close();
+  }
+});
+
+for (const winner of ['STOP', 'dirty STATUS reconciliation']) {
+  test(`a draining STOP cannot finalize again after ${winner} and a new START`, async () => {
+    let rejectFirst = winner !== 'STOP';
+    let draining = false;
+    const { fake, session } = await makeSession({
+      onRequest({ opcode, seq, fake }) {
+        if (opcode === SKY_OPCODES.LA_STOP && rejectFirst) {
+          rejectFirst = false;
+          fake.emitControlRaw(opcode, seq, SKY_STATUS.OK);
+          return true;
+        }
+        if (opcode !== SKY_OPCODES.LA_STOP && opcode !== SKY_OPCODES.LA_STATUS) return false;
+        const bytes = draining ? 0 : 500;
+        draining = true;
+        fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+          ...fake.status, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE,
+          samples_captured: bytes, bytes_captured: bytes, stream_bytes_sent: bytes, stream_chunks: bytes ? 1 : 0,
+        }));
+        return true;
+      },
+    });
+    try {
+      await session.startStream({ config: CONFIG_8 });
+      if (rejectFirst) {
+        assert.equal((await session.stop()).ok, false);
+        assert.equal(session.dirty, true);
+      }
+      const oldStop = session.stop();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(draining, true);
+      const settled = winner === 'STOP' ? await session.stop() : await session.queryStatus();
+      assert.equal(settled.value.capture.final, true);
+      const next = await session.startStream({ config: CONFIG_8 });
+      assert.equal(next.ok, true);
+      const frame = encodeSkylFrame(0, fixtureBytes(500));
+      fake.transport.pushRaw(frame.slice(0, 20));
+      const stale = await oldStop;
+      assert.equal(session.captureState, 'streaming');
+      assert.equal(session.snapshot().capture.captureId, next.value.captureId);
+      fake.transport.pushRaw(frame.slice(20));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(session.readSamples({ limit: 500 }).value.samples, Array.from(fixtureBytes(500)));
+      assert.equal(stale.error?.details.reason, 'stop-superseded');
+    } finally {
+      await session.close();
+    }
+  });
+}
+
+test('STOP bounds a missing tail and retains truncation and short-frame evidence', async () => {
+  const { session } = await makeSession({
+    onRequest({ opcode, seq, fake }) {
+      if (opcode !== SKY_OPCODES.LA_STOP) return false;
+      fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+        ...fake.status, state: LA_STATE.STREAM_STOPPED, flags: LA_STAT_FLAGS.COMPLETE,
+        samples_captured: 500, bytes_captured: 500, stream_bytes_sent: 500, stream_chunks: 1,
+      }));
+      setTimeout(() => fake.transport.pushRaw(encodeSkylFrame(0, fixtureBytes(500)).slice(0, 20)), 10);
+      return true;
+    },
+  }, { stopTimeoutMs: 150 });
+  try {
+    await session.startStream({ config: CONFIG_8 });
+    const stopped = await session.stop();
+    assert.equal(stopped.ok, true);
+    assert.equal(stopped.value.complete, false);
+    assert.equal(stopped.value.integrity.shortFrames, 1);
+    assert.equal(stopped.value.integrity.truncatedBytes, 500);
+    assert.ok(stopped.value.integrity.reasons.includes('truncated'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('STOP drains four delayed SKYL frames across reads and preserves DMA_ERR', async () => {
+  const data = fixtureBytes(2000);
+  for (const dma of [false, true]) {
+    const { session } = await makeSession({
+      onRequest({ opcode, seq, fake }) {
+        if (opcode !== SKY_OPCODES.LA_STOP) return false;
+        fake.emitControlRaw(opcode, seq, SKY_STATUS.OK, encodeLaStatus({
+          ...fake.status, state: LA_STATE.STREAM_STOPPED,
+          flags: LA_STAT_FLAGS.COMPLETE | (dma ? LA_STAT_FLAGS.DMA_ERR : 0),
+          samples_captured: 2000, bytes_captured: 2000, stream_bytes_sent: 2000, stream_chunks: 4,
+        }));
+        setTimeout(() => {
+          for (let i = 0; i < 3; i++) fake.emitSkylRaw(i, data.slice(i * 500, (i + 1) * 500));
+          const last = encodeSkylFrame(3, data.slice(1500));
+          fake.transport.pushRaw(last.slice(0, 17));
+          setTimeout(() => fake.transport.pushRaw(last.slice(17)), 10);
+        }, 10);
+        return true;
+      },
+    });
+    try {
+      await session.startStream({ config: CONFIG_8 });
+      const stopped = await session.stop();
+      assert.equal(stopped.ok, true);
+      assert.equal(stopped.value.capture.final, true);
+      assert.equal(stopped.value.capture.bytesReceived, 2000);
+      assert.equal(stopped.value.transportStats.staleDataFrames, 0);
+      assert.equal(stopped.value.integrity.shortFrames, 0);
+      assert.equal(stopped.value.complete, !dma);
+      assert.deepEqual(stopped.value.integrity.reasons, dma ? ['flags-dma-err'] : []);
+      assert.deepEqual(session.readSamples({ limit: 2000 }).value.samples, Array.from(data));
+    } finally {
+      await session.close();
+    }
   }
 });
 

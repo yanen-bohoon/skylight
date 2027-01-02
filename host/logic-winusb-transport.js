@@ -31,6 +31,7 @@ import {
 } from './logic-contract.js';
 import { parseWinUsbInterfacePath } from './winusb-device-path.js';
 import {
+  DEFAULT_READ_BUFFER_BYTES,
   DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_WRITE_TIMEOUT_MS,
   IF5_PIPE_IN,
@@ -53,7 +54,6 @@ const OPEN_EXISTING = 3;
 const ERROR_INSUFFICIENT_BUFFER = 122;
 const USB_STRING_DESCRIPTOR_TYPE = 3;
 const BULK_PIPE_TYPE = 2;
-const READ_BUFFER_BYTES = 16384;
 const DEFAULT_OPEN_TIMEOUT_MS = 3000;
 const DEFAULT_REQUEST_SLACK_MS = 250;
 const DEFAULT_TERMINATE_GRACE_MS = 150;
@@ -475,7 +475,7 @@ export function createWinUsbLogicTransport({
   loadApi = null,
   platform = process.platform,
   maxPacketSize = 512,
-  readBufferBytes = READ_BUFFER_BYTES,
+  readBufferBytes = DEFAULT_READ_BUFFER_BYTES,
   readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
   writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
   openTimeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
