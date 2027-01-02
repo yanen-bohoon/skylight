@@ -47,7 +47,7 @@ function skyObservation(id, row) {
     && row.containerId && row.containerId.toUpperCase() === info.containerId.toUpperCase());
   const serial = normalizeSerialNumber(parent.suffix);
   const debug = child.mi === '00';
-  const clues = { pnpId: id };
+  const clues = { pnpId: id, containerId: row.containerId };
   if (debug && serial) clues.probeRef = cmsisDapV2ProbeRefOf({ vid: child.vendorId, pid: child.productId, serial });
   return { channel: debug ? 'debug' : 'logic', online: true, clues,
     evidence: serial ? pnpEvidence(serial, child) : null };

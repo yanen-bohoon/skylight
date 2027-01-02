@@ -14,7 +14,7 @@ const unverified = () => reject('bench/target-unverified');
 
 // Close over aliases transitively: an interface can bridge a container and a
 // serial number. Never take physical aliases or evidence from the MCP caller.
-function observe(records, projectKey, previous, candidate) {
+function observe(records, projectKey, previous, candidate, identifiedTarget) {
   const ids = new Set([...(previous?.bindings ?? []), ...(candidate?.bindings ?? [])].map(b => b.stableDeviceId));
   const remaining = new Map();
   const group = [];
@@ -64,6 +64,11 @@ function observe(records, projectKey, previous, candidate) {
     if (matches.length > 1) return reject('bench/device-ambiguous');
     const found = matches[0];
     if (!found?.online || !observationEvidence(found)) return unverified();
+    const identified = identifiedTarget?.(found, records);
+    if (identified) {
+      if (identified !== candidate.targetId) return unverified();
+      verified = true;
+    }
     if (found.debug.targetVerified) {
       if (normalizeTargetId(found.debug.targetRef).targetId !== candidate.targetId) return unverified();
       verified = true;
@@ -89,7 +94,7 @@ function observe(records, projectKey, previous, candidate) {
   ]) };
 }
 
-export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant }) {
+export function createBenchControl({ inventory, registry, controlAuthorizer, authorizeHostAction, audit, updateActivity, occupied, physicalPortLock, allowWrites, shellGrant, captureIdentity }) {
   // Legacy calls may have only a transient locator, with no provable physical
   // identity. Keep them concurrent with each other, exclude changes while in use.
   const controls = new Set();
@@ -194,10 +199,11 @@ export function createBenchControl({ inventory, registry, controlAuthorizer, aut
       return null;
     }
     if (signal?.aborted) return reject('session/aborted');
+    const identifiedTarget = binding ? captureIdentity?.(projectKey) : null;
     async function scan(fresh = false) {
       const result = await inventory.refresh({ signal, fresh });
       if (!result.ok || inventory.snapshot() !== result.snapshot) return reject('bench/discovery-unavailable');
-      return observe(result.snapshot.records, projectKey, previous, candidate);
+      return observe(result.snapshot.records, projectKey, previous, candidate, identifiedTarget);
     }
     const first = await scan();
     if (!first.ok) return first;

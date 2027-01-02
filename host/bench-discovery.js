@@ -1456,7 +1456,8 @@ export function createBenchListService({
         reason: event,
       },
     });
-    if (!recorded) return;
+    if (!recorded || auditWindows.get(windowKey) !== previous
+        || (typeof discovery.snapshot === 'function' && discovery.snapshot()?.generation !== snapshot.generation)) return;
     auditWindows.delete(windowKey);
     auditWindows.set(windowKey, { generation: snapshot.generation, signature, at });
     while (auditWindows.size > BENCH_LIST_AUDIT_MAX_WINDOWS) {

@@ -126,6 +126,52 @@ test('Windows COM catalog only: Linux and macOS skip serial and PnP enumeration'
   assert.deepEqual((await read()).interfaces.map(row => row.clues.comPort), ['COM11']);
 });
 
+test('Host directory identify requires a trusted backend and feeds only matching fresh bind scans', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bench-identify-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectKey = 'project-alpha';
+  const scope = { level: 'project', projectKey };
+  const context = { projectKey, scope, liveAuthorize: () => ({ scope }), client: { kind: 'mcp', pid: 77 } };
+  let starts = 0;
+  const backend = {
+    version: 'v0.12.0', zeroSideEffectVerified: true, profileRef: 'stm32u5a5',
+    start() {
+      starts++;
+      return { version: this.version, exited: Promise.resolve(true), killTree() {},
+        read: cmd => cmd.endsWith(' 1') ? '0x481' : '0x12345678 0x12345678 0x12345678' };
+    },
+  };
+  for (const mode of ['missing', 'revoked', 'changed', 'success']) {
+    const env = { SKYLIGHT_BENCH_RESOLVE: '1', SKYLIGHT_BENCH_BIND: '1', SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: root, SKYLIGHT_OPENOCD_PATH: join(root, 'unused.exe') };
+    let container = 'initial';
+    const host = createHostServices({
+      dataDir: join(root, mode), logsDir: join(root, mode, 'logs'), platform: 'win32', env,
+      benchListSkyInterfaces: () => sky, powerEnumerateDevices: () => [],
+      debugPnpQuery: ids => queryPnp(ids).map(r => ({ ...r, containerId: container,
+        parentInfo: { ...r.parentInfo, containerId: container } })),
+      benchIdentifyBackend: mode === 'missing' ? null : backend,
+    });
+    t.after(() => host.dispose());
+    const { bench } = host;
+    const candidate = (await bench.list(context)).value.candidates.find(c => c.role === 'probe');
+    if (mode === 'revoked') host.controlAuthorizer.revoke(scope);
+    const result = await bench.identify({ ...context, args: { project: projectKey, candidateId: candidate.candidateId } });
+    if (mode === 'missing' || mode === 'revoked') {
+      assert.equal(result.error.details.reason, mode === 'missing' ? 'backend-unverified' : 'probe-read-denied');
+      assert.equal(starts, 0);
+      continue;
+    }
+    assert.ok(result.ok, JSON.stringify(result));
+    if (mode === 'changed') container = 'replacement';
+    const binding = { role: 'probe', stableDeviceId: candidate.stableDeviceId, identitySource: candidate.identitySource };
+    const bound = await bench.write({ ...context, tool: 'bench_bind', args: { project: projectKey,
+      targetId: result.value.targetId, profileRef: result.value.profileRef, bindings: [binding],
+      alias: 'test-bench', expectedRevision: 0 } });
+    assert.equal(bound.ok, mode === 'success', JSON.stringify(bound));
+  }
+});
+
 test('two ESP MI_00 requests require a complete one-to-one reply before publishing any role', async () => {
   const usb = 'USB\\VID_303A&PID_1001';
   const ports = [1, 2].map(n => ({ path: 'COM' + n, vendorId: '303A', productId: '1001',

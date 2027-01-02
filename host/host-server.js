@@ -144,14 +144,14 @@ function headerValueOf(request, name) {
  * 监听在请求结束时摘掉：正常回包后 `response` 的 close 会看到 `writableEnded === true`，
  * 不会误触发取消。
  */
-function requestOperationOf(request, response) {
+function requestOperationOf(request, response, startedAt = Date.now()) {
   const rawId = headerValueOf(request, OPERATION_ID_HEADER);
   const operationId = rawId !== undefined && rawId.length <= OPERATION_ID_MAX_CHARS ? rawId : undefined;
   const rawDeadline = headerValueOf(request, OPERATION_DEADLINE_HEADER);
   let deadlineAt;
   if (rawDeadline !== undefined && /^\d+$/.test(rawDeadline)) {
     const parsed = Number(rawDeadline);
-    if (Number.isSafeInteger(parsed)) deadlineAt = Math.min(parsed, Date.now() + TIMEOUTS.RPC_DEADLINE_MAX_MS);
+    if (Number.isSafeInteger(parsed)) deadlineAt = Math.min(parsed, startedAt + TIMEOUTS.RPC_DEADLINE_MAX_MS);
   }
 
   const controller = new AbortController();
@@ -180,7 +180,9 @@ function requestOperationOf(request, response) {
       // 收尾失败不改变"已经摘掉"的事实。
     }
   };
-  return { operationId, deadlineAt, signal: controller.signal, dispose };
+  const invalidDeadline = deadlineAt === undefined && (rawDeadline !== undefined
+    || Object.keys(request?.headers ?? {}).some(key => key.toLowerCase() === OPERATION_DEADLINE_HEADER));
+  return { operationId, startedAt, deadlineAt, invalidDeadline, signal: controller.signal, dispose };
 }
 
 /**
@@ -769,7 +771,10 @@ export function createHostServer({
         if (argFailure !== null) return mcpReply(id, mcpResult(argFailure, entry.name));
       }
       const writing = entry.name === 'bench_bind' || entry.name === 'bench_unbind';
-      if (entry.name === 'bench_identify' || (writing && typeof bench?.write !== 'function')) {
+      const identifying = entry.name === 'bench_identify';
+      const method = identifying ? 'identify' : writing ? 'write' : resolving ? 'resolve' : 'list';
+      const requiresProject = writing || identifying;
+      if (requiresProject && typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.TOOL_NOT_IMPLEMENTED,
           `${entry.name} is not installed on this Host`, {
             details: { reason: 'tool-not-implemented', module: entry.moduleId, tool: entry.name },
@@ -779,8 +784,13 @@ export function createHostServer({
       if (scope === null) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, 'unknown token scope');
       const projectKey = args.project.trim();
       const client = benchClientOf(token);
-      if (scope.level !== 'project' && (writing || scope.level !== 'global')) {
-        await recordBenchScopeRejection({
+      const rejectScope = fields => {
+        const pending = recordBenchScopeRejection(fields);
+        if (!identifying) return pending;
+        void pending.catch(() => {});
+      };
+      if (scope.level !== 'project' && (requiresProject || scope.level !== 'global')) {
+        await rejectScope({
           tool: entry.name,
           projectKey: typeof scope.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : projectKey,
           client,
@@ -792,7 +802,7 @@ export function createHostServer({
         }), entry.name));
       }
       if (scope.level === 'project' && scope.projectKey !== projectKey) {
-        await recordBenchScopeRejection({
+        await rejectScope({
           tool: entry.name,
           projectKey: scope.projectKey,
           client,
@@ -803,7 +813,6 @@ export function createHostServer({
           details: { reason: 'scope-mismatch' },
         }), entry.name));
       }
-      const method = writing ? 'write' : resolving ? 'resolve' : 'list';
       if (typeof bench?.[method] !== 'function') {
         return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
           'bench discovery service is unavailable', {
@@ -812,14 +821,19 @@ export function createHostServer({
       }
       try {
         const result = await bench[method]({
-          ...(writing ? {
+          ...(identifying ? {
+            startedAt: operation.startedAt,
+            deadlineAt: operation.deadlineAt,
+            invalidDeadline: operation.invalidDeadline,
+          } : {}),
+          ...(requiresProject ? {
             tool: entry.name,
             liveAuthorize: () => {
               try { return clientRegistry.authorize(token, { projectKey }); } catch { return null; }
             },
           } : {}),
           projectKey,
-          args,
+          args: identifying ? { ...args, project: projectKey } : args,
           scope,
           client,
           now: now(),
@@ -827,7 +841,7 @@ export function createHostServer({
         });
         return mcpReply(id, mcpResult(result, entry.name));
       } catch (error) {
-        if (resolving || writing) {
+        if (resolving || requiresProject) {
           return mcpReply(id, mcpResult(failure(BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE,
             'bench operation failed', { details: { reason: 'discovery-unavailable' } }), entry.name));
         }
@@ -1070,6 +1084,7 @@ export function createHostServer({
    * 请求体就是分帧：一条消息进、一条响应出；通知没有响应体，回 204。
    */
   async function handleMcp(request, response) {
+    const receivedAt = now();
     const token = clientTokenOf(request);
     if (scopeOfToken(token) === null) {
       return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
@@ -1079,7 +1094,7 @@ export function createHostServer({
     }
     touchClient(token, { claimedKind: 'mcp' });
     // F2：MCP 工具调用也走同一条操作上下文（断连=取消；期限/请求号从同一组头读）。
-    const operation = requestOperationOf(request, response);
+    const operation = requestOperationOf(request, response, receivedAt);
     try {
       let raw;
       try {

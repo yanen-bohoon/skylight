@@ -205,7 +205,7 @@ test('module pages have fixed order, independent byte pins (tools, full result, 
   const expected = {
     core: { toolCount: 17, toolsBytes: 18418, fullResultBytes: 18463, standardResponseBytes: 18497, standardStdioLineBytes: 18498 },
     'bench-list': { toolCount: 1, toolsBytes: 623, fullResultBytes: 668, standardResponseBytes: 702, standardStdioLineBytes: 703 },
-    'bench-resolve': { toolCount: 2, toolsBytes: 1785, fullResultBytes: 1830, standardResponseBytes: 1864, standardStdioLineBytes: 1865 },
+    'bench-resolve': { toolCount: 2, toolsBytes: 1675, fullResultBytes: 1720, standardResponseBytes: 1754, standardStdioLineBytes: 1755 },
     'bench-bind': { toolCount: 2, toolsBytes: 2766, fullResultBytes: 2811, standardResponseBytes: 2845, standardStdioLineBytes: 2846 },
     power: { toolCount: 4, toolsBytes: 4812, fullResultBytes: 4857, standardResponseBytes: 4891, standardStdioLineBytes: 4892 },
     logic: { toolCount: 4, toolsBytes: 4436, fullResultBytes: 4446, standardResponseBytes: 4480, standardStdioLineBytes: 4481 },
@@ -316,13 +316,7 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
   assert.equal(byName.bench_resolve.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
   assert.equal(byName.bench_bind.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
   assert.equal(byName.bench_unbind.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
-  for (const placeholderName of ['bench_identify']) {
-    const placeholder = byName[placeholderName];
-    assert.equal(placeholder.phase, BENCH_TOOL_PHASE.PLACEHOLDER, `${placeholderName} must be marked P3 placeholder`);
-    assert.match(placeholder.description, /P3 placeholder/u, `${placeholderName} description placeholder marker`);
-    assert.match(placeholder.description, /handler not implemented/u, `${placeholderName} must not claim implementation`);
-    assert.match(placeholder.description, /mcp\/tool-not-implemented/u, `${placeholderName} fail-closed code`);
-  }
+  assert.equal(byName.bench_identify.phase, BENCH_TOOL_PHASE.IMPLEMENTED);
   assert.deepEqual(byName.bench_list.inputSchema.required, ['project']);
   assert.deepEqual(Object.keys(byName.bench_list.inputSchema.properties), ['project', 'includeBindings']);
 
@@ -340,6 +334,10 @@ test('bench tools have complete static schemas designed against P1/P2 and HNQ de
   assert.match(resolve.description, /never blind-picks/u);
 
   const identify = byName.bench_identify;
+  assert.match(identify.description, /Project-scoped read-only/u);
+  assert.match(identify.description, /never opens a debug session, resets\/halts the target, writes claims or bindings/u);
+  assert.match(identify.description, /no verified zero-side-effect backend exists/u);
+  assert.doesNotMatch(identify.description, /placeholder|handler not implemented/u);
   assert.deepEqual(identify.inputSchema.required, ['project', 'candidateId']);
   assert.deepEqual(identify.inputSchema.properties.profileRef.enum, TARGET_PROFILES);
   assert.match(identify.description, /never opens a debug session/u);
@@ -560,7 +558,7 @@ test('cursor paging walks every page in fixed order without duplicates or omissi
     ...LOGIC_TOOL_NAMES,
   ]);
   assert.equal(new Set(collected).size, collected.length);
-  assert.deepEqual(pageToolsBytes, [18418, 623, 1785, 2766, 4812, 4436]);
+  assert.deepEqual(pageToolsBytes, [18418, 623, 1675, 2766, 4812, 4436]);
   assert.ok(lastResult !== null);
   assert.equal(Object.hasOwn(lastResult, 'nextCursor'), false);
   assert.deepEqual(lastResult.tools, LOGIC_TOOLS);
