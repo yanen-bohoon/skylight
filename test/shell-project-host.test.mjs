@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProjectRegistry } from '../host/project-registry.js';
@@ -105,12 +105,10 @@ test('cleanup starts synchronously and unconfirmed release prevents reuse', asyn
   await assert.rejects(host.open(), /denied/);
 });
 
-const available = process.platform === 'win32' && process.arch === 'x64'
-  && ['../host/bench-shell-pipe.js', '../host/shell-project-grants.js', 'bench-shell-child.c']
-    .every(file => existsSync(new URL(file, import.meta.url)));
+const available = process.platform === 'win32' && process.arch === 'x64';
 
 test('private Windows child through local grants and binding to isolated handlers', {
-  skip: available ? false : 'requires Windows x64 and both private Shell modules with child fixture',
+  skip: available ? false : 'Requires Windows x64 private pipe',
   timeout: 20000,
 }, async t => {
   const { createBenchShellPipe } = await import('../host/bench-shell-pipe.js');
@@ -197,7 +195,7 @@ test('a throwing emergency stop still aborts the session and closes once', async
   await assert.rejects(host.open(), /denied/);
 });
 
-test('final device revocation independently blocks all effects and records one denial', { skip: !available }, async t => {
+test('final device revocation independently blocks all effects and records one denial', { skip: available ? false : 'Requires Windows x64 private pipe' }, async t => {
   const { options, project, events, effects } = await fixture(t);
   const installRoot = project.folder;
   const image = join(installRoot, 'SkylightShell.exe');
@@ -223,7 +221,7 @@ test('final device revocation independently blocks all effects and records one d
 });
 
 test('unconfirmed Windows cleanup aborts the signal and poisons all factories in that process', {
-  skip: !available, timeout: 20000,
+  skip: available ? false : 'Requires Windows x64 private pipe', timeout: 20000,
 }, async t => {
   const { project } = await fixture(t);
   const image = join(project.folder, 'SkylightShell.exe');

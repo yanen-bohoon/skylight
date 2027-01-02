@@ -10,7 +10,7 @@ import { createFakeProbeTransport, sampleDevice, SERIAL_A } from './logic-test-h
 import { makeBench } from './bench-registry-harness.mjs';
 
 test('production Host private frames bind, read back four slots, unbind and STOP Logic', {
-  skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 30000,
+  skip: process.platform !== 'win32' || process.arch !== 'x64' ? 'Requires Windows x64 private pipe' : false, timeout: 30000,
 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'shell-services-')));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10 }));
