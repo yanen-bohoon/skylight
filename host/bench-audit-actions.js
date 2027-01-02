@@ -4,4 +4,7 @@ export const BENCH_RESOLVE_AUDIT_ACTION = 'bench.resolve';
 export const BENCH_IDENTIFY_AUDIT_ACTION = 'bench.identify';
 export const BENCH_AUDIT_ACTION_LIST = Object.freeze([
   BENCH_LIST_AUDIT_ACTION, BENCH_RESOLVE_AUDIT_ACTION, BENCH_IDENTIFY_AUDIT_ACTION,
+  'bench.bind', 'bench.unbind', 'bench.legacy',
 ]);
+export const benchAuditAction = (tool) => BENCH_AUDIT_ACTION_LIST.find((action) => action.replace('.', '_') === tool)
+  ?? BENCH_LIST_AUDIT_ACTION;
