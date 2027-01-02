@@ -14,6 +14,7 @@ import {
   BINDABLE_CHANNEL_ROLES,
   OPAQUE_REF_PATTERN,
   normalizeTargetId,
+  validateBindings,
   CHANNEL_CARD_STATUSES,
   DISCOVERY_STATUSES,
   deriveRttChannel,
@@ -880,6 +881,16 @@ function candidateEntry(record, group, ownershipStatus) {
   return entry;
 }
 
+function persistedSlots(bench, projectKey) {
+  if (bench?.projectKey !== projectKey || !Array.isArray(bench.bindings)) return null;
+  const slots = bench.bindings
+    .filter((binding) => ['probe', 'serial', 'power', 'logic'].includes(binding?.role))
+    .map(({ role, stableDeviceId, identitySource }) => ({ role, stableDeviceId, identitySource }));
+  // Read-only persisted identities carry no live Host evidence.
+  const checked = validateBindings(slots, undefined, false);
+  return checked.ok ? checked.bindings : null;
+}
+
 function benchEntry(bench, groupForStableId) {
   const cards = channelCardsForBinding(bench, groupForStableId);
   const boundBindings = Array.isArray(bench.bindings) ? bench.bindings : [];
@@ -1552,6 +1563,14 @@ export function createBenchListService({
       return mapped;
     }
     const benchesRecords = Array.isArray(listed.benches) ? listed.benches : [];
+    const includeBindings = !resolving && args != null && Object.hasOwn(args, 'includeBindings')
+      && args.includeBindings === true;
+    const slots = includeBindings ? benchesRecords.map((bench) => persistedSlots(bench, projectKey)) : null;
+    if (includeBindings && (!Array.isArray(listed.benches) || slots.includes(null))) {
+      const code = BENCH_MCP_ERROR_CODES.DISCOVERY_UNAVAILABLE;
+      await rejectRead({ projectKey, auditClient, reason: 'registry-read-failed', code });
+      return failure(code, 'Invalid registry result', { details: { reason: 'registry-read-failed' } });
+    }
     const boundStableIds = new Set();
     for (const bench of benchesRecords) {
       for (const binding of bench.bindings ?? []) boundStableIds.add(binding.stableDeviceId);
@@ -1587,8 +1606,9 @@ export function createBenchListService({
     for (const [stableDeviceId, group] of groups) groupForStableId.set(stableDeviceId, group);
 
     const benchEntries = [];
-    for (const bench of benchesRecords) {
+    for (const [index, bench] of benchesRecords.entries()) {
       const entry = benchEntry(bench, groupForStableId);
+      if (includeBindings) entry.bindings = slots[index];
       if (bindingOccupancyFor(bench, ownership)) {
         entry.available = false;
         entry.reason = 'other-project-occupied';
@@ -1676,6 +1696,16 @@ export function createBenchListService({
     }
     candidateEntries.sort((left, right) => String(left.candidateId).localeCompare(String(right.candidateId)));
     benchEntries.sort((left, right) => String(left.benchId).localeCompare(String(right.benchId)));
+    if (includeBindings) {
+      // SSH cards mirror their identity both directly and in a nested object.
+      for (const entry of [...benchEntries, ...candidateEntries]) {
+        const ssh = entry.channels.ssh;
+        for (const field of ['identity', 'hostRef', 'hostKeyFingerprint', 'stableDeviceId', 'credentialRef']) {
+          delete ssh[field];
+        }
+        if (entry.role === 'ssh') delete entry.stableDeviceId;
+      }
+    }
 
     const value = {
       projectKey,
